@@ -1262,7 +1262,10 @@ impl<'a> JsEmitter<'a> {
                 }
                 _ => format!("{pad}{};", self.emit_expr(e)),
             },
-            StmtKind::Element { .. } => String::new(),
+            StmtKind::Element { .. }
+            | StmtKind::Next
+            | StmtKind::Every { .. }
+            | StmtKind::PostfixIf { .. } => String::new(),
         }
     }
 

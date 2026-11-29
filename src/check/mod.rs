@@ -282,6 +282,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Auth(_)
+            | ast::ItemKind::Policy(_)
             | ast::ItemKind::Theme(_)
             | ast::ItemKind::Page(_)
             | ast::ItemKind::Style(_)
@@ -557,6 +558,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Const(_)
+            | ast::ItemKind::Policy(_)
             | ast::ItemKind::Theme(_)
             | ast::ItemKind::Page(_)
             | ast::ItemKind::Style(_)

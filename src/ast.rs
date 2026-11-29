@@ -22,6 +22,13 @@ pub struct Item {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct EnumVariantRef {
+    pub enum_name: Ident,
+    pub variant: Ident,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum ItemKind {
     Const(ConstDecl),
     Enum(EnumDecl),
@@ -31,6 +38,7 @@ pub enum ItemKind {
     Entity(EntityDecl),
     Component(ComponentDecl),
     Tag(TagDecl),
+    Policy(PolicyDecl),
     LocalResource(LocalResourceDecl),
     Predicate(PredicateDecl),
     Derive(DeriveDecl),
@@ -162,6 +170,13 @@ pub struct LocalResourceDecl {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct PolicyDecl {
+    pub target: Ident,
+    pub rules: Vec<PolicyRule>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct PolicyBlock {
     pub rules: Vec<PolicyRule>,
     pub span: Span,
@@ -173,7 +188,7 @@ pub enum PolicyEffect {
     Forbid,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PolicyAction {
     Read,
     Insert,
@@ -192,7 +207,10 @@ pub enum PolicyAudience {
 pub struct PolicyRule {
     pub effect: PolicyEffect,
     pub actions: Vec<PolicyAction>,
+    pub action_spans: Vec<Span>,
     pub audience: PolicyAudience,
+    pub has_do: bool,
+    pub params: Vec<Ident>,
     pub condition: Option<Expr>,
     pub span: Span,
 }
@@ -249,6 +267,7 @@ pub struct MutationDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ThemeDecl {
     pub name: Ident,
+    pub when: Vec<EnumVariantRef>,
     pub sections: Vec<ThemeSection>,
 }
 
@@ -278,6 +297,7 @@ pub struct ThemeEntry {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ThemeValue {
     Color(String, Span),
+    ColorExpr(Expr),
     Dim(DimLit, Span),
     FontStack(Vec<FontItem>),
 }
@@ -286,6 +306,7 @@ pub enum ThemeValue {
 pub enum FontItem {
     Family(String, Span),
     Generic(Ident),
+    EnumVariant(EnumVariantRef),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -298,6 +319,7 @@ pub struct PageDecl {
 pub struct StyleDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub when: Vec<EnumVariantRef>,
     pub entries: Vec<StyleEntry>,
 }
 
@@ -404,6 +426,7 @@ pub enum StmtKind {
     Return(Option<Expr>),
     Break,
     Continue,
+    Next,
     While {
         cond: Expr,
         body: Block,
@@ -413,6 +436,21 @@ pub enum StmtKind {
         key: Option<EachKey>,
         binding: Ident,
         body: Block,
+    },
+    Every {
+        entity: Ident,
+        components: Vec<Ident>,
+        scope: Option<Expr>,
+        with_filters: Vec<Ident>,
+        without_filters: Vec<Ident>,
+        order: Option<EachKey>,
+        bindings: Vec<Ident>,
+        body: Block,
+    },
+    PostfixIf {
+        stmt: Box<Stmt>,
+        cond: Expr,
+        negate: bool,
     },
     Spawn {
         target: Ident,
@@ -531,6 +569,30 @@ pub enum ExprKind {
         target: Box<Expr>,
         method: Ident,
         args: Vec<CallArg>,
+    },
+    MethodBlock {
+        target: Box<Expr>,
+        method: Ident,
+        args: Vec<CallArg>,
+        params: Vec<Ident>,
+        body: Box<Expr>,
+    },
+    Each {
+        collection: Box<Expr>,
+        key: Option<Box<EachKey>>,
+        binding: Ident,
+        body: Block,
+    },
+    EnumVariant {
+        enum_name: Ident,
+        variant: Ident,
+        args: Vec<CallArg>,
+        has_parens: bool,
+    },
+    Ternary {
+        cond: Box<Expr>,
+        then_expr: Box<Expr>,
+        else_expr: Box<Expr>,
     },
     Call {
         callee: Box<Expr>,

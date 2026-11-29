@@ -451,6 +451,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Unit
             }
             StmtKind::Expr(e) => self.check_expr(e, expected),
+            StmtKind::Next | StmtKind::Every { .. } | StmtKind::PostfixIf { .. } => Ty::Unit,
         }
     }
 
@@ -1479,6 +1480,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Error
             }
+            ExprKind::MethodBlock { .. }
+            | ExprKind::Each { .. }
+            | ExprKind::EnumVariant { .. }
+            | ExprKind::Ternary { .. } => Ty::Error,
         }
     }
 

@@ -23,6 +23,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     in_view: bool,
+    allow_method_block: bool,
     errors: Vec<Diagnostic>,
 }
 
@@ -33,6 +34,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             in_view: false,
+            allow_method_block: true,
             errors: Vec::new(),
         }
     }
@@ -79,10 +81,6 @@ impl<'a> Parser<'a> {
 
     fn at_contextual(&self, name: &str) -> bool {
         matches!(&self.peek().kind, TokenKind::Ident(s) if s == name)
-    }
-
-    fn at_contextual_offset(&self, offset: usize, name: &str) -> bool {
-        matches!(&self.peek_at(offset).kind, TokenKind::Ident(s) if s == name)
     }
 
     fn eat(&mut self, kind: &TokenKind) -> bool {
@@ -228,6 +226,7 @@ impl<'a> Parser<'a> {
                 | Kw::Derive
                 | Kw::Enum
                 | Kw::Mutation
+                | Kw::Policy
                 | Kw::Predicate
                 | Kw::Route
                 | Kw::Scope
@@ -247,10 +246,22 @@ impl<'a> Parser<'a> {
         let start = self.peek().span;
         let kind = match &self.peek().kind {
             TokenKind::ConstIdent(_) => ItemKind::Const(self.parse_const()?),
+            TokenKind::TypeIdent(name)
+                if is_heading_name(name)
+                    && matches!(self.peek_at(1).kind, TokenKind::Eq | TokenKind::Colon) =>
+            {
+                let name = name.clone();
+                return Err(Diagnostic::new(
+                    format!("cannot redeclare built-in name `{name}`"),
+                    start,
+                )
+                .label("`H1`..`H6` are built-in view elements"));
+            }
             TokenKind::Kw(Kw::Enum) => ItemKind::Enum(self.parse_enum()?),
             TokenKind::Kw(Kw::Struct) => ItemKind::Struct(self.parse_struct()?),
             TokenKind::Kw(Kw::Auth) => ItemKind::Auth(self.parse_auth()?),
             TokenKind::Kw(Kw::Scope) => ItemKind::Scope(self.parse_scope()?),
+            TokenKind::Kw(Kw::Policy) => ItemKind::Policy(self.parse_policy_decl()?),
             TokenKind::Kw(Kw::Predicate) => ItemKind::Predicate(self.parse_predicate()?),
             TokenKind::Kw(Kw::Derive) => ItemKind::Derive(self.parse_derive()?),
             TokenKind::Kw(Kw::Def) => ItemKind::Def(self.parse_def(false)?),
@@ -438,67 +449,98 @@ impl<'a> Parser<'a> {
     fn parse_scope(&mut self) -> Parse<ScopeDecl> {
         self.expect_kw(Kw::Scope)?;
         let name = self.expect_type_ident("expected `PascalCase` scope name")?;
-        let (columns, indexes, policy) = self.parse_table_body()?;
+        let (columns, indexes) = self.parse_table_body()?;
         Ok(ScopeDecl {
             name,
             columns,
             indexes,
-            policy,
+            policy: None,
         })
     }
 
     fn parse_entity(&mut self, tier: StorageTier) -> Parse<EntityDecl> {
         let name = self.expect_type_ident("expected `PascalCase` entity name")?;
-        let scope = if self.eat_kw(Kw::In) {
-            Some(self.expect_type_ident("expected `PascalCase` scope name after `in`")?)
+        let scope = if self.eat(&TokenKind::Comma) {
+            self.expect_contextual("in")?;
+            self.expect(&TokenKind::Colon, "expected `:` after `in`")?;
+            Some(self.expect_type_ident("expected `PascalCase` scope name after `in:`")?)
+        } else if self.at_contextual("in") {
+            return Err(Diagnostic::new(
+                "expected `, in: Scope` in scoped entity header",
+                self.peek().span,
+            )
+            .label(format!("write `synced entity {}, in: Scope`", name.name)));
         } else {
             None
         };
-        let (columns, indexes, policy) = self.parse_table_body()?;
+        let (columns, indexes) = self.parse_table_body()?;
         Ok(EntityDecl {
             tier,
             name,
             scope,
             columns,
             indexes,
-            policy,
+            policy: None,
         })
     }
 
     fn parse_component(&mut self, tier: StorageTier) -> Parse<ComponentDecl> {
         let name = self.expect_type_ident("expected `PascalCase` component name")?;
-        self.expect_contextual("on")?;
-        let target = self.expect_type_ident("expected `PascalCase` target name after `on`")?;
-        let (columns, indexes, policy) = self.parse_table_body()?;
+        let target = if self.eat(&TokenKind::Comma) {
+            self.expect_contextual("on")?;
+            self.expect(&TokenKind::Colon, "expected `:` after `on`")?;
+            self.expect_type_ident("expected `PascalCase` target name after `on:`")?
+        } else if self.at_contextual("on") {
+            let tier_kw = match tier {
+                StorageTier::Synced => "synced",
+                StorageTier::Server => "server",
+            };
+            return Err(Diagnostic::new(
+                "expected `, on: Target` in component header",
+                self.peek().span,
+            )
+            .label(format!(
+                "write `{tier_kw} component {}, on: Target`",
+                name.name
+            )));
+        } else {
+            return Err(self.unexpected("expected `, on: Target` after component name"));
+        };
+        let (columns, indexes) = self.parse_table_body()?;
         Ok(ComponentDecl {
             tier,
             name,
             target,
             columns,
             indexes,
-            policy,
+            policy: None,
         })
     }
 
     fn parse_tag(&mut self, tier: TagTier) -> Parse<TagDecl> {
         let name = self.expect_type_ident("expected `PascalCase` tag name")?;
-        self.expect_contextual("on")?;
-        let target = self.expect_type_ident("expected `PascalCase` target name after `on`")?;
-        self.expect_stmt_end()?;
-        self.skip_newlines();
-        let policy = if tier == TagTier::Synced && self.at_contextual("policy") {
-            let p = self.parse_policy_block()?;
-            self.skip_newlines();
-            self.expect_kw(Kw::End)?;
-            Some(p)
+        let target = if self.eat(&TokenKind::Comma) {
+            self.expect_contextual("on")?;
+            self.expect(&TokenKind::Colon, "expected `:` after `on`")?;
+            self.expect_type_ident("expected `PascalCase` target name after `on:`")?
+        } else if self.at_contextual("on") {
+            let tier_kw = match tier {
+                TagTier::Synced => "synced",
+                TagTier::Local => "local",
+            };
+            return Err(
+                Diagnostic::new("expected `, on: Target` in tag header", self.peek().span)
+                    .label(format!("write `{tier_kw} tag {}, on: Target`", name.name)),
+            );
         } else {
-            None
+            return Err(self.unexpected("expected `, on: Target` after tag name"));
         };
+        self.expect_stmt_end()?;
         Ok(TagDecl {
             tier,
             name,
             target,
-            policy,
+            policy: None,
         })
     }
 
@@ -514,32 +556,30 @@ impl<'a> Parser<'a> {
         Ok(LocalResourceDecl { name, fields })
     }
 
-    fn parse_table_body(
-        &mut self,
-    ) -> Parse<(Vec<ColumnDecl>, Vec<IndexDecl>, Option<PolicyBlock>)> {
+    fn parse_table_body(&mut self) -> Parse<(Vec<ColumnDecl>, Vec<IndexDecl>)> {
         self.skip_newlines();
         let mut columns = Vec::new();
         let mut indexes = Vec::new();
-        let mut policy = None;
 
         while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
-            if self.at_contextual("policy") && self.peek_at(1).kind != TokenKind::Colon {
-                if policy.is_some() {
-                    return Err(
-                        Diagnostic::new("duplicate `policy` block", self.peek().span)
-                            .label("combine all rules into a single `policy ... end` block"),
-                    );
-                }
-                policy = Some(self.parse_policy_block()?);
+            if self.at_kw(Kw::Policy) {
+                return Err(Diagnostic::new(
+                    "nested `policy` blocks are not supported",
+                    self.peek().span,
+                )
+                .label("write a top-level `policy Target ... end` declaration instead"));
+            } else if self.at_contextual("unique") && self.peek_at(1).kind != TokenKind::Colon {
+                let start = self.advance().span;
+                indexes.push(self.parse_index_decl(true, Some(start))?);
             } else if self.at_contextual("index") && self.peek_at(1).kind != TokenKind::Colon {
-                indexes.push(self.parse_index_decl()?);
+                indexes.push(self.parse_index_decl(false, None)?);
             } else {
                 columns.push(self.parse_column_decl()?);
             }
             self.skip_newlines();
         }
         self.expect_kw(Kw::End)?;
-        Ok((columns, indexes, policy))
+        Ok((columns, indexes))
     }
 
     fn parse_column_decl(&mut self) -> Parse<ColumnDecl> {
@@ -571,8 +611,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_index_decl(&mut self) -> Parse<IndexDecl> {
-        let start = self.expect_contextual("index")?;
+    fn parse_index_decl(&mut self, unique: bool, unique_start: Option<Span>) -> Parse<IndexDecl> {
+        let idx_span = self.expect_contextual("index")?;
+        let start = unique_start.unwrap_or(idx_span);
         let name = self.expect_ident("expected `snake_case` index name")?;
         self.expect(&TokenKind::LParen, "expected `(` after index name")?;
         let mut columns = Vec::new();
@@ -583,7 +624,13 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RParen, "expected `)` after index columns")?;
-        let unique = self.eat_contextual("unique");
+        if !unique && self.at_contextual("unique") {
+            return Err(Diagnostic::new(
+                "trailing `unique` on `index` is not supported",
+                self.peek().span,
+            )
+            .label(format!("write `unique index {}(...)` instead", name.name)));
+        }
         self.expect_stmt_end()?;
         Ok(IndexDecl {
             name,
@@ -593,72 +640,233 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_policy_block(&mut self) -> Parse<PolicyBlock> {
-        let start = self.expect_contextual("policy")?;
+    fn parse_policy_decl(&mut self) -> Parse<PolicyDecl> {
+        let start = self.expect_kw(Kw::Policy)?;
+        if self.at(&TokenKind::Newline) {
+            return Err(
+                Diagnostic::new("nested `policy` blocks are not supported", start)
+                    .label("write a top-level `policy Target ... end` declaration"),
+            );
+        }
+        let target = self.expect_type_ident("expected `PascalCase` policy target name")?;
         self.skip_newlines();
         let mut rules = Vec::new();
         while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
-            let r_start = self.peek().span;
-            let effect = if self.eat_contextual("allow") {
-                PolicyEffect::Allow
-            } else if self.eat_contextual("forbid") {
-                PolicyEffect::Forbid
-            } else {
-                return Err(self.unexpected("expected `allow` or `forbid` in `policy` block"));
-            };
-
-            let mut actions = Vec::new();
-            loop {
-                let action = if self.eat_contextual("read") {
-                    PolicyAction::Read
-                } else if self.eat_contextual("insert") {
-                    PolicyAction::Insert
-                } else if self.eat_contextual("update") {
-                    PolicyAction::Update
-                } else if self.eat_contextual("delete") {
-                    PolicyAction::Delete
-                } else {
-                    return Err(self.unexpected("expected `read`, `insert`, `update`, or `delete`"));
-                };
-                actions.push(action);
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-
-            let audience = if self.eat_contextual("for") {
-                if self.eat_contextual("user") {
-                    PolicyAudience::User
-                } else if self.eat_contextual("public") {
-                    PolicyAudience::Public
-                } else {
-                    return Err(self.unexpected("expected `user` or `public` after `for`"));
-                }
-            } else {
-                PolicyAudience::Any
-            };
-
-            let condition = if self.eat_kw(Kw::When) {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
-
-            self.expect_stmt_end()?;
-            rules.push(PolicyRule {
-                effect,
-                actions,
-                audience,
-                condition,
-                span: self.span_from(r_start),
-            });
+            rules.push(self.parse_policy_rule()?);
             self.skip_newlines();
         }
         self.expect_kw(Kw::End)?;
-        Ok(PolicyBlock {
+        Ok(PolicyDecl {
+            target,
             rules,
             span: self.span_from(start),
         })
+    }
+
+    fn parse_policy_rule(&mut self) -> Parse<PolicyRule> {
+        let r_start = self.peek().span;
+        let effect = if self.eat_contextual("allow") {
+            PolicyEffect::Allow
+        } else if self.eat_contextual("forbid") {
+            PolicyEffect::Forbid
+        } else {
+            return Err(self.unexpected("expected `allow` or `forbid` in `policy` declaration"));
+        };
+
+        let mut actions = Vec::new();
+        let mut action_spans = Vec::new();
+        let (first_action, first_span) = self.parse_policy_action()?;
+        actions.push(first_action);
+        action_spans.push(first_span);
+
+        let mut has_for_clause = false;
+        while self.eat(&TokenKind::Comma) {
+            if self.at_contextual("for") && self.peek_at(1).kind == TokenKind::Colon {
+                has_for_clause = true;
+                break;
+            }
+            let (action, span) = self.parse_policy_action()?;
+            actions.push(action);
+            action_spans.push(span);
+        }
+
+        let audience = if has_for_clause {
+            self.advance(); // 'for'
+            self.advance(); // ':'
+            match &self.peek().kind {
+                TokenKind::TypeIdent(s) if s == "Viewer" => {
+                    self.advance();
+                    PolicyAudience::User
+                }
+                TokenKind::TypeIdent(s) if s == "Public" => {
+                    self.advance();
+                    PolicyAudience::Public
+                }
+                TokenKind::Ident(s) if s == "user" => {
+                    return Err(Diagnostic::new(
+                        "unexpected `user` in `policy` principal",
+                        self.peek().span,
+                    )
+                    .label("use `for: Viewer` instead of `for: user`"));
+                }
+                TokenKind::Ident(s) if s == "public" => {
+                    return Err(Diagnostic::new(
+                        "unexpected `public` in `policy` principal",
+                        self.peek().span,
+                    )
+                    .label("use `for: Public` instead of `for: public`"));
+                }
+                _ => {
+                    return Err(self.unexpected("expected `Viewer` or `Public` after `for:`"));
+                }
+            }
+        } else if self.at_contextual("for") {
+            return Err(Diagnostic::new(
+                "expected `, for: Viewer` or `, for: Public`",
+                self.peek().span,
+            )
+            .label(
+                "write `allow Action::Read, for: Viewer do |user, row| ... end` or `, for: Public`",
+            ));
+        } else {
+            PolicyAudience::Any
+        };
+
+        if self.at_kw(Kw::When) {
+            return Err(Diagnostic::new(
+                "`when` clauses in `policy` are not supported",
+                self.peek().span,
+            )
+            .label("use `do |user, row| ... end` or `do |row| ... end`"));
+        }
+
+        let (has_do, params, condition) = if self.eat_kw(Kw::Do) {
+            let mut params = Vec::new();
+            if self.eat(&TokenKind::Pipe) {
+                while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
+                    params.push(self.expect_ident("expected `snake_case` policy parameter name")?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+            }
+            self.skip_newlines();
+            let expr = self.parse_expr()?;
+            self.skip_newlines();
+            self.expect_kw(Kw::End)?;
+            (true, params, Some(expr))
+        } else {
+            (false, Vec::new(), None)
+        };
+
+        self.expect_stmt_end()?;
+        Ok(PolicyRule {
+            effect,
+            actions,
+            action_spans,
+            audience,
+            has_do,
+            params,
+            condition,
+            span: self.span_from(r_start),
+        })
+    }
+
+    fn parse_policy_action(&mut self) -> Parse<(PolicyAction, Span)> {
+        if let TokenKind::Ident(s) = &self.peek().kind
+            && let Some(variant) = match s.as_str() {
+                "read" => Some("Read"),
+                "insert" => Some("Insert"),
+                "update" => Some("Update"),
+                "delete" => Some("Delete"),
+                _ => None,
+            }
+        {
+            return Err(Diagnostic::new(
+                format!("bare policy action `{s}` is not supported"),
+                self.peek().span,
+            )
+            .label(format!("use `Action::{variant}` instead")));
+        }
+
+        let ev = self.parse_enum_variant_ref(
+            "expected `Action::Read`, `Action::Insert`, `Action::Update`, or `Action::Delete`",
+        )?;
+        if ev.enum_name.name != "Action" {
+            return Err(Diagnostic::new(
+                format!("expected `Action::*`, found `{}::{}`", ev.enum_name.name, ev.variant.name),
+                ev.span,
+            )
+            .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, and `Action::Delete`"));
+        }
+        let action = match ev.variant.name.as_str() {
+            "Read" => PolicyAction::Read,
+            "Insert" => PolicyAction::Insert,
+            "Update" => PolicyAction::Update,
+            "Delete" => PolicyAction::Delete,
+            other => {
+                return Err(Diagnostic::new(
+                    format!("unknown policy action `Action::{other}`"),
+                    ev.span,
+                )
+                .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, and `Action::Delete`"));
+            }
+        };
+        Ok((action, ev.span))
+    }
+
+    fn parse_enum_variant_ref(&mut self, expected: &str) -> Parse<EnumVariantRef> {
+        let start = self.peek().span;
+        let enum_name = self.expect_type_ident(expected)?;
+        if self.at(&TokenKind::Dot) {
+            let dot_span = self.peek().span;
+            return Err(Diagnostic::new(
+                "expected `::` for enum variant",
+                enum_name.span.to(dot_span),
+            )
+            .label(format!(
+                "write `{}::Variant` instead of `{}.Variant`",
+                enum_name.name, enum_name.name
+            )));
+        }
+        self.expect(&TokenKind::ColonColon, "expected `::` before variant name")?;
+        let variant = self.expect_type_ident("expected `PascalCase` variant name after `::`")?;
+        Ok(EnumVariantRef {
+            enum_name,
+            variant,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_overlay_conds(&mut self) -> Parse<Vec<EnumVariantRef>> {
+        let mut conds = Vec::new();
+        loop {
+            if let TokenKind::Ident(s) = &self.peek().kind
+                && let Some(hint) = match s.as_str() {
+                    "hover" => Some("State::Hover"),
+                    "focus" => Some("State::Focus"),
+                    "active" => Some("State::Active"),
+                    "disabled" => Some("State::Disabled"),
+                    "print" => Some("Media::Print"),
+                    "dark" => Some("Media::Dark"),
+                    _ => None,
+                }
+            {
+                return Err(Diagnostic::new(
+                    format!("bare overlay condition `{s}` is not supported"),
+                    self.peek().span,
+                )
+                .label(format!("use `{hint}` instead")));
+            }
+            conds.push(self.parse_enum_variant_ref(
+                "expected `State::*` or `Media::*` condition after `when:`",
+            )?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(conds)
     }
 
     fn parse_params(&mut self) -> Parse<Vec<Param>> {
@@ -717,7 +925,14 @@ impl<'a> Parser<'a> {
 
     fn parse_query(&mut self) -> Parse<QueryDecl> {
         self.expect_contextual("query")?;
-        let name = self.expect_ident("expected `snake_case` query name")?;
+        if let TokenKind::Ident(s) = &self.peek().kind {
+            return Err(Diagnostic::new(
+                format!("query name `{s}` must be `PascalCase`"),
+                self.peek().span,
+            )
+            .label("use `PascalCase` for `query` declarations"));
+        }
+        let name = self.expect_type_ident("expected `PascalCase` query name")?;
         let params = self.parse_params()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
@@ -725,17 +940,22 @@ impl<'a> Parser<'a> {
             None
         };
         self.skip_newlines();
-        let policy = if self.at_contextual("policy") && self.peek_at(1).kind != TokenKind::Colon {
-            Some(self.parse_policy_block()?)
-        } else {
-            None
-        };
+        if self.at_kw(Kw::Policy) {
+            return Err(Diagnostic::new(
+                "nested `policy` blocks are not supported",
+                self.peek().span,
+            )
+            .label(format!(
+                "write a top-level `policy {} ... end` declaration instead",
+                name.name
+            )));
+        }
         let body = self.parse_block_until_end()?;
         Ok(QueryDecl {
             name,
             params,
             ret,
-            policy,
+            policy: None,
             body,
         })
     }
@@ -743,7 +963,11 @@ impl<'a> Parser<'a> {
     fn parse_def(&mut self, local: bool) -> Parse<DefDecl> {
         self.expect_kw(Kw::Def)?;
         let name = self.expect_ident("expected `snake_case` function name")?;
-        let params = self.parse_params()?;
+        let params = if self.at(&TokenKind::LParen) {
+            self.parse_params()?
+        } else {
+            Vec::new()
+        };
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
         } else {
@@ -761,7 +985,14 @@ impl<'a> Parser<'a> {
 
     fn parse_mutation(&mut self) -> Parse<MutationDecl> {
         self.expect_kw(Kw::Mutation)?;
-        let name = self.expect_ident("expected `snake_case` mutation name")?;
+        if let TokenKind::Ident(s) = &self.peek().kind {
+            return Err(Diagnostic::new(
+                format!("mutation name `{s}` must be `PascalCase`"),
+                self.peek().span,
+            )
+            .label("use `PascalCase` for `mutation` declarations"));
+        }
+        let name = self.expect_type_ident("expected `PascalCase` mutation name")?;
         let params = self.parse_params()?;
         let ret = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type()?)
@@ -780,14 +1011,28 @@ impl<'a> Parser<'a> {
     fn parse_theme(&mut self) -> Parse<ThemeDecl> {
         self.expect_kw(Kw::Theme)?;
         let name = self.expect_type_ident("expected `PascalCase` theme name")?;
+        let when = if self.eat(&TokenKind::Comma) {
+            self.expect_kw(Kw::When)?;
+            self.expect(&TokenKind::Colon, "expected `:` after `when`")?;
+            self.parse_overlay_conds()?
+        } else {
+            Vec::new()
+        };
         self.skip_newlines();
         let mut sections = Vec::new();
         while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
             let s_start = self.peek().span;
             let kind = if self.eat_contextual("color") {
                 ThemeSectionKind::Color
-            } else if self.eat_contextual("dark") {
-                ThemeSectionKind::Dark
+            } else if self.at_contextual("dark") {
+                return Err(Diagnostic::new(
+                    "nested `dark` section in `theme` is not supported",
+                    self.peek().span,
+                )
+                .label(format!(
+                    "use a top-level `theme {}, when: Media::Dark` declaration",
+                    name.name
+                )));
             } else if self.eat_contextual("space") {
                 ThemeSectionKind::Space
             } else if self.eat_contextual("radius") {
@@ -796,7 +1041,7 @@ impl<'a> Parser<'a> {
                 ThemeSectionKind::Font
             } else {
                 return Err(self.unexpected(
-                    "expected `color`, `dark`, `space`, `radius`, or `font` section in `theme`",
+                    "expected `color`, `space`, `radius`, or `font` section in `theme`",
                 ));
             };
             self.skip_newlines();
@@ -804,19 +1049,20 @@ impl<'a> Parser<'a> {
             while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
                 let e_start = self.peek().span;
                 let e_name = self.expect_ident("expected `snake_case` token name")?;
-                self.expect(&TokenKind::Colon, "expected `:` after token name")?;
+                let colon_span = self.expect(&TokenKind::Colon, "expected `:` after token name")?;
                 let value = match kind {
                     ThemeSectionKind::Color | ThemeSectionKind::Dark => {
-                        let tok = self.peek();
-                        if let TokenKind::Color(hex) = &tok.kind {
-                            let span = tok.span;
-                            self.advance();
-                            ThemeValue::Color(hex.clone(), span)
-                        } else {
-                            return Err(
-                                self.unexpected("expected `#rgb` or `#rrggbb` color literal")
-                            );
+                        if matches!(
+                            self.peek().kind,
+                            TokenKind::Newline | TokenKind::Kw(Kw::End) | TokenKind::Eof
+                        ) {
+                            return Err(Diagnostic::new(
+                                "missing color value after `:`",
+                                colon_span,
+                            )
+                            .label("`#` starts a comment; use `Color.hex(\"#rrggbb\")` or `Color(r, g, b)`"));
                         }
+                        ThemeValue::ColorExpr(self.parse_expr()?)
                     }
                     ThemeSectionKind::Space | ThemeSectionKind::Radius => {
                         let tok = self.peek();
@@ -845,6 +1091,12 @@ impl<'a> Parser<'a> {
                                     self.advance();
                                     stack.push(FontItem::Family(family, span));
                                 }
+                                TokenKind::TypeIdent(_) => {
+                                    let ev = self.parse_enum_variant_ref(
+                                        "expected `Font::SystemSans`, `Font::SansSerif`, `Font::Serif`, or `Font::Monospace`",
+                                    )?;
+                                    stack.push(FontItem::EnumVariant(ev));
+                                }
                                 TokenKind::Ident(g) => {
                                     let span = tok.span;
                                     let g = g.clone();
@@ -853,7 +1105,7 @@ impl<'a> Parser<'a> {
                                 }
                                 _ => {
                                     return Err(self.unexpected(
-                                        "expected quoted font family or generic token (`system_sans`, `sans_serif`, `serif`, `monospace`)",
+                                        "expected quoted font family or `Font::SystemSans`, `Font::SansSerif`, `Font::Serif`, `Font::Monospace`",
                                     ));
                                 }
                             }
@@ -881,7 +1133,11 @@ impl<'a> Parser<'a> {
             self.skip_newlines();
         }
         self.expect_kw(Kw::End)?;
-        Ok(ThemeDecl { name, sections })
+        Ok(ThemeDecl {
+            name,
+            when,
+            sections,
+        })
     }
 
     fn parse_page(&mut self) -> Parse<PageDecl> {
@@ -905,38 +1161,44 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
+        let when = if self.eat(&TokenKind::Comma) {
+            self.expect_kw(Kw::When)?;
+            self.expect(&TokenKind::Colon, "expected `:` after `when`")?;
+            self.parse_overlay_conds()?
+        } else {
+            Vec::new()
+        };
         self.skip_newlines();
-        let entries = self.parse_style_entries(false)?;
+        let entries = self.parse_style_entries(&name.name, false)?;
         self.expect_kw(Kw::End)?;
         Ok(StyleDecl {
             name,
             params,
+            when,
             entries,
         })
     }
 
-    fn parse_style_entries(&mut self, stop_at_arm: bool) -> Parse<Vec<StyleEntry>> {
+    fn parse_style_entries(
+        &mut self,
+        style_name: &str,
+        stop_at_arm: bool,
+    ) -> Parse<Vec<StyleEntry>> {
         let mut entries = Vec::new();
         while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
             if stop_at_arm && (self.at_kw(Kw::When) || self.at_kw(Kw::Else)) {
                 break;
             }
             if self.at_kw(Kw::Case) {
-                entries.push(self.parse_style_case()?);
-            } else if let Some(state_kind) = self.peek_style_state() {
-                let s_start = self.advance().span;
-                self.skip_newlines();
-                let mut props = Vec::new();
-                while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
-                    props.push(self.parse_style_prop()?);
-                    self.skip_newlines();
-                }
-                self.expect_kw(Kw::End)?;
-                entries.push(StyleEntry::State {
-                    kind: state_kind,
-                    props,
-                    span: self.span_from(s_start),
-                });
+                entries.push(self.parse_style_case(style_name)?);
+            } else if let Some((kw_name, suggested)) = self.peek_nested_style_state() {
+                return Err(Diagnostic::new(
+                    format!("nested `{kw_name}` block in `style` is not supported"),
+                    self.peek().span,
+                )
+                .label(format!(
+                    "use a top-level `style {style_name}, when: {suggested}` declaration"
+                )));
             } else {
                 entries.push(StyleEntry::Prop(self.parse_style_prop()?));
             }
@@ -945,24 +1207,24 @@ impl<'a> Parser<'a> {
         Ok(entries)
     }
 
-    fn peek_style_state(&self) -> Option<StyleStateKind> {
+    fn peek_nested_style_state(&self) -> Option<(&'static str, &'static str)> {
         if self.peek_at(1).kind == TokenKind::Colon {
             return None;
         }
         match &self.peek().kind {
             TokenKind::Ident(s) => match s.as_str() {
-                "hover" => Some(StyleStateKind::Hover),
-                "focus" => Some(StyleStateKind::Focus),
-                "active" => Some(StyleStateKind::Active),
-                "disabled" => Some(StyleStateKind::Disabled),
-                "print" => Some(StyleStateKind::Print),
+                "hover" => Some(("hover", "State::Hover")),
+                "focus" => Some(("focus", "State::Focus")),
+                "active" => Some(("active", "State::Active")),
+                "disabled" => Some(("disabled", "State::Disabled")),
+                "print" => Some(("print", "Media::Print")),
                 _ => None,
             },
             _ => None,
         }
     }
 
-    fn parse_style_case(&mut self) -> Parse<StyleEntry> {
+    fn parse_style_case(&mut self, style_name: &str) -> Parse<StyleEntry> {
         let start = self.expect_kw(Kw::Case)?;
         let subject = self.parse_expr()?;
         self.skip_newlines();
@@ -970,8 +1232,16 @@ impl<'a> Parser<'a> {
         while self.at_kw(Kw::When) {
             let a_start = self.advance().span;
             let patterns = self.parse_pattern_list()?;
-            self.skip_newlines();
-            let entries = self.parse_style_entries(true)?;
+            let entries = if self.eat_kw(Kw::Then) {
+                vec![StyleEntry::Prop(self.parse_style_prop()?)]
+            } else {
+                self.expect(
+                    &TokenKind::Newline,
+                    "expected newline or `then` after `when` pattern",
+                )?;
+                self.skip_newlines();
+                self.parse_style_entries(style_name, true)?
+            };
             arms.push(StyleCaseArm {
                 patterns,
                 entries,
@@ -981,7 +1251,7 @@ impl<'a> Parser<'a> {
         }
         let else_entries = if self.eat_kw(Kw::Else) {
             self.skip_newlines();
-            Some(self.parse_style_entries(true)?)
+            Some(self.parse_style_entries(style_name, true)?)
         } else {
             None
         };
@@ -997,7 +1267,17 @@ impl<'a> Parser<'a> {
     fn parse_style_prop(&mut self) -> Parse<StyleProp> {
         let start = self.peek().span;
         let name = self.expect_ident("expected `snake_case` style property name")?;
-        self.expect(&TokenKind::Colon, "expected `:` after style property name")?;
+        let colon_span =
+            self.expect(&TokenKind::Colon, "expected `:` after style property name")?;
+        if is_color_style_prop(&name.name)
+            && matches!(
+                self.peek().kind,
+                TokenKind::Newline | TokenKind::Kw(Kw::End | Kw::When | Kw::Else) | TokenKind::Eof
+            )
+        {
+            return Err(Diagnostic::new("missing color value after `:`", colon_span)
+                .label("`#` starts a comment; use `Color.hex(\"#rrggbb\")` or `Color(r, g, b)`"));
+        }
         let value = self.parse_expr()?;
         self.expect_stmt_end()?;
         Ok(StyleProp {
@@ -1180,7 +1460,7 @@ impl<'a> Parser<'a> {
     fn parse_stmt(&mut self) -> Parse<Stmt> {
         let start = self.peek().span;
 
-        // Foreign-idiom statement starters.
+        // Foreign-idiom & 0.1 migration statement starters.
         if let TokenKind::Ident(s) = &self.peek().kind
             && matches!(s.as_str(), "let" | "var" | "const" | "mut")
             && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
@@ -1192,78 +1472,83 @@ impl<'a> Parser<'a> {
             return Err(Diagnostic::new("unexpected `match`", start)
                 .label("use `case / when / else / end` for pattern matching"));
         }
+        if self.at_contextual("continue")
+            && !matches!(
+                self.peek_at(1).kind,
+                TokenKind::Eq | TokenKind::Colon | TokenKind::LParen | TokenKind::Dot
+            )
+        {
+            return Err(Diagnostic::new("`continue` is not supported", start)
+                .label("use `next` to skip to the next loop iteration"));
+        }
+        if self.at_contextual("each")
+            && matches!(
+                self.peek_at(1).kind,
+                TokenKind::Ident(_) | TokenKind::TypeIdent(_) | TokenKind::LBracket
+            )
+        {
+            return Err(
+                Diagnostic::new("prefix `each` loop is not supported", start).label(
+                    "use `collection.each do |item| ... end` or `every Entity, ... do |e| ... end`",
+                ),
+            );
+        }
 
         // Control statements.
         if self.eat_kw(Kw::Return) {
             let val = if matches!(
                 self.peek().kind,
                 TokenKind::Newline
-                    | TokenKind::Kw(Kw::End | Kw::Else | Kw::Elsif | Kw::When)
+                    | TokenKind::Kw(
+                        Kw::End | Kw::Else | Kw::Elsif | Kw::When | Kw::If | Kw::Unless
+                    )
                     | TokenKind::Eof
             ) {
                 None
             } else {
                 Some(self.parse_expr()?)
             };
-            self.expect_stmt_end()?;
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::Return(val),
                 span: self.span_from(start),
-            });
+            };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
+            self.expect_stmt_end()?;
+            return Ok(stmt);
         }
         if self.eat_kw(Kw::Break) {
-            self.expect_stmt_end()?;
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::Break,
                 span: self.span_from(start),
-            });
-        }
-        if self.eat_kw(Kw::Continue) {
+            };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
             self.expect_stmt_end()?;
-            return Ok(Stmt {
-                kind: StmtKind::Continue,
+            return Ok(stmt);
+        }
+        if self.eat_kw(Kw::Next) {
+            let stmt = Stmt {
+                kind: StmtKind::Next,
                 span: self.span_from(start),
-            });
+            };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
+            self.expect_stmt_end()?;
+            return Ok(stmt);
         }
         if self.eat_kw(Kw::While) {
             let cond = self.parse_expr()?;
             let body = self.parse_block_until_end()?;
+            self.reject_postfix_on_block()?;
+            self.expect_stmt_end()?;
             return Ok(Stmt {
                 kind: StmtKind::While { cond, body },
                 span: self.span_from(start),
             });
         }
-        if self.eat_kw(Kw::Each) {
-            let collection = self.parse_expr()?;
-            let key = if self.eat(&TokenKind::Comma) {
-                let k_start = self.expect_contextual("key")?;
-                self.expect(&TokenKind::Colon, "expected `:` after `key`")?;
-                self.expect(&TokenKind::Pipe, "expected `|item|` key extractor")?;
-                let param = self.expect_ident("expected `snake_case` key parameter name")?;
-                self.expect(&TokenKind::Pipe, "expected closing `|`")?;
-                let expr = self.parse_expr()?;
-                Some(EachKey {
-                    param,
-                    expr,
-                    span: self.span_from(k_start),
-                })
-            } else {
-                None
-            };
-            self.expect_kw(Kw::Do)?;
-            self.expect(&TokenKind::Pipe, "expected `|item|` after `do` in `each`")?;
-            let binding = self.expect_ident("expected `snake_case` loop binding name")?;
-            self.expect(&TokenKind::Pipe, "expected closing `|`")?;
-            let body = self.parse_block_until_end()?;
-            return Ok(Stmt {
-                kind: StmtKind::Each {
-                    collection,
-                    key,
-                    binding,
-                    body,
-                },
-                span: self.span_from(start),
-            });
+        if self.at_kw(Kw::Every) {
+            let stmt = self.parse_every_stmt()?;
+            self.reject_postfix_on_block()?;
+            self.expect_stmt_end()?;
+            return Ok(stmt);
         }
 
         // Local assignment: `x = expr`, `x: Type = expr`, `x += expr`.
@@ -1274,8 +1559,7 @@ impl<'a> Parser<'a> {
                 let ty = self.parse_type()?;
                 self.expect(&TokenKind::Eq, "expected `=` after local type annotation")?;
                 let value = self.parse_expr()?;
-                self.expect_stmt_end()?;
-                return Ok(Stmt {
+                let stmt = Stmt {
                     kind: StmtKind::Assign {
                         target: AssignTarget::Local(name),
                         ty: Some(ty),
@@ -1283,14 +1567,16 @@ impl<'a> Parser<'a> {
                         value,
                     },
                     span: self.span_from(start),
-                });
+                };
+                let stmt = self.maybe_wrap_postfix_if(stmt)?;
+                self.expect_stmt_end()?;
+                return Ok(stmt);
             }
             if let Some(op) = assign_op_of(&self.peek_at(1).kind) {
                 let name = self.expect_ident("expected local name")?;
                 self.advance();
                 let value = self.parse_expr()?;
-                self.expect_stmt_end()?;
-                return Ok(Stmt {
+                let stmt = Stmt {
                     kind: StmtKind::Assign {
                         target: AssignTarget::Local(name),
                         ty: None,
@@ -1298,7 +1584,10 @@ impl<'a> Parser<'a> {
                         value,
                     },
                     span: self.span_from(start),
-                });
+                };
+                let stmt = self.maybe_wrap_postfix_if(stmt)?;
+                self.expect_stmt_end()?;
+                return Ok(stmt);
             }
         }
 
@@ -1313,8 +1602,7 @@ impl<'a> Parser<'a> {
             let field = self.expect_ident("expected field name")?;
             let op = assign_op_of(&self.advance().kind).unwrap();
             let value = self.parse_expr()?;
-            self.expect_stmt_end()?;
-            return Ok(Stmt {
+            let stmt = Stmt {
                 kind: StmtKind::Assign {
                     target: AssignTarget::ResourceField { resource, field },
                     ty: None,
@@ -1322,140 +1610,391 @@ impl<'a> Parser<'a> {
                     value,
                 },
                 span: self.span_from(start),
-            });
+            };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
+            self.expect_stmt_end()?;
+            return Ok(stmt);
         }
 
-        // Contextual mutation / ECS / handler statements.
+        // Contextual mutation / handler statements (and 0.1 prose hints).
         if let Some(stmt) = self.try_parse_action_stmt()? {
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
             self.expect_stmt_end()?;
             return Ok(stmt);
         }
 
         // View elements inside `view`, `loading`, and `not_found`.
-        if self.in_view && self.looks_like_view_element() {
-            let name = self.expect_ident("expected element name")?;
-            let args = if self.at(&TokenKind::LParen) {
-                self.parse_call_args(true)?
-            } else {
-                Vec::new()
-            };
-            let body = if self.eat_kw(Kw::Do) {
-                Some(self.parse_block_until_end()?)
-            } else {
-                None
-            };
+        if self.in_view {
+            if let TokenKind::TypeIdent(s) = &self.peek().kind
+                && s == "Textarea"
+                && matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Kw(Kw::Do)
+                )
+            {
+                return Err(Diagnostic::new("unknown view element `Textarea`", start)
+                    .label("use `TextArea` instead of `Textarea`"));
+            }
+            if let TokenKind::Ident(s) = &self.peek().kind
+                && let Some(pascal) = old_lowercase_element_to_pascal(s)
+                && (matches!(
+                    self.peek_at(1).kind,
+                    TokenKind::LParen | TokenKind::Kw(Kw::Do)
+                ) || (s == "spacer"
+                    && matches!(
+                        self.peek_at(1).kind,
+                        TokenKind::Newline | TokenKind::Kw(Kw::End)
+                    )))
+            {
+                return Err(Diagnostic::new(
+                    format!("view elements must be `PascalCase` (`{s}`)"),
+                    start,
+                )
+                .label(format!("use `{pascal}` instead of `{s}`")));
+            }
+            if self.looks_like_view_element() {
+                let name = self.expect_type_ident("expected `PascalCase` element name")?;
+                let args = if self.at(&TokenKind::LParen) {
+                    self.parse_call_args(true)?
+                } else {
+                    Vec::new()
+                };
+                let body = if self.eat_kw(Kw::Do) {
+                    Some(self.parse_block_until_end()?)
+                } else {
+                    None
+                };
+                if self.at_kw(Kw::If) || self.at_kw(Kw::Unless) {
+                    return Err(Diagnostic::new(
+                        "postfix `if`/`unless` is not allowed in `view` bodies",
+                        self.peek().span,
+                    )
+                    .label("use the `when: <Bool>` guard prop on elements and child views"));
+                }
+                self.expect_stmt_end()?;
+                return Ok(Stmt {
+                    kind: StmtKind::Element { name, args, body },
+                    span: self.span_from(start),
+                });
+            }
+        }
+
+        // Expression statement (or `.each` loop statement).
+        let expr = self.parse_expr()?;
+        if let ExprKind::Each {
+            collection,
+            key,
+            binding,
+            body,
+        } = expr.kind
+        {
+            self.reject_postfix_on_block()?;
             self.expect_stmt_end()?;
             return Ok(Stmt {
-                kind: StmtKind::Element { name, args, body },
-                span: self.span_from(start),
+                kind: StmtKind::Each {
+                    collection: *collection,
+                    key: key.map(|k| *k),
+                    binding,
+                    body,
+                },
+                span: expr.span,
             });
         }
 
-        // Expression statement.
-        let expr = self.parse_expr()?;
-        self.expect_stmt_end()?;
-        Ok(Stmt {
+        let is_block_expr = matches!(expr.kind, ExprKind::If { .. } | ExprKind::Case { .. });
+        let stmt = Stmt {
+            span: expr.span,
             kind: StmtKind::Expr(expr),
+        };
+        let stmt = if is_block_expr {
+            self.reject_postfix_on_block()?;
+            stmt
+        } else {
+            self.maybe_wrap_postfix_if(stmt)?
+        };
+        self.expect_stmt_end()?;
+        Ok(stmt)
+    }
+
+    fn reject_postfix_on_block(&self) -> Parse<()> {
+        if self.at_kw(Kw::If) || self.at_kw(Kw::Unless) {
+            return Err(Diagnostic::new(
+                "postfix `if`/`unless` cannot be applied to block statements",
+                self.peek().span,
+            )
+            .label("wrap the block inside an enclosing `if`/`unless` instead"));
+        }
+        Ok(())
+    }
+
+    fn maybe_wrap_postfix_if(&mut self, stmt: Stmt) -> Parse<Stmt> {
+        let negate = if self.at_kw(Kw::If) {
+            false
+        } else if self.at_kw(Kw::Unless) {
+            true
+        } else {
+            return Ok(stmt);
+        };
+        if self.in_view {
+            return Err(Diagnostic::new(
+                "postfix `if`/`unless` is not allowed in `view` bodies",
+                self.peek().span,
+            )
+            .label("use the `when: <Bool>` guard prop on elements and child views"));
+        }
+        self.advance(); // 'if' | 'unless'
+        let cond = self.parse_expr()?;
+        if self.at_kw(Kw::If) || self.at_kw(Kw::Unless) {
+            return Err(Diagnostic::new(
+                "chained postfix `if`/`unless` modifiers are not allowed",
+                self.peek().span,
+            )
+            .label("combine conditions with `&&` instead"));
+        }
+        let span = stmt.span.to(cond.span);
+        Ok(Stmt {
+            kind: StmtKind::PostfixIf {
+                stmt: Box::new(stmt),
+                cond,
+                negate,
+            },
+            span,
+        })
+    }
+
+    fn parse_every_stmt(&mut self) -> Parse<Stmt> {
+        let start = self.expect_kw(Kw::Every)?;
+        let entity =
+            self.expect_type_ident("expected `PascalCase` entity or scope name after `every`")?;
+        let mut components = Vec::new();
+        let mut seen_label = false;
+        let mut scope = None;
+        let mut with_filters = Vec::new();
+        let mut seen_with = false;
+        let mut without_filters = Vec::new();
+        let mut seen_without = false;
+        let mut order = None;
+
+        while self.eat(&TokenKind::Comma) {
+            if self.at_contextual("in") && self.peek_at(1).kind == TokenKind::Colon {
+                seen_label = true;
+                if scope.is_some() {
+                    return Err(Diagnostic::new(
+                        "duplicate `in:` clause in `every`",
+                        self.peek().span,
+                    ));
+                }
+                self.advance(); // 'in'
+                self.advance(); // ':'
+                let prev = self.allow_method_block;
+                self.allow_method_block = false;
+                let expr = self.parse_expr();
+                self.allow_method_block = prev;
+                scope = Some(expr?);
+            } else if self.at_contextual("with") && self.peek_at(1).kind == TokenKind::Colon {
+                seen_label = true;
+                if seen_with {
+                    return Err(Diagnostic::new(
+                        "duplicate `with:` clause in `every`",
+                        self.peek().span,
+                    ));
+                }
+                seen_with = true;
+                self.advance(); // 'with'
+                self.advance(); // ':'
+                with_filters = self.parse_type_or_list("with")?;
+            } else if self.at_contextual("without") && self.peek_at(1).kind == TokenKind::Colon {
+                seen_label = true;
+                if seen_without {
+                    return Err(Diagnostic::new(
+                        "duplicate `without:` clause in `every`",
+                        self.peek().span,
+                    ));
+                }
+                seen_without = true;
+                self.advance(); // 'without'
+                self.advance(); // ':'
+                without_filters = self.parse_type_or_list("without")?;
+            } else if self.at_contextual("order") && self.peek_at(1).kind == TokenKind::Colon {
+                seen_label = true;
+                if order.is_some() {
+                    return Err(Diagnostic::new(
+                        "duplicate `order:` clause in `every`",
+                        self.peek().span,
+                    ));
+                }
+                let o_start = self.advance().span;
+                self.advance(); // ':'
+                self.expect(
+                    &TokenKind::Pipe,
+                    "expected `|e|` key extractor after `order:`",
+                )?;
+                let param = self.expect_ident("expected `snake_case` order parameter name")?;
+                self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+                let prev = self.allow_method_block;
+                self.allow_method_block = false;
+                let expr = self.parse_expr();
+                self.allow_method_block = prev;
+                let expr = expr?;
+                order = Some(EachKey {
+                    param,
+                    expr,
+                    span: self.span_from(o_start),
+                });
+            } else if !seen_label && matches!(self.peek().kind, TokenKind::TypeIdent(_)) {
+                components.push(self.expect_type_ident("expected `PascalCase` component name")?);
+            } else {
+                return Err(self.unexpected(
+                    "expected component name or `in:`, `with:`, `without:`, `order:` clause in `every`",
+                ));
+            }
+        }
+
+        self.expect_kw(Kw::Do)?;
+        self.expect(
+            &TokenKind::Pipe,
+            "expected `|e, ...|` after `do` in `every`",
+        )?;
+        let mut bindings = Vec::new();
+        while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
+            bindings.push(self.expect_ident("expected `snake_case` loop binding name")?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        if bindings.is_empty() {
+            return Err(Diagnostic::new(
+                "expected at least one binding in `every`",
+                self.peek().span,
+            ));
+        }
+        self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+        let body = self.parse_block_until_end()?;
+        Ok(Stmt {
+            kind: StmtKind::Every {
+                entity,
+                components,
+                scope,
+                with_filters,
+                without_filters,
+                order,
+                bindings,
+                body,
+            },
             span: self.span_from(start),
         })
     }
 
-    /// Parses a single mutation / ECS / handler statement (without trailing newline check).
+    fn parse_type_or_list(&mut self, clause: &str) -> Parse<Vec<Ident>> {
+        if self.eat(&TokenKind::LBracket) {
+            let start = self.prev_span();
+            let mut items = Vec::new();
+            while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+                items.push(self.expect_type_ident("expected `PascalCase` tag or component name")?);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let end = self.expect(&TokenKind::RBracket, "expected `]`")?;
+            if items.is_empty() {
+                return Err(Diagnostic::new(
+                    format!("empty `{clause}:` filter list is not allowed"),
+                    start.to(end),
+                )
+                .label("list at least one tag or component name"));
+            }
+            Ok(items)
+        } else {
+            Ok(vec![self.expect_type_ident(
+                "expected `PascalCase` tag or component name",
+            )?])
+        }
+    }
+
+    /// Parses a single mutation / handler statement (without trailing newline check).
     fn try_parse_action_stmt(&mut self) -> Parse<Option<Stmt>> {
         let start = self.peek().span;
         if self.at_contextual("spawn") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
             self.advance();
             let target = self.expect_type_ident("expected `PascalCase` entity or scope name")?;
             let args = self.parse_call_args(false)?;
-            let scope = if self.eat_kw(Kw::In) {
-                Some(self.parse_expr()?)
-            } else {
-                None
-            };
+            if self.at_contextual("in") {
+                return Err(Diagnostic::new(
+                    "trailing `in` on `spawn` is not supported",
+                    self.peek().span,
+                )
+                .label(format!(
+                    "pass `scope: <expr>` inside `spawn {}(...)`",
+                    target.name
+                )));
+            }
             return Ok(Some(Stmt {
                 kind: StmtKind::Spawn {
                     target,
                     args,
-                    scope,
+                    scope: None,
                 },
                 span: self.span_from(start),
             }));
         }
 
-        if self.at_contextual("update") && self.next_starts_target_expr() {
-            self.advance();
-            let target = self.parse_target_expr_before_call()?;
-            let args = self.parse_call_args(false)?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::Update { target, args },
-                span: self.span_from(start),
-            }));
+        if self.at_contextual("update") && self.next_starts_old_target() {
+            return Err(
+                Diagnostic::new("prose `update` statement is not supported", start)
+                    .label("use `entity.update(...)` instead of `update entity(...)`"),
+            );
         }
-
-        if self.at_contextual("despawn") && self.next_starts_target_expr() {
-            self.advance();
-            let target = self.parse_expr()?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::Despawn { target },
-                span: self.span_from(start),
-            }));
+        if self.at_contextual("despawn") && self.next_starts_old_target() {
+            return Err(
+                Diagnostic::new("prose `despawn` statement is not supported", start)
+                    .label("use `entity.despawn` instead of `despawn entity`"),
+            );
         }
-
         if self.at_contextual("set") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
-            self.advance();
-            let component = self.expect_type_ident("expected `PascalCase` component name")?;
-            self.expect_contextual("on")?;
-            let target = self.parse_target_expr_before_call()?;
-            let args = self.parse_call_args(false)?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::SetComponent {
-                    component,
-                    target,
-                    args,
-                },
-                span: self.span_from(start),
-            }));
+            return Err(
+                Diagnostic::new("prose `set ... on` statement is not supported", start).label(
+                    "use `entity.add(Component(...))` instead of `set Component on entity(...)`",
+                ),
+            );
         }
-
-        if self.at_contextual("remove") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
-            self.advance();
-            let item = self.expect_type_ident("expected `PascalCase` component or tag name")?;
-            self.expect_contextual("from")?;
-            let target = self.parse_expr()?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::Remove { item, target },
-                span: self.span_from(start),
-            }));
-        }
-
         if self.at_contextual("add") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
-            self.advance();
-            let tag = self.expect_type_ident("expected `PascalCase` tag name")?;
-            self.expect_contextual("to")?;
-            let target = self.parse_expr()?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::AddTag { tag, target },
-                span: self.span_from(start),
-            }));
+            return Err(
+                Diagnostic::new("prose `add ... to` statement is not supported", start)
+                    .label("use `entity.add(Tag)` instead of `add Tag to entity`"),
+            );
         }
-
+        if self.at_contextual("remove") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
+            return Err(Diagnostic::new(
+                "prose `remove ... from` statement is not supported",
+                start,
+            )
+            .label("use `entity.remove(Item)` instead of `remove Item from entity`"));
+        }
         if self.at_contextual("clear") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
-            self.advance();
-            let tag = self.expect_type_ident("expected `PascalCase` tag name")?;
-            return Ok(Some(Stmt {
-                kind: StmtKind::ClearTag { tag },
-                span: self.span_from(start),
-            }));
+            return Err(
+                Diagnostic::new("prose `clear` statement is not supported", start)
+                    .label("use `Tag.clear` instead of `clear Tag`"),
+            );
         }
 
-        if self.at_contextual("run") && matches!(self.peek_at(1).kind, TokenKind::Ident(_)) {
+        if self.at_contextual("run") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
             self.advance();
-            let name = self.expect_ident("expected `snake_case` mutation name")?;
+            let name = self.expect_type_ident("expected `PascalCase` mutation name")?;
             let args = self.parse_call_args(false)?;
             return Ok(Some(Stmt {
                 kind: StmtKind::RunMutation { name, args },
                 span: self.span_from(start),
             }));
+        }
+        if self.at_contextual("run")
+            && matches!(self.peek_at(1).kind, TokenKind::Ident(_))
+            && self.peek_at(2).kind == TokenKind::LParen
+        {
+            return Err(Diagnostic::new(
+                "mutation name after `run` must be `PascalCase`",
+                self.peek_at(1).span,
+            )
+            .label("use `PascalCase` for `mutation` declarations"));
         }
 
         if self.at_contextual("navigate") && self.peek_at(1).kind == TokenKind::LParen {
@@ -1472,89 +2011,61 @@ impl<'a> Parser<'a> {
         Ok(None)
     }
 
-    fn next_starts_target_expr(&self) -> bool {
+    fn next_starts_old_target(&self) -> bool {
         matches!(
             self.peek_at(1).kind,
             TokenKind::Ident(_) | TokenKind::TypeIdent(_) | TokenKind::GetBang
         )
     }
 
-    /// Parses the target expression of `update target(...)` or `set Comp on target(...)`
-    /// without consuming the trailing `(...)` field argument list as a call.
-    fn parse_target_expr_before_call(&mut self) -> Parse<Expr> {
-        let mut expr = self.parse_primary()?;
-        loop {
-            if self.eat(&TokenKind::Dot) {
-                let field = if self.at_kw(Kw::Scope) {
-                    let span = self.advance().span;
-                    Ident {
-                        name: "scope".into(),
-                        span,
-                    }
-                } else {
-                    self.expect_ident("expected field name after `.`")?
-                };
-                let span = expr.span.to(field.span);
-                expr = Expr {
-                    kind: ExprKind::Field {
-                        target: Box::new(expr),
-                        field,
-                    },
-                    span,
-                };
-            } else if self.eat(&TokenKind::LBracket) {
-                let index = self.parse_expr()?;
-                let end = self.expect(&TokenKind::RBracket, "expected `]`")?;
-                let span = expr.span.to(end);
-                expr = Expr {
-                    kind: ExprKind::Index {
-                        target: Box::new(expr),
-                        index: Box::new(index),
-                    },
-                    span,
-                };
-            } else {
-                break;
-            }
-        }
-        Ok(expr)
-    }
-
     fn looks_like_view_element(&self) -> bool {
-        let TokenKind::Ident(name) = &self.peek().kind else {
+        let TokenKind::TypeIdent(name) = &self.peek().kind else {
             return false;
         };
-        if matches!(name.as_str(), "from" | "exists" | "get") {
+        if !is_view_element_name(name) {
             return false;
         }
-        if self.peek_at(1).kind == TokenKind::Kw(Kw::Do) {
-            return true;
-        }
-        if is_view_element_name(name)
-            && matches!(
-                self.peek_at(1).kind,
-                TokenKind::LParen | TokenKind::Newline | TokenKind::Kw(Kw::End)
-            )
-        {
-            return true;
-        }
-        false
+        matches!(
+            self.peek_at(1).kind,
+            TokenKind::LParen
+                | TokenKind::Kw(Kw::Do | Kw::End | Kw::Else | Kw::When | Kw::If | Kw::Unless)
+                | TokenKind::Newline
+                | TokenKind::Eof
+        )
     }
 
     fn parse_expr(&mut self) -> Parse<Expr> {
-        if self.at_contextual("from") && self.next_starts_from_source() {
-            let query = self.parse_query_expr()?;
-            let span = query.span;
+        if self.at_contextual("from") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
+            return Err(Diagnostic::new(
+                "`from ... as` queries are not supported",
+                self.peek().span,
+            )
+            .label("use relational combinators such as `Entity.in(scope)` or `Entity.all`"));
+        }
+        self.parse_ternary()
+    }
+
+    fn parse_ternary(&mut self) -> Parse<Expr> {
+        let cond = self.parse_or()?;
+        if self.eat(&TokenKind::Question) {
+            let then_expr = self.parse_ternary()?;
+            self.expect(
+                &TokenKind::Colon,
+                "expected `:` in ternary conditional expression",
+            )?;
+            self.skip_newlines();
+            let else_expr = self.parse_ternary()?;
+            let span = cond.span.to(else_expr.span);
             return Ok(Expr {
-                kind: ExprKind::Query(Box::new(query)),
+                kind: ExprKind::Ternary {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                },
                 span,
             });
         }
-        self.parse_or()
-    }
-
-    fn next_starts_from_source(&self) -> bool {
-        matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_))
+        Ok(cond)
     }
 
     fn parse_or(&mut self) -> Parse<Expr> {
@@ -1717,7 +2228,6 @@ impl<'a> Parser<'a> {
             });
         }
         if self.eat(&TokenKind::Minus) {
-            // Fold `-<int_literal>` cleanly while preserving 53-bit range checks.
             if let TokenKind::Int(mag) = self.peek().kind {
                 let lit_span = self.advance().span;
                 if mag > MAX_SAFE_INT {
@@ -1744,7 +2254,35 @@ impl<'a> Parser<'a> {
     fn parse_postfix(&mut self) -> Parse<Expr> {
         let mut expr = self.parse_primary()?;
         loop {
-            if self.eat(&TokenKind::Dot) {
+            if self.eat(&TokenKind::ColonColon) {
+                let ExprKind::TypeRef(enum_name) = expr.kind else {
+                    return Err(Diagnostic::new(
+                        "expected `PascalCase` enum name before `::`",
+                        expr.span,
+                    ));
+                };
+                let enum_ident = Ident {
+                    name: enum_name,
+                    span: expr.span,
+                };
+                let variant =
+                    self.expect_type_ident("expected `PascalCase` variant name after `::`")?;
+                let (args, has_parens) = if self.at(&TokenKind::LParen) {
+                    (self.parse_call_args(false)?, true)
+                } else {
+                    (Vec::new(), false)
+                };
+                let span = enum_ident.span.to(self.prev_span());
+                expr = Expr {
+                    kind: ExprKind::EnumVariant {
+                        enum_name: enum_ident,
+                        variant,
+                        args,
+                        has_parens,
+                    },
+                    span,
+                };
+            } else if self.eat(&TokenKind::Dot) {
                 let member = match &self.peek().kind {
                     TokenKind::Ident(s) | TokenKind::TypeIdent(s) => {
                         let span = self.peek().span;
@@ -1759,14 +2297,119 @@ impl<'a> Parser<'a> {
                             span,
                         }
                     }
+                    TokenKind::GetBang => {
+                        let span = self.advance().span;
+                        Ident {
+                            name: "get!".into(),
+                            span,
+                        }
+                    }
                     _ => {
-                        return Err(
-                            self.unexpected("expected field, method, or variant name after `.`")
-                        );
+                        return Err(self.unexpected("expected field or method name after `.`"));
                     }
                 };
-                if self.at(&TokenKind::LParen) {
-                    let args = self.parse_call_args(false)?;
+
+                // Ordered collection iteration: `collection.each[(key: |x| ...)] do |x| ... end`.
+                let is_each_loop = member.name == "each"
+                    && self.allow_method_block
+                    && (self.at_kw(Kw::Do)
+                        || (self.at(&TokenKind::LParen)
+                            && ((matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "key")
+                                && self.peek_at(2).kind == TokenKind::Colon)
+                                || (self.peek_at(1).kind == TokenKind::RParen
+                                    && self.peek_at(2).kind == TokenKind::Kw(Kw::Do)))));
+                if is_each_loop {
+                    let key = if self.eat(&TokenKind::LParen) {
+                        let k = if !self.at(&TokenKind::RParen) {
+                            let k_start = self.expect_contextual("key")?;
+                            self.expect(&TokenKind::Colon, "expected `:` after `key`")?;
+                            self.expect(&TokenKind::Pipe, "expected `|item|` key extractor")?;
+                            let param =
+                                self.expect_ident("expected `snake_case` key parameter name")?;
+                            self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+                            let key_expr = self.parse_expr()?;
+                            self.eat(&TokenKind::Comma);
+                            Some(Box::new(EachKey {
+                                param,
+                                expr: key_expr,
+                                span: self.span_from(k_start),
+                            }))
+                        } else {
+                            None
+                        };
+                        self.expect(&TokenKind::RParen, "expected `)` after `.each` arguments")?;
+                        k
+                    } else {
+                        None
+                    };
+                    self.expect_kw(Kw::Do)?;
+                    self.expect(&TokenKind::Pipe, "expected `|item|` after `do` in `.each`")?;
+                    let binding = self.expect_ident("expected `snake_case` loop binding name")?;
+                    self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+                    let body = self.parse_block_until_end()?;
+                    let span = expr.span.to(self.prev_span());
+                    expr = Expr {
+                        kind: ExprKind::Each {
+                            collection: Box::new(expr),
+                            key,
+                            binding,
+                            body,
+                        },
+                        span,
+                    };
+                    break;
+                }
+
+                let call_args = if self.at(&TokenKind::LParen) {
+                    Some(self.parse_call_args(false)?)
+                } else {
+                    None
+                };
+
+                if self.allow_method_block
+                    && self.at_kw(Kw::Do)
+                    && is_combinator_block_method(&member.name)
+                {
+                    self.advance(); // 'do'
+                    self.expect(
+                        &TokenKind::Pipe,
+                        "expected `|alias|` after `do` in combinator block",
+                    )?;
+                    let mut params = Vec::new();
+                    while !self.at(&TokenKind::Pipe) && !self.at(&TokenKind::Eof) {
+                        params
+                            .push(self.expect_ident("expected `snake_case` block parameter name")?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    if params.is_empty() {
+                        return Err(Diagnostic::new(
+                            "expected at least one block parameter",
+                            self.peek().span,
+                        ));
+                    }
+                    self.expect(&TokenKind::Pipe, "expected closing `|`")?;
+                    self.skip_newlines();
+                    let prev_allow = self.allow_method_block;
+                    self.allow_method_block = true;
+                    let body = self.parse_expr();
+                    self.allow_method_block = prev_allow;
+                    let body = body?;
+                    self.skip_newlines();
+                    let end_span = self.expect_kw(Kw::End)?;
+                    let span = expr.span.to(end_span);
+                    expr = Expr {
+                        kind: ExprKind::MethodBlock {
+                            target: Box::new(expr),
+                            method: member,
+                            args: call_args.unwrap_or_default(),
+                            params,
+                            body: Box::new(body),
+                        },
+                        span,
+                    };
+                } else if let Some(args) = call_args {
                     let span = expr.span.to(self.prev_span());
                     expr = Expr {
                         kind: ExprKind::MethodCall {
@@ -1849,14 +2492,6 @@ impl<'a> Parser<'a> {
                     span: start,
                 })
             }
-            TokenKind::Color(hex) => {
-                let hex = hex.clone();
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Color(hex),
-                    span: start,
-                })
-            }
             TokenKind::Kw(Kw::True) => {
                 self.advance();
                 Ok(Expr {
@@ -1880,36 +2515,25 @@ impl<'a> Parser<'a> {
                     span: start,
                 })
             }
-            TokenKind::GetBang => {
-                self.advance();
-                self.parse_get_expr(start, true)
-            }
-            TokenKind::Ident(s) if s == "get" && self.peek_at(1).kind == TokenKind::LParen => {
-                self.advance();
-                self.parse_get_expr(start, false)
+            TokenKind::GetBang => Err(Diagnostic::new("`get!(Table, id)` is not supported", start)
+                .label("use `Table.get!(id)` instead")),
+            TokenKind::Ident(s)
+                if s == "get"
+                    && self.peek_at(1).kind == TokenKind::LParen
+                    && matches!(self.peek_at(2).kind, TokenKind::TypeIdent(_)) =>
+            {
+                Err(Diagnostic::new("`get(Table, id)` is not supported", start)
+                    .label("use `Table.get(id)` instead"))
             }
             TokenKind::Ident(s) if s == "exists" && self.peek_at(1).kind == TokenKind::LParen => {
-                self.advance();
-                self.advance(); // '('
-                let query = self.parse_query_expr()?;
-                let end = self.expect(&TokenKind::RParen, "expected `)` after `exists` query")?;
-                Ok(Expr {
-                    kind: ExprKind::Exists(Box::new(query)),
-                    span: start.to(end),
-                })
+                Err(Diagnostic::new("`exists(...)` is not supported", start)
+                    .label("use `Entity.any? do |x| ... end` instead"))
             }
             TokenKind::Ident(s) => {
                 let name = s.clone();
                 self.advance();
                 Ok(Expr {
                     kind: ExprKind::Var(name),
-                    span: start,
-                })
-            }
-            TokenKind::Kw(Kw::Scope) => {
-                self.advance();
-                Ok(Expr {
-                    kind: ExprKind::Var("scope".into()),
                     span: start,
                 })
             }
@@ -1968,22 +2592,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(parts)
-    }
-
-    fn parse_get_expr(&mut self, start: Span, bang: bool) -> Parse<Expr> {
-        self.expect(&TokenKind::LParen, "expected `(` after `get`")?;
-        let entity = self.expect_type_ident("expected `PascalCase` entity or scope name")?;
-        self.expect(&TokenKind::Comma, "expected `,` after entity name")?;
-        let id = self.parse_expr()?;
-        let end = self.expect(&TokenKind::RParen, "expected `)` after id expression")?;
-        Ok(Expr {
-            kind: ExprKind::Get {
-                bang,
-                entity,
-                id: Box::new(id),
-            },
-            span: start.to(end),
-        })
     }
 
     fn parse_paren_or_tuple(&mut self) -> Parse<Expr> {
@@ -2045,49 +2653,91 @@ impl<'a> Parser<'a> {
         let mut args = Vec::new();
         while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
             let a_start = self.peek().span;
-            let named_key = match &self.peek().kind {
+            let (named_key, colon_span) = match &self.peek().kind {
                 TokenKind::Ident(s) if self.peek_at(1).kind == TokenKind::Colon => {
                     let span = self.peek().span;
                     let name = s.clone();
                     self.advance();
-                    self.advance(); // ':'
-                    Some(Ident { name, span })
+                    let cs = self.advance().span; // ':'
+                    (Some(Ident { name, span }), Some(cs))
+                }
+                TokenKind::Kw(Kw::Scope) if self.peek_at(1).kind == TokenKind::Colon => {
+                    let span = self.advance().span;
+                    let cs = self.advance().span; // ':'
+                    (
+                        Some(Ident {
+                            name: "scope".into(),
+                            span,
+                        }),
+                        Some(cs),
+                    )
                 }
                 TokenKind::Kw(Kw::When)
                     if allow_view_props && self.peek_at(1).kind == TokenKind::Colon =>
                 {
                     let span = self.advance().span;
-                    self.advance(); // ':'
-                    Some(Ident {
-                        name: "when".into(),
-                        span,
-                    })
+                    let cs = self.advance().span; // ':'
+                    (
+                        Some(Ident {
+                            name: "when".into(),
+                            span,
+                        }),
+                        Some(cs),
+                    )
                 }
                 TokenKind::Kw(Kw::Style)
                     if allow_view_props && self.peek_at(1).kind == TokenKind::Colon =>
                 {
                     let span = self.advance().span;
-                    self.advance(); // ':'
-                    Some(Ident {
-                        name: "style".into(),
-                        span,
-                    })
+                    let cs = self.advance().span; // ':'
+                    (
+                        Some(Ident {
+                            name: "style".into(),
+                            span,
+                        }),
+                        Some(cs),
+                    )
                 }
-                _ => None,
+                _ => (None, None),
             };
 
             let value = if let Some(ref key) = named_key {
                 if allow_view_props && key.name.starts_with("on_") {
                     self.parse_handler_arg()?
                 } else if allow_view_props
+                    && key.name == "ink"
+                    && (matches!(
+                        self.peek().kind,
+                        TokenKind::RParen
+                            | TokenKind::Comma
+                            | TokenKind::Kw(Kw::End | Kw::Else | Kw::When)
+                            | TokenKind::Eof
+                    ) || (matches!(
+                        self.peek().kind,
+                        TokenKind::Ident(_) | TokenKind::Kw(Kw::When | Kw::Style)
+                    ) && self.peek_at(1).kind == TokenKind::Colon))
+                {
+                    return Err(Diagnostic::new(
+                        "missing color value after `:`",
+                        colon_span.unwrap_or(key.span),
+                    )
+                    .label(
+                        "`#` starts a comment; use `Color.hex(\"#rrggbb\")` or `Color(r, g, b)`",
+                    ));
+                } else if allow_view_props
                     && matches!(key.name.as_str(), "align" | "justify" | "align_self")
                     && self.at_kw(Kw::End)
                 {
-                    let end_span = self.advance().span;
-                    Expr {
-                        kind: ExprKind::Var("end".into()),
-                        span: end_span,
-                    }
+                    let hint = if key.name == "justify" {
+                        "use `Justify::End` instead of bare `end`"
+                    } else {
+                        "use `Align::End` instead of bare `end`"
+                    };
+                    return Err(Diagnostic::new(
+                        "bare `end` alignment value is not supported",
+                        self.peek().span,
+                    )
+                    .label(hint));
                 } else {
                     self.parse_expr()?
                 }
@@ -2128,12 +2778,18 @@ impl<'a> Parser<'a> {
             });
         }
 
-        // Single-statement handler: `run ...`, `navigate(...)`, `add ...`, `remove ...`, `clear ...`, `Resource.field = ...`.
+        // Single-statement handler: `run ...`, `navigate(...)`, `Resource.field = ...`, or expression,
+        // each optionally followed by postfix `if`/`unless`.
         let prev = self.in_view;
         self.in_view = false;
-        let maybe_action = self.try_parse_action_stmt();
+        let result = self.parse_single_handler_arg(start);
         self.in_view = prev;
-        if let Some(stmt) = maybe_action? {
+        result
+    }
+
+    fn parse_single_handler_arg(&mut self, start: Span) -> Parse<Expr> {
+        if let Some(stmt) = self.try_parse_action_stmt()? {
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
             return Ok(Expr {
                 span: stmt.span,
                 kind: ExprKind::HandlerStmt(Box::new(stmt)),
@@ -2159,13 +2815,26 @@ impl<'a> Parser<'a> {
                 },
                 span: self.span_from(start),
             };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
             return Ok(Expr {
                 span: stmt.span,
                 kind: ExprKind::HandlerStmt(Box::new(stmt)),
             });
         }
 
-        self.parse_expr()
+        let expr = self.parse_expr()?;
+        if self.at_kw(Kw::If) || self.at_kw(Kw::Unless) {
+            let stmt = Stmt {
+                span: expr.span,
+                kind: StmtKind::Expr(expr),
+            };
+            let stmt = self.maybe_wrap_postfix_if(stmt)?;
+            return Ok(Expr {
+                span: stmt.span,
+                kind: ExprKind::HandlerStmt(Box::new(stmt)),
+            });
+        }
+        Ok(expr)
     }
 
     fn parse_if_expr(&mut self, negate: bool) -> Parse<Expr> {
@@ -2259,7 +2928,20 @@ impl<'a> Parser<'a> {
         while self.at_kw(Kw::When) {
             let a_start = self.advance().span;
             let patterns = self.parse_pattern_list()?;
-            let body = self.parse_block_body()?;
+            let body = if self.eat_kw(Kw::Then) {
+                let stmt = self.parse_stmt()?;
+                let span = stmt.span;
+                Block {
+                    stmts: vec![stmt],
+                    span,
+                }
+            } else {
+                self.expect(
+                    &TokenKind::Newline,
+                    "expected newline or `then` after `when` pattern",
+                )?;
+                self.parse_block_body()?
+            };
             arms.push(CaseArm {
                 patterns,
                 body,
@@ -2338,8 +3020,9 @@ impl<'a> Parser<'a> {
             TokenKind::TypeIdent(name) => {
                 let name = name.clone();
                 self.advance();
-                if self.eat(&TokenKind::Dot) {
-                    let variant = self.expect_type_ident("expected variant name after `.`")?;
+                if self.eat(&TokenKind::ColonColon) {
+                    let variant =
+                        self.expect_type_ident("expected `PascalCase` variant name after `::`")?;
                     let fields = if self.eat(&TokenKind::LParen) {
                         let mut fs = Vec::new();
                         while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
@@ -2361,6 +3044,14 @@ impl<'a> Parser<'a> {
                         variant,
                         fields,
                     }
+                } else if self.at(&TokenKind::Dot) {
+                    return Err(Diagnostic::new(
+                        "expected `::` for enum variant pattern",
+                        start.to(self.peek().span),
+                    )
+                    .label(format!(
+                        "write `{name}::Variant` instead of `{name}.Variant`"
+                    )));
                 } else if self.eat(&TokenKind::LParen) {
                     let binding = self.parse_pattern_binding()?;
                     self.expect(&TokenKind::RParen, "expected `)` after payload binding")?;
@@ -2388,170 +3079,6 @@ impl<'a> Parser<'a> {
             Ok(PatternBinding::Ident(ident))
         }
     }
-
-    fn parse_query_expr(&mut self) -> Parse<QueryExpr> {
-        let start = self.expect_contextual("from")?;
-        let target = self.expect_type_ident("expected `PascalCase` table or derive name")?;
-        let target_args = if self.at(&TokenKind::LParen) {
-            Some(self.parse_call_args(false)?)
-        } else {
-            None
-        };
-        self.expect_contextual("as")?;
-        let alias = self.expect_ident("expected `snake_case` query alias")?;
-        let scope = if self.eat_kw(Kw::In) {
-            Some(self.parse_expr()?)
-        } else {
-            None
-        };
-
-        let mut with_filters = Vec::new();
-        let mut without_filters = Vec::new();
-        while self.eat(&TokenKind::Comma) {
-            if self.eat_contextual("with") {
-                self.expect(&TokenKind::Colon, "expected `:` after `with`")?;
-                loop {
-                    with_filters.push(self.expect_type_ident("expected tag or component name")?);
-                    if self.at(&TokenKind::Comma)
-                        && !self.at_contextual_offset(1, "with")
-                        && !self.at_contextual_offset(1, "without")
-                    {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-            } else if self.eat_contextual("without") {
-                self.expect(&TokenKind::Colon, "expected `:` after `without`")?;
-                loop {
-                    without_filters.push(self.expect_type_ident("expected tag or component name")?);
-                    if self.at(&TokenKind::Comma)
-                        && !self.at_contextual_offset(1, "with")
-                        && !self.at_contextual_offset(1, "without")
-                    {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-            } else {
-                return Err(self.unexpected("expected `with:` or `without:` filter clause"));
-            }
-        }
-
-        let source = QuerySource {
-            target,
-            target_args,
-            alias,
-            scope,
-            with_filters,
-            without_filters,
-            span: self.span_from(start),
-        };
-
-        let mut stages = Vec::new();
-        while self.eat(&TokenKind::PipeGt) {
-            stages.push(self.parse_query_stage()?);
-        }
-
-        Ok(QueryExpr {
-            source,
-            stages,
-            span: self.span_from(start),
-        })
-    }
-
-    fn parse_query_stage(&mut self) -> Parse<QueryStage> {
-        let start = self.peek().span;
-        if self.eat_contextual("where") {
-            let cond = self.parse_expr()?;
-            Ok(QueryStage::Where {
-                cond,
-                span: self.span_from(start),
-            })
-        } else if self.eat_contextual("join") {
-            let target = self.expect_type_ident("expected `PascalCase` table name after `join`")?;
-            self.expect_contextual("as")?;
-            let alias = self.expect_ident("expected `snake_case` join alias")?;
-            self.expect_contextual("on")?;
-            let on = self.parse_expr()?;
-            Ok(QueryStage::Join {
-                target,
-                alias,
-                on,
-                span: self.span_from(start),
-            })
-        } else if self.eat_contextual("order") {
-            self.expect_contextual("by")?;
-            let mut keys = Vec::new();
-            loop {
-                let k_start = self.peek().span;
-                let expr = self.parse_expr()?;
-                let dir = if self.eat_contextual("asc") {
-                    SortDir::Asc
-                } else if self.eat_contextual("desc") {
-                    SortDir::Desc
-                } else {
-                    SortDir::Asc
-                };
-                let nulls = if self.eat_contextual("nulls") {
-                    if self.eat_contextual("first") {
-                        Some(NullsOrder::First)
-                    } else if self.eat_contextual("last") {
-                        Some(NullsOrder::Last)
-                    } else {
-                        return Err(self.unexpected("expected `first` or `last` after `nulls`"));
-                    }
-                } else {
-                    None
-                };
-                keys.push(OrderKeyExpr {
-                    expr,
-                    dir,
-                    nulls,
-                    span: self.span_from(k_start),
-                });
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            Ok(QueryStage::OrderBy {
-                keys,
-                span: self.span_from(start),
-            })
-        } else if self.eat_contextual("limit") {
-            let count = self.parse_expr()?;
-            Ok(QueryStage::Limit {
-                count,
-                span: self.span_from(start),
-            })
-        } else if self.eat_contextual("select") {
-            self.expect(&TokenKind::LParen, "expected `(` after `select`")?;
-            let mut fields = Vec::new();
-            while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
-                let name = self.expect_ident("expected `snake_case` projected field name")?;
-                self.expect(&TokenKind::Colon, "expected `:` in `select` projection")?;
-                let expr = self.parse_expr()?;
-                fields.push((name, expr));
-                if !self.eat(&TokenKind::Comma) {
-                    break;
-                }
-            }
-            self.expect(&TokenKind::RParen, "expected `)` after `select` fields")?;
-            Ok(QueryStage::Select {
-                fields,
-                span: self.span_from(start),
-            })
-        } else if self.eat_contextual("first") {
-            Ok(QueryStage::First {
-                span: self.span_from(start),
-            })
-        } else {
-            Err(self.unexpected(
-                "expected query stage `where`, `join`, `order by`, `limit`, `select`, or `first`",
-            ))
-        }
-    }
 }
 
 fn assign_op_of(kind: &TokenKind) -> Option<AssignOp> {
@@ -2566,37 +3093,94 @@ fn assign_op_of(kind: &TokenKind) -> Option<AssignOp> {
     })
 }
 
-fn is_view_element_name(name: &str) -> bool {
+fn is_heading_name(name: &str) -> bool {
+    matches!(name, "H1" | "H2" | "H3" | "H4" | "H5" | "H6")
+}
+
+fn is_combinator_block_method(name: &str) -> bool {
     matches!(
         name,
-        "main"
-            | "header"
-            | "nav"
-            | "section"
-            | "article"
-            | "aside"
-            | "footer"
-            | "form"
-            | "label"
-            | "button"
-            | "link"
-            | "column"
-            | "row"
-            | "wrap"
-            | "grid"
-            | "box"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "p"
-            | "span"
-            | "input"
-            | "textarea"
-            | "spacer"
+        "where" | "any?" | "join" | "order" | "then_order" | "select"
     )
+}
+
+fn is_color_style_prop(name: &str) -> bool {
+    matches!(
+        name,
+        "bg" | "ink"
+            | "border"
+            | "border_top"
+            | "border_right"
+            | "border_bottom"
+            | "border_left"
+            | "outline"
+    )
+}
+
+pub fn is_view_element_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Main"
+            | "Header"
+            | "Nav"
+            | "Section"
+            | "Article"
+            | "Aside"
+            | "Footer"
+            | "Form"
+            | "Label"
+            | "Button"
+            | "Link"
+            | "Column"
+            | "Row"
+            | "Wrap"
+            | "Grid"
+            | "Box"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "P"
+            | "Span"
+            | "Input"
+            | "TextArea"
+            | "Spacer"
+    )
+}
+
+fn old_lowercase_element_to_pascal(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "main" => "Main",
+        "header" => "Header",
+        "nav" => "Nav",
+        "section" => "Section",
+        "article" => "Article",
+        "aside" => "Aside",
+        "footer" => "Footer",
+        "form" => "Form",
+        "label" => "Label",
+        "button" => "Button",
+        "link" => "Link",
+        "column" => "Column",
+        "row" => "Row",
+        "wrap" => "Wrap",
+        "grid" => "Grid",
+        "box" => "Box",
+        "h1" => "H1",
+        "h2" => "H2",
+        "h3" => "H3",
+        "h4" => "H4",
+        "h5" => "H5",
+        "h6" => "H6",
+        "p" => "P",
+        "span" => "Span",
+        "input" => "Input",
+        "textarea" => "TextArea",
+        "spacer" => "Spacer",
+        _ => return None,
+    })
 }
 
 fn extract_static_string(pieces: &[StrPiece], span: Span) -> Parse<String> {
@@ -2609,7 +3193,7 @@ fn extract_static_string(pieces: &[StrPiece], span: Span) -> Parse<String> {
                     "interpolation is not allowed in this string literal",
                     span,
                 )
-                .label("use a static string literal without `{...}`"));
+                .label("use a static string literal without `#{...}`"));
             }
         }
     }
@@ -2626,7 +3210,6 @@ fn describe_token(kind: &TokenKind) -> String {
         TokenKind::Int(_) => "integer literal".into(),
         TokenKind::Float(_) => "float literal".into(),
         TokenKind::Dim { raw, .. } => format!("dimension `{raw}`"),
-        TokenKind::Color(c) => format!("color `{c}`"),
         TokenKind::Str(_) => "string literal".into(),
         TokenKind::LParen => "`(`".into(),
         TokenKind::RParen => "`)`".into(),
@@ -2634,9 +3217,10 @@ fn describe_token(kind: &TokenKind) -> String {
         TokenKind::RBracket => "`]`".into(),
         TokenKind::Comma => "`,`".into(),
         TokenKind::Colon => "`:`".into(),
+        TokenKind::ColonColon => "`::`".into(),
+        TokenKind::Question => "`?`".into(),
         TokenKind::Dot => "`.`".into(),
         TokenKind::Pipe => "`|`".into(),
-        TokenKind::PipeGt => "`|>`".into(),
         TokenKind::Arrow => "`->`".into(),
         TokenKind::Plus => "`+`".into(),
         TokenKind::Minus => "`-`".into(),
@@ -2675,8 +3259,9 @@ mod tests {
     }
 
     #[test]
-    fn parses_full_screenplay_program() {
-        let src = r#"
+    fn parses_full_v02_screenplay_program() {
+        let src = r##"
+# Multi-tenant screenplay workspace
 MAX_BLOCKS = 10_000
 
 enum Role
@@ -2704,10 +3289,10 @@ synced entity User
   email: String
   display_name: String
   server password_hash: String
+end
 
-  policy
-    allow read for user when row.id == user.id
-  end
+policy User
+  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
 end
 
 auth User
@@ -2715,14 +3300,14 @@ auth User
 scope Screenplay
   title: String
   stamped updated_at: Instant
+end
 
-  policy
-    allow read for user when is_member(user, scope)
-    allow insert for user when true
-    allow update for user when can_edit(user, scope)
-    allow delete for user when is_owner(user, scope)
-    forbid update, delete when scope.has?(Archived)
-  end
+policy Screenplay
+  allow Action::Read,   for: Viewer do |user, s| is_member(user, s) end
+  allow Action::Insert, for: Viewer
+  allow Action::Update, for: Viewer do |user, s| can_edit(user, s) end
+  allow Action::Delete, for: Viewer do |user, s| is_owner(user, s) end
+  forbid Action::Update, Action::Delete do |s| s.has?(Archived) end
 end
 
 synced entity Membership
@@ -2730,15 +3315,19 @@ synced entity Membership
   user: User
   role: Role
 
-  index by_script_user(screenplay, user) unique
+  unique index by_script_user(screenplay, user)
+end
 
-  policy
-    allow read for user when row.user == user.id || is_member(user, row.screenplay)
-    allow insert, update, delete for user when is_owner(user, row.screenplay)
+policy Membership
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id || is_member(user, m.screenplay)
+  end
+  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
+    is_owner(user, m.screenplay)
   end
 end
 
-synced entity Block in Screenplay
+synced entity Block, in: Screenplay
   order_key: OrderKey
   kind: BlockKind
   text: String
@@ -2747,18 +3336,18 @@ synced entity Block in Screenplay
   index by_script_order(order_key, id)
 end
 
-synced tag Archived on Screenplay
+synced tag Archived, on: Screenplay
 
-synced component BeatNote on Block
+synced component BeatNote, on: Block
   summary: String
 end
 
-server component Moderation on Block
+server component Moderation, on: Block
   flag: Bool = false
   reason: String = ""
 end
 
-local tag Selected on Block
+local tag Selected, on: Block
 
 local resource EditorState
   show_outline: Bool = true
@@ -2771,119 +3360,106 @@ server entity AuditLog
 end
 
 predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-  )
+  Membership.any? do |m| m.screenplay == script && m.user == user.id end
 end
 
 predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner || m.role == Role.Writer
-  )
+  Membership.any? do |m|
+    m.screenplay == script && m.user == user.id &&
+      (m.role == Role::Owner || m.role == Role::Writer)
+  end
 end
 
 predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner
-  )
+  Membership.any? do |m|
+    m.screenplay == script && m.user == user.id && m.role == Role::Owner
+  end
 end
 
 derive OrderedBlocks(script: Screenplay)
-  from Block as b in script
-    |> order by b.order_key asc, b.id asc
+  Block.in(script).order do |b| b.order_key end
 end
 
 derive Scenes(script: Screenplay)
-  from OrderedBlocks(script) as b
-    |> where b.kind == BlockKind.SceneHeading
+  OrderedBlocks(script).where do |b| b.kind == BlockKind::SceneHeading end
 end
 
 derive AnnotatedBlocks(script: Screenplay)
-  from Block as b in script, with: BeatNote
-    |> order by b.order_key asc, b.id asc
+  Block.in(script, with: BeatNote).order do |b| b.order_key end
 end
 
 derive ScriptMetrics(script: Screenplay)
   blocks = OrderedBlocks(script)
   scenes = Scenes(script)
-  (scenes: scenes.len, blocks: blocks.len)
+  (scenes: scenes.length, blocks: blocks.length)
 end
 
 def next_block_kind(kind: BlockKind) -> BlockKind
   case kind
-  when BlockKind.SceneHeading
-    BlockKind.Action
-  when BlockKind.Character, BlockKind.Parenthetical
-    BlockKind.Dialogue
-  when BlockKind.Transition
-    BlockKind.SceneHeading
+  when BlockKind::SceneHeading then BlockKind::Action
+  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
+  when BlockKind::Transition then BlockKind::SceneHeading
   else
     kind
   end
 end
 
-def guard_example(x: Int) -> Int
-  unless x > 0
-    return 0
-  else
-    if x == 1
-      10
-    elsif x == 2
-      20
-    else
-      x
-    end
+def greet -> String
+  "hi"
+end
+
+def next_order_key(blocks: [Block], current: Block) -> OrderKey
+  found = false
+  blocks.each do |b|
+    return OrderKey.between(current.order_key, b.order_key) if found
+    found = true if b == current
   end
+  OrderKey.after(current.order_key)
 end
 
-mutation update_block_text(block: Block, text: String)
-  update block(text: text)
+mutation UpdateBlockText(block: Block, text: String)
+  block.update(text: text)
 end
 
-mutation split_block(
+mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
 )
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.len)
-  update block(text: head)
+  tail = block.text.slice(offset, block.text.length)
+  block.update(text: head)
   spawn Block(
     id: new_id,
+    scope: block.scope,
     order_key: new_order_key,
     kind: next_block_kind(block.kind),
     text: tail,
-  ) in block.scope
+  )
 end
 
-mutation archive_screenplay(script: Screenplay)
-  add Archived to script
+mutation ArchiveScreenplay(script: Screenplay)
+  script.add(Archived)
 end
 
 local def select_only(target: Block)
-  clear Selected
-  add Selected to target
+  Selected.clear
+  target.add(Selected)
+end
+
+local def reset
+  Selected.clear
 end
 
 theme Paper
   color
-    bg: #f6f4ef
-    surface: #ffffff
-    ink: #1c1917
-    muted: #6b6560
-    border: #e2ddd5
-    accent: #b45309
-  end
-  dark
-    bg: #141312
-    surface: #1e1c1a
-    ink: #f5f2eb
+    bg: Color.hex("#f6f4ef")
+    surface: Color(255, 255, 255)
+    ink: Color.hex("#1c1917")
+    muted: Color.hex("#6b6560")
+    border: Color.hex("#e2ddd5")
+    accent: Color.hex("#b45309")
   end
   space
     xs: 4px
@@ -2896,103 +3472,111 @@ theme Paper
     md: 8px
   end
   font
-    ui: "Inter", system_sans
-    script: "Courier Prime", "Courier New", monospace
+    ui: "Inter", Font::SystemSans
+    script: "Courier Prime", "Courier New", Font::Monospace
+  end
+end
+
+theme Paper, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+    surface: Color.hex("#1e1c1a")
+    ink: Color.hex("#f5f2eb")
   end
 end
 
 page ScriptPrint
-  size: letter
+  size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
 end
 
 style Badge(tone: BadgeTone)
   size: 12px
-  weight: medium
+  weight: Weight::Medium
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
   case tone
-  when BadgeTone.Warning
+  when BadgeTone::Warning
     bg: color.accent
     ink: color.surface
-  when BadgeTone.Pending
+  when BadgeTone::Pending
     bg: color.border
     ink: color.muted
-  when BadgeTone.Saved
+  when BadgeTone::Saved
     bg: color.surface
     ink: color.ink
   end
 end
 
 style OutlineItem(selected: Bool)
-  bg: if selected then color.border else transparent end
-  hover
-    bg: color.border
-    ink: color.ink
-  end
-  print
-    hide: true
-  end
+  bg: selected ? color.border : Color.transparent
+  ink: selected ? color.ink : color.muted
+end
+
+style OutlineItem, when: State::Hover, State::Focus
+  bg: color.border
+  ink: color.ink
+end
+
+style OutlineItem, when: Media::Print
+  hide: true
 end
 
 route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
   loading
-    p("Loading script...", pad: space.lg)
+    P("Loading script...", pad: space.lg)
   end
   not_found
-    p("Screenplay not found or access denied.", pad: space.lg)
+    P("Screenplay not found or access denied.", pad: space.lg)
   end
 end
 
 view ScriptWorkspace(script: Screenplay)
-  main(column, width: fill, min_height: 100vh) do
-    header(row, width: fill, align: center, justify: between, pad: (y: space.md, x: space.lg)) do
-      h1(script.title, size: 18px, weight: semibold)
-      span("Archived", style: Badge(BadgeTone.Warning), when: script.has?(Archived))
-      button("Archive", align_self: end, on_click: run archive_screenplay(script))
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
+    Header(Layout::Row, width: Size::Fill, align: Align::Center, justify: Justify::Between, pad: (y: space.md, x: space.lg)) do
+      H1(script.title, size: 18px, weight: Weight::Semibold)
+      Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
+      Button("Archive", align_self: Align::End, on_click: run ArchiveScreenplay(script))
+      Button("Reset", on_click: reset)
+      Spacer
     end
-    row(width: fill, grow: 1) do
-      aside(column, width: 240px, gap: space.xs, when: EditorState.show_outline) do
-        h2("SCENES", size: 12px, weight: semibold)
-        each Scenes(script) do |scene|
-          button(
+    Row(width: Size::Fill, grow: 1) do
+      Aside(Layout::Column, width: 240px, gap: space.xs, when: EditorState.show_outline) do
+        H2("SCENES", size: 12px, weight: Weight::Semibold)
+        Scenes(script).each do |scene|
+          Button(
             scene.text,
-            width: fill,
-            align: start,
+            width: Size::Fill,
+            align: Align::Start,
             style: OutlineItem(selected: scene.has?(Selected)),
             on_click: select_only(scene),
           )
         end
       end
-      section(column, grow: 1) do
-        each OrderedBlocks(script) do |block|
-          textarea(
-            value: block.text,
-            label: "Block text",
-            on_input: do |val|
-              run update_block_text(block: block, text: val)
-            end,
-          )
+      Section(Layout::Column, grow: 1) do
+        every Block, BeatNote, in: script, order: |b| b.order_key do |block, note|
+          Article do
+            TextArea(
+              value: block.text,
+              label: "Block text",
+              on_input: do |val|
+                run UpdateBlockText(block: block, text: val) if val.length > 0
+              end,
+            )
+            Span(note.summary, ink: color.muted)
+          end
         end
       end
     end
   end
 end
-"#;
+"##;
         let program = parse_ok(src);
-        assert!(program.items.len() >= 25);
+        assert!(program.items.len() >= 30);
     }
 
     #[test]
-    fn rejects_unless_with_elsif() {
-        let src = "def f(x: Bool) -> Int\n  unless x\n    1\n  elsif x\n    2\n  end\nend\n";
-        let errs = parse(FileId(0), src).unwrap_err();
-        assert!(errs[0].message.contains("unless"));
-        assert!(errs[0].message.contains("elsif"));
-    }
-
-    #[test]
-    fn foreign_idiom_hints() {
+    fn migration_and_foreign_idiom_hints() {
         for (src, needle) in [
             ("def f() -> Int\n  let x = 1\n  x\nend\n", "bare assignment"),
             ("fn foo() -> Int\n  1\nend\n", "use `def`"),
@@ -3007,6 +3591,57 @@ end
             ("def f(a: Bool, b: Bool) -> Bool\n  a and b\nend\n", "`&&`"),
             ("def f(a: Bool, b: Bool) -> Bool\n  a or b\nend\n", "`||`"),
             ("def f(a: Bool) -> Bool\n  not a\nend\n", "`!`"),
+            ("H1 = 1\n", "cannot redeclare built-in name"),
+            (
+                "synced entity Block in Screenplay\n  x: Int\nend\n",
+                ", in: Scope",
+            ),
+            ("synced tag Archived on Screenplay\n", ", on: Target"),
+            (
+                "synced entity U\n  index by_x(x) unique\nend\n",
+                "unique index",
+            ),
+            ("mutation update_text(x: Int)\n  x\nend\n", "PascalCase"),
+            ("query find_items(x: Int)\n  x\nend\n", "PascalCase"),
+            ("policy U\n  allow read, for: Viewer\nend\n", "Action::Read"),
+            (
+                "theme T\n  color\n    bg: #f6f4ef\n  end\nend\n",
+                "Color.hex",
+            ),
+            ("style S\n  bg: #f6f4ef\nend\n", "Color.hex"),
+            ("view V\n  P(\"hi\", ink: #f6f4ef)\nend\n", "Color.hex"),
+            (
+                "style S\n  hover\n    bg: color.bg\n  end\nend\n",
+                "State::Hover",
+            ),
+            (
+                "theme T\n  dark\n    bg: Color(0, 0, 0)\n  end\nend\n",
+                "Media::Dark",
+            ),
+            ("def f(x: Int) -> Int\n  continue\nend\n", "use `next`"),
+            (
+                "def f(id: Id<User>)\n  get(User, id)\nend\n",
+                "Table.get(id)",
+            ),
+            (
+                "def f(id: Id<User>)\n  get!(User, id)\nend\n",
+                "Table.get!(id)",
+            ),
+            ("view V\n  button(\"hi\")\nend\n", "use `Button`"),
+            (
+                "view V\n  Textarea(value: \"a\", label: \"b\")\nend\n",
+                "use `TextArea`",
+            ),
+            ("view V\n  P(\"hi\") if true\nend\n", "when:"),
+            (
+                "mutation M(b: Block)\n  update b(text: \"x\")\nend\n",
+                "entity.update",
+            ),
+            ("mutation M(b: Block)\n  add Tag to b\nend\n", "entity.add"),
+            (
+                "def f(xs: [Int])\n  each xs do |x|\n    x\n  end\nend\n",
+                "collection.each",
+            ),
         ] {
             let errs = parse(FileId(0), src).unwrap_err();
             let label = errs[0].label.as_deref().unwrap_or("");
@@ -3028,10 +3663,9 @@ end
 
 def describe(e: MailError) -> String
   case e
-  when MailError.InvalidAddress
-    "bad"
-  when MailError.DeliveryFailed(code: c, message: _)
-    "failed {c}"
+  when MailError::InvalidAddress then "bad"
+  when MailError::DeliveryFailed(code: c, message: _)
+    "failed #{c}"
   end
 end
 "#;
@@ -3040,23 +3674,81 @@ end
     }
 
     #[test]
-    fn parses_each_key_and_synced_tag_policy() {
-        let src = r#"
-synced tag Locked on Screenplay
-  policy
-    allow insert, delete for user when true
+    fn parses_combinators_ternary_postfix_and_single_line_cases() {
+        let src = r##"
+def get(x: Int) -> Int
+  x + 1
+end
+
+def f(a: Bool, b: Bool, x: Int) -> Int
+  y = a ? 1 : b ? 2 : 3
+  z = a
+    ? 10
+    : 20
+  return if !a
+  while x > 0
+    x -= 1
+    next if x == 2
+    break unless x > 0
+  end
+  get(y + z)
+end
+
+derive Complex(script: Screenplay)
+  Block.in(script, with: [BeatNote, Selected], without: Archived)
+    .join(BeatNote) do |b, n| n.entity == b.id end
+    .order(desc: true, nulls: Nulls::First) do |b, _n| b.order_key end
+    .then_order do |b, _n| b.id end
+    .limit(10)
+    .select do |b, n| (id: b.id, s: n.summary) end
+    .first
+end
+
+policy SearchBlocks
+  allow Action::Read, for: Public do true end
+  forbid Action::Read, for: Viewer do |user| user.id == "" end
+end
+
+style Pill(tone: Tone)
+  case tone
+  when Tone::Good then bg: color.bg
+  when Tone::Bad then bg: color.accent
   end
 end
 
+view V(tone: Tone, ok: Bool)
+  Section do
+    case tone
+    when Tone::Good then P("ok")
+    when Tone::Bad then P("no")
+    end
+    Button("Go", on_click: run Save(tone) if ok)
+    Button("Clear", on_click: Selected.clear)
+  end
+end
+"##;
+        let prog = parse_ok(src);
+        assert_eq!(prog.items.len(), 6);
+    }
+
+    #[test]
+    fn parses_each_key_and_top_level_tag_policy() {
+        let src = r#"
+synced tag Locked, on: Screenplay
+
+policy Locked
+  allow Action::Insert, Action::Delete, for: Viewer
+end
+
 view List(items: [String])
-  column do
-    each items, key: |s| s do |item|
-      p(item)
+  Column do
+    items.each(key: |s| s) do |item|
+      P(item)
     end
   end
 end
 "#;
         let prog = parse_ok(src);
-        assert_eq!(prog.items.len(), 2);
+        assert_eq!(prog.items.len(), 3);
     }
 }

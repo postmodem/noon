@@ -483,6 +483,13 @@ fn render_css(tir: &TirProgram, rules: &BTreeMap<AtomicRuleKey, String>) -> Stri
                         "sans_serif" => "sans-serif".into(),
                         other => other.into(),
                     },
+                    FontItem::EnumVariant(ev) => match ev.variant.name.as_str() {
+                        "SystemSans" => "system-ui,-apple-system,sans-serif".into(),
+                        "SansSerif" => "sans-serif".into(),
+                        "Serif" => "serif".into(),
+                        "Monospace" => "monospace".into(),
+                        other => other.to_ascii_lowercase(),
+                    },
                 })
                 .collect();
             vars.push(format!("--f-{k}:{}", parts.join(",")));
