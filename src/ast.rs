@@ -1,0 +1,699 @@
+//! Abstract syntax tree for Noon (`.12pm`).
+
+#![allow(dead_code)]
+
+use crate::source::Span;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    pub items: Vec<Item>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub kind: ItemKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ItemKind {
+    Const(ConstDecl),
+    Enum(EnumDecl),
+    Struct(StructDecl),
+    Auth(AuthDecl),
+    Scope(ScopeDecl),
+    Entity(EntityDecl),
+    Component(ComponentDecl),
+    Tag(TagDecl),
+    LocalResource(LocalResourceDecl),
+    Predicate(PredicateDecl),
+    Derive(DeriveDecl),
+    Query(QueryDecl),
+    Def(DefDecl),
+    Mutation(MutationDecl),
+    Theme(ThemeDecl),
+    Page(PageDecl),
+    Style(StyleDecl),
+    Route(RouteDecl),
+    View(ViewDecl),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstDecl {
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumDecl {
+    pub name: Ident,
+    pub variants: Vec<EnumVariant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EnumVariant {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StructDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FieldDecl {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuthDecl {
+    pub entity: Ident,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageTier {
+    Synced,
+    Server,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagTier {
+    Synced,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColumnModifier {
+    None,
+    Server,
+    Stamped,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ColumnDecl {
+    pub modifier: ColumnModifier,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IndexDecl {
+    pub name: Ident,
+    pub columns: Vec<Ident>,
+    pub unique: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScopeDecl {
+    pub name: Ident,
+    pub columns: Vec<ColumnDecl>,
+    pub indexes: Vec<IndexDecl>,
+    pub policy: Option<PolicyBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntityDecl {
+    pub tier: StorageTier,
+    pub name: Ident,
+    pub scope: Option<Ident>,
+    pub columns: Vec<ColumnDecl>,
+    pub indexes: Vec<IndexDecl>,
+    pub policy: Option<PolicyBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComponentDecl {
+    pub tier: StorageTier,
+    pub name: Ident,
+    pub target: Ident,
+    pub columns: Vec<ColumnDecl>,
+    pub indexes: Vec<IndexDecl>,
+    pub policy: Option<PolicyBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TagDecl {
+    pub tier: TagTier,
+    pub name: Ident,
+    pub target: Ident,
+    pub policy: Option<PolicyBlock>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalResourceDecl {
+    pub name: Ident,
+    pub fields: Vec<FieldDecl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyBlock {
+    pub rules: Vec<PolicyRule>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyEffect {
+    Allow,
+    Forbid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyAction {
+    Read,
+    Insert,
+    Update,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PolicyAudience {
+    User,
+    Public,
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PolicyRule {
+    pub effect: PolicyEffect,
+    pub actions: Vec<PolicyAction>,
+    pub audience: PolicyAudience,
+    pub condition: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Param {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PredicateDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: TypeExpr,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeriveDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub policy: Option<PolicyBlock>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DefDecl {
+    pub local: bool,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MutationDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeDecl {
+    pub name: Ident,
+    pub sections: Vec<ThemeSection>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeSection {
+    pub kind: ThemeSectionKind,
+    pub entries: Vec<ThemeEntry>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeSectionKind {
+    Color,
+    Dark,
+    Space,
+    Radius,
+    Font,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeEntry {
+    pub name: Ident,
+    pub value: ThemeValue,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ThemeValue {
+    Color(String, Span),
+    Dim(DimLit, Span),
+    FontStack(Vec<FontItem>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FontItem {
+    Family(String, Span),
+    Generic(Ident),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageDecl {
+    pub name: Ident,
+    pub props: Vec<StyleProp>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub entries: Vec<StyleEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StyleEntry {
+    Prop(StyleProp),
+    State {
+        kind: StyleStateKind,
+        props: Vec<StyleProp>,
+        span: Span,
+    },
+    Case {
+        subject: Expr,
+        arms: Vec<StyleCaseArm>,
+        else_entries: Option<Vec<StyleEntry>>,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StyleStateKind {
+    Hover,
+    Focus,
+    Active,
+    Disabled,
+    Print,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleCaseArm {
+    pub patterns: Vec<Pattern>,
+    pub entries: Vec<StyleEntry>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleProp {
+    pub name: Ident,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub view: Ident,
+    pub params: Vec<Param>,
+    pub loading: Block,
+    pub not_found: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TypeKind {
+    Named(String),
+    Generic { name: String, args: Vec<TypeExpr> },
+    List(Box<TypeExpr>),
+    NamedTuple(Vec<(Ident, TypeExpr)>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+    RemAssign,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StmtKind {
+    Assign {
+        target: AssignTarget,
+        ty: Option<TypeExpr>,
+        op: AssignOp,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    Break,
+    Continue,
+    While {
+        cond: Expr,
+        body: Block,
+    },
+    Each {
+        collection: Expr,
+        key: Option<EachKey>,
+        binding: Ident,
+        body: Block,
+    },
+    Spawn {
+        target: Ident,
+        args: Vec<CallArg>,
+        scope: Option<Expr>,
+    },
+    Update {
+        target: Expr,
+        args: Vec<CallArg>,
+    },
+    Despawn {
+        target: Expr,
+    },
+    SetComponent {
+        component: Ident,
+        target: Expr,
+        args: Vec<CallArg>,
+    },
+    Remove {
+        item: Ident,
+        target: Expr,
+    },
+    AddTag {
+        tag: Ident,
+        target: Expr,
+    },
+    ClearTag {
+        tag: Ident,
+    },
+    RunMutation {
+        name: Ident,
+        args: Vec<CallArg>,
+    },
+    Navigate {
+        target: Expr,
+    },
+    Element {
+        name: Ident,
+        args: Vec<CallArg>,
+        body: Option<Block>,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AssignTarget {
+    Local(Ident),
+    ResourceField { resource: Ident, field: Ident },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EachKey {
+    pub param: Ident,
+    pub expr: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CallArg {
+    pub name: Option<Ident>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimUnit {
+    Px,
+    Pt,
+    In,
+    Rem,
+    Vh,
+    Percent,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DimLit {
+    pub value: f64,
+    pub raw: String,
+    pub unit: DimUnit,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ExprKind {
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(Vec<StrPart>),
+    Dim(DimLit),
+    Color(String),
+    List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    NamedTuple(Vec<(Ident, Expr)>),
+    Var(String),
+    Const(String),
+    TypeRef(String),
+    Unary {
+        op: UnaryOp,
+        expr: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Field {
+        target: Box<Expr>,
+        field: Ident,
+    },
+    MethodCall {
+        target: Box<Expr>,
+        method: Ident,
+        args: Vec<CallArg>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Get {
+        bang: bool,
+        entity: Ident,
+        id: Box<Expr>,
+    },
+    Exists(Box<QueryExpr>),
+    Query(Box<QueryExpr>),
+    If {
+        cond: Box<Expr>,
+        negate: bool,
+        then_block: Block,
+        else_block: Option<Block>,
+    },
+    Case {
+        subject: Box<Expr>,
+        arms: Vec<CaseArm>,
+        else_block: Option<Block>,
+    },
+    HandlerBlock {
+        param: Option<Ident>,
+        body: Block,
+    },
+    HandlerStmt(Box<Stmt>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum StrPart {
+    Lit(String),
+    Expr(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QueryExpr {
+    pub source: QuerySource,
+    pub stages: Vec<QueryStage>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuerySource {
+    pub target: Ident,
+    pub target_args: Option<Vec<CallArg>>,
+    pub alias: Ident,
+    pub scope: Option<Expr>,
+    pub with_filters: Vec<Ident>,
+    pub without_filters: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum QueryStage {
+    Where {
+        cond: Expr,
+        span: Span,
+    },
+    Join {
+        target: Ident,
+        alias: Ident,
+        on: Expr,
+        span: Span,
+    },
+    OrderBy {
+        keys: Vec<OrderKeyExpr>,
+        span: Span,
+    },
+    Limit {
+        count: Expr,
+        span: Span,
+    },
+    Select {
+        fields: Vec<(Ident, Expr)>,
+        span: Span,
+    },
+    First {
+        span: Span,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortDir {
+    Asc,
+    Desc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullsOrder {
+    First,
+    Last,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrderKeyExpr {
+    pub expr: Expr,
+    pub dir: SortDir,
+    pub nulls: Option<NullsOrder>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaseArm {
+    pub patterns: Vec<Pattern>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternKind {
+    Wildcard,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    PreludeUnit(String),
+    PreludePayload {
+        variant: String,
+        binding: PatternBinding,
+    },
+    EnumVariant {
+        enum_name: Ident,
+        variant: Ident,
+        fields: Vec<(Ident, PatternBinding)>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PatternBinding {
+    Wildcard(Span),
+    Ident(Ident),
+}

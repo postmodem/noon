@@ -1,0 +1,9 @@
+[package]
+name = "noon"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Compiler for the Noon language"
+default-run = "noon"
+
+[dependencies]
