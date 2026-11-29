@@ -37,11 +37,12 @@ daylight:
 ## Quick start
 
 ```sh
-nix develop
-noon plan examples/screenplay.12pm
-noon drive examples/screenplay.12pm examples/screenplay.drive
-noon run examples/screenplay.12pm --port 3000 --db screenplay.db
+nix run . -- plan examples/screenplay.12pm
+nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
+nix run . -- run examples/screenplay.12pm --port 3000 --db screenplay.db
 ```
+
+Inside `nix develop` (or with `direnv allow`), run `cargo run -- ...` or `cargo test`.
 
 ## Documentation
 

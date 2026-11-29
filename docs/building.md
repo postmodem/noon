@@ -33,25 +33,29 @@ nix develop -i -k HOME -k TERM -c bash --norc --noprofile -c 'command -v cargo r
 
 ## Using the `noon` CLI
 
+Run the packaged compiler directly with `nix run . -- <args>` (or build it into
+`result/bin/noon` with `nix build`), or use `cargo run -- <args>` inside `nix
+develop`:
+
 ```sh
 # Check types, policies, styles, and HTML5 nesting
-noon check examples/screenplay.12pm
+nix run . -- check examples/screenplay.12pm
 
 # Inspect schema_version, hoisted guards, SQL slices, derives, and CSS budget
-noon plan examples/screenplay.12pm
+nix run . -- plan examples/screenplay.12pm
 
 # Emit SQLite DDL + route queries or atomic CSS
-noon emit-sql examples/screenplay.12pm
-noon emit-css examples/screenplay.12pm
+nix run . -- emit-sql examples/screenplay.12pm
+nix run . -- emit-css examples/screenplay.12pm
 
 # Build an ESM bundle into ./dist
-noon build examples/screenplay.12pm -o dist
+nix run . -- build examples/screenplay.12pm -o dist
 
 # Run a local HTTP server (pass --port 0 for an ephemeral port)
-noon run examples/screenplay.12pm --port 3000 --db app.db
+nix run . -- run examples/screenplay.12pm --port 3000 --db app.db
 
 # Run deterministic multi-client simulation
-noon drive examples/screenplay.12pm examples/screenplay.drive
+nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
 ```
 
 `noon` resolves the Node 22+ runtime from `NOON_NODE` (defaulting to `node` on
