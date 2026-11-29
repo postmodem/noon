@@ -1185,7 +1185,83 @@ impl<'a> JsEmitter<'a> {
                 let t = self.emit_expr(target);
                 format!("{pad}await __ctx.host.navigate({t});")
             }
-            StmtKind::Expr(e) => format!("{pad}{};", self.emit_expr(e)),
+            StmtKind::Expr(e) => match &e.kind {
+                ExprKind::If {
+                    cond,
+                    negate,
+                    then_block,
+                    else_block,
+                } => {
+                    let c = self.emit_expr(cond);
+                    let test = if *negate { format!("!({c})") } else { c };
+                    self.push_vars();
+                    let t = then_block
+                        .stmts
+                        .iter()
+                        .map(|s| self.emit_stmt(s, indent + 2))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    self.pop_vars();
+                    if let Some(eb) = else_block {
+                        self.push_vars();
+                        let e_str = eb
+                            .stmts
+                            .iter()
+                            .map(|s| self.emit_stmt(s, indent + 2))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        self.pop_vars();
+                        format!("{pad}if ({test}) {{\n{t}\n{pad}}} else {{\n{e_str}\n{pad}}}")
+                    } else {
+                        format!("{pad}if ({test}) {{\n{t}\n{pad}}}")
+                    }
+                }
+                ExprKind::Case {
+                    subject,
+                    arms,
+                    else_block,
+                } => {
+                    let subj_ty = self.infer_expr_ty(subject);
+                    let subj = self.emit_expr(subject);
+                    let mut out = format!("{pad}{{\n{pad}  const __subj = {subj};\n");
+                    for (i, arm) in arms.iter().enumerate() {
+                        let kw = if i == 0 { "if" } else { "else if" };
+                        let conds: Vec<String> = arm
+                            .patterns
+                            .iter()
+                            .map(|pat| self.emit_pattern_cond("__subj", pat))
+                            .collect();
+                        out.push_str(&format!("{pad}  {kw} ({}) {{\n", conds.join(" || ")));
+                        self.push_vars();
+                        if arm.patterns.len() == 1 {
+                            out.push_str(&self.emit_pattern_bindings(
+                                "__subj",
+                                &arm.patterns[0],
+                                &subj_ty,
+                            ));
+                        }
+                        for s in &arm.body.stmts {
+                            out.push_str(&self.emit_stmt(s, indent + 4));
+                            out.push('\n');
+                        }
+                        self.pop_vars();
+                        out.push_str(&format!("{pad}  }}\n"));
+                    }
+                    if let Some(eb) = else_block {
+                        out.push_str(&format!("{pad}  else {{\n"));
+                        self.push_vars();
+                        for s in &eb.stmts {
+                            out.push_str(&self.emit_stmt(s, indent + 4));
+                            out.push('\n');
+                        }
+                        self.pop_vars();
+                        out.push_str(&format!("{pad}  }}\n"));
+                    }
+                    out.push_str(&format!("{pad}}}"));
+                    out
+                }
+                _ => format!("{pad}{};", self.emit_expr(e)),
+            },
             StmtKind::Element { .. } => String::new(),
         }
     }

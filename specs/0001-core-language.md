@@ -1,6 +1,6 @@
 # 0001 — Core language
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** none
 
 ## Goal
@@ -1474,3 +1474,39 @@ exposes outputs for `x86_64-linux`, `aarch64-linux`, `x86_64-darwin`, and
     `docs/building.md`, `docs/runtime.md`, `docs/testing.md`, and
     `tests/COVERAGE.md` exist, use American spellings, and map every language
     construct and diagnostic in `docs/language.md` to at least one passing test.
+
+---
+
+## Outcome
+
+Implemented Noon `0.1.0` as a zero-crate Rust compiler (`#![forbid(unsafe_code)]`)
+targeting Node 22+ ESM (`node:sqlite`, `node:http`, `node:crypto`) and SQLite
+`STRICT`/WAL, packaged in a pinned 4-system Nix flake (`flake.nix`,
+`flake.lock`, `.envrc`):
+
+- **Front-end & checker:** `src/lexer.rs`, `src/parser.rs`, `src/ast.rs`,
+  `src/tir.rs`, `src/style.rs`, and `src/check/{mod,expr,view}.rs` enforce the
+  complete `.12pm` grammar, identifier casing partition, checked 53-bit `Int`,
+  `ServerOnly` trust boundaries, Cedar-style `policy` & scope inheritance,
+  `derive` DAG acyclicity, Stage-3 mutation purity, compiler-owned styling, and
+  HTML5 nesting/display/accessibility rules.
+- **IR & introspection:** `src/rir.rs`, `src/vir.rs`, and `src/plan.rs` emit
+  strict SQLite DDL with deterministic 16-char SHA-256 `schema_version`,
+  route-coalesced shredded SQL slices with policy hoisting and unused component
+  pruning, index usage checks, and deduplicated `@layer` atomic CSS (`noon
+  plan`, `noon emit-sql`, `noon emit-css`).
+- **Runtime & simulation:** `src/emit/{mod,js,view}.rs` and
+  `runtime/{core,sim_dom,client_store,server_host,driver}.mjs` implement `noon
+  build`, `noon run` (with CSRF protection, `noon_sessions`, XSS-escaped
+  `__noon_init`, idempotent `noon_clients`, and `SAVEPOINT` recovery), and
+  deterministic single-process `noon drive` with `SimDOM`, SSR parity checks,
+  and incremental `derive_stats`.
+- **Proving-ground example & docs:** `examples/screenplay.12pm` (`.plan`,
+  `.drive`, `.out`), `docs/{language,building,runtime,testing}.md`,
+  `tests/COVERAGE.md`, and `README.md`.
+- **Verification:** All 11 acceptance criteria pass under `nix flake check`
+  (`package`, `clippy`, `rustfmt`, `nixfmt`, `sim`), including 16 unit tests,
+  18 `tests/fail/` goldens, 3 `tests/plan/` + `examples/` plan goldens, 4
+  deterministic `noon drive` multi-client goldens, cross-target
+  `primitive_exactness`, `build_determinism`, and `live_http_server_smoke`
+  against `examples/screenplay.12pm`.
