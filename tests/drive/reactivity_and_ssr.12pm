@@ -1,0 +1,168 @@
+enum BlockKind
+  SceneHeading
+  Action
+  Character
+  Parenthetical
+  Dialogue
+  Transition
+end
+
+enum BadgeTone
+  Warning
+  Pending
+  Saved
+end
+
+scope Screenplay
+  title: String
+  stamped updated_at: Instant
+
+  policy
+    allow read, insert, update, delete for public
+  end
+end
+
+synced entity Block in Screenplay
+  order_key: OrderKey
+  kind: BlockKind
+  text: String
+  stamped updated_at: Instant
+
+  index by_script_order(order_key, id)
+end
+
+local tag Selected on Block
+
+derive OrderedBlocks(script: Screenplay)
+  from Block as b in script
+    |> order by b.order_key asc, b.id asc
+end
+
+derive Scenes(script: Screenplay)
+  from OrderedBlocks(script) as b
+    |> where b.kind == BlockKind.SceneHeading
+end
+
+derive ScriptMetrics(script: Screenplay)
+  blocks = OrderedBlocks(script)
+  scenes = Scenes(script)
+  (scenes: scenes.len, blocks: blocks.len)
+end
+
+def next_block_kind(kind: BlockKind) -> BlockKind
+  case kind
+  when BlockKind.SceneHeading
+    BlockKind.Action
+  when BlockKind.Character, BlockKind.Parenthetical
+    BlockKind.Dialogue
+  when BlockKind.Transition
+    BlockKind.SceneHeading
+  else
+    kind
+  end
+end
+
+mutation update_block_text(block: Block, text: String)
+  update block(text: text)
+end
+
+mutation split_block(
+  block: Block,
+  offset: Int,
+  new_id: Id<Block>,
+  new_order_key: OrderKey,
+)
+  head = block.text.slice(0, offset)
+  tail = block.text.slice(offset, block.text.len)
+  update block(text: head)
+  spawn Block(
+    id: new_id,
+    order_key: new_order_key,
+    kind: next_block_kind(block.kind),
+    text: tail,
+  ) in block.scope
+end
+
+local def select_only(target: Block)
+  clear Selected
+  add Selected to target
+end
+
+theme Paper
+  color
+    bg: #f6f4ef
+    surface: #ffffff
+    ink: #1c1917
+    muted: #6b6560
+    border: #e2ddd5
+  end
+  space
+    xs: 4px
+    sm: 8px
+    md: 16px
+  end
+  radius
+    sm: 4px
+  end
+end
+
+style OutlineItem(selected: Bool)
+  bg: if selected then color.border else transparent end
+  ink: if selected then color.ink else color.muted end
+end
+
+route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
+  loading
+    p("Loading...")
+  end
+  not_found
+    p("Not found.")
+  end
+end
+
+view ScriptWorkspace(script: Screenplay)
+  main(column, width: fill) do
+    header(row, justify: between, pad: space.md) do
+      h1(script.title)
+      ScriptStats(script)
+    end
+    row(width: fill) do
+      SceneOutline(script)
+      ScriptEditor(script)
+    end
+  end
+end
+
+view ScriptStats(script: Screenplay)
+  stats = ScriptMetrics(script)
+  span("{stats.scenes} scenes, {stats.blocks} blocks")
+end
+
+view SceneOutline(script: Screenplay)
+  aside(column, gap: space.xs) do
+    h2("SCENES")
+    each Scenes(script) do |scene|
+      button(
+        scene.text,
+        style: OutlineItem(selected: scene.has?(Selected)),
+        on_click: select_only(scene),
+      )
+    end
+  end
+end
+
+view ScriptEditor(script: Screenplay)
+  section(column) do
+    each OrderedBlocks(script) do |block|
+      article(style: OutlineItem(selected: block.has?(Selected))) do
+        textarea(
+          value: block.text,
+          label: "Block {block.id}",
+          on_input: do |val|
+            run update_block_text(block: block, text: val)
+          end,
+        )
+      end
+    end
+  end
+end

@@ -1,0 +1,27 @@
+connect anon /scripts/s1 -> not_found
+mutate anon update_block_text -> not_found
+mutate anon create_screenplay -> denied
+connect bob /scripts/s1 -> ok
+mutate bob update_block_text -> denied
+mutate bob add_block -> denied
+mutate bob despawn_block -> denied
+mutate bob archive_screenplay -> denied
+connect alice /scripts/s1 -> ok
+mutate alice update_block_text -> ok
+mutate alice despawn_block -> ok
+dom alice:
+  <main class="n0">
+    <h1>Sunset</h1>
+    <p>INT. DINER - NIGHT</p>
+  </main>
+mutate alice archive_screenplay -> ok
+mutate alice update_block_text -> denied
+mutate alice add_block -> denied
+mutate alice despawn_block -> denied
+mutate alice despawn_screenplay -> denied
+dom alice:
+  <main class="n0">
+    <h1>Sunset</h1>
+    <span>Archived</span>
+    <p>INT. DINER - NIGHT</p>
+  </main>

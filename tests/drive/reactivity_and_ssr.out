@@ -1,0 +1,32 @@
+connect alice /scripts/s1 -> ok
+assert ssr_parity alice -> ok
+derive_stats alice OrderedBlocks: recomputations=1 deltas=1
+derive_stats alice Scenes: recomputations=0 deltas=0
+assert ssr_parity alice -> ok
+mutate alice split_block -> ok
+assert ssr_parity alice -> ok
+tags alice Selected: [b1]
+dom alice:
+  <main class="n5 n10">
+    <header class="n6 n8 n9">
+      <h1>Midday</h1>
+      <span>1 scenes, 3 blocks</span>
+    </header>
+    <div class="n6 n10">
+      <aside class="n5 n7">
+        <h2>SCENES</h2>
+        <button class="n1 n2" type="button">INT. CAFE</button>
+      </aside>
+      <section class="n5 n4">
+        <article class="n1 n2">
+          <textarea aria-label="Block b1" value="INT. CAFE" />
+        </article>
+        <article class="n0 n3">
+          <textarea aria-label="Block b3" value=" - DAY" />
+        </article>
+        <article class="n0 n3">
+          <textarea aria-label="Block b2" value="Steam curls upward." />
+        </article>
+      </section>
+    </div>
+  </main>

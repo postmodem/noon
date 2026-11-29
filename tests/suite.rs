@@ -1,11 +1,16 @@
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn noon_bin() -> PathBuf {
     if let Ok(path) = std::env::var("NOON_BIN") {
         return PathBuf::from(path);
     }
     PathBuf::from(env!("CARGO_BIN_EXE_noon"))
+}
+
+fn node_bin() -> String {
+    std::env::var("NOON_NODE").unwrap_or_else(|_| "node".into())
 }
 
 fn update_expect() -> bool {
@@ -71,60 +76,328 @@ fn fail_programs() {
 
 #[test]
 fn plan_programs() {
-    let plan_dir = PathBuf::from("tests/plan");
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(&plan_dir)
-        .expect("read tests/plan")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
-        .collect();
-    entries.sort();
-    assert!(!entries.is_empty(), "tests/plan must contain .12pm tests");
-
-    for path in entries {
-        let out = Command::new(noon_bin())
-            .args(["plan", path.to_str().unwrap()])
-            .output()
-            .expect("run noon plan");
-        assert!(
-            out.status.success(),
-            "noon plan `{}` failed: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let plan_path = path.with_extension("plan");
-        assert_golden(&plan_path, &stdout);
-
-        // Determinism check: second invocation matches byte for byte.
-        let out2 = Command::new(noon_bin())
-            .args(["plan", path.to_str().unwrap()])
-            .output()
-            .expect("run noon plan twice");
-        assert_eq!(out.stdout, out2.stdout, "noon plan must be deterministic");
+    let mut dirs = vec![PathBuf::from("tests/plan")];
+    if PathBuf::from("examples").is_dir() {
+        dirs.push(PathBuf::from("examples"));
     }
-}
-
-#[test]
-fn sim_programs() {
-    let drive_dir = PathBuf::from("tests/drive");
-    if drive_dir.is_dir() {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(&drive_dir)
-            .unwrap()
+    let mut count = 0usize;
+    for dir in dirs {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("read plan dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
             .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
             .collect();
         entries.sort();
         for path in entries {
+            let plan_path = path.with_extension("plan");
+            if dir.as_os_str() == "examples" && !plan_path.exists() && !update_expect() {
+                continue;
+            }
+            count += 1;
             let out = Command::new(noon_bin())
-                .args(["check", path.to_str().unwrap()])
+                .args(["plan", path.to_str().unwrap()])
                 .output()
-                .expect("run noon check");
+                .expect("run noon plan");
             assert!(
                 out.status.success(),
-                "{}: {}",
+                "noon plan `{}` failed: {}",
                 path.display(),
                 String::from_utf8_lossy(&out.stderr)
             );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_golden(&plan_path, &stdout);
+
+            let out2 = Command::new(noon_bin())
+                .args(["plan", path.to_str().unwrap()])
+                .output()
+                .expect("run noon plan twice");
+            assert_eq!(out.stdout, out2.stdout, "noon plan must be deterministic");
         }
     }
+    assert!(count > 0, "expected at least one plan golden");
+}
+
+#[test]
+fn sim_programs() {
+    let mut dirs = vec![PathBuf::from("tests/drive")];
+    if PathBuf::from("examples").is_dir() {
+        dirs.push(PathBuf::from("examples"));
+    }
+    let mut count = 0usize;
+    for dir in dirs {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .expect("read drive dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+            .collect();
+        entries.sort();
+
+        for path in entries {
+            let drive_path = path.with_extension("drive");
+            if !drive_path.exists() {
+                continue;
+            }
+            count += 1;
+            let out = Command::new(noon_bin())
+                .args([
+                    "drive",
+                    path.to_str().unwrap(),
+                    drive_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run noon drive");
+            assert!(
+                out.status.success(),
+                "noon drive `{}` failed:\nstdout:\n{}\nstderr:\n{}",
+                path.display(),
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let expected_path = path.with_extension("out");
+            assert_golden(&expected_path, &stdout);
+
+            // Determinism: identical second invocation matches byte for byte.
+            let out2 = Command::new(noon_bin())
+                .args([
+                    "drive",
+                    path.to_str().unwrap(),
+                    drive_path.to_str().unwrap(),
+                ])
+                .output()
+                .expect("run noon drive twice");
+            assert_eq!(
+                out.stdout,
+                out2.stdout,
+                "noon drive `{}` must be byte-for-byte deterministic",
+                path.display()
+            );
+        }
+    }
+    assert!(count > 0, "expected at least one drive test");
+}
+
+#[test]
+fn primitive_exactness() {
+    let script = r#"
+import assert from "node:assert/strict";
+import {
+  MAX_SAFE_INT, intAdd, intDiv, intRem, floatCanon, floatFinite, floatRound,
+  strLen, strSlice, strCmp, OrderKey, NoonTrap
+} from "./runtime/core.mjs";
+
+assert.throws(() => intAdd(MAX_SAFE_INT, 1), (e) => e instanceof NoonTrap && e.code === "IntOverflow");
+assert.equal(intDiv(-7, 2), -3);
+assert.equal(intRem(-7, 2), -1);
+assert.throws(() => intDiv(1, 0), (e) => e instanceof NoonTrap && e.code === "DivByZero");
+assert.ok(Object.is(floatCanon(-0.0), 0));
+assert.throws(() => floatFinite(NaN), (e) => e instanceof NoonTrap && e.code === "NonFiniteFloat");
+assert.throws(() => floatFinite(Infinity), (e) => e instanceof NoonTrap && e.code === "NonFiniteFloat");
+assert.equal(floatRound(0.5), 1);
+assert.equal(floatRound(-0.5), -1);
+assert.equal(strLen("a😀b"), 3);
+assert.equal(strSlice("a😀b", 1, 2), "😀");
+assert.throws(() => strSlice("a😀b", 0, 4), (e) => e instanceof NoonTrap && e.code === "OutOfBounds");
+assert.ok(strCmp("B", "a") < 0);
+const k1 = OrderKey.first();
+const k2 = OrderKey.after(k1);
+const mid = OrderKey.between(k1, k2);
+assert.ok(strCmp(k1, mid) < 0 && strCmp(mid, k2) < 0);
+assert.throws(() => OrderKey.between(k2, k1), (e) => e instanceof NoonTrap && e.code === "InvalidOrderKeyRange");
+assert.throws(() => OrderKey.between(k1, k1), (e) => e instanceof NoonTrap && e.code === "InvalidOrderKeyRange");
+"#;
+    let out = Command::new(node_bin())
+        .args(["--input-type=module", "-e", script])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run primitive_exactness in node");
+    assert!(
+        out.status.success(),
+        "primitive_exactness failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn build_determinism() {
+    let base = std::env::temp_dir().join(format!("noon_det_{}", std::process::id()));
+    let d1 = base.join("a");
+    let d2 = base.join("b");
+    let _ = std::fs::remove_dir_all(&base);
+
+    for d in [&d1, &d2] {
+        let out = Command::new(noon_bin())
+            .args([
+                "build",
+                "tests/drive/reactivity_and_ssr.12pm",
+                "-o",
+                d.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run noon build");
+        assert!(
+            out.status.success(),
+            "noon build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for file in ["schema.sql", "app.css", "server.mjs", "client.mjs"] {
+        let a = std::fs::read(d1.join(file)).unwrap();
+        let b = std::fs::read(d2.join(file)).unwrap();
+        assert_eq!(a, b, "non-deterministic build output in `{file}`");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn live_http_server_smoke() {
+    let base = std::env::temp_dir().join(format!("noon_http_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db_path = base.join("app.db");
+
+    // Pick examples/screenplay.12pm once it exists, otherwise tests/drive/auth_and_policies.12pm.
+    let prog = if Path::new("examples/screenplay.12pm").exists() {
+        "examples/screenplay.12pm"
+    } else {
+        "tests/drive/auth_and_policies.12pm"
+    };
+
+    // Build DDL + schema_version first so we can seed SQLite cleanly.
+    let sql_out = Command::new(noon_bin())
+        .args(["emit-sql", prog])
+        .output()
+        .expect("emit-sql");
+    assert!(sql_out.status.success());
+
+    let plan_out = Command::new(noon_bin())
+        .args(["plan", prog])
+        .output()
+        .expect("plan");
+    assert!(plan_out.status.success());
+    let plan_str = String::from_utf8_lossy(&plan_out.stdout);
+    let schema_ver = plan_str
+        .lines()
+        .find_map(|l| l.strip_prefix("schema_version: "))
+        .expect("schema_version in plan")
+        .trim()
+        .to_string();
+
+    // Start `noon run --port 0 --db <tmp>` first so DDL initializes, or seed right after server prints listening.
+    let mut child = Command::new(noon_bin())
+        .args([
+            "run",
+            prog,
+            "--port",
+            "0",
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn noon run");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    let base_url = line
+        .trim()
+        .strip_prefix("listening ")
+        .unwrap_or_else(|| panic!("expected `listening http://...`, got `{line}`"))
+        .to_string();
+
+    // Run Node HTTP + SQLite verification script against the live server.
+    let verify_js = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ DatabaseSync }} from "node:sqlite";
+import {{ createHash }} from "node:crypto";
+
+const db = new DatabaseSync({db:?});
+const token = "smoke_session_token";
+const hash = createHash("sha256").update(token).digest("hex");
+db.exec(`
+  INSERT INTO user(id, email, display_name, password_hash) VALUES ('u1', 'a@example.com', 'Alice', 'super_secret');
+  INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Pilot', 1700000000000);
+  INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u1', 0);
+  INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. LAB </script> - DAY', 1700000000000);
+`);
+db.prepare("INSERT INTO noon_sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(hash, "u1", Date.now() + 3600_000);
+db.close();
+
+const base = {base_url:?};
+const cookie = `noon_session=${{token}}`;
+
+// 1. SSR HTML 200 + XSS-safe __noon_init escaping + no raw password_hash
+const r1 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie }} }});
+assert.equal(r1.status, 200);
+const html1 = await r1.text();
+assert.ok(html1.includes("\\u003c/script\\u003e"), "expected escaped </script> in __noon_init");
+assert.ok(!html1.includes("super_secret"), "server column must never appear in HTML");
+
+// 2. JSON snapshot 200
+const r2 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie, accept: "application/vnd.noon+json" }} }});
+assert.equal(r2.status, 200);
+const j2 = await r2.json();
+assert.equal(j2.status, "ok");
+
+// 3. CSS 200
+const r3 = await fetch(`${{base}}/_noon/app.css`);
+assert.equal(r3.status, 200);
+assert.ok((await r3.text()).includes("@layer reset"));
+
+// 4. CSRF rejection without X-Noon-Request: 1
+const r4 = await fetch(`${{base}}/_noon/mutate`, {{
+  method: "POST",
+  headers: {{ cookie, "content-type": "application/json" }},
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "update_block_text", args: {{ block: "b1", text: "nope" }} }}),
+}});
+assert.equal(r4.status, 403);
+
+// 5. Valid mutation + SQLite persistence
+const r5 = await fetch(`${{base}}/_noon/mutate`, {{
+  method: "POST",
+  headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "update_block_text", args: {{ block: "b1", text: "EXT. ROOFTOP - NIGHT" }} }}),
+}});
+assert.equal(r5.status, 200);
+const j5 = await r5.json();
+assert.equal(j5.status, "ok");
+
+// 6. Subsequent SSR reflects updated text
+const r6 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie }} }});
+assert.equal(r6.status, 200);
+const html6 = await r6.text();
+assert.ok(html6.includes("EXT. ROOFTOP - NIGHT"));
+"#,
+        db = db_path.to_str().unwrap(),
+        base_url = base_url,
+        schema_ver = schema_ver,
+    );
+
+    let check = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &verify_js,
+        ])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run live HTTP check");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert!(
+        check.status.success(),
+        "live_http_server_smoke failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
 }

@@ -1,0 +1,143 @@
+enum Role
+  Owner
+  Writer
+  Reader
+end
+
+enum BlockKind
+  SceneHeading
+  Action
+  Character
+  Parenthetical
+  Dialogue
+  Transition
+end
+
+synced entity User
+  email: String
+  display_name: String
+  server password_hash: String
+
+  policy
+    allow read for user when row.id == user.id
+  end
+end
+
+auth User
+
+scope Screenplay
+  title: String
+  stamped updated_at: Instant
+
+  policy
+    allow read for user when is_member(user, scope)
+    allow insert for user when true
+    allow update for user when can_edit(user, scope)
+    allow delete for user when is_owner(user, scope)
+    forbid update, delete when scope.has?(Archived)
+  end
+end
+
+synced entity Membership
+  screenplay: Screenplay
+  user: User
+  role: Role
+
+  index by_script_user(screenplay, user) unique
+
+  policy
+    allow read for user when row.user == user.id || is_member(user, row.screenplay)
+    allow insert, update, delete for user when is_owner(user, row.screenplay)
+  end
+end
+
+synced entity Block in Screenplay
+  order_key: OrderKey
+  kind: BlockKind
+  text: String
+  stamped updated_at: Instant
+
+  index by_script_order(order_key, id)
+end
+
+synced tag Archived on Screenplay
+
+predicate is_member(user: Viewer, script: Screenplay) -> Bool
+  exists(
+    from Membership as m
+      |> where m.screenplay == script && m.user == user.id
+  )
+end
+
+predicate can_edit(user: Viewer, script: Screenplay) -> Bool
+  exists(
+    from Membership as m
+      |> where m.screenplay == script && m.user == user.id
+      |> where m.role == Role.Owner || m.role == Role.Writer
+  )
+end
+
+predicate is_owner(user: Viewer, script: Screenplay) -> Bool
+  exists(
+    from Membership as m
+      |> where m.screenplay == script && m.user == user.id
+      |> where m.role == Role.Owner
+  )
+end
+
+derive OrderedBlocks(script: Screenplay)
+  from Block as b in script
+    |> order by b.order_key asc, b.id asc
+end
+
+mutation create_screenplay(id: Id<Screenplay>, title: String)
+  spawn Screenplay(id: id, title: title)
+end
+
+mutation update_block_text(block: Block, text: String)
+  update block(text: text)
+end
+
+mutation add_block(script: Screenplay, id: Id<Block>, order_key: OrderKey, text: String)
+  spawn Block(id: id, order_key: order_key, kind: BlockKind.Action, text: text) in script
+end
+
+mutation despawn_block(block: Block)
+  despawn block
+end
+
+mutation despawn_screenplay(script: Screenplay)
+  despawn script
+end
+
+mutation archive_screenplay(script: Screenplay)
+  add Archived to script
+end
+
+mutation read_via_get(id: Id<Block>) -> Bool
+  case get(Block, id)
+  when Some(_)
+    true
+  when None
+    false
+  end
+end
+
+route "/scripts/:script" -> ScriptView(script: Screenplay)
+  loading
+    p("Loading...")
+  end
+  not_found
+    p("Not found.")
+  end
+end
+
+view ScriptView(script: Screenplay)
+  main(column) do
+    h1(script.title)
+    span("Archived", when: script.has?(Archived))
+    each OrderedBlocks(script) do |b|
+      p(b.text)
+    end
+  end
+end

@@ -1,0 +1,24 @@
+seed 7
+clock 1700000000000
+
+sql INSERT INTO item(id, title, locked) VALUES ('i_locked', 'Immutable', 1)
+
+client c1 as public
+connect c1 /items
+
+# mutation_id=1 inserts once; replay returns ok (idempotent) without duplicating rows.
+mutate c1 add_item {"id":"i1","title":"First"} client_id=c1 mutation_id=1
+mutate c1 add_item {"id":"i1","title":"First"} client_id=c1 mutation_id=1
+
+# Skipped mutation_id returns out_of_order; wrong schema_version returns schema_mismatch.
+mutate c1 add_item {"id":"i9","title":"Skipped"} client_id=c1 mutation_id=5
+mutate c1 add_item {"id":"i9","title":"BadVer"} client_id=c1 mutation_id=2 schema_version=0000000000000000
+
+# Rejected mutation (denied via forbid) rolls back domain write via SAVEPOINT
+# while advancing last_mutation_id=2 so mutation_id=3 succeeds cleanly.
+mutate c1 rename_item {"item":"i_locked","title":"Changed"} client_id=c1 mutation_id=2
+mutate c1 add_item {"id":"i2","title":"Second"} client_id=c1 mutation_id=3
+
+refresh c1
+dom c1
+quit

@@ -5,6 +5,7 @@
 mod ast;
 mod check;
 mod diag;
+mod emit;
 mod lexer;
 mod parser;
 mod plan;
@@ -182,6 +183,34 @@ fn dispatch(args: &Args) -> u8 {
             let vir = vir::build(&tir);
             print!("{}", vir.css);
             0
+        }
+        "build" => {
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("dist"));
+            match emit::emit_bundle(&tir, &rir, &vir, &out_dir) {
+                Ok(()) => 0,
+                Err(msg) => {
+                    eprintln!("noon: {msg}");
+                    FAILURE
+                }
+            }
+        }
+        "run" => {
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            emit::run_server(
+                &tir,
+                &rir,
+                &vir,
+                args.port.unwrap_or(3000),
+                args.db.as_deref(),
+            )
+        }
+        "drive" => {
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            emit::run_drive(&tir, &rir, &vir, args.script.as_deref())
         }
         other => {
             eprintln!("noon: `{other}` is not implemented yet");

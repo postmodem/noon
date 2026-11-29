@@ -1,0 +1,26 @@
+seed 1
+clock 1700000000000
+
+sql INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Midday', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. CAFE - DAY', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 1, 'Steam rises from two mugs.', 1700000000000)
+
+client alice as public
+connect alice /scripts/s1
+assert ssr_parity alice
+
+# Editing an Action block updates OrderedBlocks, triggers 0 work on Scenes.
+input alice textarea[aria-label="Block b2"] "Steam curls upward."
+derive_stats alice OrderedBlocks
+derive_stats alice Scenes
+assert ssr_parity alice
+
+# Splitting a SceneHeading updates OrderedBlocks, ScriptEditor, and ScriptStats in one step.
+mutate alice split_block {"block":"b1","offset":9,"new_id":"b3","new_order_key":"VV"}
+assert ssr_parity alice
+
+# Clicking a scene in SceneOutline toggles local tag Selected and highlights matching block.
+click alice aside button
+tags alice Selected
+dom alice
+quit

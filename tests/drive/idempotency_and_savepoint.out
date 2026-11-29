@@ -1,0 +1,14 @@
+connect c1 /items -> ok
+mutate c1 add_item -> ok
+mutate c1 add_item -> ok (idempotent)
+mutate c1 add_item -> out_of_order
+mutate c1 add_item -> schema_mismatch
+mutate c1 rename_item -> denied
+mutate c1 add_item -> ok
+refresh c1 -> ok
+dom c1:
+  <main class="n1 n0">
+    <p>First</p>
+    <p>Second</p>
+    <p>Immutable</p>
+  </main>

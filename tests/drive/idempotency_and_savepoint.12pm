@@ -1,0 +1,39 @@
+synced entity Item
+  title: String
+  locked: Bool = false
+
+  policy
+    allow read, insert, update for public
+    forbid update when row.locked
+  end
+end
+
+derive AllItems()
+  from Item as i
+    |> order by i.id asc
+end
+
+mutation add_item(id: Id<Item>, title: String)
+  spawn Item(id: id, title: title)
+end
+
+mutation rename_item(item: Item, title: String)
+  update item(title: title)
+end
+
+route "/items" -> ItemsView()
+  loading
+    p("Loading...")
+  end
+  not_found
+    p("Not found.")
+  end
+end
+
+view ItemsView()
+  main(column) do
+    each AllItems() do |item|
+      p(item.title)
+    end
+  end
+end
