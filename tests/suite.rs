@@ -70,6 +70,41 @@ fn fail_programs() {
 }
 
 #[test]
+fn plan_programs() {
+    let plan_dir = PathBuf::from("tests/plan");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&plan_dir)
+        .expect("read tests/plan")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "tests/plan must contain .12pm tests");
+
+    for path in entries {
+        let out = Command::new(noon_bin())
+            .args(["plan", path.to_str().unwrap()])
+            .output()
+            .expect("run noon plan");
+        assert!(
+            out.status.success(),
+            "noon plan `{}` failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let plan_path = path.with_extension("plan");
+        assert_golden(&plan_path, &stdout);
+
+        // Determinism check: second invocation matches byte for byte.
+        let out2 = Command::new(noon_bin())
+            .args(["plan", path.to_str().unwrap()])
+            .output()
+            .expect("run noon plan twice");
+        assert_eq!(out.stdout, out2.stdout, "noon plan must be deterministic");
+    }
+}
+
+#[test]
 fn sim_programs() {
     let drive_dir = PathBuf::from("tests/drive");
     if drive_dir.is_dir() {

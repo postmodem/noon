@@ -7,9 +7,13 @@ mod check;
 mod diag;
 mod lexer;
 mod parser;
+mod plan;
+mod rir;
+mod sha256;
 mod source;
 mod style;
 mod tir;
+mod vir;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -147,7 +151,7 @@ fn dispatch(args: &Args) -> u8 {
             return FAILURE;
         }
     };
-    let _tir = match check::check(program) {
+    let tir = match check::check(program) {
         Ok(tir) => tir,
         Err(errors) => {
             eprint!("{}", diag::render(&sources, &errors, color));
@@ -156,6 +160,29 @@ fn dispatch(args: &Args) -> u8 {
     };
     match args.command.as_str() {
         "check" => 0,
+        "plan" => {
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            print!("{}", plan::format_plan(&tir, &rir, &vir));
+            0
+        }
+        "emit-sql" => {
+            let rir = rir::build(&tir);
+            print!("{}", rir.ddl);
+            for route in &rir.routes {
+                println!("\n-- route {} -> {}", route.path, route.view_name);
+                for slice in &route.slices {
+                    println!("-- slice: {}", slice.name);
+                    println!("{};", slice.sql);
+                }
+            }
+            0
+        }
+        "emit-css" => {
+            let vir = vir::build(&tir);
+            print!("{}", vir.css);
+            0
+        }
         other => {
             eprintln!("noon: `{other}` is not implemented yet");
             FAILURE

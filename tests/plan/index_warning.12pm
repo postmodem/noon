@@ -1,0 +1,30 @@
+synced entity Task
+  title: String
+  priority: Int
+
+  policy
+    allow read for public
+  end
+end
+
+derive TasksByPriority()
+  from Task as t
+    |> order by t.priority desc
+end
+
+route "/tasks" -> TaskList()
+  loading
+    p("Loading...")
+  end
+  not_found
+    p("Not found.")
+  end
+end
+
+view TaskList()
+  main(column) do
+    each TasksByPriority() do |t|
+      p(t.title)
+    end
+  end
+end

@@ -1,0 +1,19 @@
+schema_version: 2aceb444c4b73f56
+tables: 0 scopes, 1 entities, 0 components, 0 tags
+
+route /tasks -> TaskList
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Task
+       sql: SELECT t.id, t.title, t.priority FROM task AS t ORDER BY t.priority DESC, t.id COLLATE BINARY ASC
+       wire: [id, title, priority]
+       index: FULL SCAN
+  index warnings: 1
+    - table `Task` lacks an index covering its filter/sort order
+
+derives (1):
+  - TasksByPriority: incremental (relational filter/sort)
+
+css: 2 atomic rules, 301 bytes

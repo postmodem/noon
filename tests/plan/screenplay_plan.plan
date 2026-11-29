@@ -1,0 +1,26 @@
+schema_version: b7fb89cf4cc30e29
+tables: 1 scopes, 3 entities, 2 components, 2 tags
+
+route /scripts/:script -> ScriptWorkspace
+  hoisted guards (1):
+    - Screenplay.read (script) via is_member
+  read-revocation deps: Membership, Screenplay
+  write-policy deps: Archived, Membership, Screenplay
+  pruned unused components: BeatNote
+  slices (2):
+    1. Screenplay + Archived
+       sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
+       wire: [id, title, updated_at, has_Archived]
+       index: PRIMARY KEY (screenplay.id)
+    2. Block
+       sql: SELECT t.id, t.order_key, t.kind, t.text, t.updated_at FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, order_key, kind, text, updated_at]
+       index: idx_block_by_script_order
+  index warnings: 0
+
+derives (3):
+  - OrderedBlocks: incremental (relational filter/sort)
+  - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
+  - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
+
+css: 27 atomic rules, 1349 bytes
