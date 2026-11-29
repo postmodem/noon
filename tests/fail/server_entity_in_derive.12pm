@@ -3,5 +3,5 @@ server entity AuditLog
 end
 
 derive AllAudits()
-  from AuditLog as a
+  AuditLog.all
 end

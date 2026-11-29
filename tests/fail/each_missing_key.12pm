@@ -1,7 +1,7 @@
 view List(items: [String])
-  column do
-    each items do |item|
-      p(item)
+  Column do
+    items.each do |item|
+      P(item)
     end
   end
 end

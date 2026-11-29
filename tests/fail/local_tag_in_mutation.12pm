@@ -1,13 +1,13 @@
 synced entity Note
   body: String
-
-  policy
-    allow read, update for public
-  end
 end
 
-local tag Selected on Note
+policy Note
+  allow Action::Read, Action::Update, for: Public
+end
 
-mutation select_note(note: Note)
-  add Selected to note
+local tag Selected, on: Note
+
+mutation SelectNote(note: Note)
+  note.add(Selected)
 end

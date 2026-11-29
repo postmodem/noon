@@ -7,5 +7,5 @@ error: cannot read `stamped` column `Note.updated_at` in a `mutation`
 error: cannot modify `stamped` column `updated_at` in `mutation`
   --> tests/fail/stamped_in_mutation.12pm:12:15
    |
-12 |   update note(updated_at: ts)
+12 |   note.update(updated_at: ts)
    |               ^^^^^^^^^^ stamped columns are updated automatically by the server

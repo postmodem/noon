@@ -1,0 +1,39 @@
+enum Role
+  Owner
+end
+
+theme Palette
+  color
+    bad_hex: Color.hex("#12345")
+    bad_ch: Color(300, 0, 0)
+    bad_kw: Color.transparent
+    border: Color(0, 0, 0)
+  end
+  font
+    ui: "Inter", system_sans
+  end
+end
+
+page PrintOut
+  size: letter
+end
+
+style BadStyle
+  width: Size::Inherit
+  size: Size::Fill
+  font: Font::Monospace
+  border: (1px, Line::None, color.border)
+  weight: semibold
+  bg: transparent
+end
+
+def bad_types(c: Color, a: Align) -> Role
+  Role.Owner
+end
+
+view BadView(flag: Bool)
+  Header(row) do
+    Button("A", submit: true)
+    Button("B", submit: flag)
+  end
+end

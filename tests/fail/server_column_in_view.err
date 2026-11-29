@@ -1,5 +1,5 @@
 error: cannot read `server` column `User.password_hash` in this context
   --> tests/fail/server_column_in_view.12pm:13:7
    |
-13 |   p(u.password_hash)
+13 |   P(u.password_hash)
    |       ^^^^^^^^^^^^^ `server` columns cannot cross into client views, derives, or synced mutations

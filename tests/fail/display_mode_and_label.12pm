@@ -1,4 +1,4 @@
 view BadLayout()
-  p("text", gap: 8px)
-  input(value: "hi")
+  P("text", gap: 8px)
+  Input(value: "hi")
 end

@@ -1,0 +1,5 @@
+error: `//` comments are not supported
+ --> tests/fail/lex_slash_comment.12pm:1:1
+  |
+1 | // old comment
+  | ^^ use `#` for line comments

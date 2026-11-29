@@ -1,0 +1,4 @@
+// old comment
+def f -> Int
+  1
+end

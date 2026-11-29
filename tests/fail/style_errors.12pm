@@ -5,7 +5,7 @@ end
 
 theme Base
   color
-    ink: #111111
+    ink: Color.hex("#111111")
   end
 end
 
@@ -13,7 +13,7 @@ style Card(tone: Tone)
   margin: 8px
   ink: color.inks
   case tone
-  when Tone.Good
+  when Tone::Good
     bg: color.ink
   end
 end

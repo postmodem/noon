@@ -1,0 +1,9 @@
+def bad_vocab(s: String, i: Int, f: Float, ok: Bool) -> Int
+  _a = s.len
+  _b = i.to_float()
+  _c = f.to_int()
+  x = 1 if ok
+  _d = x
+  return 0 if ok
+  i = 2 if ok
+end

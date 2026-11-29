@@ -1,0 +1,53 @@
+error: `.first` is a relational query combinator, not a list method
+  --> tests/fail/query_and_entity_op_errors.12pm:34:6
+   |
+34 |   xs.first
+   |      ^^^^^ index with `[0]` or apply `.first` to a table/`derive` query chain
+
+error: scoped entity `Task` cannot use `.all` in client-visible queries
+  --> tests/fail/query_and_entity_op_errors.12pm:18:8
+   |
+18 |   Task.all
+   |        ^^^ use `Task.in(scope)` instead
+
+error: `.where` cannot follow `.limit`
+  --> tests/fail/query_and_entity_op_errors.12pm:22:23
+   |
+22 |   Task.in(p).limit(5).where do |t| t.title != "" end
+   |                       ^^^^^ only `.select` and `.first` may follow `.limit`
+
+error: `.any?` is only valid in `policy`, `predicate`, and relational `.where` clauses
+  --> tests/fail/query_and_entity_op_errors.12pm:26:14
+   |
+26 |   Task.in(p).any? do |t| t.title != "" end
+   |              ^^^^
+
+error: `.then_order` requires a preceding `.order` or `.then_order`
+  --> tests/fail/query_and_entity_op_errors.12pm:30:14
+   |
+30 |   Task.in(p).then_order do |t| t.title end
+   |              ^^^^^^^^^^
+
+error: component constructor `Note(...)` is only valid directly inside `entity.add(...)`
+  --> tests/fail/query_and_entity_op_errors.12pm:38:15
+   |
+38 |   _detached = Note(body: "x")
+   |               ^^^^^^^^^^^^^^^ write `entity.add(Note(...))` inside a `mutation`
+
+error: `entity.add(Note)` requires `(...)` for components
+  --> tests/fail/query_and_entity_op_errors.12pm:39:9
+   |
+39 |   t.add(Note)
+   |         ^^^^ write `entity.add(Note(...))`
+
+error: `entity.get!` is not supported
+  --> tests/fail/query_and_entity_op_errors.12pm:40:16
+   |
+40 |   _bad_get = t.get!(Note)
+   |                ^^^^ use `entity.get(Component)` which returns `Option<Component>`
+
+error: entity mutation `.update` cannot be used as a value
+  --> tests/fail/query_and_entity_op_errors.12pm:41:14
+   |
+41 |   _bad_val = t.update(title: "y")
+   |              ^^^^^^^^^^^^^^^^^^^^ call it as a standalone statement

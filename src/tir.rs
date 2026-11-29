@@ -51,6 +51,25 @@ impl Ty {
         }
     }
 
+    pub fn is_sortable_type(&self, tir: &TirProgram) -> bool {
+        let inner = match self {
+            Ty::Option(i) => i.as_ref(),
+            other => other,
+        };
+        inner.is_error()
+            || matches!(
+                inner,
+                Ty::Int
+                    | Ty::Float
+                    | Ty::Bool
+                    | Ty::String
+                    | Ty::Instant
+                    | Ty::OrderKey
+                    | Ty::Id(_)
+            )
+            || matches!(inner, Ty::Enum(idx) if tir.enums[*idx].is_unit)
+    }
+
     pub fn display(&self, tir: &TirProgram) -> String {
         match self {
             Ty::Int => "Int".into(),
@@ -228,6 +247,7 @@ pub struct QueryInfo {
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub reads_tables: HashSet<TableRef>,
+    pub has_policy: bool,
     pub span: Span,
 }
 
@@ -295,10 +315,111 @@ pub struct CheckedPage {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PolicyTarget {
+    Scope(usize),
+    Entity(usize),
+    Component(usize),
+    Tag(usize),
+    Query(usize),
+}
+
+#[derive(Clone, Debug)]
+pub enum RelSourceKind {
+    Scope(usize),
+    Entity(usize),
+    Derive { idx: usize, args: Vec<ast::CallArg> },
+}
+
+#[derive(Clone, Debug)]
+pub struct RelSource {
+    pub kind: RelSourceKind,
+    pub scope: Option<ast::Expr>,
+    pub with_filters: Vec<TableRef>,
+    pub without_filters: Vec<TableRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct RelOrderKey {
+    pub params: Vec<String>,
+    pub expr: ast::Expr,
+    pub desc: bool,
+    pub nulls: Option<ast::NullsOrder>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum RelStage {
+    Where {
+        params: Vec<String>,
+        cond: ast::Expr,
+        span: Span,
+    },
+    Join {
+        target: TableRef,
+        params: Vec<String>,
+        on: ast::Expr,
+        span: Span,
+    },
+    Order {
+        keys: Vec<RelOrderKey>,
+        span: Span,
+    },
+    Limit {
+        count: ast::Expr,
+        span: Span,
+    },
+    Select {
+        params: Vec<String>,
+        fields: Vec<(String, ast::Expr)>,
+        span: Span,
+    },
+    First {
+        span: Span,
+    },
+    Any {
+        params: Vec<String>,
+        cond: Option<ast::Expr>,
+        span: Span,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct RelationalQuery {
+    pub source: RelSource,
+    pub stages: Vec<RelStage>,
+    pub active_tables: Vec<TableRef>,
+    pub row_ty: Ty,
+    pub is_any: bool,
+    pub is_first: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntityOp {
+    Update { target_table: TableRef },
+    AddTag { tag_idx: usize },
+    AddComponent { comp_idx: usize },
+    RemoveComponent { comp_idx: usize },
+    RemoveTag { tag_idx: usize },
+    Despawn { target_table: TableRef },
+    ClearLocalTag { tag_idx: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedStyleOverlay {
+    pub cond: ast::StyleStateKind,
+    pub entries: Vec<ast::StyleEntry>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedStyle {
     pub name: String,
     pub params: Vec<(String, Ty)>,
+    pub base_entries: Vec<ast::StyleEntry>,
+    pub overlays: Vec<CheckedStyleOverlay>,
     pub span: Span,
 }
 
@@ -323,6 +444,14 @@ pub struct TirProgram {
     pub routes: Vec<RouteInfo>,
     pub views: Vec<ViewInfo>,
     pub styles: CheckedStyles,
+    /// Top-level `policy Target` declarations indexed by resolved target.
+    pub policies: HashMap<PolicyTarget, ast::PolicyDecl>,
+    /// Normalized relational combinator chains indexed by expression span.
+    pub relational_queries: HashMap<Span, RelationalQuery>,
+    /// Statement-position receiver entity mutation ops indexed by expression span.
+    pub entity_ops: HashMap<Span, EntityOp>,
+    /// Bare zero-arg `def`/`local def` calls indexed by identifier span.
+    pub zero_arg_def_calls: HashMap<Span, usize>,
     /// Maps the declaring span of every local variable to `true` if reassigned (`let`), `false` if single-assignment (`const`).
     pub local_mutated: HashMap<Span, bool>,
 
@@ -366,6 +495,10 @@ impl TirProgram {
             routes: Vec::new(),
             views: Vec::new(),
             styles: CheckedStyles::default(),
+            policies: HashMap::new(),
+            relational_queries: HashMap::new(),
+            entity_ops: HashMap::new(),
+            zero_arg_def_calls: HashMap::new(),
             local_mutated: HashMap::new(),
             const_by_name: HashMap::new(),
             enum_by_name: HashMap::new(),
@@ -383,6 +516,10 @@ impl TirProgram {
             view_by_name: HashMap::new(),
             route_by_view: HashMap::new(),
         }
+    }
+
+    pub fn policy_for(&self, target: PolicyTarget) -> Option<&ast::PolicyDecl> {
+        self.policies.get(&target)
     }
 
     pub fn table_name(&self, t: TableRef) -> &str {
@@ -429,4 +566,53 @@ impl TirProgram {
             TableRef::Tag(i) => Ty::TagRef(i),
         }
     }
+}
+
+/// Returns true for the 15 compile-time-only built-in names (`Color`, `Public`, and 13 enums).
+pub fn is_compile_time_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "Color"
+            | "Public"
+            | "Action"
+            | "State"
+            | "Media"
+            | "Nulls"
+            | "Layout"
+            | "Align"
+            | "Justify"
+            | "TextAlign"
+            | "Weight"
+            | "Size"
+            | "Line"
+            | "Paper"
+            | "Font"
+    )
+}
+
+/// Returns true for every reserved `PascalCase` built-in name across all declaration kinds.
+pub fn is_reserved_pascal_name(name: &str) -> bool {
+    matches!(
+        name,
+        "Int"
+            | "Float"
+            | "Bool"
+            | "String"
+            | "Instant"
+            | "OrderKey"
+            | "Unit"
+            | "Viewer"
+            | "Id"
+            | "Option"
+            | "Result"
+            | "ServerField"
+            | "Routes"
+            | "Some"
+            | "None"
+            | "Ok"
+            | "Err"
+            | "Pending"
+            | "Confirmed"
+    ) || is_compile_time_builtin(name)
+        || crate::parser::is_view_element_name(name)
 }

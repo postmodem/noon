@@ -1,0 +1,42 @@
+scope Project
+  title: String
+end
+
+policy Project
+  allow Action::Read, Action::Update, for: Public
+end
+
+synced entity Task, in: Project
+  title: String
+end
+
+synced component Note, on: Task
+  body: String
+end
+
+derive BadScopedAll()
+  Task.all
+end
+
+derive BadStageOrder(p: Project)
+  Task.in(p).limit(5).where do |t| t.title != "" end
+end
+
+derive BadAnyInDerive(p: Project)
+  Task.in(p).any? do |t| t.title != "" end
+end
+
+derive BadThenOrder(p: Project)
+  Task.in(p).then_order do |t| t.title end
+end
+
+def bad_list_first(xs: [Int]) -> Int
+  xs.first
+end
+
+mutation BadEntityOps(t: Task)
+  _detached = Note(body: "x")
+  t.add(Note)
+  _bad_get = t.get!(Note)
+  _bad_val = t.update(title: "y")
+end

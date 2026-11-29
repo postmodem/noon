@@ -1,5 +1,5 @@
-error: `get`/`get!` cannot be called inside `each` in a `view`
+error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
   --> tests/fail/view_n_plus_one.12pm:16:14
    |
-16 |       _dup = get!(Note, note.id)
-   |              ^^^^^^^^^^^^^^^^^^^ lift lookups outside `each` to prevent N+1 queries
+16 |       _dup = Note.get!(note.id)
+   |              ^^^^^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries

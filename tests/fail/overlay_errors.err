@@ -1,0 +1,52 @@
+error: unknown dark color token `missing_tok`
+  --> tests/fail/overlay_errors.12pm:10:5
+   |
+10 |     missing_tok: Color(1, 2, 3)
+   |     ^^^^^^^^^^^ every key in dark `color` must be declared in the base `theme`'s `color` section
+
+error: duplicate `color` section in dark `theme` overlay
+  --> tests/fail/overlay_errors.12pm:12:3
+   |
+12 |   color
+   |   ^^^^^
+
+error: duplicate dark color token `bg`
+  --> tests/fail/overlay_errors.12pm:13:5
+   |
+13 |     bg: Color(1, 1, 1)
+   |     ^^
+
+error: dark `theme` overlay may only contain a `color` section
+  --> tests/fail/overlay_errors.12pm:15:3
+   |
+15 |   space
+   |   ^^^^^ define `space`, `radius`, and `font` in the base `theme`
+
+error: style overlay `Ghost` cannot declare parameters
+  --> tests/fail/overlay_errors.12pm:24:7
+   |
+24 | style Ghost(active: Bool), when: State::Hover
+   |       ^^^^^ declare parameters only on the base `style Ghost`
+
+error: duplicate overlay condition `State::Hover` on style `Ghost`
+  --> tests/fail/overlay_errors.12pm:28:20
+   |
+28 | style Ghost, when: State::Hover
+   |                    ^^^^^^^^^^^^
+note: first declared here
+  --> tests/fail/overlay_errors.12pm:24:34
+   |
+24 | style Ghost(active: Bool), when: State::Hover
+   |                                  ------------
+
+error: `Media::Dark` is not valid on `style`
+  --> tests/fail/overlay_errors.12pm:32:20
+   |
+32 | style Ghost, when: Media::Dark
+   |                    ^^^^^^^^^^^ use `theme Name, when: Media::Dark` to override dark mode colors
+
+error: style overlay `MissingBase` has no base `style MissingBase` declaration
+  --> tests/fail/overlay_errors.12pm:36:7
+   |
+36 | style MissingBase, when: State::Focus
+   |       ^^^^^^^^^^^ declare `style MissingBase ... end` first

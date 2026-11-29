@@ -1,0 +1,5 @@
+error: missing color value after `:`
+ --> tests/fail/missing_color_after_hash.12pm:2:5
+  |
+2 |   bg: #f6f4ef
+  |     ^ `#` starts a comment; use `Color.hex("#rrggbb")` or `Color(r, g, b)`

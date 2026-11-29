@@ -1,5 +1,5 @@
-error: `scope Project` requires a `policy` block
- --> tests/fail/missing_scope_policy.12pm:1:7
+error: `scope Project` requires a `policy` declaration
+ --> tests/fail/missing_scope_policy.12pm:1:1
   |
 1 | scope Project
-  |       ^^^^^^^ add `policy ... end` (all scopes are default-deny)
+  | ^^^^^^^^^^^^^ add top-level `policy Project ... end` (all scopes are default-deny)

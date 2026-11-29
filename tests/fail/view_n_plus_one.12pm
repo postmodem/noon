@@ -1,20 +1,20 @@
 synced entity Note
   body: String
+end
 
-  policy
-    allow read for public
-  end
+policy Note
+  allow Action::Read, for: Public
 end
 
 derive AllNotes()
-  from Note as n
+  Note.all
 end
 
 view Board()
-  column do
-    each AllNotes() do |note|
-      _dup = get!(Note, note.id)
-      p(note.body)
+  Column do
+    AllNotes().each do |note|
+      _dup = Note.get!(note.id)
+      P(note.body)
     end
   end
 end

@@ -1,0 +1,38 @@
+theme Palette
+  color
+    bg: Color(255, 255, 255)
+  end
+end
+
+theme Palette, when: Media::Dark
+  color
+    bg: Color(0, 0, 0)
+    missing_tok: Color(1, 2, 3)
+  end
+  color
+    bg: Color(1, 1, 1)
+  end
+  space
+    sm: 8px
+  end
+end
+
+style Ghost(active: Bool)
+  bg: color.bg
+end
+
+style Ghost(active: Bool), when: State::Hover
+  bg: color.bg
+end
+
+style Ghost, when: State::Hover
+  bg: color.bg
+end
+
+style Ghost, when: Media::Dark
+  bg: color.bg
+end
+
+style MissingBase, when: State::Focus
+  bg: color.bg
+end

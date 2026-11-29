@@ -1,4 +1,4 @@
-//! View checking: HTML5 nesting, display modes, accessibility, keying, and handlers.
+//! View checking: HTML5 nesting, display modes, accessibility, keying, `every`, and handlers.
 
 use std::collections::HashSet;
 
@@ -6,9 +6,9 @@ use crate::ast::{self, CallArg, Expr, ExprKind, Stmt, StmtKind};
 use crate::diag::{Diagnostic, did_you_mean};
 use crate::source::Span;
 use crate::style;
-use crate::tir::{TirProgram, Ty};
+use crate::tir::{TableRef, TirProgram, Ty};
 
-use super::expr::{ContextKind, ExprChecker};
+use super::expr::{ContextKind, ExprChecker, is_entity_mutation_expr};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ElemKind {
@@ -25,6 +25,7 @@ pub(crate) struct ViewAncestors {
     pub in_label: bool,
     pub in_interactive: bool,
     pub each_depth: usize,
+    pub view_params: HashSet<String>,
 }
 
 pub(crate) fn check_static_route_block(
@@ -45,7 +46,9 @@ pub(crate) fn check_view_decl(
     errors: &mut Vec<Diagnostic>,
 ) {
     let params = tir.views[view_idx].params.clone();
+    let mut view_param_names = HashSet::new();
     for (pname, pty) in &params {
+        view_param_names.insert(pname.clone());
         if super::is_server_only_type(tir, pty) {
             errors.push(
                 Diagnostic::new(
@@ -64,7 +67,10 @@ pub(crate) fn check_view_decl(
     for (name, ty) in params {
         checker.bind_param(name, ty, decl.name.span);
     }
-    let ancestors = ViewAncestors::default();
+    let ancestors = ViewAncestors {
+        view_params: view_param_names,
+        ..ViewAncestors::default()
+    };
     check_view_block(&mut checker, &decl.body, &ancestors);
     checker.finish_scope_checks();
 
@@ -92,20 +98,7 @@ pub(crate) fn check_view_block(
 
 fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &ViewAncestors) {
     match &stmt.kind {
-        StmtKind::Assign {
-            target: ast::AssignTarget::Local(ident),
-            ..
-        } => {
-            if elem_kind(&ident.name).is_some() {
-                checker.error(
-                    format!(
-                        "local variable `{}` shadows built-in view element",
-                        ident.name
-                    ),
-                    ident.span,
-                    Some("rename the local variable"),
-                );
-            }
+        StmtKind::Assign { .. } => {
             checker.check_stmt(stmt);
         }
         StmtKind::Element { name, args, body } => {
@@ -119,7 +112,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
         } => {
             if checker.kind == ContextKind::StaticRouteView {
                 checker.error(
-                    "`each` is not allowed in route `loading` or `not_found` blocks",
+                    "`.each` is not allowed in route `loading` or `not_found` blocks",
                     stmt.span,
                     Some("keep `loading` and `not_found` static"),
                 );
@@ -131,7 +124,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 other => {
                     checker.error(
                         format!(
-                            "`each` requires a list `[T]`, found `{}`",
+                            "`.each` requires a list `[T]`, found `{}`",
                             other.display(checker.tir)
                         ),
                         collection.span,
@@ -150,7 +143,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 if !key_ty.is_error() && !key_ty.is_valid_key_type(checker.tir) {
                     checker.error(
                         format!(
-                            "`each` key has type `{}`, which cannot be used as a key",
+                            "`.each` key has type `{}`, which cannot be used as a key",
                             key_ty.display(checker.tir)
                         ),
                         k.expr.span,
@@ -160,11 +153,11 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             } else if !auto_keyed {
                 checker.error(
                     format!(
-                        "`each` over `[{}]` in a `view` requires an explicit `key:` clause",
+                        "`.each` over `[{}]` in a `view` requires an explicit `key:` clause",
                         elem_ty.display(checker.tir)
                     ),
                     stmt.span,
-                    Some("add `, key: |item| item.<field>` before `do`"),
+                    Some("write `collection.each(key: |item| item.<field>) do |item| ... end`"),
                 );
             }
 
@@ -177,53 +170,100 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             checker.in_view_each_depth -= 1;
             checker.pop_scope();
         }
-        StmtKind::Expr(expr) => match &expr.kind {
-            ExprKind::If {
-                cond,
-                then_block,
-                else_block,
-                ..
-            } => {
-                let cty = checker.check_expr(cond, Some(&Ty::Bool));
-                if !cty.is_error() && cty != Ty::Bool {
-                    checker.error(
-                        format!(
-                            "condition has type `{}`, expected `Bool`",
-                            cty.display(checker.tir)
-                        ),
-                        cond.span,
-                        None,
+        StmtKind::Every {
+            entity,
+            components,
+            scope,
+            with_filters,
+            without_filters,
+            order,
+            bindings,
+            body,
+        } => {
+            check_every_stmt(
+                checker,
+                entity,
+                components,
+                scope.as_ref(),
+                with_filters,
+                without_filters,
+                order.as_ref(),
+                bindings,
+                body,
+                stmt.span,
+                ancestors,
+            );
+        }
+        StmtKind::PostfixIf { .. } => {
+            checker.error(
+                "postfix `if`/`unless` is not allowed in `view` bodies",
+                stmt.span,
+                Some("use the `when: <Bool>` guard prop on elements and child views"),
+            );
+        }
+        StmtKind::Expr(expr) => {
+            if is_entity_mutation_expr(expr, checker.tir) {
+                checker.error(
+                    "state mutations are not allowed directly in a `view` body",
+                    stmt.span,
+                    Some("move writes into an event handler (`on_click`, `on_input`, `on_submit`)"),
+                );
+                return;
+            }
+            match &expr.kind {
+                ExprKind::If {
+                    cond,
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let cty = checker.check_expr(cond, Some(&Ty::Bool));
+                    if !cty.is_error() && cty != Ty::Bool {
+                        checker.error(
+                            format!(
+                                "condition has type `{}`, expected `Bool`",
+                                cty.display(checker.tir)
+                            ),
+                            cond.span,
+                            None,
+                        );
+                    }
+                    checker.push_scope();
+                    check_view_block(checker, then_block, ancestors);
+                    checker.pop_scope();
+                    if let Some(eb) = else_block {
+                        checker.push_scope();
+                        check_view_block(checker, eb, ancestors);
+                        checker.pop_scope();
+                    }
+                }
+                ExprKind::Case {
+                    subject,
+                    arms,
+                    else_block,
+                } => {
+                    checker.check_view_case(
+                        subject,
+                        arms,
+                        else_block.as_ref(),
+                        expr.span,
+                        ancestors,
                     );
                 }
-                checker.push_scope();
-                check_view_block(checker, then_block, ancestors);
-                checker.pop_scope();
-                if let Some(eb) = else_block {
-                    checker.push_scope();
-                    check_view_block(checker, eb, ancestors);
-                    checker.pop_scope();
+                ExprKind::Call { callee, args } => {
+                    if let ExprKind::TypeRef(view_name) = &callee.kind
+                        && let Some(&target_idx) = checker.tir.view_by_name.get(view_name)
+                    {
+                        check_child_view_call(checker, target_idx, args, expr.span);
+                        return;
+                    }
+                    let _ = checker.check_expr(expr, None);
+                }
+                _ => {
+                    let _ = checker.check_expr(expr, None);
                 }
             }
-            ExprKind::Case {
-                subject,
-                arms,
-                else_block,
-            } => {
-                checker.check_view_case(subject, arms, else_block.as_ref(), expr.span, ancestors);
-            }
-            ExprKind::Call { callee, args } => {
-                if let ExprKind::TypeRef(view_name) = &callee.kind
-                    && let Some(&target_idx) = checker.tir.view_by_name.get(view_name)
-                {
-                    check_child_view_call(checker, target_idx, args, expr.span);
-                    return;
-                }
-                let _ = checker.check_expr(expr, None);
-            }
-            _ => {
-                let _ = checker.check_expr(expr, None);
-            }
-        },
+        }
         StmtKind::Spawn { .. }
         | StmtKind::Update { .. }
         | StmtKind::Despawn { .. }
@@ -242,6 +282,309 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
         _ => {
             checker.check_stmt(stmt);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_every_stmt(
+    checker: &mut ExprChecker<'_, '_>,
+    entity: &ast::Ident,
+    components: &[ast::Ident],
+    scope: Option<&Expr>,
+    with_filters: &[ast::Ident],
+    without_filters: &[ast::Ident],
+    order: Option<&ast::EachKey>,
+    bindings: &[ast::Ident],
+    body: &ast::Block,
+    span: Span,
+    ancestors: &ViewAncestors,
+) {
+    if checker.kind == ContextKind::StaticRouteView {
+        checker.error(
+            "`every` is not allowed in route `loading` or `not_found` blocks",
+            span,
+            Some("keep `loading` and `not_found` static"),
+        );
+    }
+    if ancestors.each_depth > 0 {
+        checker.error(
+            "`every` cannot be nested inside `.each` or another `every`",
+            span,
+            Some("hoist the query or flatten the iteration to prevent N+1 queries"),
+        );
+    }
+
+    // 1. Resolve entity/scope target.
+    let (entity_ty, target_ref, expected_scope) =
+        if let Some(&s_idx) = checker.tir.scope_by_name.get(&entity.name) {
+            checker.read_tables.insert(TableRef::Scope(s_idx));
+            (Ty::Scope(s_idx), Some(TableRef::Scope(s_idx)), None)
+        } else if let Some(&e_idx) = checker.tir.entity_by_name.get(&entity.name) {
+            let tier = checker.tir.entities[e_idx].tier;
+            let sc = checker.tir.entities[e_idx].scope;
+            if tier == ast::StorageTier::Server {
+                checker.error(
+                    format!("cannot iterate `server entity {}` in a `view`", entity.name),
+                    entity.span,
+                    Some("server entities are restricted to server-side `policy` and `predicate`"),
+                );
+            }
+            checker.read_tables.insert(TableRef::Entity(e_idx));
+            (Ty::Entity(e_idx), Some(TableRef::Entity(e_idx)), sc)
+        } else {
+            checker.error(
+                format!(
+                    "`every` first type `{}` must be a `scope` or `synced entity`",
+                    entity.name
+                ),
+                entity.span,
+                None,
+            );
+            (Ty::Error, None, None)
+        };
+
+    // 2. Validate `in: scope_expr`.
+    match (expected_scope, scope) {
+        (Some(sc_idx), Some(sc_expr)) => {
+            if !is_valid_every_scope_expr(sc_expr, &ancestors.view_params) {
+                checker.error(
+                    "`every` `in:` expression must reference a view parameter, parameter field, or top-level constant",
+                    sc_expr.span,
+                    Some("pass the view's `Scope` parameter or a constant so queries stay statically shreddable"),
+                );
+            }
+            let sc_ty = checker.check_expr(sc_expr, Some(&Ty::Scope(sc_idx)));
+            let ok = sc_ty == Ty::Scope(sc_idx) || sc_ty == Ty::Id(TableRef::Scope(sc_idx));
+            if !sc_ty.is_error() && !ok {
+                let sc_name = checker.tir.scopes[sc_idx].name.clone();
+                checker.error(
+                    format!(
+                        "`every` `in:` has type `{}`, expected `{sc_name}`",
+                        sc_ty.display(checker.tir)
+                    ),
+                    sc_expr.span,
+                    None,
+                );
+            }
+        }
+        (Some(sc_idx), None) => {
+            let sc_name = checker.tir.scopes[sc_idx].name.clone();
+            checker.error(
+                format!(
+                    "scoped entity `{}` in `every` requires `in: <{sc_name}>`",
+                    entity.name
+                ),
+                span,
+                Some(&format!("add `, in: <{sc_name}>` to the `every` header")),
+            );
+        }
+        (None, Some(sc_expr)) if target_ref.is_some() => {
+            checker.error(
+                format!(
+                    "`{}` is not a scoped entity and cannot take `in:` in `every`",
+                    entity.name
+                ),
+                sc_expr.span,
+                None,
+            );
+        }
+        _ => {}
+    }
+
+    // 3. Validate positional components.
+    let mut comp_tys = Vec::new();
+    let mut seen_comps = HashSet::new();
+    for c in components {
+        let Some(&c_idx) = checker.tir.component_by_name.get(&c.name) else {
+            checker.error(
+                format!(
+                    "`every` positional type `{}` must be a `synced component`",
+                    c.name
+                ),
+                c.span,
+                Some("use `with:` / `without:` for tags"),
+            );
+            comp_tys.push(Ty::Error);
+            continue;
+        };
+        if !seen_comps.insert(c_idx) {
+            checker.error(
+                format!("duplicate component `{}` in `every`", c.name),
+                c.span,
+                None,
+            );
+        }
+        let (comp_tier, comp_target) = (
+            checker.tir.components[c_idx].tier,
+            checker.tir.components[c_idx].target,
+        );
+        if comp_tier == ast::StorageTier::Server {
+            checker.error(
+                format!("cannot read `server component {}` in `every`", c.name),
+                c.span,
+                Some("server components cannot cross into client views"),
+            );
+        }
+        if let Some(tref) = target_ref
+            && comp_target != tref
+        {
+            let msg = format!(
+                "component `{}` targets `{}`, not `{}`",
+                c.name,
+                checker.tir.table_name(comp_target),
+                checker.tir.table_name(tref)
+            );
+            checker.error(msg, c.span, None);
+        }
+        checker.read_tables.insert(TableRef::Component(c_idx));
+        comp_tys.push(Ty::Component(c_idx));
+    }
+
+    // 4. Validate `with:` and `without:` filters.
+    let mut with_refs = HashSet::new();
+    let mut without_refs = HashSet::new();
+    for (is_with, filters) in [(true, with_filters), (false, without_filters)] {
+        let clause = if is_with { "with" } else { "without" };
+        for f in filters {
+            let fref = if let Some(&c_idx) = checker.tir.component_by_name.get(&f.name) {
+                let (comp_tier, comp_target) = (
+                    checker.tir.components[c_idx].tier,
+                    checker.tir.components[c_idx].target,
+                );
+                if comp_tier == ast::StorageTier::Server {
+                    checker.error(
+                        format!("cannot filter by `server component {}` in `every`", f.name),
+                        f.span,
+                        Some("server components cannot cross into client views"),
+                    );
+                }
+                if let Some(tref) = target_ref
+                    && comp_target != tref
+                {
+                    let msg = format!(
+                        "component `{}` targets `{}`, not `{}`",
+                        f.name,
+                        checker.tir.table_name(comp_target),
+                        checker.tir.table_name(tref)
+                    );
+                    checker.error(msg, f.span, None);
+                }
+                if seen_comps.contains(&c_idx) {
+                    checker.error(
+                        format!(
+                            "positional component `{}` cannot also appear in `{clause}:`",
+                            f.name
+                        ),
+                        f.span,
+                        None,
+                    );
+                }
+                checker.read_tables.insert(TableRef::Component(c_idx));
+                Some(TableRef::Component(c_idx))
+            } else if let Some(&t_idx) = checker.tir.tag_by_name.get(&f.name) {
+                let tag_target = checker.tir.tags[t_idx].target;
+                if let Some(tref) = target_ref
+                    && tag_target != tref
+                {
+                    let msg = format!(
+                        "tag `{}` targets `{}`, not `{}`",
+                        f.name,
+                        checker.tir.table_name(tag_target),
+                        checker.tir.table_name(tref)
+                    );
+                    checker.error(msg, f.span, None);
+                }
+                checker.read_tables.insert(TableRef::Tag(t_idx));
+                Some(TableRef::Tag(t_idx))
+            } else {
+                checker.error(
+                    format!("unknown tag or component `{}` in `{clause}:`", f.name),
+                    f.span,
+                    None,
+                );
+                None
+            };
+
+            if let Some(r) = fref {
+                let set = if is_with {
+                    &mut with_refs
+                } else {
+                    &mut without_refs
+                };
+                if !set.insert(r) {
+                    checker.error(
+                        format!("duplicate `{}` in `{clause}:`", f.name),
+                        f.span,
+                        None,
+                    );
+                }
+                let other = if is_with { &without_refs } else { &with_refs };
+                if other.contains(&r) {
+                    checker.error(
+                        format!(
+                            "contradictory `with:` and `without:` filter on `{}`",
+                            f.name
+                        ),
+                        f.span,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    // 5. Validate `order: |e| key_expr` in its own scope (popped before `do |e, ...|`).
+    if let Some(ord) = order {
+        checker.push_scope();
+        checker.bind_loop_var(ord.param.name.clone(), entity_ty.clone(), ord.param.span);
+        let kty = checker.check_expr(&ord.expr, None);
+        checker.pop_scope();
+        if !kty.is_sortable_type(checker.tir) {
+            checker.error(
+                format!(
+                    "cannot order `every` by expression of type `{}`",
+                    kty.display(checker.tir)
+                ),
+                ord.expr.span,
+                None,
+            );
+        }
+    }
+
+    // 6. Validate binding count and check body.
+    let expected_bindings = 1 + components.len();
+    if bindings.len() != expected_bindings {
+        checker.error(
+            format!(
+                "`every` expects {expected_bindings} block parameter(s), found {}",
+                bindings.len()
+            ),
+            span,
+            Some("bind the entity followed by one parameter per positional component"),
+        );
+    }
+
+    let mut next_anc = ancestors.clone();
+    next_anc.each_depth += 1;
+    checker.push_scope();
+    checker.in_view_each_depth += 1;
+    if let Some(first) = bindings.first() {
+        checker.bind_loop_var(first.name.clone(), entity_ty, first.span);
+    }
+    for (b, cty) in bindings.iter().skip(1).zip(comp_tys.into_iter()) {
+        checker.bind_loop_var(b.name.clone(), cty, b.span);
+    }
+    check_view_block(checker, body, &next_anc);
+    checker.in_view_each_depth -= 1;
+    checker.pop_scope();
+}
+
+fn is_valid_every_scope_expr(expr: &Expr, view_params: &HashSet<String>) -> bool {
+    match &expr.kind {
+        ExprKind::Var(name) => view_params.contains(name),
+        ExprKind::Const(_) => true,
+        ExprKind::Field { target, .. } => is_valid_every_scope_expr(target, view_params),
+        _ => false,
     }
 }
 
@@ -304,32 +647,32 @@ fn check_element(
 
     // 1. HTML5 content-model nesting validation.
     let el = name.name.as_str();
-    if el == "p" && ancestors.in_p {
+    if el == "P" && ancestors.in_p {
         checker.error(
-            "`p` cannot be nested inside `p`",
+            "`P` cannot be nested inside `P`",
             name.span,
-            Some("use `span` inside `p` or sibling `p` elements"),
+            Some("use `Span` inside `P` or sibling `P` elements"),
         );
     } else if is_block_or_layout(el) && (ancestors.in_p || ancestors.in_span) {
-        let parent = if ancestors.in_p { "p" } else { "span" };
+        let parent = if ancestors.in_p { "P" } else { "Span" };
         checker.error(
             format!("block element `{el}` cannot appear inside `{parent}`"),
             name.span,
-            Some("use a container such as `column`, `row`, or `section` instead"),
+            Some("use a container such as `Column`, `Row`, or `Section` instead"),
         );
     }
-    if el == "form" && ancestors.in_form {
+    if el == "Form" && ancestors.in_form {
         checker.error(
-            "`form` cannot be nested inside `form`",
+            "`Form` cannot be nested inside `Form`",
             name.span,
             Some("place forms as siblings"),
         );
     }
     if is_interactive(el) && ancestors.in_interactive {
         checker.error(
-            format!("interactive element `{el}` cannot be nested inside `button` or `link`"),
+            format!("interactive element `{el}` cannot be nested inside `Button` or `Link`"),
             name.span,
-            Some("move interactive controls outside the enclosing `button` or `link`"),
+            Some("move interactive controls outside the enclosing `Button` or `Link`"),
         );
     }
 
@@ -344,7 +687,7 @@ fn check_element(
 
     // 3. Validate arguments & display-mode props.
     let mut has_positional_text = false;
-    let mut has_grid = el == "grid";
+    let mut has_grid = el == "Grid";
     let mut has_columns_prop = None;
     let mut has_label_prop = false;
     let mut has_to_prop = false;
@@ -403,15 +746,8 @@ fn check_element(
                             key.span,
                             Some("use `align_self` on individual children"),
                         );
-                    } else if !matches!(
-                        &arg.value.kind,
-                        ExprKind::Var(v) if matches!(v.as_str(), "start" | "center" | "end" | "stretch")
-                    ) {
-                        checker.error(
-                            "invalid `align` value",
-                            arg.value.span,
-                            Some("use `start`, `center`, `end`, or `stretch`"),
-                        );
+                    } else {
+                        validate_align_value(checker, "align", &arg.value);
                     }
                 }
                 "justify" => {
@@ -421,28 +757,12 @@ fn check_element(
                             key.span,
                             None,
                         );
-                    } else if !matches!(
-                        &arg.value.kind,
-                        ExprKind::Var(v) if matches!(v.as_str(), "start" | "center" | "end" | "between")
-                    ) {
-                        checker.error(
-                            "invalid `justify` value",
-                            arg.value.span,
-                            Some("use `start`, `center`, `end`, or `between`"),
-                        );
+                    } else {
+                        validate_justify_value(checker, &arg.value);
                     }
                 }
                 "align_self" => {
-                    if !matches!(
-                        &arg.value.kind,
-                        ExprKind::Var(v) if matches!(v.as_str(), "start" | "center" | "end" | "stretch")
-                    ) {
-                        checker.error(
-                            "invalid `align_self` value",
-                            arg.value.span,
-                            Some("use `start`, `center`, `end`, or `stretch`"),
-                        );
-                    }
+                    validate_align_value(checker, "align_self", &arg.value);
                 }
                 "grow" => match arg.value.kind {
                     ExprKind::Int(n) if n >= 0 => {}
@@ -478,10 +798,38 @@ fn check_element(
                         );
                     }
                 }
-                "value" | "placeholder" => {
-                    if !matches!(el, "input" | "textarea") {
+                "submit" => {
+                    if el != "Button" {
                         checker.error(
-                            format!("`{}` is only valid on `input` and `textarea`", key.name),
+                            format!("`submit:` is only valid on `Button`, not `{el}`"),
+                            key.span,
+                            None,
+                        );
+                    }
+                    match arg.value.kind {
+                        ExprKind::Bool(true) => {
+                            if !ancestors.in_form {
+                                checker.error(
+                                    "`submit: true` is only valid on `Button` inside a `Form`",
+                                    arg.value.span,
+                                    None,
+                                );
+                            }
+                        }
+                        ExprKind::Bool(false) => {}
+                        _ => {
+                            checker.error(
+                                "`submit:` requires a static `Bool` literal (`true` or `false`)",
+                                arg.value.span,
+                                None,
+                            );
+                        }
+                    }
+                }
+                "value" | "placeholder" => {
+                    if !matches!(el, "Input" | "TextArea") {
+                        checker.error(
+                            format!("`{}` is only valid on `Input` and `TextArea`", key.name),
                             key.span,
                             None,
                         );
@@ -528,14 +876,14 @@ fn check_element(
                 }
                 "to" => {
                     has_to_prop = true;
-                    if el != "link" {
-                        checker.error("`to` is only valid on `link`", key.span, None);
+                    if el != "Link" {
+                        checker.error("`to` is only valid on `Link`", key.span, None);
                     }
                     let ty = checker.check_expr(&arg.value, Some(&Ty::RouteTarget));
                     if !ty.is_error() && ty != Ty::RouteTarget {
                         checker.error(
                             format!(
-                                "`link` `to:` expects `Routes.<View>(...)`, found `{}`",
+                                "`Link` `to:` expects `Routes.<View>(...)`, found `{}`",
                                 ty.display(checker.tir)
                             ),
                             arg.value.span,
@@ -544,12 +892,12 @@ fn check_element(
                     }
                 }
                 "on_click" | "on_focus" | "on_submit" | "on_input" => {
-                    if key.name == "on_submit" && el != "form" {
-                        checker.error("`on_submit` is only valid on `form`", key.span, None);
+                    if key.name == "on_submit" && el != "Form" {
+                        checker.error("`on_submit` is only valid on `Form`", key.span, None);
                     }
-                    if key.name == "on_input" && !matches!(el, "input" | "textarea") {
+                    if key.name == "on_input" && !matches!(el, "Input" | "TextArea") {
                         checker.error(
-                            "`on_input` is only valid on `input` and `textarea`",
+                            "`on_input` is only valid on `Input` and `TextArea`",
                             key.span,
                             None,
                         );
@@ -565,33 +913,59 @@ fn check_element(
                 }
             }
         } else {
-            // Positional flag or direct text argument.
+            // Positional `Layout::*` enum or direct text argument.
+            if let ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                has_parens: false,
+                ..
+            } = &arg.value.kind
+                && enum_name.name == "Layout"
+            {
+                if !matches!(variant.name.as_str(), "Row" | "Column" | "Wrap" | "Grid") {
+                    checker.error(
+                        format!("unknown layout mode `Layout::{}`", variant.name),
+                        arg.value.span,
+                        Some("use `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                    );
+                } else if kind != ElemKind::Container {
+                    checker.error(
+                        format!("layout mode `Layout::{}` is not valid on `{el}`", variant.name),
+                        arg.value.span,
+                        Some("only container elements support `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                    );
+                } else if variant.name == "Grid" {
+                    has_grid = true;
+                }
+                continue;
+            }
+
+            // Teaching hints for removed 0.1 bareword flags when not referring to a local variable.
             if let ExprKind::Var(flag) = &arg.value.kind {
-                match flag.as_str() {
-                    "row" | "column" | "wrap" | "grid" => {
-                        if kind != ElemKind::Container {
-                            checker.error(
-                                format!("layout mode `{flag}` is not valid on `{el}`"),
-                                arg.value.span,
-                                Some("only container elements support `row`, `column`, `wrap`, or `grid`"),
-                            );
-                        }
-                        if flag == "grid" {
-                            has_grid = true;
-                        }
-                        continue;
-                    }
-                    "submit" => {
-                        if el != "button" || !ancestors.in_form {
-                            checker.error(
-                                "`submit` is only valid on `button` inside a `form`",
-                                arg.value.span,
-                                None,
-                            );
-                        }
-                        continue;
-                    }
-                    _ => {}
+                let is_local = checker.has_local(flag);
+                if matches!(flag.as_str(), "row" | "column" | "wrap" | "grid")
+                    && (!accepts_direct_text(el) || !is_local)
+                {
+                    let variant = match flag.as_str() {
+                        "row" => "Layout::Row",
+                        "column" => "Layout::Column",
+                        "wrap" => "Layout::Wrap",
+                        _ => "Layout::Grid",
+                    };
+                    checker.error(
+                        format!("bare layout mode `{flag}` is not supported"),
+                        arg.value.span,
+                        Some(&format!("use `{variant}` instead")),
+                    );
+                    continue;
+                }
+                if flag == "submit" && (!accepts_direct_text(el) || !is_local) {
+                    checker.error(
+                        "bare positional `submit` is not supported",
+                        arg.value.span,
+                        Some("use `submit: true` on `Button` inside a `Form`"),
+                    );
+                    continue;
                 }
             }
 
@@ -612,7 +986,7 @@ fn check_element(
                             ty.display(checker.tir)
                         ),
                         arg.value.span,
-                        Some("use string interpolation `\"{val}\"` or `.to_s()`"),
+                        Some("use string interpolation `\"#{val}\"` or `.to_s`"),
                     );
                 }
             } else {
@@ -629,9 +1003,9 @@ fn check_element(
         && !has_grid
     {
         checker.error(
-            "`columns` is only valid with `grid` layout",
+            "`columns` is only valid with `Layout::Grid`",
             cols_span,
-            Some("add `grid` or use `grid(columns: ...)`"),
+            Some("add `Layout::Grid` or use `Grid(columns: ...)`"),
         );
     }
     if has_positional_text && body.is_some() {
@@ -641,16 +1015,16 @@ fn check_element(
             Some("keep either the direct text argument or the `do ... end` body"),
         );
     }
-    if matches!(el, "input" | "textarea") && !has_label_prop && !ancestors.in_label {
+    if matches!(el, "Input" | "TextArea") && !has_label_prop && !ancestors.in_label {
         checker.error(
-            format!("`{el}` requires a `label:` prop or an enclosing `label` element"),
+            format!("`{el}` requires a `label:` prop or an enclosing `Label` element"),
             name.span,
             Some("add `label: \"...\"` for accessibility"),
         );
     }
-    if el == "link" && !has_to_prop {
+    if el == "Link" && !has_to_prop {
         checker.error(
-            "`link` requires a `to: Routes.<View>(...)` argument",
+            "`Link` requires a `to: Routes.<View>(...)` argument",
             name.span,
             None,
         );
@@ -659,24 +1033,90 @@ fn check_element(
     // 4. Recurse into element body with updated ancestor flags.
     if let Some(blk) = body {
         let mut next = ancestors.clone();
-        if el == "p" {
+        if el == "P" {
             next.in_p = true;
         }
-        if el == "span" {
+        if el == "Span" {
             next.in_span = true;
         }
-        if el == "form" {
+        if el == "Form" {
             next.in_form = true;
         }
-        if el == "label" {
+        if el == "Label" {
             next.in_label = true;
         }
-        if matches!(el, "button" | "link") {
+        if matches!(el, "Button" | "Link") {
             next.in_interactive = true;
         }
         checker.push_scope();
         check_view_block(checker, blk, &next);
         checker.pop_scope();
+    }
+}
+
+fn validate_align_value(checker: &mut ExprChecker<'_, '_>, prop: &str, value: &Expr) {
+    match &value.kind {
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            has_parens: false,
+            ..
+        } if enum_name.name == "Align"
+            && matches!(
+                variant.name.as_str(),
+                "Start" | "Center" | "End" | "Stretch"
+            ) => {}
+        ExprKind::Var(v) => {
+            let hint = match v.as_str() {
+                "start" => "use `Align::Start` instead",
+                "center" => "use `Align::Center` instead",
+                "end" => "use `Align::End` instead",
+                "stretch" => "use `Align::Stretch` instead",
+                _ => "use `Align::Start`, `Align::Center`, `Align::End`, or `Align::Stretch`",
+            };
+            checker.error(format!("invalid `{prop}` value"), value.span, Some(hint));
+        }
+        _ => {
+            checker.error(
+                format!("invalid `{prop}` value"),
+                value.span,
+                Some("use `Align::Start`, `Align::Center`, `Align::End`, or `Align::Stretch`"),
+            );
+        }
+    }
+}
+
+fn validate_justify_value(checker: &mut ExprChecker<'_, '_>, value: &Expr) {
+    match &value.kind {
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            has_parens: false,
+            ..
+        } if enum_name.name == "Justify"
+            && matches!(
+                variant.name.as_str(),
+                "Start" | "Center" | "End" | "Between"
+            ) => {}
+        ExprKind::Var(v) => {
+            let hint = match v.as_str() {
+                "start" => "use `Justify::Start` instead",
+                "center" => "use `Justify::Center` instead",
+                "end" => "use `Justify::End` instead",
+                "between" => "use `Justify::Between` instead",
+                _ => {
+                    "use `Justify::Start`, `Justify::Center`, `Justify::End`, or `Justify::Between`"
+                }
+            };
+            checker.error("invalid `justify` value", value.span, Some(hint));
+        }
+        _ => {
+            checker.error(
+                "invalid `justify` value",
+                value.span,
+                Some("use `Justify::Start`, `Justify::Center`, `Justify::End`, or `Justify::Between`"),
+            );
+        }
     }
 }
 
@@ -731,12 +1171,12 @@ fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
 
 fn elem_kind(name: &str) -> Option<ElemKind> {
     match name {
-        "main" | "header" | "nav" | "section" | "article" | "aside" | "footer" | "form"
-        | "label" | "button" | "link" | "column" | "row" | "wrap" | "grid" | "box" => {
+        "Main" | "Header" | "Nav" | "Section" | "Article" | "Aside" | "Footer" | "Form"
+        | "Label" | "Button" | "Link" | "Column" | "Row" | "Wrap" | "Grid" | "Box" => {
             Some(ElemKind::Container)
         }
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "span" => Some(ElemKind::Text),
-        "input" | "textarea" | "spacer" => Some(ElemKind::Void),
+        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" => Some(ElemKind::Text),
+        "Input" | "TextArea" | "Spacer" => Some(ElemKind::Void),
         _ => None,
     }
 }
@@ -744,36 +1184,36 @@ fn elem_kind(name: &str) -> Option<ElemKind> {
 fn accepts_direct_text(name: &str) -> bool {
     matches!(
         name,
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "span" | "button" | "link"
+        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" | "Button" | "Link"
     )
 }
 
 fn is_interactive(name: &str) -> bool {
-    matches!(name, "button" | "link" | "input" | "textarea")
+    matches!(name, "Button" | "Link" | "Input" | "TextArea")
 }
 
 fn is_block_or_layout(name: &str) -> bool {
     matches!(
         name,
-        "main"
-            | "header"
-            | "nav"
-            | "section"
-            | "article"
-            | "aside"
-            | "footer"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "p"
-            | "form"
-            | "column"
-            | "row"
-            | "wrap"
-            | "grid"
-            | "box"
+        "Main"
+            | "Header"
+            | "Nav"
+            | "Section"
+            | "Article"
+            | "Aside"
+            | "Footer"
+            | "H1"
+            | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "P"
+            | "Form"
+            | "Column"
+            | "Row"
+            | "Wrap"
+            | "Grid"
+            | "Box"
     )
 }

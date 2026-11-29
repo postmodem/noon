@@ -42,28 +42,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let mut value_names: HashMap<String, Span> = HashMap::new();
 
     let mut register_type = |name: &ast::Ident, errors: &mut Vec<Diagnostic>| -> bool {
-        if matches!(
-            name.name.as_str(),
-            "Int"
-                | "Float"
-                | "Bool"
-                | "String"
-                | "Instant"
-                | "OrderKey"
-                | "Unit"
-                | "Viewer"
-                | "Id"
-                | "Option"
-                | "Result"
-                | "ServerField"
-                | "Routes"
-                | "Some"
-                | "None"
-                | "Ok"
-                | "Err"
-                | "Pending"
-                | "Confirmed"
-        ) {
+        if is_reserved_pascal_name(&name.name) {
             errors.push(
                 Diagnostic::new(
                     format!("cannot redeclare built-in name `{}`", name.name),
@@ -229,13 +208,14 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Query(q) => {
-                if register_value(&q.name, errors) {
+                if register_type(&q.name, errors) {
                     let idx = tir.queries.len();
                     tir.queries.push(QueryInfo {
                         name: q.name.name.clone(),
                         params: Vec::new(),
                         ret: Ty::Error,
                         reads_tables: HashSet::new(),
+                        has_policy: false,
                         span: item.span,
                     });
                     tir.query_by_name.insert(q.name.name.clone(), idx);
@@ -255,7 +235,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Mutation(m) => {
-                if register_value(&m.name, errors) {
+                if register_type(&m.name, errors) {
                     let idx = tir.mutations.len();
                     tir.mutations.push(MutationInfo {
                         name: m.name.name.clone(),
@@ -566,6 +546,87 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         }
     }
 
+    // Pass 1c: bind top-level `policy Target` declarations to their targets (order-independent).
+    for item in &items {
+        if let ast::ItemKind::Policy(pol) = &item.kind {
+            let tname = &pol.target.name;
+            let resolved = if let Some(&idx) = tir.scope_by_name.get(tname) {
+                Some(PolicyTarget::Scope(idx))
+            } else if let Some(&idx) = tir.entity_by_name.get(tname) {
+                if tir.entities[idx].tier == StorageTier::Server {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`server entity {tname}` cannot have a `policy` declaration"),
+                            pol.target.span,
+                        )
+                        .label("server entities are never client-readable"),
+                    );
+                    None
+                } else {
+                    Some(PolicyTarget::Entity(idx))
+                }
+            } else if let Some(&idx) = tir.component_by_name.get(tname) {
+                if tir.components[idx].tier == StorageTier::Server {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`server component {tname}` cannot have a `policy` declaration"
+                            ),
+                            pol.target.span,
+                        )
+                        .label("server components are never client-readable"),
+                    );
+                    None
+                } else {
+                    Some(PolicyTarget::Component(idx))
+                }
+            } else if let Some(&idx) = tir.tag_by_name.get(tname) {
+                if tir.tags[idx].tier == TagTier::Local {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`local tag {tname}` cannot have a `policy` declaration"),
+                            pol.target.span,
+                        )
+                        .label("local tags exist only on the client"),
+                    );
+                    None
+                } else {
+                    Some(PolicyTarget::Tag(idx))
+                }
+            } else if let Some(&idx) = tir.query_by_name.get(tname) {
+                Some(PolicyTarget::Query(idx))
+            } else {
+                errors.push(
+                    Diagnostic::new(format!("unknown policy target `{tname}`"), pol.target.span)
+                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, or `query`"),
+                );
+                None
+            };
+
+            if let Some(target) = resolved {
+                if let Some(prev) = tir.policies.get(&target) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("duplicate `policy {tname}` declaration"),
+                            pol.span,
+                        )
+                        .label("combine all rules into a single `policy` declaration")
+                        .note("first `policy` declared here", prev.span),
+                    );
+                } else {
+                    match target {
+                        PolicyTarget::Scope(i) => tir.scopes[i].has_policy = true,
+                        PolicyTarget::Entity(i) => tir.entities[i].has_policy = true,
+                        PolicyTarget::Component(i) => tir.components[i].has_policy = true,
+                        PolicyTarget::Tag(i) => tir.tags[i].has_policy = true,
+                        PolicyTarget::Query(i) => tir.queries[i].has_policy = true,
+                    }
+                    tir.policies.insert(target, pol.clone());
+                }
+            }
+        }
+    }
+
     // Check `auth` entity is global (not scoped).
     if let Some(auth_idx) = tir.auth_user
         && tir.entities[auth_idx].scope.is_some()
@@ -583,70 +644,35 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
 
 fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let items = tir.ast.items.clone();
-    for item in &items {
-        match &item.kind {
-            ast::ItemKind::Scope(s) if s.policy.is_none() => {
-                errors.push(
-                    Diagnostic::new(
-                        format!("`scope {}` requires a `policy` block", s.name.name),
-                        s.name.span,
-                    )
-                    .label("add `policy ... end` (all scopes are default-deny)"),
-                );
-            }
-            ast::ItemKind::Entity(e) => match (e.tier, e.scope.is_some(), &e.policy) {
-                (StorageTier::Synced, false, None) => {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "global `synced entity {}` requires a `policy` block",
-                                e.name.name
-                            ),
-                            e.name.span,
-                        )
-                        .label("add `policy ... end` or scope the entity with `in Scope`"),
-                    );
-                }
-                (StorageTier::Server, _, Some(pol)) => {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`server entity {}` cannot have a `policy` block",
-                                e.name.name
-                            ),
-                            pol.span,
-                        )
-                        .label("server entities are never client-readable"),
-                    );
-                }
-                _ => {}
-            },
-            ast::ItemKind::Component(c) if c.tier == StorageTier::Server => {
-                if let Some(pol) = &c.policy {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`server component {}` cannot have a `policy` block",
-                                c.name.name
-                            ),
-                            pol.span,
-                        )
-                        .label("server components are never client-readable"),
-                    );
-                }
-            }
-            ast::ItemKind::Tag(t) if t.tier == TagTier::Local => {
-                if let Some(pol) = &t.policy {
-                    errors.push(
-                        Diagnostic::new(
-                            format!("`local tag {}` cannot have a `policy` block", t.name.name),
-                            pol.span,
-                        )
-                        .label("local tags exist only on the client"),
-                    );
-                }
-            }
-            _ => {}
+    for s in &tir.scopes {
+        if !s.has_policy {
+            errors.push(
+                Diagnostic::new(
+                    format!("`scope {}` requires a `policy` declaration", s.name),
+                    s.span,
+                )
+                .label(format!(
+                    "add top-level `policy {} ... end` (all scopes are default-deny)",
+                    s.name
+                )),
+            );
+        }
+    }
+    for e in &tir.entities {
+        if e.tier == StorageTier::Synced && e.scope.is_none() && !e.has_policy {
+            errors.push(
+                Diagnostic::new(
+                    format!(
+                        "global `synced entity {}` requires a `policy` declaration",
+                        e.name
+                    ),
+                    e.span,
+                )
+                .label(format!(
+                    "add top-level `policy {} ... end` or scope the entity with `, in: Scope`",
+                    e.name
+                )),
+            );
         }
     }
 
@@ -941,6 +967,17 @@ pub(crate) fn resolve_type(
                     Ty::Struct(i)
                 } else if let Some(&i) = tir.local_resource_by_name.get(name) {
                     Ty::LocalResource(i)
+                } else if is_compile_time_builtin(name) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`{name}` is a compile-time-only built-in and cannot be used as a runtime type"
+                            ),
+                            ty.span,
+                        )
+                        .label("compile-time enums, `Color`, and `Public` are only valid in their designated syntax positions"),
+                    );
+                    Ty::Error
                 } else {
                     let mut d = Diagnostic::new(format!("unknown type `{name}`"), ty.span);
                     let candidates = tir
@@ -1142,90 +1179,79 @@ fn detect_pred_cycle(
 
 fn check_policies(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let items = tir.ast.items.clone();
+    let mut seen_targets = HashSet::new();
     for item in &items {
-        match &item.kind {
-            ast::ItemKind::Scope(s) => {
-                if let (Some(pol), Some(&idx)) = (&s.policy, tir.scope_by_name.get(&s.name.name)) {
-                    check_policy_block(tir, pol, PolicyTarget::Scope(idx), errors);
-                }
+        if let ast::ItemKind::Policy(pol) = &item.kind {
+            let tname = &pol.target.name;
+            let target = if let Some(&idx) = tir.scope_by_name.get(tname) {
+                PolicyTarget::Scope(idx)
+            } else if let Some(&idx) = tir.entity_by_name.get(tname)
+                && tir.entities[idx].tier == StorageTier::Synced
+            {
+                PolicyTarget::Entity(idx)
+            } else if let Some(&idx) = tir.component_by_name.get(tname)
+                && tir.components[idx].tier == StorageTier::Synced
+            {
+                PolicyTarget::Component(idx)
+            } else if let Some(&idx) = tir.tag_by_name.get(tname)
+                && tir.tags[idx].tier == TagTier::Synced
+            {
+                PolicyTarget::Tag(idx)
+            } else if let Some(&idx) = tir.query_by_name.get(tname) {
+                PolicyTarget::Query(idx)
+            } else {
+                continue;
+            };
+            if seen_targets.insert(target) {
+                check_policy_decl(tir, pol, target, errors);
             }
-            ast::ItemKind::Entity(e) if e.tier == StorageTier::Synced => {
-                if let (Some(pol), Some(&idx)) = (&e.policy, tir.entity_by_name.get(&e.name.name)) {
-                    check_policy_block(tir, pol, PolicyTarget::Entity(idx), errors);
-                }
-            }
-            ast::ItemKind::Component(c) if c.tier == StorageTier::Synced => {
-                if let (Some(pol), Some(&idx)) =
-                    (&c.policy, tir.component_by_name.get(&c.name.name))
-                {
-                    check_policy_block(tir, pol, PolicyTarget::Component(idx), errors);
-                }
-            }
-            ast::ItemKind::Tag(t) if t.tier == TagTier::Synced => {
-                if let (Some(pol), Some(&idx)) = (&t.policy, tir.tag_by_name.get(&t.name.name)) {
-                    check_policy_block(tir, pol, PolicyTarget::Tag(idx), errors);
-                }
-            }
-            ast::ItemKind::Query(q) => {
-                if let (Some(pol), Some(&idx)) = (&q.policy, tir.query_by_name.get(&q.name.name)) {
-                    check_policy_block(tir, pol, PolicyTarget::Query(idx), errors);
-                }
-            }
-            _ => {}
         }
     }
 }
 
-enum PolicyTarget {
-    Scope(usize),
-    Entity(usize),
-    Component(usize),
-    Tag(usize),
-    Query(usize),
-}
-
-fn check_policy_block(
+fn check_policy_decl(
     tir: &mut TirProgram,
-    policy: &ast::PolicyBlock,
+    policy: &ast::PolicyDecl,
     target: PolicyTarget,
     errors: &mut Vec<Diagnostic>,
 ) {
+    let is_query = matches!(target, PolicyTarget::Query(_));
     for rule in &policy.rules {
-        if matches!(target, PolicyTarget::Query(_))
-            && rule.actions.iter().any(|&a| a != PolicyAction::Read)
-        {
+        // Check duplicate actions within one rule.
+        let mut seen_actions = HashSet::new();
+        for (&act, &act_span) in rule.actions.iter().zip(rule.action_spans.iter()) {
+            if !seen_actions.insert(act) {
+                errors.push(
+                    Diagnostic::new("duplicate `Action::*` in `policy` rule", act_span)
+                        .label("list each action at most once per rule"),
+                );
+            }
+        }
+
+        if is_query && rule.actions.iter().any(|&a| a != PolicyAction::Read) {
             errors.push(
-                Diagnostic::new("`query` policies support only the `read` action", rule.span)
-                    .label("use `allow read` or `forbid read`"),
+                Diagnostic::new("`query` policies support only `Action::Read`", rule.span)
+                    .label("use `allow Action::Read, ...` or `forbid Action::Read ...`"),
             );
         }
 
         match (rule.effect, rule.audience) {
             (PolicyEffect::Allow, PolicyAudience::Any) => {
                 errors.push(
-                    Diagnostic::new("`allow` rule requires an explicit audience", rule.span)
-                        .label("write `for user when ...` or `for public`"),
-                );
-            }
-            (PolicyEffect::Allow, PolicyAudience::User) if rule.condition.is_none() => {
-                errors.push(
-                    Diagnostic::new(
-                        "`allow ... for user` requires a `when` condition",
-                        rule.span,
-                    )
-                    .label("add `when <Bool>` (e.g. `when true` for any signed-in user)"),
+                    Diagnostic::new("`allow` rule requires an explicit principal", rule.span)
+                        .label("write `, for: Viewer` or `, for: Public`"),
                 );
             }
             (PolicyEffect::Forbid, PolicyAudience::Public) => {
                 errors.push(
-                    Diagnostic::new("`forbid` cannot use `for public`", rule.span)
-                        .label("use `forbid <actions> when <cond>` or `forbid <actions> for user when <cond>`"),
+                    Diagnostic::new("`forbid` cannot use `for: Public`", rule.span)
+                        .label("use `forbid Action::* do ... end` or `forbid Action::*, for: Viewer do ... end`"),
                 );
             }
-            (PolicyEffect::Forbid, _) if rule.condition.is_none() => {
+            (PolicyEffect::Forbid, _) if !rule.has_do => {
                 errors.push(
-                    Diagnostic::new("`forbid` rule requires a `when` condition", rule.span)
-                        .label("add `when <Bool>`"),
+                    Diagnostic::new("`forbid` rule requires a `do ... end` condition", rule.span)
+                        .label("add `do |row| <Bool> end` or `do |user, row| <Bool> end`"),
                 );
             }
             _ => {}
@@ -1234,54 +1260,125 @@ fn check_policy_block(
         if rule.audience == PolicyAudience::User && tir.auth_user.is_none() {
             errors.push(
                 Diagnostic::new(
-                    "`for user` policy requires an `auth` declaration",
+                    "`for: Viewer` policy requires an `auth` declaration",
                     rule.span,
                 )
                 .label("declare `auth <UserEntity>` at top level"),
             );
         }
 
-        if let Some(cond) = &rule.condition {
-            let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Policy, errors);
-            if rule.audience == PolicyAudience::User {
-                checker.bind_param("user".into(), Ty::Viewer, rule.span);
-            }
-            match &target {
-                PolicyTarget::Scope(idx) => {
-                    checker.bind_param("scope".into(), Ty::Scope(*idx), rule.span);
-                }
-                PolicyTarget::Entity(idx) => {
-                    checker.bind_param("row".into(), Ty::Entity(*idx), rule.span);
-                }
-                PolicyTarget::Component(idx) => {
-                    checker.bind_param("row".into(), Ty::Component(*idx), rule.span);
-                }
-                PolicyTarget::Tag(idx) => match checker.tir.tags[*idx].target {
-                    TableRef::Scope(s_idx) => {
-                        checker.bind_param("scope".into(), Ty::Scope(s_idx), rule.span);
-                    }
-                    TableRef::Entity(e_idx) => {
-                        checker.bind_param("row".into(), Ty::Entity(e_idx), rule.span);
-                    }
-                    _ => {}
-                },
-                PolicyTarget::Query(idx) => {
-                    let qparams = checker.tir.queries[*idx].params.clone();
-                    for (name, ty) in qparams {
-                        checker.bind_param(name, ty, rule.span);
-                    }
+        if rule.has_do {
+            // Check duplicate parameter names in `do |a, b|`.
+            let mut seen_p = HashSet::new();
+            for p in &rule.params {
+                if !seen_p.insert(p.name.as_str()) {
+                    errors.push(Diagnostic::new(
+                        format!("duplicate policy parameter `{}`", p.name),
+                        p.span,
+                    ));
                 }
             }
-            let got = checker.check_expr(cond, Some(&Ty::Bool));
-            if !got.is_error() && got != Ty::Bool {
-                checker.error(
-                    format!(
-                        "policy condition has type `{}`, expected `Bool`",
-                        got.display(checker.tir)
-                    ),
-                    cond.span,
-                    None,
+
+            let expected_arity = match (is_query, rule.audience) {
+                (true, PolicyAudience::User) => 1,
+                (true, PolicyAudience::Public | PolicyAudience::Any) => 0,
+                (false, PolicyAudience::User) => 2,
+                (false, PolicyAudience::Public | PolicyAudience::Any) => 1,
+            };
+
+            if rule.params.len() != expected_arity {
+                let hint = match (is_query, expected_arity) {
+                    (true, 1) => "write `do |user| <Bool> end`",
+                    (true, 0) => "omit `|...|` and write `do <Bool> end`",
+                    (false, 2) => "write `do |user, row| <Bool> end`",
+                    _ => "write `do |row| <Bool> end`",
+                };
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "policy block expects {expected_arity} parameter(s), found {}",
+                            rule.params.len()
+                        ),
+                        rule.span,
+                    )
+                    .label(hint),
                 );
+                continue;
+            }
+
+            if let Some(cond) = &rule.condition {
+                let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Policy, errors);
+                match target {
+                    PolicyTarget::Query(q_idx) => {
+                        let qparams = checker.tir.queries[q_idx].params.clone();
+                        let qparam_names: HashSet<String> =
+                            qparams.iter().map(|(n, _)| n.clone()).collect();
+                        for (name, ty) in qparams {
+                            checker.bind_param(name, ty, rule.span);
+                        }
+                        if let Some(viewer_p) = rule.params.first() {
+                            if qparam_names.contains(&viewer_p.name) {
+                                checker.error(
+                                    format!(
+                                        "policy parameter `{}` cannot shadow query parameter `{}`",
+                                        viewer_p.name, viewer_p.name
+                                    ),
+                                    viewer_p.span,
+                                    Some(
+                                        "choose a distinct binding name for the `Viewer` parameter",
+                                    ),
+                                );
+                            } else {
+                                checker.bind_policy_param(
+                                    viewer_p.name.clone(),
+                                    Ty::Viewer,
+                                    viewer_p.span,
+                                );
+                            }
+                        }
+                    }
+                    _ => {
+                        let row_ty = match target {
+                            PolicyTarget::Scope(idx) => Ty::Scope(idx),
+                            PolicyTarget::Entity(idx) => Ty::Entity(idx),
+                            PolicyTarget::Component(idx) => Ty::Component(idx),
+                            PolicyTarget::Tag(idx) => {
+                                checker.tir.table_ty(checker.tir.tags[idx].target)
+                            }
+                            PolicyTarget::Query(_) => unreachable!(),
+                        };
+                        if expected_arity == 2 {
+                            checker.bind_policy_param(
+                                rule.params[0].name.clone(),
+                                Ty::Viewer,
+                                rule.params[0].span,
+                            );
+                            checker.bind_policy_param(
+                                rule.params[1].name.clone(),
+                                row_ty,
+                                rule.params[1].span,
+                            );
+                        } else if expected_arity == 1 {
+                            checker.bind_policy_param(
+                                rule.params[0].name.clone(),
+                                row_ty,
+                                rule.params[0].span,
+                            );
+                        }
+                    }
+                }
+                let got = checker.check_expr(cond, Some(&Ty::Bool));
+                checker.finish_scope_checks();
+                if !got.is_error() && got != Ty::Bool {
+                    checker.error(
+                        format!(
+                            "policy condition has type `{}`, expected `Bool`",
+                            got.display(checker.tir)
+                        ),
+                        cond.span,
+                        None,
+                    );
+                }
             }
         }
     }
@@ -1356,11 +1453,8 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         };
         let is_relational = d.body.stmts.len() == 1
             && matches!(
-                d.body.stmts[0].kind,
-                ast::StmtKind::Expr(ast::Expr {
-                    kind: ast::ExprKind::Query(_),
-                    ..
-                })
+                &d.body.stmts[0].kind,
+                ast::StmtKind::Expr(e) if expr::is_relational_derive_expr(e, tir)
             );
         tir.derives[idx].kind = if is_relational {
             DeriveKind::Relational
@@ -1463,6 +1557,14 @@ fn collect_derive_refs_in_block(
                 }
                 collect_derive_refs_in_block(body, map, out);
             }
+            ast::StmtKind::PostfixIf { stmt, cond, .. } => {
+                collect_derive_refs_in_expr(cond, map, out);
+                let blk = ast::Block {
+                    stmts: vec![(**stmt).clone()],
+                    span: stmt.span,
+                };
+                collect_derive_refs_in_block(&blk, map, out);
+            }
             ast::StmtKind::Expr(e) => collect_derive_refs_in_expr(e, map, out),
             _ => {}
         }
@@ -1525,6 +1627,29 @@ fn collect_derive_refs_in_expr(
         }
         ast::ExprKind::MethodCall { target, args, .. } => {
             collect_derive_refs_in_expr(target, map, out);
+            for a in args {
+                collect_derive_refs_in_expr(&a.value, map, out);
+            }
+        }
+        ast::ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            collect_derive_refs_in_expr(target, map, out);
+            for a in args {
+                collect_derive_refs_in_expr(&a.value, map, out);
+            }
+            collect_derive_refs_in_expr(body, map, out);
+        }
+        ast::ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_derive_refs_in_expr(cond, map, out);
+            collect_derive_refs_in_expr(then_expr, map, out);
+            collect_derive_refs_in_expr(else_expr, map, out);
+        }
+        ast::ExprKind::EnumVariant { args, .. } => {
             for a in args {
                 collect_derive_refs_in_expr(&a.value, map, out);
             }
@@ -1811,7 +1936,7 @@ mod tests {
 
     #[test]
     fn checks_full_screenplay_program_cleanly() {
-        let src = r#"
+        let src = r##"
 enum Role
   Owner
   Writer
@@ -1837,10 +1962,10 @@ synced entity User
   email: String
   display_name: String
   server password_hash: String
+end
 
-  policy
-    allow read for user when row.id == user.id
-  end
+policy User
+  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
 end
 
 auth User
@@ -1848,14 +1973,14 @@ auth User
 scope Screenplay
   title: String
   stamped updated_at: Instant
+end
 
-  policy
-    allow read for user when is_member(user, scope)
-    allow insert for user when true
-    allow update for user when can_edit(user, scope)
-    allow delete for user when is_owner(user, scope)
-    forbid update, delete when scope.has?(Archived)
-  end
+policy Screenplay
+  allow Action::Read,   for: Viewer do |user, s| is_member(user, s) end
+  allow Action::Insert, for: Viewer
+  allow Action::Update, for: Viewer do |user, s| can_edit(user, s) end
+  allow Action::Delete, for: Viewer do |user, s| is_owner(user, s) end
+  forbid Action::Update, Action::Delete do |s| s.has?(Archived) end
 end
 
 synced entity Membership
@@ -1863,15 +1988,19 @@ synced entity Membership
   user: User
   role: Role
 
-  index by_script_user(screenplay, user) unique
+  unique index by_script_user(screenplay, user)
+end
 
-  policy
-    allow read for user when row.user == user.id || is_member(user, row.screenplay)
-    allow insert, update, delete for user when is_owner(user, row.screenplay)
+policy Membership
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id || is_member(user, m.screenplay)
+  end
+  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
+    is_owner(user, m.screenplay)
   end
 end
 
-synced entity Block in Screenplay
+synced entity Block, in: Screenplay
   order_key: OrderKey
   kind: BlockKind
   text: String
@@ -1880,18 +2009,18 @@ synced entity Block in Screenplay
   index by_script_order(order_key, id)
 end
 
-synced tag Archived on Screenplay
+synced tag Archived, on: Screenplay
 
-synced component BeatNote on Block
+synced component BeatNote, on: Block
   summary: String
 end
 
-server component Moderation on Block
+server component Moderation, on: Block
   flag: Bool = false
   reason: String = ""
 end
 
-local tag Selected on Block
+local tag Selected, on: Block
 
 local resource EditorState
   show_outline: Bool = true
@@ -1904,100 +2033,85 @@ server entity AuditLog
 end
 
 predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-  )
+  Membership.any? do |m| m.screenplay == script && m.user == user.id end
 end
 
 predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner || m.role == Role.Writer
-  )
+  Membership.any? do |m|
+    m.screenplay == script && m.user == user.id &&
+      (m.role == Role::Owner || m.role == Role::Writer)
+  end
 end
 
 predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner
-  )
+  Membership.any? do |m|
+    m.screenplay == script && m.user == user.id && m.role == Role::Owner
+  end
 end
 
 derive OrderedBlocks(script: Screenplay)
-  from Block as b in script
-    |> order by b.order_key asc, b.id asc
+  Block.in(script).order do |b| b.order_key end
 end
 
 derive Scenes(script: Screenplay)
-  from OrderedBlocks(script) as b
-    |> where b.kind == BlockKind.SceneHeading
+  OrderedBlocks(script).where do |b| b.kind == BlockKind::SceneHeading end
 end
 
 derive ScriptMetrics(script: Screenplay)
   blocks = OrderedBlocks(script)
   scenes = Scenes(script)
-  (scenes: scenes.len, blocks: blocks.len)
+  (scenes: scenes.length, blocks: blocks.length)
 end
 
 def next_block_kind(kind: BlockKind) -> BlockKind
   case kind
-  when BlockKind.SceneHeading
-    BlockKind.Action
-  when BlockKind.Character, BlockKind.Parenthetical
-    BlockKind.Dialogue
-  when BlockKind.Transition
-    BlockKind.SceneHeading
+  when BlockKind::SceneHeading then BlockKind::Action
+  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
+  when BlockKind::Transition then BlockKind::SceneHeading
   else
     kind
   end
 end
 
-mutation update_block_text(block: Block, text: String)
-  update block(text: text)
+mutation UpdateBlockText(block: Block, text: String)
+  block.update(text: text)
 end
 
-mutation split_block(
+mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
 )
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.len)
-  update block(text: head)
+  tail = block.text.slice(offset, block.text.length)
+  block.update(text: head)
   spawn Block(
     id: new_id,
+    scope: block.scope,
     order_key: new_order_key,
     kind: next_block_kind(block.kind),
     text: tail,
-  ) in block.scope
+  )
 end
 
-mutation archive_screenplay(script: Screenplay)
-  add Archived to script
+mutation ArchiveScreenplay(script: Screenplay)
+  script.add(Archived)
 end
 
 local def select_only(target: Block)
-  clear Selected
-  add Selected to target
+  Selected.clear
+  target.add(Selected)
 end
 
-theme Paper
+theme Parchment
   color
-    bg: #f6f4ef
-    surface: #ffffff
-    ink: #1c1917
-    muted: #6b6560
-    border: #e2ddd5
-    accent: #b45309
-  end
-  dark
-    bg: #141312
-    surface: #1e1c1a
-    ink: #f5f2eb
+    bg: Color.hex("#f6f4ef")
+    surface: Color(255, 255, 255)
+    ink: Color.hex("#1c1917")
+    muted: Color.hex("#6b6560")
+    border: Color.hex("#e2ddd5")
+    accent: Color.hex("#b45309")
   end
   space
     xs: 4px
@@ -2010,73 +2124,81 @@ theme Paper
     md: 8px
   end
   font
-    ui: "Inter", system_sans
-    script: "Courier Prime", "Courier New", monospace
+    ui: "Inter", Font::SystemSans
+    script: "Courier Prime", "Courier New", Font::Monospace
+  end
+end
+
+theme Parchment, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+    surface: Color.hex("#1e1c1a")
+    ink: Color.hex("#f5f2eb")
   end
 end
 
 page ScriptPrint
-  size: letter
+  size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
 end
 
 style Badge(tone: BadgeTone)
   size: 12px
-  weight: medium
+  weight: Weight::Medium
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
   case tone
-  when BadgeTone.Warning
+  when BadgeTone::Warning
     bg: color.accent
     ink: color.surface
-  when BadgeTone.Pending
+  when BadgeTone::Pending
     bg: color.border
     ink: color.muted
-  when BadgeTone.Saved
+  when BadgeTone::Saved
     bg: color.surface
     ink: color.ink
   end
 end
 
 style OutlineItem(selected: Bool)
-  bg: if selected then color.border else transparent end
-  hover
-    bg: color.border
-    ink: color.ink
-  end
-  print
-    hide: true
-  end
+  bg: selected ? color.border : Color.transparent
+end
+
+style OutlineItem, when: State::Hover
+  bg: color.border
+  ink: color.ink
+end
+
+style OutlineItem, when: Media::Print
+  hide: true
 end
 
 route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
   loading
-    p("Loading script...", pad: space.lg)
+    P("Loading script...", pad: space.lg)
   end
   not_found
-    p("Screenplay not found or access denied.", pad: space.lg)
+    P("Screenplay not found or access denied.", pad: space.lg)
   end
 end
 
 view ScriptWorkspace(script: Screenplay)
-  main(column, width: fill, min_height: 100vh) do
-    header(row, width: fill, align: center, justify: between, pad: (y: space.md, x: space.lg)) do
-      row(gap: space.md, align: center) do
-        h1(script.title, size: 18px, weight: semibold)
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
+    Header(Layout::Row, width: Size::Fill, align: Align::Center, justify: Justify::Between, pad: (y: space.md, x: space.lg)) do
+      Row(gap: space.md, align: Align::Center) do
+        H1(script.title, size: 18px, weight: Weight::Semibold)
         ScriptStats(script)
       end
-      row(gap: space.sm, align: center) do
-        span("Archived", style: Badge(BadgeTone.Warning), when: script.has?(Archived))
+      Row(gap: space.sm, align: Align::Center) do
+        Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
         case script.updated_at
-        when Pending
-          span("Saving...", style: Badge(BadgeTone.Pending))
-        when Confirmed(_)
-          span("Saved", style: Badge(BadgeTone.Saved))
+        when Pending then Span("Saving...", style: Badge(BadgeTone::Pending))
+        when Confirmed(_) then Span("Saved", style: Badge(BadgeTone::Saved))
         end
-        button("Archive", align_self: end, on_click: run archive_screenplay(script))
+        Button("Archive", align_self: Align::End, on_click: run ArchiveScreenplay(script))
       end
     end
-    row(width: fill, grow: 1) do
+    Row(width: Size::Fill, grow: 1) do
       SceneOutline(script, when: EditorState.show_outline)
       ScriptEditor(script)
     end
@@ -2085,17 +2207,17 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  span("{stats.scenes} scenes, {stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
 end
 
 view SceneOutline(script: Screenplay)
-  aside(column, width: 240px, gap: space.xs) do
-    h2("SCENES", size: 12px, weight: semibold)
-    each Scenes(script) do |scene|
-      button(
+  Aside(Layout::Column, width: 240px, gap: space.xs) do
+    H2("SCENES", size: 12px, weight: Weight::Semibold)
+    Scenes(script).each do |scene|
+      Button(
         scene.text,
-        width: fill,
-        align: start,
+        width: Size::Fill,
+        align: Align::Start,
         style: OutlineItem(selected: scene.has?(Selected)),
         on_click: select_only(scene),
       )
@@ -2104,25 +2226,34 @@ view SceneOutline(script: Screenplay)
 end
 
 view ScriptEditor(script: Screenplay)
-  section(column, grow: 1) do
-    each OrderedBlocks(script) do |block|
-      textarea(
+  Section(Layout::Column, grow: 1) do
+    OrderedBlocks(script).each do |block|
+      TextArea(
         value: block.text,
         label: "Block text",
         on_input: do |val|
-          run update_block_text(block: block, text: val)
+          run UpdateBlockText(block: block, text: val)
         end,
       )
     end
+    every Block, BeatNote, in: script, order: |b| b.order_key do |block, note|
+      Article do
+        P(block.text)
+        Span(note.summary, ink: color.muted)
+      end
+    end
   end
 end
-"#;
+"##;
         let prog = parser::parse(FileId(0), src).expect("parse screenplay");
         let tir = check(prog).unwrap_or_else(|errs| {
             panic!("expected clean check, got: {errs:#?}");
         });
         assert_eq!(tir.scopes.len(), 1);
         assert_eq!(tir.derives.len(), 3);
+        assert_eq!(tir.derives[0].kind, DeriveKind::Relational);
+        assert_eq!(tir.derives[1].kind, DeriveKind::Relational);
+        assert_eq!(tir.derives[2].kind, DeriveKind::Compute);
         assert_eq!(tir.views.len(), 4);
         assert_eq!(tir.routes.len(), 1);
     }

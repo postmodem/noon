@@ -1,0 +1,52 @@
+error: duplicate `policy User` declaration
+  --> tests/fail/policy_errors.12pm:10:1
+   |
+10 | policy User
+   | ^^^^^^^^^^^ combine all rules into a single `policy` declaration
+note: first `policy` declared here
+ --> tests/fail/policy_errors.12pm:5:1
+  |
+5 | policy User
+  | -----------
+
+error: `server entity SecretLog` cannot have a `policy` declaration
+  --> tests/fail/policy_errors.12pm:20:8
+   |
+20 | policy SecretLog
+   |        ^^^^^^^^^ server entities are never client-readable
+
+error: duplicate `Action::*` in `policy` rule
+ --> tests/fail/policy_errors.12pm:6:23
+  |
+6 |   allow Action::Read, Action::Read, for: Viewer do |user, u| u.id == user.id end
+  |                       ^^^^^^^^^^^^ list each action at most once per rule
+
+error: `forbid` cannot use `for: Public`
+ --> tests/fail/policy_errors.12pm:7:3
+  |
+7 |   forbid Action::Delete, for: Public do |u| u.name == "" end
+  |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `forbid Action::* do ... end` or `forbid Action::*, for: Viewer do ... end`
+
+error: policy parameter `user` cannot shadow query parameter `user`
+  --> tests/fail/policy_errors.12pm:29:39
+   |
+29 |   allow Action::Read, for: Viewer do |user| user.length > 0 end
+   |                                       ^^^^ choose a distinct binding name for the `Viewer` parameter
+
+error: `query` policies support only `Action::Read`
+  --> tests/fail/policy_errors.12pm:30:3
+   |
+30 |   allow Action::Insert, for: Viewer do |v| v.id == v.id end
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `allow Action::Read, ...` or `forbid Action::Read ...`
+
+error: unused variable `note`
+  --> tests/fail/policy_errors.12pm:38:45
+   |
+38 |   allow Action::Read, for: Viewer do |user, note| user.id == user.id end
+   |                                             ^^^^ prefix with `_` if intentionally unused
+
+error: policy block expects 2 parameter(s), found 1
+  --> tests/fail/policy_errors.12pm:39:3
+   |
+39 |   allow Action::Update, for: Viewer do |only_one| only_one.id == only_one.id end
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ write `do |user, row| <Bool> end`

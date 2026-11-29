@@ -1,0 +1,3 @@
+view V()
+  button("Save")
+end

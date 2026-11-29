@@ -10,7 +10,7 @@ error: unknown theme token `color.inks`
 14 |   ink: color.inks
    |              ^^^^ did you mean `color.ink`?
 
-error: non-exhaustive `case` on `Tone`: missing `Tone.Bad`
+error: non-exhaustive `case` on `Tone`: missing `Tone::Bad`
   --> tests/fail/style_errors.12pm:15:3
    |
 15 |   case tone
