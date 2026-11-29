@@ -26,7 +26,7 @@ error: unknown variable `x`
  --> tests/fail/vocab_and_postfix_errors.12pm:6:8
   |
 6 |   _d = x
-  |        ^ did you mean `i`?
+  |        ^ did you mean `f`?
 
 error: postfix `if`/`unless` statement always has type `Unit`
  --> tests/fail/vocab_and_postfix_errors.12pm:8:3

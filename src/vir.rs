@@ -1,10 +1,9 @@
 //! View IR (`VirProgram`) and deterministic `@layer` atomic CSS generation.
 
-#![allow(dead_code)]
-
 use std::collections::BTreeMap;
 
-use crate::ast::{self, Expr, ExprKind, FontItem, StyleEntry, StyleProp, StyleStateKind};
+use crate::ast::{self, Expr, ExprKind, FontItem, StyleEntry, StyleStateKind};
+use crate::style::resolve_color_css;
 use crate::tir::TirProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -29,13 +28,25 @@ pub struct VirProgram {
     pub rule_classes: BTreeMap<AtomicRuleKey, String>,
 }
 
+pub fn style_state_layer_pseudo(kind: StyleStateKind) -> (CssLayer, &'static str) {
+    match kind {
+        StyleStateKind::Hover => (CssLayer::State, ":hover"),
+        StyleStateKind::Focus => (CssLayer::State, ":focus-visible"),
+        StyleStateKind::Active => (CssLayer::State, ":active"),
+        StyleStateKind::Disabled => (CssLayer::State, ":disabled"),
+        StyleStateKind::Print => (CssLayer::Print, ""),
+    }
+}
+
 pub fn build(tir: &TirProgram) -> VirProgram {
     let mut keys: BTreeMap<AtomicRuleKey, ()> = BTreeMap::new();
 
-    // 1. Collect atomic declarations from every `style` declaration.
-    for item in &tir.ast.items {
-        if let ast::ItemKind::Style(style) = &item.kind {
-            collect_style_entries(&style.entries, &mut keys);
+    // 1. Collect atomic declarations from every checked `style` (base + canonical overlays).
+    for style in &tir.styles.styles {
+        collect_style_entries(&style.base_entries, CssLayer::Base, "", &mut keys);
+        for overlay in &style.overlays {
+            let (layer, pseudo) = style_state_layer_pseudo(overlay.cond);
+            collect_style_entries(&overlay.entries, layer, pseudo, &mut keys);
         }
     }
 
@@ -83,30 +94,31 @@ pub fn class_for<'a>(
     vir.rule_classes.get(&key).map(String::as_str)
 }
 
-fn collect_style_entries(entries: &[StyleEntry], keys: &mut BTreeMap<AtomicRuleKey, ()>) {
+fn collect_style_entries(
+    entries: &[StyleEntry],
+    layer: CssLayer,
+    pseudo: &str,
+    keys: &mut BTreeMap<AtomicRuleKey, ()>,
+) {
     for entry in entries {
         match entry {
-            StyleEntry::Prop(p) => collect_prop_rules(p, CssLayer::Base, "", keys),
+            StyleEntry::Prop(p) => {
+                collect_prop_rules(&p.name.name, &p.value, layer, pseudo, keys);
+            }
             StyleEntry::State { kind, props, .. } => {
-                let (layer, pseudo) = match kind {
-                    StyleStateKind::Hover => (CssLayer::State, ":hover"),
-                    StyleStateKind::Focus => (CssLayer::State, ":focus-visible"),
-                    StyleStateKind::Active => (CssLayer::State, ":active"),
-                    StyleStateKind::Disabled => (CssLayer::State, ":disabled"),
-                    StyleStateKind::Print => (CssLayer::Print, ""),
-                };
+                let (sl, sp) = style_state_layer_pseudo(*kind);
                 for p in props {
-                    collect_prop_rules(p, layer, pseudo, keys);
+                    collect_prop_rules(&p.name.name, &p.value, sl, sp, keys);
                 }
             }
             StyleEntry::Case {
                 arms, else_entries, ..
             } => {
                 for arm in arms {
-                    collect_style_entries(&arm.entries, keys);
+                    collect_style_entries(&arm.entries, layer, pseudo, keys);
                 }
                 if let Some(es) = else_entries {
-                    collect_style_entries(es, keys);
+                    collect_style_entries(es, layer, pseudo, keys);
                 }
             }
         }
@@ -114,41 +126,47 @@ fn collect_style_entries(entries: &[StyleEntry], keys: &mut BTreeMap<AtomicRuleK
 }
 
 fn collect_prop_rules(
-    prop: &StyleProp,
+    prop_name: &str,
+    value: &Expr,
     layer: CssLayer,
     pseudo: &str,
     keys: &mut BTreeMap<AtomicRuleKey, ()>,
 ) {
-    if let ExprKind::If {
-        then_block,
-        else_block,
-        ..
-    } = &prop.value.kind
-    {
-        if let Some(ast::Stmt {
-            kind: ast::StmtKind::Expr(e),
+    match &value.kind {
+        ExprKind::If {
+            then_block,
+            else_block,
             ..
-        }) = then_block.stmts.first()
-        {
-            for decl in prop_to_css_decls(&prop.name.name, e) {
-                insert_rule(keys, layer, pseudo, decl);
-            }
-        }
-        if let Some(eb) = else_block
-            && let Some(ast::Stmt {
+        } => {
+            if let Some(ast::Stmt {
                 kind: ast::StmtKind::Expr(e),
                 ..
-            }) = eb.stmts.first()
-        {
-            for decl in prop_to_css_decls(&prop.name.name, e) {
+            }) = then_block.stmts.first()
+            {
+                collect_prop_rules(prop_name, e, layer, pseudo, keys);
+            }
+            if let Some(eb) = else_block
+                && let Some(ast::Stmt {
+                    kind: ast::StmtKind::Expr(e),
+                    ..
+                }) = eb.stmts.first()
+            {
+                collect_prop_rules(prop_name, e, layer, pseudo, keys);
+            }
+        }
+        ExprKind::Ternary {
+            then_expr,
+            else_expr,
+            ..
+        } => {
+            collect_prop_rules(prop_name, then_expr, layer, pseudo, keys);
+            collect_prop_rules(prop_name, else_expr, layer, pseudo, keys);
+        }
+        _ => {
+            for decl in prop_to_css_decls(prop_name, value) {
                 insert_rule(keys, layer, pseudo, decl);
             }
         }
-        return;
-    }
-
-    for decl in prop_to_css_decls(&prop.name.name, &prop.value) {
-        insert_rule(keys, layer, pseudo, decl);
     }
 }
 
@@ -158,69 +176,82 @@ fn collect_view_block_css(
     keys: &mut BTreeMap<AtomicRuleKey, ()>,
 ) {
     for stmt in &block.stmts {
-        match &stmt.kind {
-            ast::StmtKind::Element { name, args, body } => {
-                let el = name.name.as_str();
-                for decl in element_args_to_css_decls(el, args) {
-                    insert_rule(keys, CssLayer::Base, "", decl);
-                }
-                let child_in_chrome =
-                    in_chrome || matches!(el, "aside" | "nav" | "header" | "footer");
-                if let Some(b) = body {
-                    // Emit `content-visibility: auto` on containers whose sole child is an `each` outside chrome.
-                    if !child_in_chrome
-                        && b.stmts.len() == 1
-                        && matches!(b.stmts[0].kind, ast::StmtKind::Each { .. })
-                    {
-                        insert_rule(
-                            keys,
-                            CssLayer::Base,
-                            "",
-                            "content-visibility:auto;contain-intrinsic-size:auto 48px".into(),
-                        );
-                    }
-                    collect_view_block_css(b, child_in_chrome, keys);
-                }
+        collect_view_stmt_css(stmt, in_chrome, keys);
+    }
+}
+
+fn collect_view_stmt_css(
+    stmt: &ast::Stmt,
+    in_chrome: bool,
+    keys: &mut BTreeMap<AtomicRuleKey, ()>,
+) {
+    match &stmt.kind {
+        ast::StmtKind::Element { name, args, body } => {
+            let el = name.name.as_str();
+            for decl in element_args_to_css_decls(el, args) {
+                insert_rule(keys, CssLayer::Base, "", decl);
             }
-            ast::StmtKind::Each { body, .. } => {
-                collect_view_block_css(body, in_chrome, keys);
+            let child_in_chrome = in_chrome || matches!(el, "Aside" | "Nav" | "Header" | "Footer");
+            if let Some(b) = body {
+                // Emit `content-visibility: auto` on containers whose sole child is an `each` or `every` outside chrome.
+                if !child_in_chrome
+                    && b.stmts.len() == 1
+                    && matches!(
+                        b.stmts[0].kind,
+                        ast::StmtKind::Each { .. } | ast::StmtKind::Every { .. }
+                    )
+                {
+                    insert_rule(
+                        keys,
+                        CssLayer::Base,
+                        "",
+                        "content-visibility:auto;contain-intrinsic-size:auto 48px".into(),
+                    );
+                }
+                collect_view_block_css(b, child_in_chrome, keys);
             }
-            ast::StmtKind::Expr(expr) => match &expr.kind {
-                ExprKind::If {
-                    then_block,
-                    else_block,
-                    ..
-                } => {
-                    collect_view_block_css(then_block, in_chrome, keys);
-                    if let Some(eb) = else_block {
-                        collect_view_block_css(eb, in_chrome, keys);
-                    }
-                }
-                ExprKind::Case {
-                    arms, else_block, ..
-                } => {
-                    for arm in arms {
-                        collect_view_block_css(&arm.body, in_chrome, keys);
-                    }
-                    if let Some(eb) = else_block {
-                        collect_view_block_css(eb, in_chrome, keys);
-                    }
-                }
-                _ => {}
-            },
-            _ => {}
         }
+        ast::StmtKind::Each { body, .. } | ast::StmtKind::Every { body, .. } => {
+            collect_view_block_css(body, in_chrome, keys);
+        }
+        ast::StmtKind::PostfixIf { stmt: inner, .. } => {
+            collect_view_stmt_css(inner, in_chrome, keys);
+        }
+        ast::StmtKind::Expr(expr) => match &expr.kind {
+            ExprKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_view_block_css(then_block, in_chrome, keys);
+                if let Some(eb) = else_block {
+                    collect_view_block_css(eb, in_chrome, keys);
+                }
+            }
+            ExprKind::Case {
+                arms, else_block, ..
+            } => {
+                for arm in arms {
+                    collect_view_block_css(&arm.body, in_chrome, keys);
+                }
+                if let Some(eb) = else_block {
+                    collect_view_block_css(eb, in_chrome, keys);
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
 }
 
 pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String> {
     let mut decls = Vec::new();
     match el {
-        "row" => decls.push("display:flex;flex-direction:row".into()),
-        "column" => decls.push("display:flex;flex-direction:column".into()),
-        "wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
-        "grid" => decls.push("display:grid".into()),
-        "spacer" => decls.push("flex-grow:1".into()),
+        "Row" => decls.push("display:flex;flex-direction:row".into()),
+        "Column" => decls.push("display:flex;flex-direction:column".into()),
+        "Wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
+        "Grid" => decls.push("display:grid".into()),
+        "Spacer" => decls.push("flex-grow:1".into()),
         _ => {}
     }
 
@@ -233,18 +264,33 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                     }
                 }
                 "align" => {
-                    if let ExprKind::Var(v) = &arg.value.kind {
-                        decls.push(format!("align-items:{}", flex_align_css(v)));
+                    if let ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    } = &arg.value.kind
+                        && enum_name.name == "Align"
+                    {
+                        decls.push(format!("align-items:{}", flex_align_css(&variant.name)));
                     }
                 }
                 "justify" => {
-                    if let ExprKind::Var(v) = &arg.value.kind {
-                        decls.push(format!("justify-content:{}", flex_justify_css(v)));
+                    if let ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    } = &arg.value.kind
+                        && enum_name.name == "Justify"
+                    {
+                        decls.push(format!(
+                            "justify-content:{}",
+                            flex_justify_css(&variant.name)
+                        ));
                     }
                 }
                 "align_self" => {
-                    if let ExprKind::Var(v) = &arg.value.kind {
-                        decls.push(format!("align-self:{}", flex_align_css(v)));
+                    if let ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    } = &arg.value.kind
+                        && enum_name.name == "Align"
+                    {
+                        decls.push(format!("align-self:{}", flex_align_css(&variant.name)));
                     }
                 }
                 "grow" => {
@@ -263,12 +309,16 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                 }
                 _ => {}
             }
-        } else if let ExprKind::Var(flag) = &arg.value.kind {
-            match flag.as_str() {
-                "row" => decls.push("display:flex;flex-direction:row".into()),
-                "column" => decls.push("display:flex;flex-direction:column".into()),
-                "wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
-                "grid" => decls.push("display:grid".into()),
+        } else if let ExprKind::EnumVariant {
+            enum_name, variant, ..
+        } = &arg.value.kind
+            && enum_name.name == "Layout"
+        {
+            match variant.name.as_str() {
+                "Row" => decls.push("display:flex;flex-direction:row".into()),
+                "Column" => decls.push("display:flex;flex-direction:column".into()),
+                "Wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
+                "Grid" => decls.push("display:grid".into()),
                 _ => {}
             }
         }
@@ -280,35 +330,47 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
     let mut out = Vec::new();
     match name {
         "bg" => {
-            if let Some(c) = expr_to_color_css(value) {
+            if let Some(c) = resolve_color_css(value) {
                 out.push(format!("background-color:{c}"));
             }
         }
         "ink" => {
-            if let Some(c) = expr_to_color_css(value) {
+            if let Some(c) = resolve_color_css(value) {
                 out.push(format!("color:{c}"));
             }
         }
         "font" => match &value.kind {
-            ExprKind::Var(v) if v == "inherit" => out.push("font-family:inherit".into()),
+            ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } if enum_name.name == "Font" && variant.name == "Inherit" => {
+                out.push("font-family:inherit".into());
+            }
             ExprKind::Field { field, .. } => {
-                out.push(format!("font-family:var(--f-{})", field.name))
+                out.push(format!("font-family:var(--f-{})", field.name));
             }
             _ => {}
         },
         "size" => match &value.kind {
             ExprKind::Dim(d) => out.push(format!("font-size:{}", d.raw)),
-            ExprKind::Var(v) if v == "inherit" => out.push("font-size:inherit".into()),
+            ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } if enum_name.name == "Size" && variant.name == "Inherit" => {
+                out.push("font-size:inherit".into());
+            }
             _ => {}
         },
         "weight" => {
-            if let ExprKind::Var(v) = &value.kind {
-                let css_w = match v.as_str() {
-                    "normal" => "400",
-                    "medium" => "500",
-                    "semibold" => "600",
-                    "bold" => "700",
-                    "inherit" => "inherit",
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "Weight"
+            {
+                let css_w = match variant.name.as_str() {
+                    "Normal" => "400",
+                    "Medium" => "500",
+                    "Semibold" => "600",
+                    "Bold" => "700",
+                    "Inherit" => "inherit",
                     _ => return out,
                 };
                 out.push(format!("font-weight:{css_w}"));
@@ -328,20 +390,39 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
             }
         }
         "align_text" => {
-            if let ExprKind::Var(v) = &value.kind {
-                out.push(format!("text-align:{v}"));
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "TextAlign"
+            {
+                out.push(format!("text-align:{}", variant.name.to_ascii_lowercase()));
             }
         }
         "border" | "border_top" | "border_right" | "border_bottom" | "border_left" | "outline" => {
             let css_prop = name.replace('_', "-");
-            if matches!(&value.kind, ExprKind::Var(v) if v == "none") {
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "Line"
+                && variant.name == "None"
+            {
                 out.push(format!("{css_prop}:none"));
             } else if let ExprKind::Tuple(items) = &value.kind
                 && items.len() == 3
-                && let (ExprKind::Dim(d), ExprKind::Var(st), Some(col)) =
-                    (&items[0].kind, &items[1].kind, expr_to_color_css(&items[2]))
+                && let (
+                    ExprKind::Dim(d),
+                    ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    },
+                    Some(col),
+                ) = (&items[0].kind, &items[1].kind, resolve_color_css(&items[2]))
+                && enum_name.name == "Line"
             {
-                out.push(format!("{css_prop}:{} {st} {col}", d.raw));
+                out.push(format!(
+                    "{css_prop}:{} {} {col}",
+                    d.raw,
+                    variant.name.to_ascii_lowercase()
+                ));
             }
         }
         "radius" => match &value.kind {
@@ -375,8 +456,13 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
         },
         "width" | "height" => match &value.kind {
             ExprKind::Dim(d) => out.push(format!("{name}:{}", d.raw)),
-            ExprKind::Var(v) if v == "fill" => out.push(format!("{name}:100%")),
-            ExprKind::Var(v) if v == "hug" => out.push(format!("{name}:fit-content")),
+            ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } if enum_name.name == "Size" => match variant.name.as_str() {
+                "Fill" => out.push(format!("{name}:100%")),
+                "Hug" => out.push(format!("{name}:fit-content")),
+                _ => {}
+            },
             _ => {}
         },
         "min_height" | "max_width" => {
@@ -404,15 +490,6 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
     out
 }
 
-fn expr_to_color_css(expr: &Expr) -> Option<String> {
-    match &expr.kind {
-        ExprKind::Color(hex) => Some(hex.clone()),
-        ExprKind::Var(v) if matches!(v.as_str(), "transparent" | "inherit") => Some(v.clone()),
-        ExprKind::Field { field, .. } => Some(format!("var(--c-{})", field.name)),
-        _ => None,
-    }
-}
-
 fn expr_to_space_css(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Dim(d) => Some(d.raw.clone()),
@@ -423,20 +500,20 @@ fn expr_to_space_css(expr: &Expr) -> Option<String> {
 
 fn flex_align_css(v: &str) -> &'static str {
     match v {
-        "start" => "flex-start",
-        "center" => "center",
-        "end" => "flex-end",
-        "stretch" => "stretch",
+        "Start" => "flex-start",
+        "Center" => "center",
+        "End" => "flex-end",
+        "Stretch" => "stretch",
         _ => "stretch",
     }
 }
 
 fn flex_justify_css(v: &str) -> &'static str {
     match v {
-        "start" => "flex-start",
-        "center" => "center",
-        "end" => "flex-end",
-        "between" => "space-between",
+        "Start" => "flex-start",
+        "Center" => "center",
+        "End" => "flex-end",
+        "Between" => "space-between",
         _ => "flex-start",
     }
 }

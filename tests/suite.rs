@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.1.0"));
+    assert!(stdout.starts_with("noon 0.2.0"));
 }
 
 #[test]
@@ -354,7 +354,7 @@ assert.ok((await r3.text()).includes("@layer reset"));
 const r4 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "update_block_text", args: {{ block: "b1", text: "nope" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: "b1", text: "nope" }} }}),
 }});
 assert.equal(r4.status, 403);
 
@@ -362,7 +362,7 @@ assert.equal(r4.status, 403);
 const r5 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "update_block_text", args: {{ block: "b1", text: "EXT. ROOFTOP - NIGHT" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: "b1", text: "EXT. ROOFTOP - NIGHT" }} }}),
 }});
 assert.equal(r5.status, 200);
 const j5 = await r5.json();
@@ -400,4 +400,146 @@ assert.ok(html6.includes("EXT. ROOFTOP - NIGHT"));
         String::from_utf8_lossy(&check.stdout),
         String::from_utf8_lossy(&check.stderr)
     );
+}
+
+#[test]
+fn v02_color_and_overlay_determinism() {
+    let base = std::env::temp_dir().join(format!("noon_v02_css_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let prog_a = r##"
+theme Studio
+  color
+    bg: Color(246, 244, 239, 255)
+    ink: Color.hex("#1c1917ff")
+  end
+end
+
+theme Studio, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+  end
+end
+
+style BoxA
+  bg: Color(28, 25, 23, 128)
+end
+
+style BoxA, when: State::Hover
+  ink: color.ink
+end
+
+style BoxA, when: Media::Print
+  bg: Color.hex("#1c191780")
+end
+
+style BoxB
+  bg: Color.hex("#1c191780")
+end
+
+route "/" -> Home()
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+view Home()
+  Main(style: BoxA) do
+    P("hi", style: BoxB)
+  end
+end
+"##;
+
+    // Reverse theme overlay and style overlay declaration order; output must be byte-identical.
+    let prog_b = r##"
+theme Studio, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+  end
+end
+
+theme Studio
+  color
+    bg: Color.hex("#f6f4ef")
+    ink: Color(28, 25, 23)
+  end
+end
+
+style BoxA, when: Media::Print
+  bg: Color(28, 25, 23, 128)
+end
+
+style BoxA, when: State::Hover
+  ink: color.ink
+end
+
+style BoxA
+  bg: Color.hex("#1c191780")
+end
+
+style BoxB
+  bg: Color(28, 25, 23, 128)
+end
+
+route "/" -> Home()
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+view Home()
+  Main(style: BoxA) do
+    P("hi", style: BoxB)
+  end
+end
+"##;
+
+    let path_a = base.join("a.12pm");
+    let path_b = base.join("b.12pm");
+    std::fs::write(&path_a, prog_a).unwrap();
+    std::fs::write(&path_b, prog_b).unwrap();
+
+    let css_a = Command::new(noon_bin())
+        .args(["emit-css", path_a.to_str().unwrap()])
+        .output()
+        .expect("emit-css a");
+    let css_b = Command::new(noon_bin())
+        .args(["emit-css", path_b.to_str().unwrap()])
+        .output()
+        .expect("emit-css b");
+
+    assert!(
+        css_a.status.success(),
+        "emit-css a failed: {}",
+        String::from_utf8_lossy(&css_a.stderr)
+    );
+    assert!(
+        css_b.status.success(),
+        "emit-css b failed: {}",
+        String::from_utf8_lossy(&css_b.stderr)
+    );
+
+    let sa = String::from_utf8_lossy(&css_a.stdout);
+    let sb = String::from_utf8_lossy(&css_b.stdout);
+    assert_eq!(
+        sa, sb,
+        "CSS must be independent of theme/style overlay order and Color form"
+    );
+    assert!(sa.contains("--c-bg:#f6f4ef"));
+    assert!(sa.contains("--c-ink:#1c1917"));
+    assert!(sa.contains("background-color:rgb(28 25 23 / 0.502)"));
+    assert_eq!(
+        sa.matches("background-color:rgb(28 25 23 / 0.502)").count(),
+        2,
+        "expected exactly 1 deduped base rule + 1 print rule:\n{sa}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

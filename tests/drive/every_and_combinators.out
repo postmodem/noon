@@ -1,0 +1,75 @@
+connect alice /projects/p1 -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main class="n4">
+    <h1>Atlas: Note-7 go sec p-val</h1>
+    <section class="n4 n3">
+      <p class="n2 n6 n5">ord:Alpha</p>
+      <p class="n2 n6 n5">ord:Gamma</p>
+      <p class="n2 n6 n5">ord:Beta</p>
+    </section>
+    <section class="n4 n3">
+      <p>meta:Alpha:unpin</p>
+      <p>meta:Beta:pin</p>
+    </section>
+    <section class="n4 n3">
+      <p>id:n1</p>
+      <p>id:n2</p>
+      <p>id:n3</p>
+    </section>
+    <section class="n4 n3" />
+    <section class="n4 n3">
+      <p>top:Alpha</p>
+      <p>top:Gamma</p>
+    </section>
+    <p>join:Alpha=K2</p>
+    <form>
+      <button type="submit">Submit</button>
+    </form>
+    <button type="button">Star n2</button>
+    <button type="button">Star n3</button>
+    <button type="button">Star n1</button>
+    <button type="button">Clear</button>
+  </main>
+mutate alice RemoveMeta -> denied
+mutate alice RemoveMeta -> ok
+mutate alice RemoveMeta -> ok
+mutate alice RenameIfFound -> ok
+mutate alice RenameIfFound -> ok
+mutate alice ForceTitle -> ok
+mutate alice ForceTitle -> ok
+tags alice Starred: [n3]
+dom alice:
+  <main class="n4">
+    <h1>Atlas: Note-7 go sec p-val</h1>
+    <section class="n4 n3">
+      <p class="n2 n6 n5">ord:Alpha</p>
+      <p class="n1 n6 n5">ord:Epsilon</p>
+      <p class="n2 n6 n5">ord:Beta</p>
+    </section>
+    <section class="n4 n3">
+      <p>meta:Beta:pin</p>
+    </section>
+    <section class="n4 n3">
+      <p>id:n1</p>
+      <p>id:n2</p>
+      <p>id:n3</p>
+    </section>
+    <section class="n4 n3">
+      <p>star:Epsilon</p>
+    </section>
+    <section class="n4 n3">
+      <p>top:Alpha</p>
+      <p>top:Epsilon</p>
+    </section>
+    <p>join:Alpha=K2</p>
+    <form>
+      <button type="submit">Submit</button>
+    </form>
+    <button type="button">Star n2</button>
+    <button type="button">Star n3</button>
+    <button type="button">Star n1</button>
+    <button type="button">Clear</button>
+  </main>
+tags alice Starred: []
+assert ssr_parity alice -> ok

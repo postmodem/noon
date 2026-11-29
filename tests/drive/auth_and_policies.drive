@@ -16,27 +16,27 @@ client anon as public
 # Unauthenticated client gets not_found on protected route and entity-param mutations,
 # and denied on authenticated-only spawn Screenplay.
 connect anon /scripts/s1
-mutate anon update_block_text {"block":"b1","text":"hack"}
-mutate anon create_screenplay {"id":"s_anon","title":"Nope"}
+mutate anon UpdateBlockText {"block":"b1","text":"hack"}
+mutate anon CreateScreenplay {"id":"s_anon","title":"Nope"}
 
 # Reader (bob) can read, but is denied update, spawn, despawn on Block and archive on Screenplay.
 connect bob /scripts/s1
-mutate bob update_block_text {"block":"b1","text":"bob edit"}
-mutate bob add_block {"script":"s1","id":"b3","order_key":"X","text":"nope"}
-mutate bob despawn_block {"block":"b2"}
-mutate bob archive_screenplay {"script":"s1"}
+mutate bob UpdateBlockText {"block":"b1","text":"bob edit"}
+mutate bob AddBlock {"script":"s1","id":"b3","order_key":"X","text":"nope"}
+mutate bob DespawnBlock {"block":"b2"}
+mutate bob ArchiveScreenplay {"script":"s1"}
 
 # Owner (alice) can update and despawn before archiving.
 connect alice /scripts/s1
-mutate alice update_block_text {"block":"b1","text":"INT. DINER - NIGHT"}
-mutate alice despawn_block {"block":"b2"}
+mutate alice UpdateBlockText {"block":"b1","text":"INT. DINER - NIGHT"}
+mutate alice DespawnBlock {"block":"b2"}
 dom alice
 
 # Once Archived is added, forbid dominates allow for Owner on update, spawn, and despawn.
-mutate alice archive_screenplay {"script":"s1"}
-mutate alice update_block_text {"block":"b1","text":"blocked"}
-mutate alice add_block {"script":"s1","id":"b4","order_key":"Y","text":"blocked"}
-mutate alice despawn_block {"block":"b1"}
-mutate alice despawn_screenplay {"script":"s1"}
+mutate alice ArchiveScreenplay {"script":"s1"}
+mutate alice UpdateBlockText {"block":"b1","text":"blocked"}
+mutate alice AddBlock {"script":"s1","id":"b4","order_key":"Y","text":"blocked"}
+mutate alice DespawnBlock {"block":"b1"}
+mutate alice DespawnScreenplay {"script":"s1"}
 dom alice
 quit

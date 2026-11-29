@@ -1,6 +1,6 @@
 # 0002 — Syntax alignment & unified query/overlay grammar
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0001-core-language.md`
 
 ## Goal
@@ -1154,3 +1154,28 @@ identical.
    and `build_determinism`), `README.md`, `docs/language.md` (`0.2`),
    `docs/runtime.md`, `docs/testing.md`, `tests/COVERAGE.md`, and all 5 `nix
    flake check` checks pass with zero warnings.
+
+## Outcome
+
+Implemented in `0.2.0`.
+
+- Lexer, parser, checker, style resolver, `vir.rs`, `rir.rs`, `emit/js.rs`,
+  `emit/view.rs`, and `runtime/client_store.mjs` migrated to the `0.2` grammar
+  (including `#` comments, `"#{expr}"`, `::`, `Color` constructors, 13 built-in
+  compile-time enums, `PascalCase` view elements / `mutation` / `query`, flat
+  `policy Target` / `theme Name, when:` / `style Name, when:`, receiver entity
+  ops, relational combinators, ECS `every`, `.each`, ternary `cond ? a : b`,
+  single-line `when ... then`, postfix `if`/`unless`, `next`, `.length`,
+  `.to_i`/`.to_f`/`.to_s`, and optional zero-arg `def` parens).
+- `theme Paper` in the screenplay example was renamed to `theme Parchment`
+  because `Paper` is a built-in compile-time enum (`Paper::Letter`,
+  `Paper::A4`).
+- `did_you_mean` now breaks equal-distance ties lexicographically for
+  deterministic diagnostic output, and `filter_newlines` distinguishes generic
+  closing `>` (`Option<T>`) from comparison `>`.
+- Verified with 15 unit tests, 30 `tests/fail/` diagnostics, 3 `tests/plan/`
+  goldens, 5 `tests/drive/` deterministic simulations (including
+  `every_and_combinators` and `examples/screenplay.12pm`),
+  `v02_color_and_overlay_determinism`, `build_determinism`,
+  `primitive_exactness`, `live_http_server_smoke`, and `nix flake check -L`
+  (`package`, `clippy`, `rustfmt`, `nixfmt`, `sim`) with zero warnings.

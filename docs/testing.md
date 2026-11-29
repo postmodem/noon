@@ -18,9 +18,12 @@ suites run via `cargo test` and `nix flake check`.
   Deterministic single-process multi-client simulations (also run by
   `checks.sim` inside the Nix build sandbox).
 - **`primitive_exactness`:** Verifies 53-bit `Int` overflow/division/remainder,
-  `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round()`,
-  Unicode scalar-value `.len`/`.slice`, `COLLATE BINARY` string comparison, and
-  `OrderKey.between` invariants in Node 22+.
+  `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round`,
+  Unicode scalar-value `.length`/`.slice`, `COLLATE BINARY` string comparison,
+  and `OrderKey.between` invariants in Node 22+.
+- **`v02_color_and_overlay_determinism`:** Verifies canonical `Color(...)` /
+  `Color.hex(...)` deduplication and declaration-order independence of `theme`
+  and `style` overlays.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, and `client.mjs`.
 - **`live_http_server_smoke`:** Launches `noon run examples/screenplay.12pm

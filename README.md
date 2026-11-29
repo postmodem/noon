@@ -4,56 +4,266 @@
 
 You write scopes, entities, components, tags, authorization policies,
 derivations, mutations, visual styles, routes, and reactive views in one
-language. The compiler enforces the boundary between database, server, and
-browser, prints every SQL slice, policy dependency, wire tuple, and atomic CSS
-rule before you run, and simulates server and multiple browser clients together
-deterministically.
+language. Noon enforces the trust boundary between database, server, and
+browser at compile time, prints every SQL slice, policy dependency, wire tuple,
+and atomic CSS rule before you run, and simulates server and multiple browser
+clients together deterministically.
+
+[`docs/principles.md`](docs/principles.md) has the whole idea.
 
 Source files end in `.12pm`.
 
-## The idea
+## A first look
 
-Web applications usually split one domain across SQL, an ORM, a server
-framework, an API schema, CSS files, a client cache, and a UI library. Noon
-puts the full-stack domain into a single compiled language built in broad
-daylight:
+```ruby
+scope Screenplay
+  title: String
+  stamped updated_at: Instant
+end
 
-- **Explicit boundaries:** Data is explicitly `synced`, `server`, or `local`.
-  Server-only tables and columns cannot cross into client views, and every
-  scope and global synced entity carries a default-deny Cedar-style `policy`.
-- **Compiler introspection (`noon plan`):** Inspect `schema_version`, hoisted
-  route guards, read-revocation and write-policy dependencies, shredded SQL
-  slices, derive DAGs, index warnings, and CSS rule budgets without running the
-  app.
-- **Compiler-owned styling:** Zero `.css` files and zero `class="..."` strings.
-  Named `theme`, `page`, and `style` declarations compile to deduplicated
-  `@layer` atomic CSS alongside compile-time HTML5 nesting and accessibility
-  checks.
-- **Deterministic full-stack simulation (`noon drive`):** Run in-memory SQLite,
-  the compiled server, and multiple simulated clients (executing compiled client
-  ESM against `SimDOM`) in one deterministic process with exact, repeatable
-  output and SSR parity checks.
+synced entity Block, in: Screenplay
+  order_key: OrderKey
+  text: String
+  index by_script_order(order_key, id)
+end
 
-## Quick start
+synced tag Archived, on: Screenplay
+
+policy Screenplay
+  allow Action::Read, for: Viewer do |user, s| is_member(user, s) end
+  allow Action::Update, for: Viewer do |user, s| can_edit(user, s) end
+  forbid Action::Update, Action::Delete do |s| s.has?(Archived) end
+end
+
+derive OrderedBlocks(script: Screenplay)
+  Block.in(script)
+    .order do |b| b.order_key end
+    .then_order do |b| b.id end
+end
+
+mutation UpdateBlockText(block: Block, text: String)
+  block.update(text: text)
+end
+
+route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
+  loading
+    P("Loading script...")
+  end
+  not_found
+    P("Screenplay not found or access denied.")
+  end
+end
+
+view ScriptWorkspace(script: Screenplay)
+  Main(Layout::Column, width: Size::Fill) do
+    H1(script.title, size: 18px, weight: Weight::Semibold)
+    OrderedBlocks(script).each do |block|
+      P(block.text)
+    end
+  end
+end
+```
+
+Ask the compiler what a program will query, guard, and style before running it
+(`noon plan examples/screenplay.12pm`):
+
+```
+schema_version: ebe3bd8940def4d1
+tables: 1 scopes, 4 entities, 2 components, 2 tags
+
+route /scripts/:script -> ScriptWorkspace
+  hoisted guards (1):
+    - Screenplay.read (script) via is_member
+  read-revocation deps: Membership, Screenplay
+  write-policy deps: Archived, Membership, Screenplay
+  pruned unused components: BeatNote
+  slices (2):
+    1. Screenplay + Archived
+       sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
+       wire: [id, title, updated_at, has_Archived]
+       index: PRIMARY KEY (screenplay.id)
+    2. Block
+       sql: SELECT t.id, t.order_key, t.kind, t.text, t.updated_at FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, order_key, kind, text, updated_at]
+       index: idx_block_by_script_order
+  index warnings: 0
+
+derives (3):
+  - OrderedBlocks: incremental (relational filter/sort)
+  - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
+  - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
+
+css: 82 atomic rules, 3069 bytes
+```
+
+Schemas, policies, queries, mutations, styles, and views are all part of the
+language, not separate libraries, so the compiler sees the whole application at
+once. That is what lets it do the rest of this page.
+
+## What it does
+
+### Explicit trust boundaries
+
+Every table and column sits in an explicit tier: `synced`, `server`, or
+`local`. Server-only tables, components, and columns (`server password_hash:
+String`) cannot cross into client views, derives, or synced mutations. Server-assigned
+`stamped` columns (`stamped updated_at: Instant`) cannot be written by
+mutations and arrive in views as `ServerField<T>` (`Pending | Confirmed(T)`).
+
+### Default-deny policies, hoisted once
+
+Every `scope` and global `synced entity` requires a top-level `policy Target`
+block with default-deny semantics where `forbid` always dominates `allow`.
+Scoped entities, components, and tags inherit their parent's policy and may
+narrow it further. On route loads, read guards execute once at the route
+boundary inside a single SQLite read transaction, returning `404` on both
+missing and unauthorized rows so protected routes never leak existence.
+
+### Route-coalesced queries and incremental derives
+
+Relational chains (`Block.in(script).order ...`, `OrderedBlocks(script).where
+...`, `.join`, `.select`, `.limit`, `.first`) and direct ECS view loops
+(`every Block, BeatNote, in: script`) shred into flat parameterized SQL slices
+per route. Unused components are pruned from the SQL and wire format, N+1
+queries inside loops are compile errors, and the client propagates row-level
+deltas so unaffected downstream derives do zero work.
+
+```ruby
+view ScriptOutline(script: Screenplay)
+  Aside(Layout::Column, gap: space.xs) do
+    every Block, BeatNote, in: script, order: |b| b.order_key do |block, note|
+      P("#{block.text} — #{note.summary}")
+    end
+  end
+end
+```
+
+### Compiler-owned styling and HTML5 checks
+
+There are no `.css` files and no `class="..."` strings. Named `theme`, `page`,
+and parameterized `style` declarations — with flat overlays (`theme Parchment,
+when: Media::Dark`, `style GhostButton, when: State::Hover`, `when:
+Media::Print`), typed `Color(...)` / `Color.hex(...)`, and built-in style
+enums — compile to deduplicated `@layer reset, base, state, media, print;`
+atomic CSS. Views use `PascalCase` HTML5 elements (`Main`, `Header`, `Button`,
+`TextArea`, `H1`..`H6`) with compile-time nesting, layout-container, and
+accessibility (`label:` on form controls) checks.
+
+```ruby
+theme Parchment
+  color
+    bg: Color.hex("#f6f4ef")
+    ink: Color.hex("#1c1917")
+    border: Color.hex("#e2ddd5")
+  end
+  space
+    xs: 4px
+    sm: 8px
+  end
+end
+
+style OutlineItem(selected: Bool)
+  pad: (y: space.xs, x: space.sm)
+  bg: selected ? color.border : Color.transparent
+  ink: selected ? color.ink : color.muted
+end
+
+style OutlineItem, when: State::Hover
+  bg: color.border
+  ink: color.ink
+end
+```
+
+### Deterministic full-stack simulation
+
+Every Noon program runs headless in a single deterministic process with
+`noon drive`. A command script seeds the virtual clock and PRNG, connects
+authenticated and anonymous browser clients, dispatches DOM clicks and inputs,
+inspects incremental `derive_stats`, verifies zero-mismatch SSR parity
+(`assert ssr_parity`), and prints canonical DOM snapshots — producing
+byte-for-byte identical output on every run.
+
+## Try it
+
+Everything runs through [Nix](https://nixos.org) with flakes enabled. Nothing
+else needs to be installed.
 
 ```sh
+# Check types, policies, styles, and HTML5 nesting
+nix run . -- check examples/screenplay.12pm
+
+# Inspect schema_version, hoisted guards, SQL slices, derives, and CSS budget
 nix run . -- plan examples/screenplay.12pm
+
+# Run the deterministic multi-client screenplay simulation
 nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
+
+# Inspect generated SQLite DDL + route queries, or @layer atomic CSS
+nix run . -- emit-sql examples/screenplay.12pm
+nix run . -- emit-css examples/screenplay.12pm
+
+# Build a self-contained Node 22+ ESM bundle into ./dist
+nix run . -- build examples/screenplay.12pm -o dist
+
+# Serve locally with SQLite persistence
 nix run . -- run examples/screenplay.12pm --port 3000 --db screenplay.db
 ```
 
-Inside `nix develop` (or with `direnv allow`), run `cargo run -- ...` or `cargo test`.
+[`examples/screenplay.12pm`](examples/screenplay.12pm) is the full multi-pane
+collaborative screenplay workspace, paired with
+[`examples/screenplay.plan`](examples/screenplay.plan),
+[`examples/screenplay.drive`](examples/screenplay.drive), and
+[`examples/screenplay.out`](examples/screenplay.out).
+
+## The compiler
+
+```
+noon check FILE                      report errors without generating code
+noon plan FILE                       print guards, policy deps, SQL slices, derives, and CSS budget
+noon emit-sql FILE                   print generated SQLite DDL and route slice SQL
+noon emit-css FILE                   print generated @layer atomic CSS
+noon build FILE [-o DIR]             emit a self-contained Node 22+ ESM bundle
+noon run FILE [--port N] [--db PATH] compile and serve locally
+noon drive FILE [SCRIPT | -]         run a deterministic multi-client simulation
+noon --version | --help
+```
+
+The compiler exits 0 on success, 1 when the program has errors, and 2 on a
+usage error.
+
+Errors point to the exact source line with a fix hint where possible:
+
+```
+error: cannot read `server` column `User.password_hash` in this context
+  --> app.12pm:13:7
+   |
+13 |   P(u.password_hash)
+   |       ^^^^^^^^^^^^^ `server` columns cannot cross into client views, derives, or synced mutations
+```
+
+The compiler is Rust with zero external crate dependencies. It emits
+self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
+`node:http`, and `node:crypto` with zero npm packages) and modern browsers.
 
 ## Documentation
 
-- [`docs/principles.md`](docs/principles.md) — design principles
-- [`docs/language.md`](docs/language.md) — language reference (`0.1`)
-- [`docs/building.md`](docs/building.md) — building, Nix flake, and CLI usage
-- [`docs/runtime.md`](docs/runtime.md) — Node 22+ SQLite runtime, wire protocol,
-  and CSS/DOM lowering
-- [`docs/testing.md`](docs/testing.md) — golden test suites and `noon drive`
-- [`examples/screenplay.12pm`](examples/screenplay.12pm) — multi-pane
-  collaborative screenplay workspace example
+| Read this | For |
+| --- | --- |
+| [`docs/language.md`](docs/language.md) | The `0.2` language reference |
+| [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
+| [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
+| [`docs/runtime.md`](docs/runtime.md) | Node 22+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
+| [`docs/testing.md`](docs/testing.md) | Golden test suites and `noon drive` commands |
+| [`tests/COVERAGE.md`](tests/COVERAGE.md) | Section-by-section coverage map |
+| [`specs/`](specs/) | One spec per change, with acceptance criteria and outcome |
+
+## Status
+
+Noon is at `0.2` and young. Until `1.0`, a cleaner syntax is worth a breaking
+change, and every spec that changes the language raises the minor version.
+
+It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,
+`x86_64-darwin`, and `aarch64-darwin`.
 
 ## License
 

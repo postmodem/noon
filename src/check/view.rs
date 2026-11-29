@@ -571,7 +571,7 @@ fn check_every_stmt(
     if let Some(first) = bindings.first() {
         checker.bind_loop_var(first.name.clone(), entity_ty, first.span);
     }
-    for (b, cty) in bindings.iter().skip(1).zip(comp_tys.into_iter()) {
+    for (b, cty) in bindings.iter().skip(1).zip(comp_tys) {
         checker.bind_loop_var(b.name.clone(), cty, b.span);
     }
     check_view_block(checker, body, &next_anc);

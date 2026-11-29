@@ -1,0 +1,205 @@
+# End-to-end Spec 0002 feature coverage fixture.
+
+enum Kind
+  Heading
+  Body
+end
+
+scope Project
+  name: String
+end
+
+policy Project
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+synced entity Note, in: Project
+  order_key: OrderKey
+  kind: Kind
+  title: String
+  rank: Option<Int>
+end
+
+synced component Meta, on: Note
+  label: Option<String>
+  pinned: Bool = false
+end
+
+policy Meta
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+  forbid Action::Delete do |m|
+    m.pinned
+  end
+end
+
+synced entity TagLink, in: Project
+  note: Note
+  code: String
+end
+
+local tag Starred, on: Note
+
+derive OrderedNotes(p: Project)
+  Note.in(p)
+    .order do |n| n.order_key end
+    .then_order do |n| n.id end
+end
+
+derive RankedTop(p: Project)
+  Note.in(p)
+    .order(desc: true, nulls: Nulls::First) do |n| n.rank end
+    .then_order do |n| n.id end
+    .limit(2)
+    .select do |n| (title: n.title, rank: n.rank) end
+end
+
+derive FirstJoined(p: Project)
+  Note.in(p)
+    .join(TagLink) do |n, l| l.note == n.id end
+    .order do |n, _l| n.title end
+    .select do |n, l| (title: n.title, code: l.code) end
+    .first
+end
+
+predicate has_heading(p: Project) -> Bool
+  Note.in(p).any? do |n| n.kind == Kind::Heading end
+end
+
+def default_prefix -> String
+  "Note"
+end
+
+def sum_non_zero(xs: [Int]) -> Int
+  total = 0
+  xs.each do |v|
+    next if v == 0
+    total += v
+  end
+  total
+end
+
+def fmt_num(n: Int) -> String
+  f = n.to_f
+  "#{f.to_i.to_s}"
+end
+
+local def clear_stars
+  Starred.clear
+end
+
+mutation AddMeta(note: Note, label: Option<String>, pinned: Bool)
+  note.add(Meta(label: label, pinned: pinned))
+end
+
+mutation RemoveMeta(note: Note)
+  note.remove(Meta)
+end
+
+mutation RenameIfFound(id: Id<Note>, title: String)
+  case Note.get(id)
+  when Some(n) then n.update(title: title)
+  when None then return
+  end
+end
+
+mutation ForceTitle(id: Id<Note>, title: String)
+  n = Note.get!(id)
+  return if title.length == 0
+  n.update(title: title)
+end
+
+theme Studio, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+  end
+end
+
+theme Studio
+  color
+    bg: Color(246, 244, 239, 255)
+    ink: Color(28, 25, 23, 128)
+    ink_hex: Color.hex("#1c191780")
+    accent: Color.hex("#b45309")
+  end
+  space
+    sm: 8px
+  end
+end
+
+style Chip(active: Bool, urgent: Bool)
+  bg: active ? (urgent ? color.accent : color.ink) : color.ink_hex
+end
+
+style Chip, when: State::Hover, State::Focus
+  ink: color.accent
+end
+
+route "/projects/:project" -> ProjectView(project: Project)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view ProjectView(project: Project)
+  # Verify lowercase element names are free for local variables.
+  row = default_prefix
+  column = fmt_num(sum_non_zero([0, 2, 0, 5]))
+  label = "#{row}-#{column}"
+  link = "go"
+  section = "sec"
+  submit = "Submit"
+  p = "p-val"
+
+  Main(Layout::Column) do
+    H1("#{project.name}: #{label} #{link} #{section} #{p}")
+    # 1. Derive ordered by order_key
+    Section(Layout::Column) do
+      OrderedNotes(project).each do |n|
+        P("ord:#{n.title}", style: Chip(active: n.has?(Starred), urgent: false))
+      end
+    end
+    # 2. every with component join + explicit title order (independent of OrderedNotes!)
+    Section(Layout::Column) do
+      every Note, Meta, in: project, order: |n| n.title do |n, m|
+        tag = m.pinned ? "pin" : "unpin"
+        P("meta:#{n.title}:#{tag}")
+      end
+    end
+    # 3. every with NO order: (default id ASC, never order_key!)
+    Section(Layout::Column) do
+      every Note, in: project do |n|
+        P("id:#{n.id}")
+      end
+    end
+    # 4. every with local tag filter (absent on SSR, updates on client click)
+    Section(Layout::Column) do
+      every Note, in: project, with: Starred do |n|
+        P("star:#{n.title}")
+      end
+    end
+    # 5. RankedTop (.order desc nulls: Nulls::First + .limit + .select)
+    Section(Layout::Column) do
+      RankedTop(project).each(key: |r| r.title) do |r|
+        P("top:#{r.title}")
+      end
+    end
+    # 6. FirstJoined (.join + .select + .first)
+    case FirstJoined(project)
+    when Some(j) then P("join:#{j.title}=#{j.code}")
+    when None then P("join:none")
+    end
+    # 7. Form + Button submit: true + postfix if inside handler block + single-stmt clear
+    Form(on_submit: do
+      clear_stars unless false
+    end) do
+      Button(submit, submit: true)
+    end
+    OrderedNotes(project).each do |n|
+      Button("Star #{n.id}", on_click: n.add(Starred))
+    end
+    Button("Clear", on_click: clear_stars)
+  end
+end

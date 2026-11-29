@@ -1,6 +1,6 @@
 //! SSR HTML and client DOM emitters for `route` and `view` declarations.
 
-use crate::ast::{self, Block, CallArg, Expr, ExprKind, StmtKind};
+use crate::ast::{self, Block, CallArg, EachKey, Expr, ExprKind, Ident, Stmt, StmtKind, TagTier};
 use crate::tir::Ty;
 use crate::vir::{CssLayer, class_for, element_args_to_css_decls};
 
@@ -214,124 +214,178 @@ fn emit_ssr_block(
     out: &mut String,
     indent: usize,
 ) {
-    let pad = " ".repeat(indent);
     for stmt in &block.stmts {
-        match &stmt.kind {
-            StmtKind::Assign { .. } => {
-                out.push_str(&js.emit_stmt(stmt, indent));
-                out.push('\n');
-            }
-            StmtKind::Element { name, args, body } => {
-                emit_ssr_element(js, &name.name, args, body.as_ref(), in_chrome, out, indent);
-            }
-            StmtKind::Each {
-                collection,
-                binding,
-                body,
-                ..
-            } => {
-                let coll = js.emit_expr(collection);
-                let elem_ty = match js.infer_expr_ty(collection) {
-                    Ty::List(inner) => *inner,
-                    _ => Ty::Error,
-                };
-                out.push_str(&format!("{pad}for (const {} of {coll}) {{\n", binding.name));
-                js.push_vars();
+        emit_ssr_stmt(js, stmt, in_chrome, out, indent);
+    }
+}
+
+fn emit_ssr_stmt(
+    js: &mut JsEmitter<'_>,
+    stmt: &Stmt,
+    in_chrome: bool,
+    out: &mut String,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    match &stmt.kind {
+        StmtKind::Assign { .. } => {
+            out.push_str(&js.emit_stmt(stmt, indent));
+            out.push('\n');
+        }
+        StmtKind::Element { name, args, body } => {
+            emit_ssr_element(js, &name.name, args, body.as_ref(), in_chrome, out, indent);
+        }
+        StmtKind::Each {
+            collection,
+            binding,
+            body,
+            ..
+        } => {
+            let coll = js.emit_expr(collection);
+            let elem_ty = match js.infer_expr_ty(collection) {
+                Ty::List(inner) => *inner,
+                _ => Ty::Error,
+            };
+            let loop_var = if binding.name == "_" {
+                "__item"
+            } else {
+                &binding.name
+            };
+            out.push_str(&format!("{pad}for (const {loop_var} of {coll}) {{\n"));
+            js.push_vars();
+            if binding.name != "_" {
                 js.bind_var(&binding.name, elem_ty);
-                emit_ssr_block(js, body, in_chrome, out, indent + 2);
+            }
+            emit_ssr_block(js, body, in_chrome, out, indent + 2);
+            js.pop_vars();
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        StmtKind::Every {
+            entity,
+            components,
+            scope,
+            with_filters,
+            without_filters,
+            order,
+            bindings,
+            body,
+        } => {
+            emit_every_header(
+                js,
+                entity,
+                components,
+                scope.as_ref(),
+                with_filters,
+                without_filters,
+                order.as_ref(),
+                bindings,
+                out,
+                indent,
+            );
+            emit_ssr_block(js, body, in_chrome, out, indent + 4);
+            js.pop_vars();
+            out.push_str(&format!("{pad}  }}\n{pad}}}\n"));
+        }
+        StmtKind::PostfixIf {
+            stmt: inner,
+            cond,
+            negate,
+        } => {
+            let c = js.emit_expr(cond);
+            let test = if *negate { format!("!({c})") } else { c };
+            out.push_str(&format!("{pad}if ({test}) {{\n"));
+            emit_ssr_stmt(js, inner, in_chrome, out, indent + 2);
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        StmtKind::Expr(expr) => match &expr.kind {
+            ExprKind::If {
+                cond,
+                negate,
+                then_block,
+                else_block,
+            } => {
+                let c = js.emit_expr(cond);
+                let test = if *negate { format!("!({c})") } else { c };
+                out.push_str(&format!("{pad}if ({test}) {{\n"));
+                js.push_vars();
+                emit_ssr_block(js, then_block, in_chrome, out, indent + 2);
                 js.pop_vars();
                 out.push_str(&format!("{pad}}}\n"));
-            }
-            StmtKind::Expr(expr) => match &expr.kind {
-                ExprKind::If {
-                    cond,
-                    negate,
-                    then_block,
-                    else_block,
-                } => {
-                    let c = js.emit_expr(cond);
-                    let test = if *negate { format!("!({c})") } else { c };
-                    out.push_str(&format!("{pad}if ({test}) {{\n"));
+                if let Some(eb) = else_block {
+                    out.push_str(&format!("{pad}else {{\n"));
                     js.push_vars();
-                    emit_ssr_block(js, then_block, in_chrome, out, indent + 2);
+                    emit_ssr_block(js, eb, in_chrome, out, indent + 2);
                     js.pop_vars();
                     out.push_str(&format!("{pad}}}\n"));
-                    if let Some(eb) = else_block {
-                        out.push_str(&format!("{pad}else {{\n"));
-                        js.push_vars();
-                        emit_ssr_block(js, eb, in_chrome, out, indent + 2);
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}}}\n"));
-                    }
                 }
-                ExprKind::Case {
-                    subject,
-                    arms,
-                    else_block,
-                } => {
-                    let subj_ty = js.infer_expr_ty(subject);
-                    let subj = js.emit_expr(subject);
-                    out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
-                    for (i, arm) in arms.iter().enumerate() {
-                        let kw = if i == 0 { "if" } else { "else if" };
-                        let conds: Vec<String> = arm
-                            .patterns
-                            .iter()
-                            .map(|pat| js.emit_pattern_cond("__subj", pat))
-                            .collect();
-                        out.push_str(&format!("{pad}  {kw} ({}) {{\n", conds.join(" || ")));
-                        js.push_vars();
-                        if arm.patterns.len() == 1 {
-                            out.push_str(&js.emit_pattern_bindings(
-                                "__subj",
-                                &arm.patterns[0],
-                                &subj_ty,
-                            ));
-                        }
-                        emit_ssr_block(js, &arm.body, in_chrome, out, indent + 4);
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}  }}\n"));
+            }
+            ExprKind::Case {
+                subject,
+                arms,
+                else_block,
+            } => {
+                let subj_ty = js.infer_expr_ty(subject);
+                let subj = js.emit_expr(subject);
+                out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
+                for (i, arm) in arms.iter().enumerate() {
+                    let kw = if i == 0 { "if" } else { "else if" };
+                    let conds: Vec<String> = arm
+                        .patterns
+                        .iter()
+                        .map(|pat| js.emit_pattern_cond("__subj", pat))
+                        .collect();
+                    out.push_str(&format!("{pad}  {kw} ({}) {{\n", conds.join(" || ")));
+                    js.push_vars();
+                    if arm.patterns.len() == 1 {
+                        out.push_str(&js.emit_pattern_bindings(
+                            "__subj",
+                            &arm.patterns[0],
+                            &subj_ty,
+                        ));
                     }
-                    if let Some(eb) = else_block {
-                        out.push_str(&format!("{pad}  else {{\n"));
-                        js.push_vars();
-                        emit_ssr_block(js, eb, in_chrome, out, indent + 4);
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}  }}\n"));
+                    emit_ssr_block(js, &arm.body, in_chrome, out, indent + 4);
+                    js.pop_vars();
+                    out.push_str(&format!("{pad}  }}\n"));
+                }
+                if let Some(eb) = else_block {
+                    out.push_str(&format!("{pad}  else {{\n"));
+                    js.push_vars();
+                    emit_ssr_block(js, eb, in_chrome, out, indent + 4);
+                    js.pop_vars();
+                    out.push_str(&format!("{pad}  }}\n"));
+                }
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::TypeRef(vname) = &callee.kind
+                    && let Some(&v_idx) = js.tir.view_by_name.get(vname)
+                {
+                    let when_expr = find_named_arg(args, "when").map(|e| js.emit_expr(e));
+                    let regular: Vec<CallArg> = args
+                        .iter()
+                        .filter(|a| a.name.as_ref().map(|k| k.name.as_str()) != Some("when"))
+                        .cloned()
+                        .collect();
+                    let params = js.tir.views[v_idx].params.clone();
+                    let mut call_args = vec!["__store".to_string()];
+                    call_args.extend(js.order_call_args(&params, &regular));
+                    let line = format!("__out += ssr_{vname}({});", call_args.join(", "));
+                    if let Some(w) = when_expr {
+                        out.push_str(&format!("{pad}if ({w}) {{ {line} }}\n"));
+                    } else {
+                        out.push_str(&format!("{pad}{line}\n"));
                     }
-                    out.push_str(&format!("{pad}}}\n"));
+                    return;
                 }
-                ExprKind::Call { callee, args } => {
-                    if let ExprKind::TypeRef(vname) = &callee.kind
-                        && let Some(&v_idx) = js.tir.view_by_name.get(vname)
-                    {
-                        let when_expr = find_named_arg(args, "when").map(|e| js.emit_expr(e));
-                        let regular: Vec<CallArg> = args
-                            .iter()
-                            .filter(|a| a.name.as_ref().map(|k| k.name.as_str()) != Some("when"))
-                            .cloned()
-                            .collect();
-                        let params = js.tir.views[v_idx].params.clone();
-                        let mut call_args = vec!["__store".to_string()];
-                        call_args.extend(js.order_call_args(&params, &regular));
-                        let line = format!("__out += ssr_{vname}({});", call_args.join(", "));
-                        if let Some(w) = when_expr {
-                            out.push_str(&format!("{pad}if ({w}) {{ {line} }}\n"));
-                        } else {
-                            out.push_str(&format!("{pad}{line}\n"));
-                        }
-                        continue;
-                    }
-                    let val = js.emit_expr(expr);
-                    out.push_str(&format!("{pad}__out += escapeHtml({val});\n"));
-                }
-                _ => {
-                    let val = js.emit_expr(expr);
-                    out.push_str(&format!("{pad}__out += escapeHtml({val});\n"));
-                }
-            },
-            _ => {}
-        }
+                let val = js.emit_expr(expr);
+                out.push_str(&format!("{pad}__out += escapeHtml({val});\n"));
+            }
+            _ => {
+                let val = js.emit_expr(expr);
+                out.push_str(&format!("{pad}__out += escapeHtml({val});\n"));
+            }
+        },
+        _ => {}
     }
 }
 
@@ -357,7 +411,7 @@ fn emit_ssr_element(
     let p = " ".repeat(ip);
 
     let html_tag = html_tag_for(el);
-    let child_in_chrome = in_chrome || matches!(el, "aside" | "nav" | "header" | "footer");
+    let child_in_chrome = in_chrome || matches!(el, "Aside" | "Nav" | "Header" | "Footer");
     let class_expr = build_class_expr(js, el, args, body, child_in_chrome);
 
     out.push_str(&format!("{p}{{\n"));
@@ -366,14 +420,18 @@ fn emit_ssr_element(
         "{p}  const __c = {class_expr};\n{p}  if (__c) __attrs += ` class=\"${{escapeHtml(__c)}}\"`;\n"
     ));
 
-    if el == "button" {
-        let is_submit = args.iter().any(|a| {
-            a.name.is_none() && matches!(&a.value.kind, ExprKind::Var(s) if s == "submit")
-        });
+    if el == "Button" {
+        let is_submit = matches!(
+            find_named_arg(args, "submit"),
+            Some(Expr {
+                kind: ExprKind::Bool(true),
+                ..
+            })
+        );
         let btn_type = if is_submit { "submit" } else { "button" };
         out.push_str(&format!("{p}  __attrs += ' type=\"{btn_type}\"';\n"));
     }
-    if el == "link"
+    if el == "Link"
         && let Some(to_e) = find_named_arg(args, "to")
     {
         let href = js.emit_expr(to_e);
@@ -397,7 +455,7 @@ fn emit_ssr_element(
         let d = js.emit_expr(dis);
         out.push_str(&format!("{p}  if ({d}) __attrs += \" disabled\";\n"));
     }
-    if el == "input"
+    if el == "Input"
         && let Some(val) = find_named_arg(args, "value")
     {
         let v = js.emit_expr(val);
@@ -443,153 +501,308 @@ fn emit_dom_block(
     out: &mut String,
     indent: usize,
 ) {
-    let pad = " ".repeat(indent);
     for stmt in &block.stmts {
-        match &stmt.kind {
-            StmtKind::Assign { .. } => {
-                out.push_str(&js.emit_stmt(stmt, indent));
-                out.push('\n');
+        emit_dom_stmt(js, stmt, parent_var, in_chrome, el_seq, out, indent);
+    }
+}
+
+fn emit_dom_stmt(
+    js: &mut JsEmitter<'_>,
+    stmt: &Stmt,
+    parent_var: &str,
+    in_chrome: bool,
+    el_seq: &mut usize,
+    out: &mut String,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    match &stmt.kind {
+        StmtKind::Assign { .. } => {
+            out.push_str(&js.emit_stmt(stmt, indent));
+            out.push('\n');
+        }
+        StmtKind::Element { name, args, body } => {
+            emit_dom_element(
+                js,
+                &name.name,
+                args,
+                body.as_ref(),
+                parent_var,
+                in_chrome,
+                el_seq,
+                out,
+                indent,
+            );
+        }
+        StmtKind::Each {
+            collection,
+            binding,
+            body,
+            ..
+        } => {
+            let coll = js.emit_expr(collection);
+            let elem_ty = match js.infer_expr_ty(collection) {
+                Ty::List(inner) => *inner,
+                _ => Ty::Error,
+            };
+            let loop_var = if binding.name == "_" {
+                "__item"
+            } else {
+                &binding.name
+            };
+            out.push_str(&format!("{pad}for (const {loop_var} of {coll}) {{\n"));
+            js.push_vars();
+            if binding.name != "_" {
+                js.bind_var(&binding.name, elem_ty);
             }
-            StmtKind::Element { name, args, body } => {
-                emit_dom_element(
+            emit_dom_block(js, body, parent_var, in_chrome, el_seq, out, indent + 2);
+            js.pop_vars();
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        StmtKind::Every {
+            entity,
+            components,
+            scope,
+            with_filters,
+            without_filters,
+            order,
+            bindings,
+            body,
+        } => {
+            emit_every_header(
+                js,
+                entity,
+                components,
+                scope.as_ref(),
+                with_filters,
+                without_filters,
+                order.as_ref(),
+                bindings,
+                out,
+                indent,
+            );
+            emit_dom_block(js, body, parent_var, in_chrome, el_seq, out, indent + 4);
+            js.pop_vars();
+            out.push_str(&format!("{pad}  }}\n{pad}}}\n"));
+        }
+        StmtKind::PostfixIf {
+            stmt: inner,
+            cond,
+            negate,
+        } => {
+            let c = js.emit_expr(cond);
+            let test = if *negate { format!("!({c})") } else { c };
+            out.push_str(&format!("{pad}if ({test}) {{\n"));
+            emit_dom_stmt(js, inner, parent_var, in_chrome, el_seq, out, indent + 2);
+            out.push_str(&format!("{pad}}}\n"));
+        }
+        StmtKind::Expr(expr) => match &expr.kind {
+            ExprKind::If {
+                cond,
+                negate,
+                then_block,
+                else_block,
+            } => {
+                let c = js.emit_expr(cond);
+                let test = if *negate { format!("!({c})") } else { c };
+                out.push_str(&format!("{pad}if ({test}) {{\n"));
+                js.push_vars();
+                emit_dom_block(
                     js,
-                    &name.name,
-                    args,
-                    body.as_ref(),
+                    then_block,
                     parent_var,
                     in_chrome,
                     el_seq,
                     out,
-                    indent,
+                    indent + 2,
                 );
-            }
-            StmtKind::Each {
-                collection,
-                binding,
-                body,
-                ..
-            } => {
-                let coll = js.emit_expr(collection);
-                let elem_ty = match js.infer_expr_ty(collection) {
-                    Ty::List(inner) => *inner,
-                    _ => Ty::Error,
-                };
-                out.push_str(&format!("{pad}for (const {} of {coll}) {{\n", binding.name));
-                js.push_vars();
-                js.bind_var(&binding.name, elem_ty);
-                emit_dom_block(js, body, parent_var, in_chrome, el_seq, out, indent + 2);
                 js.pop_vars();
                 out.push_str(&format!("{pad}}}\n"));
-            }
-            StmtKind::Expr(expr) => match &expr.kind {
-                ExprKind::If {
-                    cond,
-                    negate,
-                    then_block,
-                    else_block,
-                } => {
-                    let c = js.emit_expr(cond);
-                    let test = if *negate { format!("!({c})") } else { c };
-                    out.push_str(&format!("{pad}if ({test}) {{\n"));
+                if let Some(eb) = else_block {
+                    out.push_str(&format!("{pad}else {{\n"));
                     js.push_vars();
+                    emit_dom_block(js, eb, parent_var, in_chrome, el_seq, out, indent + 2);
+                    js.pop_vars();
+                    out.push_str(&format!("{pad}}}\n"));
+                }
+            }
+            ExprKind::Case {
+                subject,
+                arms,
+                else_block,
+            } => {
+                let subj_ty = js.infer_expr_ty(subject);
+                let subj = js.emit_expr(subject);
+                out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
+                for (i, arm) in arms.iter().enumerate() {
+                    let kw = if i == 0 { "if" } else { "else if" };
+                    let conds: Vec<String> = arm
+                        .patterns
+                        .iter()
+                        .map(|pat| js.emit_pattern_cond("__subj", pat))
+                        .collect();
+                    out.push_str(&format!("{pad}  {kw} ({}) {{\n", conds.join(" || ")));
+                    js.push_vars();
+                    if arm.patterns.len() == 1 {
+                        out.push_str(&js.emit_pattern_bindings(
+                            "__subj",
+                            &arm.patterns[0],
+                            &subj_ty,
+                        ));
+                    }
                     emit_dom_block(
                         js,
-                        then_block,
+                        &arm.body,
                         parent_var,
                         in_chrome,
                         el_seq,
                         out,
-                        indent + 2,
+                        indent + 4,
                     );
                     js.pop_vars();
-                    out.push_str(&format!("{pad}}}\n"));
-                    if let Some(eb) = else_block {
-                        out.push_str(&format!("{pad}else {{\n"));
-                        js.push_vars();
-                        emit_dom_block(js, eb, parent_var, in_chrome, el_seq, out, indent + 2);
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}}}\n"));
-                    }
+                    out.push_str(&format!("{pad}  }}\n"));
                 }
-                ExprKind::Case {
-                    subject,
-                    arms,
-                    else_block,
-                } => {
-                    let subj_ty = js.infer_expr_ty(subject);
-                    let subj = js.emit_expr(subject);
-                    out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
-                    for (i, arm) in arms.iter().enumerate() {
-                        let kw = if i == 0 { "if" } else { "else if" };
-                        let conds: Vec<String> = arm
-                            .patterns
-                            .iter()
-                            .map(|pat| js.emit_pattern_cond("__subj", pat))
-                            .collect();
-                        out.push_str(&format!("{pad}  {kw} ({}) {{\n", conds.join(" || ")));
-                        js.push_vars();
-                        if arm.patterns.len() == 1 {
-                            out.push_str(&js.emit_pattern_bindings(
-                                "__subj",
-                                &arm.patterns[0],
-                                &subj_ty,
-                            ));
-                        }
-                        emit_dom_block(
-                            js,
-                            &arm.body,
-                            parent_var,
-                            in_chrome,
-                            el_seq,
-                            out,
-                            indent + 4,
-                        );
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}  }}\n"));
-                    }
-                    if let Some(eb) = else_block {
-                        out.push_str(&format!("{pad}  else {{\n"));
-                        js.push_vars();
-                        emit_dom_block(js, eb, parent_var, in_chrome, el_seq, out, indent + 4);
-                        js.pop_vars();
-                        out.push_str(&format!("{pad}  }}\n"));
-                    }
-                    out.push_str(&format!("{pad}}}\n"));
+                if let Some(eb) = else_block {
+                    out.push_str(&format!("{pad}  else {{\n"));
+                    js.push_vars();
+                    emit_dom_block(js, eb, parent_var, in_chrome, el_seq, out, indent + 4);
+                    js.pop_vars();
+                    out.push_str(&format!("{pad}  }}\n"));
                 }
-                ExprKind::Call { callee, args } => {
-                    if let ExprKind::TypeRef(vname) = &callee.kind
-                        && let Some(&v_idx) = js.tir.view_by_name.get(vname)
-                    {
-                        let when_expr = find_named_arg(args, "when").map(|e| js.emit_expr(e));
-                        let regular: Vec<CallArg> = args
-                            .iter()
-                            .filter(|a| a.name.as_ref().map(|k| k.name.as_str()) != Some("when"))
-                            .cloned()
-                            .collect();
-                        let params = js.tir.views[v_idx].params.clone();
-                        let mut call_args = vec![parent_var.to_string(), "__ctx".to_string()];
-                        call_args.extend(js.order_call_args(&params, &regular));
-                        let line = format!("mount_{vname}({});", call_args.join(", "));
-                        if let Some(w) = when_expr {
-                            out.push_str(&format!("{pad}if ({w}) {{ {line} }}\n"));
-                        } else {
-                            out.push_str(&format!("{pad}{line}\n"));
-                        }
-                        continue;
+                out.push_str(&format!("{pad}}}\n"));
+            }
+            ExprKind::Call { callee, args } => {
+                if let ExprKind::TypeRef(vname) = &callee.kind
+                    && let Some(&v_idx) = js.tir.view_by_name.get(vname)
+                {
+                    let when_expr = find_named_arg(args, "when").map(|e| js.emit_expr(e));
+                    let regular: Vec<CallArg> = args
+                        .iter()
+                        .filter(|a| a.name.as_ref().map(|k| k.name.as_str()) != Some("when"))
+                        .cloned()
+                        .collect();
+                    let params = js.tir.views[v_idx].params.clone();
+                    let mut call_args = vec![parent_var.to_string(), "__ctx".to_string()];
+                    call_args.extend(js.order_call_args(&params, &regular));
+                    let line = format!("mount_{vname}({});", call_args.join(", "));
+                    if let Some(w) = when_expr {
+                        out.push_str(&format!("{pad}if ({w}) {{ {line} }}\n"));
+                    } else {
+                        out.push_str(&format!("{pad}{line}\n"));
                     }
-                    let val = js.emit_expr(expr);
-                    out.push_str(&format!(
-                        "{pad}{parent_var}.appendChild(__ctx.doc.createTextNode(String({val})));\n"
-                    ));
+                    return;
                 }
-                _ => {
-                    let val = js.emit_expr(expr);
-                    out.push_str(&format!(
-                        "{pad}{parent_var}.appendChild(__ctx.doc.createTextNode(String({val})));\n"
-                    ));
-                }
-            },
-            _ => {}
+                let val = js.emit_expr(expr);
+                out.push_str(&format!(
+                    "{pad}{parent_var}.appendChild(__ctx.doc.createTextNode(String({val})));\n"
+                ));
+            }
+            _ => {
+                let val = js.emit_expr(expr);
+                out.push_str(&format!(
+                    "{pad}{parent_var}.appendChild(__ctx.doc.createTextNode(String({val})));\n"
+                ));
+            }
+        },
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_every_header(
+    js: &mut JsEmitter<'_>,
+    entity: &Ident,
+    components: &[Ident],
+    scope: Option<&Expr>,
+    with_filters: &[Ident],
+    without_filters: &[Ident],
+    order: Option<&EachKey>,
+    bindings: &[Ident],
+    out: &mut String,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let ename = &entity.name;
+    let e_idx = js.tir.entity_by_name[ename];
+    let ent_ty = Ty::Entity(e_idx);
+
+    let mut conds = Vec::new();
+    if let Some(sc_expr) = scope {
+        let sc_js = js.emit_expr(sc_expr);
+        conds.push(format!(
+            "(__row._scope === undefined || __row._scope === idOf({sc_js}))"
+        ));
+    }
+    for comp in components {
+        conds.push(format!("__row.__comp_{} != null", comp.name));
+    }
+    for wf in with_filters {
+        if let Some(&t_idx) = js.tir.tag_by_name.get(&wf.name) {
+            if js.tir.tags[t_idx].tier == TagTier::Local {
+                conds.push(format!("__store.hasLocalTag({:?}, __row.id)", wf.name));
+            } else {
+                conds.push(format!("Boolean(__row.has_{})", wf.name));
+            }
+        } else if js.tir.component_by_name.contains_key(&wf.name) {
+            conds.push(format!("__row.__comp_{} != null", wf.name));
+        }
+    }
+    for wof in without_filters {
+        if let Some(&t_idx) = js.tir.tag_by_name.get(&wof.name) {
+            if js.tir.tags[t_idx].tier == TagTier::Local {
+                conds.push(format!("!__store.hasLocalTag({:?}, __row.id)", wof.name));
+            } else {
+                conds.push(format!("!__row.has_{}", wof.name));
+            }
+        } else if js.tir.component_by_name.contains_key(&wof.name) {
+            conds.push(format!("__row.__comp_{} == null", wof.name));
+        }
+    }
+
+    let filter_expr = if conds.is_empty() {
+        "true".to_string()
+    } else {
+        conds.join(" && ")
+    };
+
+    out.push_str(&format!("{pad}{{\n"));
+    out.push_str(&format!(
+        "{pad}  const __everyRows = __store.getRows({ename:?}).filter((__row) => {filter_expr});\n"
+    ));
+
+    if let Some(ord) = order {
+        js.push_vars();
+        js.bind_var(&ord.param.name, ent_ty.clone());
+        let key_js = js.emit_expr(&ord.expr);
+        js.pop_vars();
+        out.push_str(&format!(
+            "{pad}  __everyRows.sort((__a, __b) => {{\n{pad}    const __kf = ({}) => ({key_js});\n{pad}    const __va = __kf(__a), __vb = __kf(__b);\n{pad}    if (__va !== __vb) {{\n{pad}      if (__va == null && __vb == null) {{}}\n{pad}      else if (__va == null) return 1;\n{pad}      else if (__vb == null) return -1;\n{pad}      else {{\n{pad}        const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1);\n{pad}        if (__c !== 0) return __c;\n{pad}      }}\n{pad}    }}\n{pad}    return strCmp(__a.id, __b.id);\n{pad}  }});\n",
+            ord.param.name
+        ));
+    } else {
+        out.push_str(&format!(
+            "{pad}  __everyRows.sort((__a, __b) => strCmp(__a.id, __b.id));\n"
+        ));
+    }
+
+    out.push_str(&format!("{pad}  for (const __row of __everyRows) {{\n"));
+    js.push_vars();
+    if let Some(b0) = bindings.first()
+        && b0.name != "_"
+    {
+        js.bind_var(&b0.name, ent_ty);
+        out.push_str(&format!("{pad}    const {} = __row;\n", b0.name));
+    }
+    for (i, comp) in components.iter().enumerate() {
+        if let Some(bi) = bindings.get(i + 1)
+            && bi.name != "_"
+        {
+            let c_idx = js.tir.component_by_name[&comp.name];
+            js.bind_var(&bi.name, Ty::Component(c_idx));
+            out.push_str(&format!(
+                "{pad}    const {} = __row.__comp_{};\n",
+                bi.name, comp.name
+            ));
         }
     }
 }
@@ -619,7 +832,7 @@ fn emit_dom_element(
     let p = " ".repeat(ip);
 
     let html_tag = html_tag_for(el);
-    let child_in_chrome = in_chrome || matches!(el, "aside" | "nav" | "header" | "footer");
+    let child_in_chrome = in_chrome || matches!(el, "Aside" | "Nav" | "Header" | "Footer");
     let class_expr = build_class_expr(js, el, args, body, child_in_chrome);
     let el_var = format!("__el{}", *el_seq);
     *el_seq += 1;
@@ -632,16 +845,20 @@ fn emit_dom_element(
         "{p}  const __c = {class_expr};\n{p}  if (__c) {el_var}.setAttribute(\"class\", __c);\n"
     ));
 
-    if el == "button" {
-        let is_submit = args.iter().any(|a| {
-            a.name.is_none() && matches!(&a.value.kind, ExprKind::Var(s) if s == "submit")
-        });
+    if el == "Button" {
+        let is_submit = matches!(
+            find_named_arg(args, "submit"),
+            Some(Expr {
+                kind: ExprKind::Bool(true),
+                ..
+            })
+        );
         let btn_type = if is_submit { "submit" } else { "button" };
         out.push_str(&format!(
             "{p}  {el_var}.setAttribute(\"type\", {btn_type:?});\n"
         ));
     }
-    if el == "link"
+    if el == "Link"
         && let Some(to_e) = find_named_arg(args, "to")
     {
         let href = js.emit_expr(to_e);
@@ -665,7 +882,7 @@ fn emit_dom_element(
         let d = js.emit_expr(dis);
         out.push_str(&format!("{p}  if ({d}) {el_var}.disabled = true;\n"));
     }
-    if matches!(el, "input" | "textarea")
+    if matches!(el, "Input" | "TextArea")
         && let Some(val) = find_named_arg(args, "value")
     {
         let v = js.emit_expr(val);
@@ -738,8 +955,17 @@ fn emit_event_listener(
             out.push('\n');
         }
         _ => {
-            let e = js.emit_expr(handler);
-            out.push_str(&format!("{pad}  {e};\n"));
+            if js.tir.entity_ops.contains_key(&handler.span) {
+                let s = Stmt {
+                    kind: StmtKind::Expr(handler.clone()),
+                    span: handler.span,
+                };
+                out.push_str(&js.emit_stmt(&s, indent + 2));
+                out.push('\n');
+            } else {
+                let e = js.emit_expr(handler);
+                out.push_str(&format!("{pad}  {e};\n"));
+            }
         }
     }
     out.push_str(&format!("{pad}}});\n"));
@@ -763,7 +989,10 @@ fn build_class_expr(
     if let Some(b) = body
         && !child_in_chrome
         && b.stmts.len() == 1
-        && matches!(b.stmts[0].kind, StmtKind::Each { .. })
+        && matches!(
+            b.stmts[0].kind,
+            StmtKind::Each { .. } | StmtKind::Every { .. }
+        )
         && let Some(cls) = class_for(
             js.vir,
             CssLayer::Base,
@@ -807,11 +1036,34 @@ fn build_class_expr(
     }
 }
 
-fn html_tag_for(el: &str) -> &str {
+fn html_tag_for(el: &str) -> &'static str {
     match el {
-        "column" | "row" | "wrap" | "grid" | "box" | "spacer" => "div",
-        "link" => "a",
-        other => other,
+        "Column" | "Row" | "Wrap" | "Grid" | "Box" | "Spacer" => "div",
+        "Link" => "a",
+        "Main" => "main",
+        "Header" => "header",
+        "Nav" => "nav",
+        "Aside" => "aside",
+        "Section" => "section",
+        "Article" => "article",
+        "Footer" => "footer",
+        "H1" => "h1",
+        "H2" => "h2",
+        "H3" => "h3",
+        "H4" => "h4",
+        "H5" => "h5",
+        "H6" => "h6",
+        "P" => "p",
+        "Span" => "span",
+        "Ul" => "ul",
+        "Ol" => "ol",
+        "Li" => "li",
+        "Button" => "button",
+        "Input" => "input",
+        "TextArea" => "textarea",
+        "Form" => "form",
+        "Label" => "label",
+        _ => "div",
     }
 }
 
@@ -824,7 +1076,7 @@ fn find_named_arg<'a>(args: &'a [CallArg], name: &str) -> Option<&'a Expr> {
 fn find_positional_text_arg<'a>(el: &str, args: &'a [CallArg]) -> Option<&'a Expr> {
     if !matches!(
         el,
-        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "span" | "button" | "link"
+        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" | "Button" | "Link"
     ) {
         return None;
     }
@@ -833,7 +1085,7 @@ fn find_positional_text_arg<'a>(el: &str, args: &'a [CallArg]) -> Option<&'a Exp
             a.name.is_none()
                 && !matches!(
                     &a.value.kind,
-                    ExprKind::Var(s) if matches!(s.as_str(), "row" | "column" | "wrap" | "grid" | "submit")
+                    ExprKind::EnumVariant { enum_name, .. } if enum_name.name == "Layout"
                 )
         })
         .map(|a| &a.value)

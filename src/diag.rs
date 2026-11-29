@@ -150,7 +150,10 @@ pub fn did_you_mean<'a>(
     let mut best: Option<(usize, &str)> = None;
     for candidate in candidates {
         let d = edit_distance(name, candidate);
-        if d > 0 && d <= max_dist && best.is_none_or(|(bd, _)| d < bd) {
+        if d > 0
+            && d <= max_dist
+            && best.is_none_or(|(bd, bc)| d < bd || (d == bd && candidate < bc))
+        {
             best = Some((d, candidate));
         }
     }

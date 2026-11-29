@@ -207,14 +207,27 @@ export class ClientStore {
           upstream = deriveDeltas.get(node.spec.sourceDeriveKey) ?? [];
         }
 
-        if (node.spec.usesLocal && localChanged) {
+        const extraTableChanged = Array.isArray(node.spec.extraTables)
+          ? node.spec.extraTables.some((t) => (tableDeltas.get(t)?.length ?? 0) > 0)
+          : false;
+        const anyUpstreamChanged =
+          (upstream && upstream.length > 0) || extraTableChanged;
+
+        if ((node.spec.usesLocal && localChanged) || (node.spec.fullRecompute && anyUpstreamChanged)) {
           const nextRows = node.spec.computeFull(this);
-          const outDeltas = diffRowArrays(node.rows, nextRows);
-          if (outDeltas.length > 0) {
+          if (Array.isArray(nextRows) && Array.isArray(node.rows) && !node.spec.noIdRows) {
+            const outDeltas = diffRowArrays(node.rows, nextRows);
+            if (outDeltas.length > 0) {
+              node.rows = nextRows;
+              stats.recomputations += 1;
+              stats.deltas += outDeltas.length;
+              deriveDeltas.set(node.key, outDeltas);
+            }
+          } else if (!structuralEq(node.rows, nextRows)) {
             node.rows = nextRows;
             stats.recomputations += 1;
-            stats.deltas += outDeltas.length;
-            deriveDeltas.set(node.key, outDeltas);
+            stats.deltas += 1;
+            deriveDeltas.set(node.key, [{ op: "update" }]);
           }
           continue;
         }
@@ -285,6 +298,14 @@ function diffRowArrays(prevRows, nextRows) {
   }
   for (const r of prevRows) {
     if (!nextMap.has(r.id)) deltas.push({ op: "delete", id: r.id, oldRow: r, newRow: null });
+  }
+  if (deltas.length === 0 && prevRows.length === nextRows.length) {
+    for (let i = 0; i < prevRows.length; i++) {
+      if (prevRows[i].id !== nextRows[i].id) {
+        deltas.push({ op: "reorder", id: nextRows[i].id, oldRow: prevRows[i], newRow: nextRows[i] });
+        break;
+      }
+    }
   }
   return deltas;
 }

@@ -1,13 +1,14 @@
 //! Relational IR (`RirProgram`): SQLite DDL, `schema_version`, route-coalesced query shredding,
 //! policy hoisting, dependency extraction, and index analysis.
 
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use crate::ast::{self, ColumnModifier, PolicyAction, SortDir, StorageTier, TagTier};
+use crate::ast::{self, ColumnModifier, NullsOrder, PolicyAction, SortDir, StorageTier, TagTier};
 use crate::sha256;
 use crate::tir::*;
+
+type OrderByKey = (String, SortDir, Option<NullsOrder>);
+type OrderByMap = BTreeMap<TableRef, Vec<OrderByKey>>;
 
 pub struct RirProgram {
     pub ddl: String,
@@ -37,16 +38,24 @@ pub struct HoistedGuard {
 }
 
 #[derive(Clone, Debug)]
+pub enum SliceScopeBinding {
+    /// Route parameter directly provides the scope (already checked by hoisted guard).
+    RouteParam { param_name: String },
+    /// Scoped via an expression (e.g. `scene.script` or a top-level constant `CONST`)
+    /// whose target scope must be read-checked before querying.
+    Expr { expr: ast::Expr, scope_idx: usize },
+}
+
+#[derive(Clone, Debug)]
 pub struct RouteSlice {
     pub name: String,
     pub table: TableRef,
     pub table_name: String,
-    pub scoped_by_param: Option<String>,
+    pub scope_binding: Option<SliceScopeBinding>,
     pub pk_param: Option<String>,
     pub projected_columns: Vec<String>,
     pub joined_tags: Vec<String>,
     pub joined_components: Vec<(String, Vec<String>)>,
-    pub order_by: Vec<(String, SortDir, bool)>, // (col, dir, nullable)
     pub sql: String,
     pub wire_tuple: Vec<String>,
     pub index_used: String,
@@ -55,7 +64,6 @@ pub struct RouteSlice {
 #[derive(Clone, Debug)]
 pub struct DerivePlan {
     pub name: String,
-    pub kind: DeriveKind,
     pub mode: String,
     pub deps: Vec<String>,
 }
@@ -83,7 +91,6 @@ pub fn build(tir: &TirProgram) -> RirProgram {
             .collect();
         derives.push(DerivePlan {
             name: info.name.clone(),
-            kind: info.kind,
             mode,
             deps,
         });
@@ -271,7 +278,7 @@ fn sql_index_def(tbl: &str, idx: &IndexInfo, is_scoped: bool) -> String {
 }
 
 fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePlan {
-    // 1. Collect all transitively reachable views, derives, and queries from this route.
+    // 1. Collect all transitively reachable views and derives from this route.
     let mut reach_views = BTreeSet::new();
     let mut stack = vec![route.view_idx];
     while let Some(v_idx) = stack.pop() {
@@ -314,15 +321,17 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         reach_tables.extend(tir.derives[d].reads_tables.iter().copied());
     }
 
-    // 2. Collect exact columns read on each reachable table (by scanning AST of reachable views/derives).
+    // 2. Collect exact columns read, sort orders, and scope expressions on each reachable table.
     let mut read_cols_by_table: BTreeMap<TableRef, BTreeSet<String>> = BTreeMap::new();
-    let mut order_by_entity: BTreeMap<TableRef, Vec<(String, SortDir, bool)>> = BTreeMap::new();
+    let mut order_by_entity: OrderByMap = BTreeMap::new();
+    let mut scope_exprs: BTreeMap<TableRef, ast::Expr> = BTreeMap::new();
     collect_route_column_reads(
         tir,
         &reach_views,
         &reach_derives,
         &mut read_cols_by_table,
         &mut order_by_entity,
+        &mut scope_exprs,
     );
 
     // 3. Hoisted route guards & read-revocation vs. write-policy dependencies.
@@ -400,9 +409,9 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     let mut slices = Vec::new();
     let mut index_warnings = Vec::new();
 
-    // Map route scope params so scoped entities bind directly to their scope param.
     let mut scope_param_for: BTreeMap<usize, String> = BTreeMap::new();
     let mut entity_param_for: BTreeMap<usize, String> = BTreeMap::new();
+    let route_param_names: HashSet<String> = route.params.iter().map(|(n, _)| n.clone()).collect();
     for (pname, pty) in &route.params {
         match pty {
             Ty::Scope(i) => {
@@ -431,6 +440,8 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
             tref,
             &scope_param_for,
             &entity_param_for,
+            &route_param_names,
+            &scope_exprs,
             &read_cols_by_table,
             &read_tags_for,
             &read_comps_for,
@@ -453,16 +464,33 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     }
 }
 
+fn is_route_evaluable_scope_expr(
+    tir: &TirProgram,
+    expr: &ast::Expr,
+    route_param_names: &HashSet<String>,
+) -> bool {
+    match &expr.kind {
+        ast::ExprKind::Var(v) => route_param_names.contains(v),
+        ast::ExprKind::Const(c) => tir.const_by_name.contains_key(c),
+        ast::ExprKind::Field { target, .. } => {
+            is_route_evaluable_scope_expr(tir, target, route_param_names)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_table_slice(
     tir: &TirProgram,
     tref: TableRef,
     scope_param_for: &BTreeMap<usize, String>,
     entity_param_for: &BTreeMap<usize, String>,
+    route_param_names: &HashSet<String>,
+    scope_exprs: &BTreeMap<TableRef, ast::Expr>,
     read_cols_by_table: &BTreeMap<TableRef, BTreeSet<String>>,
     read_tags_for: &BTreeMap<TableRef, Vec<usize>>,
     read_comps_for: &BTreeMap<TableRef, Vec<usize>>,
-    order_by_entity: &BTreeMap<TableRef, Vec<(String, SortDir, bool)>>,
+    order_by_entity: &OrderByMap,
     index_warnings: &mut Vec<String>,
 ) -> RouteSlice {
     let type_name = tir.table_name(tref).to_string();
@@ -473,7 +501,7 @@ fn build_table_slice(
     let explicit_reads = read_cols_by_table.get(&tref);
     let mut projected = vec!["id".to_string()];
     let mut is_scoped = false;
-    let mut scoped_by_param = None;
+    let mut scope_binding = None;
     let mut pk_param = None;
 
     match tref {
@@ -484,7 +512,18 @@ fn build_table_slice(
             pk_param = entity_param_for.get(&e_idx).cloned();
             if let Some(sc_idx) = tir.entities[e_idx].scope {
                 is_scoped = true;
-                scoped_by_param = scope_param_for.get(&sc_idx).cloned();
+                if let Some(pname) = scope_param_for.get(&sc_idx) {
+                    scope_binding = Some(SliceScopeBinding::RouteParam {
+                        param_name: pname.clone(),
+                    });
+                } else if let Some(sc_expr) = scope_exprs.get(&tref)
+                    && is_route_evaluable_scope_expr(tir, sc_expr, route_param_names)
+                {
+                    scope_binding = Some(SliceScopeBinding::Expr {
+                        expr: sc_expr.clone(),
+                        scope_idx: sc_idx,
+                    });
+                }
             }
         }
         _ => {}
@@ -528,6 +567,10 @@ fn build_table_slice(
             joins.push(format!(
                 "LEFT JOIN {c_sql} AS {alias} ON {alias}.entity_id = t.id"
             ));
+            select_exprs.push(format!(
+                "({alias}.entity_id IS NOT NULL) AS __has_{}",
+                comp.name
+            ));
             let mut c_cols = Vec::new();
             for col in &comp.columns {
                 if col.modifier == ColumnModifier::Server {
@@ -549,7 +592,7 @@ fn build_table_slice(
 
     if pk_param.is_some() {
         sql.push_str(" WHERE t.id = ?");
-    } else if is_scoped && scoped_by_param.is_some() {
+    } else if is_scoped && scope_binding.is_some() {
         sql.push_str(" WHERE t._scope = ?");
     }
 
@@ -557,11 +600,11 @@ fn build_table_slice(
     if pk_param.is_none() {
         let ends_with_id = order_by.last().is_some_and(|(c, _, _)| c == "id");
         if !ends_with_id {
-            order_by.push(("id".to_string(), SortDir::Asc, false));
+            order_by.push(("id".to_string(), SortDir::Asc, None));
         }
         let order_parts: Vec<String> = order_by
             .iter()
-            .map(|(col, dir, nullable)| {
+            .map(|(col, dir, nulls)| {
                 let d = match dir {
                     SortDir::Asc => "ASC",
                     SortDir::Desc => "DESC",
@@ -571,8 +614,12 @@ fn build_table_slice(
                 } else {
                     ""
                 };
-                let nulls = if *nullable { " NULLS LAST" } else { "" };
-                format!("t.{col}{collate} {d}{nulls}")
+                let nulls_sql = match nulls {
+                    Some(NullsOrder::First) => " NULLS FIRST",
+                    Some(NullsOrder::Last) => " NULLS LAST",
+                    None => "",
+                };
+                format!("t.{col}{collate} {d}{nulls_sql}")
             })
             .collect();
         sql.push_str(&format!(" ORDER BY {}", order_parts.join(", ")));
@@ -606,12 +653,11 @@ fn build_table_slice(
         name: slice_name,
         table: tref,
         table_name: type_name,
-        scoped_by_param,
+        scope_binding,
         pk_param,
         projected_columns: projected,
         joined_tags,
         joined_components,
-        order_by,
         sql,
         wire_tuple,
         index_used,
@@ -635,7 +681,7 @@ fn find_covering_index(
     tir: &TirProgram,
     tref: TableRef,
     is_scoped: bool,
-    order_by: &[(String, SortDir, bool)],
+    order_by: &[OrderByKey],
 ) -> Option<String> {
     let indexes = match tref {
         TableRef::Scope(i) => &tir.scopes[i].indexes,
@@ -673,23 +719,13 @@ fn extract_policy_deps(
     let mut read_deps = BTreeSet::new();
     let mut write_deps = BTreeSet::new();
 
-    let policy = tir
-        .ast
-        .items
-        .iter()
-        .find_map(|item| match (&item.kind, tref) {
-            (ast::ItemKind::Scope(s), TableRef::Scope(i)) if s.name.name == tir.scopes[i].name => {
-                s.policy.as_ref()
-            }
-            (ast::ItemKind::Entity(e), TableRef::Entity(i))
-                if e.name.name == tir.entities[i].name =>
-            {
-                e.policy.as_ref()
-            }
-            _ => None,
-        });
-
-    let Some(policy) = policy else {
+    let ptarget = match tref {
+        TableRef::Scope(i) => PolicyTarget::Scope(i),
+        TableRef::Entity(i) => PolicyTarget::Entity(i),
+        TableRef::Component(i) => PolicyTarget::Component(i),
+        TableRef::Tag(i) => PolicyTarget::Tag(i),
+    };
+    let Some(policy) = tir.policy_for(ptarget) else {
         return (read_preds, read_deps, write_deps);
     };
 
@@ -698,8 +734,8 @@ fn extract_policy_deps(
             continue;
         };
         let mut preds = BTreeSet::new();
-        let mut tags = BTreeSet::new();
-        collect_policy_expr_refs(tir, cond, &mut preds, &mut tags);
+        let mut deps = BTreeSet::new();
+        collect_policy_expr_refs(tir, cond, &mut preds, &mut deps);
 
         let touches_read = rule.actions.contains(&PolicyAction::Read);
         let touches_write = rule.actions.iter().any(|a| {
@@ -724,7 +760,7 @@ fn extract_policy_deps(
                 }
             }
         }
-        for tname in tags {
+        for tname in deps {
             if touches_read {
                 read_deps.insert(tname.clone());
             }
@@ -741,8 +777,36 @@ fn collect_policy_expr_refs(
     tir: &TirProgram,
     expr: &ast::Expr,
     preds: &mut BTreeSet<usize>,
-    tags: &mut BTreeSet<String>,
+    deps: &mut BTreeSet<String>,
 ) {
+    if let Some(rq) = tir.relational_queries.get(&expr.span) {
+        for &tref in &rq.active_tables {
+            deps.insert(tir.table_name(tref).to_string());
+        }
+        for &tref in rq
+            .source
+            .with_filters
+            .iter()
+            .chain(rq.source.without_filters.iter())
+        {
+            deps.insert(tir.table_name(tref).to_string());
+        }
+        if let Some(sc) = &rq.source.scope {
+            collect_policy_expr_refs(tir, sc, preds, deps);
+        }
+        for st in &rq.stages {
+            match st {
+                RelStage::Where { cond, .. } => collect_policy_expr_refs(tir, cond, preds, deps),
+                RelStage::Join { on, .. } => collect_policy_expr_refs(tir, on, preds, deps),
+                RelStage::Any {
+                    cond: Some(cond), ..
+                } => collect_policy_expr_refs(tir, cond, preds, deps),
+                _ => {}
+            }
+        }
+        return;
+    }
+
     match &expr.kind {
         ast::ExprKind::Call { callee, args } => {
             if let ast::ExprKind::Var(name) = &callee.kind
@@ -751,7 +815,7 @@ fn collect_policy_expr_refs(
                 preds.insert(p_idx);
             }
             for a in args {
-                collect_policy_expr_refs(tir, &a.value, preds, tags);
+                collect_policy_expr_refs(tir, &a.value, preds, deps);
             }
         }
         ast::ExprKind::MethodCall {
@@ -759,22 +823,86 @@ fn collect_policy_expr_refs(
             method,
             args,
         } => {
-            collect_policy_expr_refs(tir, target, preds, tags);
+            collect_policy_expr_refs(tir, target, preds, deps);
+            if matches!(method.name.as_str(), "get" | "get!")
+                && let ast::ExprKind::TypeRef(tname) = &target.kind
+            {
+                deps.insert(tname.clone());
+            }
             if method.name == "has?"
                 && let Some(arg) = args.first()
                 && let ast::ExprKind::TypeRef(tag_name) = &arg.value.kind
             {
-                tags.insert(tag_name.clone());
+                deps.insert(tag_name.clone());
             }
             for a in args {
-                collect_policy_expr_refs(tir, &a.value, preds, tags);
+                collect_policy_expr_refs(tir, &a.value, preds, deps);
             }
         }
-        ast::ExprKind::Binary { left, right, .. } => {
-            collect_policy_expr_refs(tir, left, preds, tags);
-            collect_policy_expr_refs(tir, right, preds, tags);
+        ast::ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            collect_policy_expr_refs(tir, target, preds, deps);
+            for a in args {
+                collect_policy_expr_refs(tir, &a.value, preds, deps);
+            }
+            collect_policy_expr_refs(tir, body, preds, deps);
         }
-        ast::ExprKind::Unary { expr, .. } => collect_policy_expr_refs(tir, expr, preds, tags),
+        ast::ExprKind::Binary { left, right, .. } => {
+            collect_policy_expr_refs(tir, left, preds, deps);
+            collect_policy_expr_refs(tir, right, preds, deps);
+        }
+        ast::ExprKind::Unary { expr, .. } => collect_policy_expr_refs(tir, expr, preds, deps),
+        ast::ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_policy_expr_refs(tir, cond, preds, deps);
+            collect_policy_expr_refs(tir, then_expr, preds, deps);
+            collect_policy_expr_refs(tir, else_expr, preds, deps);
+        }
+        ast::ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            collect_policy_expr_refs(tir, cond, preds, deps);
+            for s in &then_block.stmts {
+                if let ast::StmtKind::Expr(e) = &s.kind {
+                    collect_policy_expr_refs(tir, e, preds, deps);
+                }
+            }
+            if let Some(eb) = else_block {
+                for s in &eb.stmts {
+                    if let ast::StmtKind::Expr(e) = &s.kind {
+                        collect_policy_expr_refs(tir, e, preds, deps);
+                    }
+                }
+            }
+        }
+        ast::ExprKind::Case {
+            subject,
+            arms,
+            else_block,
+        } => {
+            collect_policy_expr_refs(tir, subject, preds, deps);
+            for arm in arms {
+                for s in &arm.body.stmts {
+                    if let ast::StmtKind::Expr(e) = &s.kind {
+                        collect_policy_expr_refs(tir, e, preds, deps);
+                    }
+                }
+            }
+            if let Some(eb) = else_block {
+                for s in &eb.stmts {
+                    if let ast::StmtKind::Expr(e) = &s.kind {
+                        collect_policy_expr_refs(tir, e, preds, deps);
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -784,7 +912,8 @@ fn collect_route_column_reads(
     reach_views: &BTreeSet<usize>,
     reach_derives: &BTreeSet<usize>,
     reads: &mut BTreeMap<TableRef, BTreeSet<String>>,
-    order_by_entity: &mut BTreeMap<TableRef, Vec<(String, SortDir, bool)>>,
+    order_by_entity: &mut OrderByMap,
+    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
 ) {
     let mut visited_fields: HashSet<String> = HashSet::new();
     for item in &tir.ast.items {
@@ -793,34 +922,55 @@ fn collect_route_column_reads(
                 if let Some(&d_idx) = tir.derive_by_name.get(&d.name.name)
                     && reach_derives.contains(&d_idx)
                 {
-                    collect_block_field_names(&d.body, &mut visited_fields);
+                    collect_block_field_names(
+                        tir,
+                        &d.body,
+                        &mut visited_fields,
+                        order_by_entity,
+                        scope_exprs,
+                    );
                     if let Some(ast::Stmt {
-                        kind:
-                            ast::StmtKind::Expr(ast::Expr {
-                                kind: ast::ExprKind::Query(q),
-                                ..
-                            }),
+                        kind: ast::StmtKind::Expr(expr),
                         ..
                     }) = d.body.stmts.first()
-                        && let Some(&e_idx) = tir.entity_by_name.get(&q.source.target.name)
+                        && let Some(rq) = tir.relational_queries.get(&expr.span)
                     {
-                        let tref = TableRef::Entity(e_idx);
-                        for st in &q.stages {
-                            if let ast::QueryStage::OrderBy { keys, .. } = st {
-                                let mut spec = Vec::new();
-                                for k in keys {
-                                    if let ast::ExprKind::Field { field, .. } = &k.expr.kind {
-                                        let nullable = tir.entities[e_idx]
-                                            .columns
-                                            .iter()
-                                            .find(|c| c.name == field.name)
-                                            .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
-                                        spec.push((field.name.clone(), k.dir, nullable));
-                                        visited_fields.insert(field.name.clone());
+                        let src_tref = match rq.source.kind {
+                            RelSourceKind::Entity(e_idx) => Some(TableRef::Entity(e_idx)),
+                            RelSourceKind::Scope(s_idx) => Some(TableRef::Scope(s_idx)),
+                            RelSourceKind::Derive { .. } => None,
+                        };
+                        if let Some(tref) = src_tref {
+                            if let Some(sc_expr) = &rq.source.scope {
+                                scope_exprs.entry(tref).or_insert_with(|| sc_expr.clone());
+                            }
+                            let cols = tir.table_columns(tref);
+                            for st in &rq.stages {
+                                if let RelStage::Order { keys, .. } = st {
+                                    let mut spec = Vec::new();
+                                    for k in keys {
+                                        if let ast::ExprKind::Field { target, field } = &k.expr.kind
+                                            && let ast::ExprKind::Var(p) = &target.kind
+                                            && k.params.first().is_some_and(|fp| fp == p)
+                                        {
+                                            let nullable = cols
+                                                .iter()
+                                                .find(|c| c.name == field.name)
+                                                .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                                            let dir =
+                                                if k.desc { SortDir::Desc } else { SortDir::Asc };
+                                            let nulls = k.nulls.or(if nullable {
+                                                Some(NullsOrder::Last)
+                                            } else {
+                                                None
+                                            });
+                                            spec.push((field.name.clone(), dir, nulls));
+                                            visited_fields.insert(field.name.clone());
+                                        }
                                     }
-                                }
-                                if !spec.is_empty() {
-                                    order_by_entity.entry(tref).or_insert(spec);
+                                    if !spec.is_empty() {
+                                        order_by_entity.entry(tref).or_insert(spec);
+                                    }
                                 }
                             }
                         }
@@ -831,7 +981,13 @@ fn collect_route_column_reads(
                 if let Some(&v_idx) = tir.view_by_name.get(&v.name.name)
                     && reach_views.contains(&v_idx)
                 {
-                    collect_block_field_names(&v.body, &mut visited_fields);
+                    collect_block_field_names(
+                        tir,
+                        &v.body,
+                        &mut visited_fields,
+                        order_by_entity,
+                        scope_exprs,
+                    );
                 }
             }
             _ => {}
@@ -859,71 +1015,183 @@ fn collect_route_column_reads(
     }
 }
 
-fn collect_block_field_names(block: &ast::Block, out: &mut HashSet<String>) {
+fn collect_block_field_names(
+    tir: &TirProgram,
+    block: &ast::Block,
+    out: &mut HashSet<String>,
+    order_by_entity: &mut OrderByMap,
+    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
+) {
     for stmt in &block.stmts {
-        match &stmt.kind {
-            ast::StmtKind::Assign { value, .. } => collect_expr_field_names(value, out),
-            ast::StmtKind::Element { args, body, .. } => {
-                for a in args {
-                    collect_expr_field_names(&a.value, out);
-                }
-                if let Some(b) = body {
-                    collect_block_field_names(b, out);
-                }
-            }
-            ast::StmtKind::Each {
-                collection,
-                key,
-                body,
-                ..
-            } => {
-                collect_expr_field_names(collection, out);
-                if let Some(k) = key {
-                    collect_expr_field_names(&k.expr, out);
-                }
-                collect_block_field_names(body, out);
-            }
-            ast::StmtKind::Expr(e) => collect_expr_field_names(e, out),
-            ast::StmtKind::Return(Some(e)) => collect_expr_field_names(e, out),
-            ast::StmtKind::RunMutation { args, .. } => {
-                for a in args {
-                    collect_expr_field_names(&a.value, out);
-                }
-            }
-            _ => {}
-        }
+        collect_stmt_field_names(tir, stmt, out, order_by_entity, scope_exprs);
     }
 }
 
-fn collect_expr_field_names(expr: &ast::Expr, out: &mut HashSet<String>) {
+fn collect_stmt_field_names(
+    tir: &TirProgram,
+    stmt: &ast::Stmt,
+    out: &mut HashSet<String>,
+    order_by_entity: &mut OrderByMap,
+    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
+) {
+    match &stmt.kind {
+        ast::StmtKind::Assign { value, .. } => {
+            collect_expr_field_names(tir, value, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::Element { args, body, .. } => {
+            for a in args {
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
+            }
+            if let Some(b) = body {
+                collect_block_field_names(tir, b, out, order_by_entity, scope_exprs);
+            }
+        }
+        ast::StmtKind::Each {
+            collection,
+            key,
+            body,
+            ..
+        } => {
+            collect_expr_field_names(tir, collection, out, order_by_entity, scope_exprs);
+            if let Some(k) = key {
+                collect_expr_field_names(tir, &k.expr, out, order_by_entity, scope_exprs);
+            }
+            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::Every {
+            entity,
+            scope,
+            order,
+            body,
+            ..
+        } => {
+            if let Some(&e_idx) = tir.entity_by_name.get(&entity.name) {
+                let tref = TableRef::Entity(e_idx);
+                if let Some(sc_expr) = scope {
+                    collect_expr_field_names(tir, sc_expr, out, order_by_entity, scope_exprs);
+                    scope_exprs.entry(tref).or_insert_with(|| sc_expr.clone());
+                }
+                if let Some(ord) = order {
+                    collect_expr_field_names(tir, &ord.expr, out, order_by_entity, scope_exprs);
+                    if let ast::ExprKind::Field { target, field } = &ord.expr.kind
+                        && let ast::ExprKind::Var(p) = &target.kind
+                        && p == &ord.param.name
+                    {
+                        let nullable = tir.entities[e_idx]
+                            .columns
+                            .iter()
+                            .find(|c| c.name == field.name)
+                            .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                        let nulls = if nullable {
+                            Some(NullsOrder::Last)
+                        } else {
+                            None
+                        };
+                        order_by_entity
+                            .entry(tref)
+                            .or_insert_with(|| vec![(field.name.clone(), SortDir::Asc, nulls)]);
+                    }
+                }
+            }
+            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::While { cond, body } => {
+            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
+            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::PostfixIf {
+            stmt: inner, cond, ..
+        } => {
+            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
+            collect_stmt_field_names(tir, inner, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::Expr(e) => {
+            collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::Return(Some(e)) => {
+            collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
+        }
+        ast::StmtKind::RunMutation { args, .. } => {
+            for a in args {
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
+            }
+        }
+        ast::StmtKind::Navigate { target } => {
+            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_field_names(
+    tir: &TirProgram,
+    expr: &ast::Expr,
+    out: &mut HashSet<String>,
+    order_by_entity: &mut OrderByMap,
+    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
+) {
     match &expr.kind {
         ast::ExprKind::Field { target, field } => {
             out.insert(field.name.clone());
-            collect_expr_field_names(target, out);
+            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
         }
         ast::ExprKind::MethodCall { target, args, .. } => {
-            collect_expr_field_names(target, out);
+            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
             for a in args {
-                collect_expr_field_names(&a.value, out);
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
             }
         }
-        ast::ExprKind::Call { callee, args } => {
-            collect_expr_field_names(callee, out);
+        ast::ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
             for a in args {
-                collect_expr_field_names(&a.value, out);
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
+            }
+            collect_expr_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
+        ast::ExprKind::Call { callee, args } => {
+            collect_expr_field_names(tir, callee, out, order_by_entity, scope_exprs);
+            for a in args {
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
             }
         }
         ast::ExprKind::Binary { left, right, .. } => {
-            collect_expr_field_names(left, out);
-            collect_expr_field_names(right, out);
+            collect_expr_field_names(tir, left, out, order_by_entity, scope_exprs);
+            collect_expr_field_names(tir, right, out, order_by_entity, scope_exprs);
         }
-        ast::ExprKind::Unary { expr, .. } => collect_expr_field_names(expr, out),
+        ast::ExprKind::Unary { expr, .. } => {
+            collect_expr_field_names(tir, expr, out, order_by_entity, scope_exprs);
+        }
+        ast::ExprKind::Index { target, index } => {
+            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
+            collect_expr_field_names(tir, index, out, order_by_entity, scope_exprs);
+        }
+        ast::ExprKind::List(items) | ast::ExprKind::Tuple(items) => {
+            for e in items {
+                collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
+            }
+        }
+        ast::ExprKind::NamedTuple(fields) => {
+            for (_, e) in fields {
+                collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
+            }
+        }
         ast::ExprKind::Str(parts) => {
             for p in parts {
                 if let ast::StrPart::Expr(e) = p {
-                    collect_expr_field_names(e, out);
+                    collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
                 }
             }
+        }
+        ast::ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
+            collect_expr_field_names(tir, then_expr, out, order_by_entity, scope_exprs);
+            collect_expr_field_names(tir, else_expr, out, order_by_entity, scope_exprs);
         }
         ast::ExprKind::If {
             cond,
@@ -931,10 +1199,10 @@ fn collect_expr_field_names(expr: &ast::Expr, out: &mut HashSet<String>) {
             else_block,
             ..
         } => {
-            collect_expr_field_names(cond, out);
-            collect_block_field_names(then_block, out);
+            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
+            collect_block_field_names(tir, then_block, out, order_by_entity, scope_exprs);
             if let Some(eb) = else_block {
-                collect_block_field_names(eb, out);
+                collect_block_field_names(tir, eb, out, order_by_entity, scope_exprs);
             }
         }
         ast::ExprKind::Case {
@@ -942,39 +1210,36 @@ fn collect_expr_field_names(expr: &ast::Expr, out: &mut HashSet<String>) {
             arms,
             else_block,
         } => {
-            collect_expr_field_names(subject, out);
+            collect_expr_field_names(tir, subject, out, order_by_entity, scope_exprs);
             for arm in arms {
-                collect_block_field_names(&arm.body, out);
+                collect_block_field_names(tir, &arm.body, out, order_by_entity, scope_exprs);
             }
             if let Some(eb) = else_block {
-                collect_block_field_names(eb, out);
+                collect_block_field_names(tir, eb, out, order_by_entity, scope_exprs);
             }
         }
-        ast::ExprKind::Query(q) => {
-            for st in &q.stages {
-                match st {
-                    ast::QueryStage::Where { cond, .. } => collect_expr_field_names(cond, out),
-                    ast::QueryStage::OrderBy { keys, .. } => {
-                        for k in keys {
-                            collect_expr_field_names(&k.expr, out);
-                        }
-                    }
-                    ast::QueryStage::Select { fields, .. } => {
-                        for (_, e) in fields {
-                            collect_expr_field_names(e, out);
-                        }
-                    }
-                    _ => {}
-                }
+        ast::ExprKind::Each {
+            collection,
+            key,
+            body,
+            ..
+        } => {
+            collect_expr_field_names(tir, collection, out, order_by_entity, scope_exprs);
+            if let Some(k) = key {
+                collect_expr_field_names(tir, &k.expr, out, order_by_entity, scope_exprs);
+            }
+            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
+        ast::ExprKind::EnumVariant { args, .. } => {
+            for a in args {
+                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
             }
         }
-        ast::ExprKind::HandlerBlock { body, .. } => collect_block_field_names(body, out),
+        ast::ExprKind::HandlerBlock { body, .. } => {
+            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
+        }
         ast::ExprKind::HandlerStmt(stmt) => {
-            let blk = ast::Block {
-                stmts: vec![(**stmt).clone()],
-                span: stmt.span,
-            };
-            collect_block_field_names(&blk, out);
+            collect_stmt_field_names(tir, stmt, out, order_by_entity, scope_exprs);
         }
         _ => {}
     }

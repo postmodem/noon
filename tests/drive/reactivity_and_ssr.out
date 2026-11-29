@@ -3,7 +3,7 @@ assert ssr_parity alice -> ok
 derive_stats alice OrderedBlocks: recomputations=1 deltas=1
 derive_stats alice Scenes: recomputations=0 deltas=0
 assert ssr_parity alice -> ok
-mutate alice split_block -> ok
+mutate alice SplitBlock -> ok
 assert ssr_parity alice -> ok
 tags alice Selected: [b1]
 dom alice:

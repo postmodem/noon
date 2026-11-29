@@ -23,9 +23,11 @@ synced entity User
   email: String
   display_name: String
   server password_hash: String
+end
 
-  policy
-    allow read for user when row.id == user.id
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
   end
 end
 
@@ -34,13 +36,21 @@ auth User
 scope Screenplay
   title: String
   stamped updated_at: Instant
+end
 
-  policy
-    allow read for user when is_member(user, scope)
-    allow insert for user when true
-    allow update for user when can_edit(user, scope)
-    allow delete for user when is_owner(user, scope)
-    forbid update, delete when scope.has?(Archived)
+policy Screenplay
+  allow Action::Read, for: Viewer do |user, s|
+    is_member(user, s)
+  end
+  allow Action::Insert, for: Viewer
+  allow Action::Update, for: Viewer do |user, s|
+    can_edit(user, s)
+  end
+  allow Action::Delete, for: Viewer do |user, s|
+    is_owner(user, s)
+  end
+  forbid Action::Update, Action::Delete do |s|
+    s.has?(Archived)
   end
 end
 
@@ -49,15 +59,19 @@ synced entity Membership
   user: User
   role: Role
 
-  index by_script_user(screenplay, user) unique
+  unique index by_script_user(screenplay, user)
+end
 
-  policy
-    allow read for user when row.user == user.id || is_member(user, row.screenplay)
-    allow insert, update, delete for user when is_owner(user, row.screenplay)
+policy Membership
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id || is_member(user, m.screenplay)
+  end
+  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
+    is_owner(user, m.screenplay)
   end
 end
 
-synced entity Block in Screenplay
+synced entity Block, in: Screenplay
   order_key: OrderKey
   kind: BlockKind
   text: String
@@ -66,69 +80,63 @@ synced entity Block in Screenplay
   index by_script_order(order_key, id)
 end
 
-synced tag Archived on Screenplay
+synced tag Archived, on: Screenplay
 
-synced component BeatNote on Block
+synced component BeatNote, on: Block
   summary: String
 end
 
-server component Moderation on Block
+server component Moderation, on: Block
   flag: Bool = false
 end
 
-local tag Selected on Block
+local tag Selected, on: Block
 
 predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .any?
 end
 
 predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner || m.role == Role.Writer
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .where do |m| m.role == Role::Owner || m.role == Role::Writer end
+    .any?
 end
 
 predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .where do |m| m.role == Role::Owner end
+    .any?
 end
 
 derive OrderedBlocks(script: Screenplay)
-  from Block as b in script
-    |> order by b.order_key asc, b.id asc
+  Block.in(script)
+    .order do |b| b.order_key end
+    .then_order do |b| b.id end
 end
 
 derive Scenes(script: Screenplay)
-  from OrderedBlocks(script) as b
-    |> where b.kind == BlockKind.SceneHeading
+  OrderedBlocks(script)
+    .where do |b| b.kind == BlockKind::SceneHeading end
 end
 
 derive ScriptMetrics(script: Screenplay)
   blocks = OrderedBlocks(script)
   scenes = Scenes(script)
-  (scenes: scenes.len, blocks: blocks.len)
+  (scenes: scenes.length, blocks: blocks.length)
 end
 
-theme Paper
+theme Parchment
   color
-    bg: #f6f4ef
-    surface: #ffffff
-    ink: #1c1917
-    muted: #6b6560
-    border: #e2ddd5
-    accent: #b45309
-  end
-  dark
-    bg: #141312
-    ink: #f5f2eb
+    bg: Color.hex("#f6f4ef")
+    surface: Color.hex("#ffffff")
+    ink: Color.hex("#1c1917")
+    muted: Color.hex("#6b6560")
+    border: Color.hex("#e2ddd5")
+    accent: Color.hex("#b45309")
   end
   space
     sm: 8px
@@ -139,13 +147,20 @@ theme Paper
     sm: 4px
   end
   font
-    ui: "Inter", system_sans
-    script: "Courier Prime", monospace
+    ui: "Inter", Font::SystemSans
+    script: "Courier Prime", Font::Monospace
+  end
+end
+
+theme Parchment, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+    ink: Color.hex("#f5f2eb")
   end
 end
 
 page ScriptPrint
-  size: letter
+  size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
 end
 
@@ -154,13 +169,13 @@ style Badge(tone: BadgeTone)
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
   case tone
-  when BadgeTone.Warning
+  when BadgeTone::Warning
     bg: color.accent
     ink: color.surface
-  when BadgeTone.Pending
+  when BadgeTone::Pending
     bg: color.border
     ink: color.muted
-  when BadgeTone.Saved
+  when BadgeTone::Saved
     bg: color.surface
     ink: color.ink
   end
@@ -168,29 +183,35 @@ end
 
 route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
   loading
-    p("Loading...", pad: space.lg)
+    P("Loading...", pad: space.lg)
   end
   not_found
-    p("Not found.", pad: space.lg)
+    P("Not found.", pad: space.lg)
   end
 end
 
 view ScriptWorkspace(script: Screenplay)
-  main(column, width: fill, min_height: 100vh) do
-    header(row, width: fill, align: center, justify: between, pad: (y: space.md, x: space.lg)) do
-      h1(script.title, size: 18px, weight: semibold)
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
+    Header(
+      Layout::Row,
+      width: Size::Fill,
+      align: Align::Center,
+      justify: Justify::Between,
+      pad: (y: space.md, x: space.lg),
+    ) do
+      H1(script.title, size: 18px, weight: Weight::Semibold)
       ScriptStats(script)
-      span("Archived", style: Badge(BadgeTone.Warning), when: script.has?(Archived))
+      Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
       case script.updated_at
       when Pending
-        span("Saving...", style: Badge(BadgeTone.Pending))
+        Span("Saving...", style: Badge(BadgeTone::Pending))
       when Confirmed(_)
-        span("Saved", style: Badge(BadgeTone.Saved))
+        Span("Saved", style: Badge(BadgeTone::Saved))
       end
     end
-    section(column, grow: 1) do
-      each OrderedBlocks(script) do |block|
-        p(block.text)
+    Section(Layout::Column, grow: 1) do
+      OrderedBlocks(script).each do |block|
+        P(block.text)
       end
     end
   end
@@ -198,5 +219,5 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  span("{stats.scenes} scenes, {stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
 end

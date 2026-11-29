@@ -18,8 +18,8 @@ connect anon /scripts/s1
 
 # Reader can read, cannot edit or archive.
 connect bob /scripts/s1
-mutate bob update_block_text {"block":"b2","text":"blocked"}
-mutate bob archive_screenplay {"script":"s1"}
+mutate bob UpdateBlockText {"block":"b2","text":"blocked"}
+mutate bob ArchiveScreenplay {"script":"s1"}
 
 # Owner connects and verifies zero-mismatch SSR parity.
 connect alice /scripts/s1
@@ -41,7 +41,7 @@ tags alice Selected
 
 # Archiving forbids subsequent writes and renders Archived badge.
 click alice header button
-mutate alice update_block_text {"block":"b2","text":"after archive"}
+mutate alice UpdateBlockText {"block":"b2","text":"after archive"}
 refresh bob
 dom bob
 quit

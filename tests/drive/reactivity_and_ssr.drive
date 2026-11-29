@@ -16,7 +16,7 @@ derive_stats alice Scenes
 assert ssr_parity alice
 
 # Splitting a SceneHeading updates OrderedBlocks, ScriptEditor, and ScriptStats in one step.
-mutate alice split_block {"block":"b1","offset":9,"new_id":"b3","new_order_key":"VV"}
+mutate alice SplitBlock {"block":"b1","offset":9,"new_id":"b3","new_order_key":"VV"}
 assert ssr_parity alice
 
 # Clicking a scene in SceneOutline toggles local tag Selected and highlights matching block.

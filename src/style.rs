@@ -61,7 +61,6 @@ pub fn parse_hex_color(raw: &str) -> Result<String, &'static str> {
 }
 
 /// Evaluates a validated color expression directly to its canonical CSS representation.
-#[allow(dead_code)]
 pub fn resolve_color_css(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Color(c) => Some(c.clone()),

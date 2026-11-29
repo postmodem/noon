@@ -23,9 +23,11 @@ synced entity User
   email: String
   display_name: String
   server password_hash: String
+end
 
-  policy
-    allow read for user when row.id == user.id
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
   end
 end
 
@@ -34,13 +36,21 @@ auth User
 scope Screenplay
   title: String
   stamped updated_at: Instant
+end
 
-  policy
-    allow read for user when is_member(user, scope)
-    allow insert for user when true
-    allow update for user when can_edit(user, scope)
-    allow delete for user when is_owner(user, scope)
-    forbid update, delete when scope.has?(Archived)
+policy Screenplay
+  allow Action::Read, for: Viewer do |user, s|
+    is_member(user, s)
+  end
+  allow Action::Insert, for: Viewer
+  allow Action::Update, for: Viewer do |user, s|
+    can_edit(user, s)
+  end
+  allow Action::Delete, for: Viewer do |user, s|
+    is_owner(user, s)
+  end
+  forbid Action::Update, Action::Delete do |s|
+    s.has?(Archived)
   end
 end
 
@@ -49,15 +59,19 @@ synced entity Membership
   user: User
   role: Role
 
-  index by_script_user(screenplay, user) unique
+  unique index by_script_user(screenplay, user)
+end
 
-  policy
-    allow read for user when row.user == user.id || is_member(user, row.screenplay)
-    allow insert, update, delete for user when is_owner(user, row.screenplay)
+policy Membership
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id || is_member(user, m.screenplay)
+  end
+  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
+    is_owner(user, m.screenplay)
   end
 end
 
-synced entity Block in Screenplay
+synced entity Block, in: Screenplay
   order_key: OrderKey
   kind: BlockKind
   text: String
@@ -66,18 +80,18 @@ synced entity Block in Screenplay
   index by_script_order(order_key, id)
 end
 
-synced tag Archived on Screenplay
+synced tag Archived, on: Screenplay
 
-synced component BeatNote on Block
+synced component BeatNote, on: Block
   summary: String
 end
 
-server component Moderation on Block
+server component Moderation, on: Block
   flag: Bool = false
   reason: String = ""
 end
 
-local tag Selected on Block
+local tag Selected, on: Block
 
 local resource EditorState
   show_outline: Bool = true
@@ -90,123 +104,103 @@ server entity AuditLog
 end
 
 predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .any?
 end
 
 predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner || m.role == Role.Writer
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .where do |m| m.role == Role::Owner || m.role == Role::Writer end
+    .any?
 end
 
 predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  exists(
-    from Membership as m
-      |> where m.screenplay == script && m.user == user.id
-      |> where m.role == Role.Owner
-  )
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .where do |m| m.role == Role::Owner end
+    .any?
 end
 
 derive OrderedBlocks(script: Screenplay)
-  from Block as b in script
-    |> order by b.order_key asc, b.id asc
+  Block.in(script)
+    .order do |b| b.order_key end
+    .then_order do |b| b.id end
 end
 
 derive Scenes(script: Screenplay)
-  from OrderedBlocks(script) as b
-    |> where b.kind == BlockKind.SceneHeading
+  OrderedBlocks(script)
+    .where do |b| b.kind == BlockKind::SceneHeading end
 end
 
 derive ScriptMetrics(script: Screenplay)
   blocks = OrderedBlocks(script)
   scenes = Scenes(script)
-  (scenes: scenes.len, blocks: blocks.len)
+  (scenes: scenes.length, blocks: blocks.length)
 end
 
 def next_block_kind(kind: BlockKind) -> BlockKind
   case kind
-  when BlockKind.SceneHeading
-    BlockKind.Action
-  when BlockKind.Character, BlockKind.Parenthetical
-    BlockKind.Dialogue
-  when BlockKind.Transition
-    BlockKind.SceneHeading
-  else
-    kind
+  when BlockKind::SceneHeading then BlockKind::Action
+  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
+  when BlockKind::Transition then BlockKind::SceneHeading
+  else kind
   end
 end
 
 def next_order_key(blocks: [Block], current: Block) -> OrderKey
   found = false
-  each blocks do |b|
-    if found
-      return OrderKey.between(current.order_key, b.order_key)
-    end
-    if b == current
-      found = true
-    end
+  blocks.each do |b|
+    return OrderKey.between(current.order_key, b.order_key) if found
+    found = true if b == current
   end
   OrderKey.after(current.order_key)
 end
 
-mutation update_block_text(block: Block, text: String)
-  update block(text: text)
+mutation UpdateBlockText(block: Block, text: String)
+  block.update(text: text)
 end
 
-mutation split_block(
+mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
 )
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.len)
-  update block(text: head)
+  tail = block.text.slice(offset, block.text.length)
+  block.update(text: head)
   spawn Block(
     id: new_id,
     order_key: new_order_key,
     kind: next_block_kind(block.kind),
     text: tail,
-  ) in block.scope
+    scope: block.scope,
+  )
 end
 
-mutation archive_screenplay(script: Screenplay)
-  add Archived to script
+mutation ArchiveScreenplay(script: Screenplay)
+  script.add(Archived)
 end
 
 local def select_only(target: Block)
-  clear Selected
-  add Selected to target
+  Selected.clear
+  target.add(Selected)
 end
 
-theme Paper
+theme Parchment
   color
-    bg: #f6f4ef
-    surface: #ffffff
-    ink: #1c1917
-    muted: #6b6560
-    border: #e2ddd5
-    accent: #b45309
-    warn_bg: #fef3c7
-    warn: #92400e
-    ok_bg: #dcfce7
-    ok: #166534
-  end
-  dark
-    bg: #141312
-    surface: #1e1c1a
-    ink: #f5f2eb
-    muted: #a39e96
-    border: #33302c
-    warn_bg: #451a03
-    warn: #fcd34d
-    ok_bg: #052e16
-    ok: #86efac
+    bg: Color.hex("#f6f4ef")
+    surface: Color.hex("#ffffff")
+    ink: Color.hex("#1c1917")
+    muted: Color.hex("#6b6560")
+    border: Color.hex("#e2ddd5")
+    accent: Color.hex("#b45309")
+    warn_bg: Color.hex("#fef3c7")
+    warn: Color.hex("#92400e")
+    ok_bg: Color.hex("#dcfce7")
+    ok: Color.hex("#166534")
   end
   space
     xs: 4px
@@ -219,13 +213,27 @@ theme Paper
     md: 8px
   end
   font
-    ui: "Inter", system_sans
-    script: "Courier Prime", "Courier New", monospace
+    ui: "Inter", Font::SystemSans
+    script: "Courier Prime", "Courier New", Font::Monospace
+  end
+end
+
+theme Parchment, when: Media::Dark
+  color
+    bg: Color.hex("#141312")
+    surface: Color.hex("#1e1c1a")
+    ink: Color.hex("#f5f2eb")
+    muted: Color.hex("#a39e96")
+    border: Color.hex("#33302c")
+    warn_bg: Color.hex("#451a03")
+    warn: Color.hex("#fcd34d")
+    ok_bg: Color.hex("#052e16")
+    ok: Color.hex("#86efac")
   end
 end
 
 page ScriptPrint
-  size: letter
+  size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
 end
 
@@ -233,52 +241,56 @@ style Workspace
   bg: color.bg
   ink: color.ink
   font: font.ui
-  print
-    bg: #ffffff
-  end
+end
+
+style Workspace, when: Media::Print
+  bg: Color.hex("#ffffff")
 end
 
 style TopBar
   bg: color.surface
-  border_bottom: (1px, solid, color.border)
-  print
-    hide: true
-  end
+  border_bottom: (1px, Line::Solid, color.border)
+end
+
+style TopBar, when: Media::Print
+  hide: true
 end
 
 style Sidebar
   bg: color.surface
-  border_right: (1px, solid, color.border)
-  print
-    hide: true
-  end
+  border_right: (1px, Line::Solid, color.border)
+end
+
+style Sidebar, when: Media::Print
+  hide: true
 end
 
 style OutlineItem(selected: Bool)
   size: 13px
   radius: radius.sm
   pad: (y: space.xs, x: space.sm)
-  bg: if selected then color.border else transparent end
-  ink: if selected then color.ink else color.muted end
-  hover
-    bg: color.border
-    ink: color.ink
-  end
+  bg: selected ? color.border : Color.transparent
+  ink: selected ? color.ink : color.muted
+end
+
+style OutlineItem, when: State::Hover
+  bg: color.border
+  ink: color.ink
 end
 
 style Badge(tone: BadgeTone)
   size: 12px
-  weight: medium
+  weight: Weight::Medium
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
   case tone
-  when BadgeTone.Warning
+  when BadgeTone::Warning
     bg: color.warn_bg
     ink: color.warn
-  when BadgeTone.Pending
+  when BadgeTone::Pending
     bg: color.border
     ink: color.muted
-  when BadgeTone.Saved
+  when BadgeTone::Saved
     bg: color.ok_bg
     ink: color.ok
   end
@@ -286,124 +298,130 @@ end
 
 style ScriptPage
   bg: color.surface
-  border: (1px, solid, color.border)
+  border: (1px, Line::Solid, color.border)
   radius: radius.sm
   font: font.script
   size: 12pt
   line_height: 1.0
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
-  print
-    width: fill
-    pad: 0px
-    border: none
-    radius: 0px
-  end
+end
+
+style ScriptPage, when: Media::Print
+  width: Size::Fill
+  pad: 0px
+  border: Line::None
+  radius: 0px
 end
 
 style ScriptBlock(kind: BlockKind, selected: Bool)
   radius: radius.sm
-  bg: if selected then color.bg else transparent end
-  print
-    bg: transparent
-  end
+  bg: selected ? color.bg : Color.transparent
   case kind
-  when BlockKind.SceneHeading
+  when BlockKind::SceneHeading
     uppercase: true
-    weight: bold
+    weight: Weight::Bold
     pad: (top: 24pt, bottom: 12pt)
     keep_with_next: true
-  when BlockKind.Action
+  when BlockKind::Action
     pad: (bottom: 12pt)
-  when BlockKind.Character
+  when BlockKind::Character
     uppercase: true
     pad: (top: 12pt, left: 2.2in)
     keep_with_next: true
-  when BlockKind.Parenthetical
+  when BlockKind::Parenthetical
     pad: (left: 1.6in)
     max_width: 4.1in
     keep_with_next: true
-  when BlockKind.Dialogue
+  when BlockKind::Dialogue
     pad: (left: 1.0in, bottom: 12pt)
     max_width: 4.5in
-  when BlockKind.Transition
+  when BlockKind::Transition
     uppercase: true
-    align_text: right
+    align_text: TextAlign::Right
     pad: (top: 12pt, bottom: 12pt)
     keep_with_next: true
   end
 end
 
+style ScriptBlock, when: Media::Print
+  bg: Color.transparent
+end
+
 style BlockInput
-  font: inherit
-  size: inherit
-  bg: transparent
-  ink: inherit
-  border: none
-  focus
-    outline: (2px, solid, color.accent)
-    radius: radius.sm
-  end
+  font: Font::Inherit
+  size: Size::Inherit
+  bg: Color.transparent
+  ink: Color.inherit
+  border: Line::None
+end
+
+style BlockInput, when: State::Focus
+  outline: (2px, Line::Solid, color.accent)
+  radius: radius.sm
 end
 
 style GhostButton
-  bg: transparent
+  bg: Color.transparent
   ink: color.muted
   size: 12px
   radius: radius.sm
   pad: (y: space.xs, x: space.sm)
-  hover
-    bg: color.border
-    ink: color.ink
-  end
-  disabled
-    opacity: 0.4
-  end
-  print
-    hide: true
-  end
+end
+
+style GhostButton, when: State::Hover
+  bg: color.border
+  ink: color.ink
+end
+
+style GhostButton, when: State::Disabled
+  opacity: 0.4
+end
+
+style GhostButton, when: Media::Print
+  hide: true
 end
 
 route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
   loading
-    p("Loading script...", pad: space.lg)
+    P("Loading script...", pad: space.lg)
   end
   not_found
-    p("Screenplay not found or access denied.", pad: space.lg)
+    P("Screenplay not found or access denied.", pad: space.lg)
   end
 end
 
 view ScriptWorkspace(script: Screenplay)
-  main(column, width: fill, min_height: 100vh, style: Workspace) do
-    header(
-      row,
-      width: fill,
-      align: center,
-      justify: between,
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) do
+    Header(
+      Layout::Row,
+      width: Size::Fill,
+      align: Align::Center,
+      justify: Justify::Between,
       pad: (y: space.md, x: space.lg),
       style: TopBar,
     ) do
-      row(gap: space.md, align: center) do
-        h1(script.title, size: 18px, weight: semibold)
+      Row(gap: space.md, align: Align::Center) do
+        H1(script.title, size: 18px, weight: Weight::Semibold)
         ScriptStats(script)
       end
-      row(gap: space.sm, align: center) do
-        span("Archived", style: Badge(BadgeTone.Warning), when: script.has?(Archived))
+      Row(gap: space.sm, align: Align::Center) do
+        Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
         case script.updated_at
         when Pending
-          span("Saving...", style: Badge(BadgeTone.Pending))
+          Span("Saving...", style: Badge(BadgeTone::Pending))
         when Confirmed(_)
-          span("Saved", style: Badge(BadgeTone.Saved))
+          Span("Saved", style: Badge(BadgeTone::Saved))
         end
-        button(
+        Button(
           "Archive",
           style: GhostButton,
           disabled: script.has?(Archived),
-          on_click: run archive_screenplay(script),
+          on_click: run ArchiveScreenplay(script),
         )
       end
     end
 
-    row(width: fill, grow: 1) do
+    Row(width: Size::Fill, grow: 1) do
       SceneOutline(script, when: EditorState.show_outline)
       ScriptEditor(script)
     end
@@ -412,17 +430,17 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  span("{stats.scenes} scenes, {stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
 end
 
 view SceneOutline(script: Screenplay)
-  aside(column, width: 240px, gap: space.xs, pad: space.md, style: Sidebar) do
-    h2("SCENES", size: 12px, weight: semibold, ink: color.muted)
-    each Scenes(script) do |scene|
-      button(
+  Aside(Layout::Column, width: 240px, gap: space.xs, pad: space.md, style: Sidebar) do
+    H2("SCENES", size: 12px, weight: Weight::Semibold, ink: color.muted)
+    Scenes(script).each do |scene|
+      Button(
         scene.text,
-        width: fill,
-        align: start,
+        width: Size::Fill,
+        align: Align::Start,
         style: OutlineItem(selected: scene.has?(Selected)),
         on_click: select_only(scene),
       )
@@ -432,9 +450,9 @@ end
 
 view ScriptEditor(script: Screenplay)
   blocks = OrderedBlocks(script)
-  section(column, grow: 1, pad: space.lg, align: center) do
-    column(width: fill, max_width: 8.5in, style: ScriptPage) do
-      each blocks do |block|
+  Section(Layout::Column, grow: 1, pad: space.lg, align: Align::Center) do
+    Column(width: Size::Fill, max_width: 8.5in, style: ScriptPage) do
+      blocks.each do |block|
         BlockRow(script: script, block: block, blocks: blocks)
       end
     end
@@ -442,30 +460,35 @@ view ScriptEditor(script: Screenplay)
 end
 
 view BlockRow(script: Screenplay, block: Block, blocks: [Block])
-  article(
-    column,
-    width: fill,
+  Article(
+    Layout::Column,
+    width: Size::Fill,
     style: ScriptBlock(kind: block.kind, selected: block.has?(Selected)),
   ) do
-    textarea(
+    TextArea(
       value: block.text,
-      label: "Block {block.id}",
+      label: "Block #{block.id}",
       disabled: script.has?(Archived),
       style: BlockInput,
       on_focus: select_only(block),
       on_input: do |val|
-        run update_block_text(block: block, text: val)
+        run UpdateBlockText(block: block, text: val)
       end,
     )
-    button(
+    Button(
       "Split",
-      align_self: end,
+      align_self: Align::End,
       style: GhostButton,
       when: !script.has?(Archived),
       on_click: do
         new_id: Id<Block> = Id.new()
         key = next_order_key(blocks, block)
-        run split_block(block: block, offset: block.text.len, new_id: new_id, new_order_key: key)
+        run SplitBlock(
+          block: block,
+          offset: block.text.length,
+          new_id: new_id,
+          new_order_key: key,
+        )
       end,
     )
   end

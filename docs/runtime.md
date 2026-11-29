@@ -19,8 +19,13 @@ the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
   `PRAGMA journal_mode = WAL;`.
 - Scoped entities store `_scope TEXT NOT NULL REFERENCES <scope>(id) ON DELETE
   CASCADE` and automatically prepend `_scope` to declared indexes.
-- String sorting uses `COLLATE BINARY` and explicit `NULLS LAST` for nullable
-  keys, with `id COLLATE BINARY ASC` as a deterministic tie-breaker.
+- String sorting uses `COLLATE BINARY` with explicit `NULLS FIRST` or `NULLS
+  LAST` (default `NULLS LAST` for nullable keys) and `id COLLATE BINARY ASC` as
+  a deterministic tie-breaker. Unordered table slices and `every` loops default
+  to `id COLLATE BINARY ASC`.
+- Joined `synced component` slices select `(comp.entity_id IS NOT NULL)` as an
+  exact presence flag and normalize SQLite `0`/`1` `Bool` columns on both server
+  reads and client snapshots.
 - `schema_version` is the first 16 lowercase hex characters of `SHA-256(ddl)`.
 
 ## HTTP, SSR, CSRF & XSS

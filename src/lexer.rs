@@ -1092,12 +1092,15 @@ fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
     let mut stack: Vec<Delim> = Vec::new();
     let mut prev_meaningful: Option<TokenKind> = None;
     let mut prev_was_newline = false;
+    let mut type_angle_depth: usize = 0;
+    let mut prev_was_type_close = false;
 
     for i in 0..raw.len() {
         let tok = &raw[i];
         if tok.kind == TokenKind::Newline {
             let inside_group = matches!(stack.last(), Some(Delim::Paren | Delim::Bracket));
-            let after_cont = prev_meaningful.as_ref().is_some_and(continues_after);
+            let after_cont =
+                !prev_was_type_close && prev_meaningful.as_ref().is_some_and(continues_after);
             let next_meaningful = raw[i + 1..]
                 .iter()
                 .find(|t| t.kind != TokenKind::Newline)
@@ -1123,7 +1126,15 @@ fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
             continue;
         }
 
+        let mut closed_type = false;
         match &tok.kind {
+            TokenKind::Lt if matches!(prev_meaningful, Some(TokenKind::TypeIdent(_))) => {
+                type_angle_depth += 1;
+            }
+            TokenKind::Gt if type_angle_depth > 0 => {
+                type_angle_depth -= 1;
+                closed_type = true;
+            }
             TokenKind::LParen => stack.push(Delim::Paren),
             TokenKind::RParen if stack.last() == Some(&Delim::Paren) => {
                 stack.pop();
@@ -1152,6 +1163,7 @@ fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
             _ => {}
         }
 
+        prev_was_type_close = closed_type;
         prev_meaningful = Some(tok.kind.clone());
         prev_was_newline = false;
         out.push(tok.clone());
