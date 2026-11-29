@@ -1,0 +1,5 @@
+error: `each` over `[String]` in a `view` requires an explicit `key:` clause
+ --> tests/fail/each_missing_key.12pm:3:5
+  |
+3 |     each items do |item|
+  |     ^^^^^^^^^^^^^^^^^^^^ add `, key: |item| item.<field>` before `do`

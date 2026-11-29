@@ -1,0 +1,5 @@
+error: cannot query `server entity AuditLog` in a client-visible derive or query
+ --> tests/fail/server_entity_in_derive.12pm:6:8
+  |
+6 |   from AuditLog as a
+  |        ^^^^^^^^ server entities are restricted to server-side `policy` and `predicate`

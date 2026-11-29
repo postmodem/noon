@@ -1,0 +1,11 @@
+synced entity Note
+  body: String
+
+  policy
+    allow read, insert for public
+  end
+end
+
+mutation create_note(body: String)
+  spawn Note(body: body)
+end

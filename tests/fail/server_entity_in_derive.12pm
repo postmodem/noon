@@ -1,0 +1,7 @@
+server entity AuditLog
+  event: String
+end
+
+derive AllAudits()
+  from AuditLog as a
+end

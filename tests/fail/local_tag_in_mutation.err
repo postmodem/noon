@@ -1,0 +1,5 @@
+error: adding `local tag Selected` is only allowed in event handlers and `local def`
+  --> tests/fail/local_tag_in_mutation.12pm:12:3
+   |
+12 |   add Selected to note
+   |   ^^^^^^^^^^^^^^^^^^^^ local tags cannot be touched inside a synced `mutation`

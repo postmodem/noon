@@ -1,0 +1,20 @@
+synced entity Note
+  body: String
+
+  policy
+    allow read for public
+  end
+end
+
+derive AllNotes()
+  from Note as n
+end
+
+view Board()
+  column do
+    each AllNotes() do |note|
+      _dup = get!(Note, note.id)
+      p(note.body)
+    end
+  end
+end

@@ -1,0 +1,13 @@
+synced entity Note
+  body: String
+  stamped updated_at: Instant
+
+  policy
+    allow read, update for public
+  end
+end
+
+mutation touch_note(note: Note, ts: Instant)
+  _prev = note.updated_at
+  update note(updated_at: ts)
+end

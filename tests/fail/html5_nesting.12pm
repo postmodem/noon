@@ -1,0 +1,13 @@
+view BadNesting()
+  p do
+    p("nested")
+  end
+  span do
+    column do
+      p("block in span")
+    end
+  end
+  button do
+    button("nested button")
+  end
+end

@@ -1,0 +1,20 @@
+synced entity Item
+  title: String
+
+  policy
+    allow read for public
+  end
+end
+
+server component Moderation on Item
+  flag: Bool = false
+end
+
+view ItemRow(item: Item)
+  case item.get(Moderation)
+  when Some(m)
+    p(m.flag.to_s())
+  when None
+    p("ok")
+  end
+end

@@ -1,0 +1,19 @@
+enum Tone
+  Good
+  Bad
+end
+
+theme Base
+  color
+    ink: #111111
+  end
+end
+
+style Card(tone: Tone)
+  margin: 8px
+  ink: color.inks
+  case tone
+  when Tone.Good
+    bg: color.ink
+  end
+end

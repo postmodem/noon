@@ -1,0 +1,11 @@
+error: mutation parameter `id` cannot use server-only type `Id<AuditLog>`
+ --> tests/fail/server_entity_in_mutation.12pm:5:10
+  |
+5 | mutation write_audit(id: Id<AuditLog>, event: String)
+  |          ^^^^^^^^^^^ mutations operate strictly on synced scopes and entities
+
+error: cannot `spawn` `server entity AuditLog` inside a synced `mutation`
+ --> tests/fail/server_entity_in_mutation.12pm:6:9
+  |
+6 |   spawn AuditLog(id: id, event: event)
+  |         ^^^^^^^^ synced mutations cannot touch server-only tables

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn noon_bin() -> PathBuf {
@@ -6,6 +6,29 @@ fn noon_bin() -> PathBuf {
         return PathBuf::from(path);
     }
     PathBuf::from(env!("CARGO_BIN_EXE_noon"))
+}
+
+fn update_expect() -> bool {
+    std::env::var("UPDATE_EXPECT").as_deref() == Ok("1")
+}
+
+fn assert_golden(expected_path: &Path, actual: &str) {
+    if update_expect() {
+        std::fs::write(expected_path, actual).expect("write expected golden");
+        return;
+    }
+    let expected = std::fs::read_to_string(expected_path).unwrap_or_else(|_| {
+        panic!(
+            "missing golden file `{}`; re-run with UPDATE_EXPECT=1",
+            expected_path.display()
+        )
+    });
+    assert_eq!(
+        actual,
+        expected,
+        "mismatch in `{}` (run with UPDATE_EXPECT=1 to update)",
+        expected_path.display()
+    );
 }
 
 #[test]
@@ -20,40 +43,34 @@ fn cli_version_and_help() {
 }
 
 #[test]
-fn cli_check_parses_and_rejects_syntax_error() {
-    let dir = std::env::temp_dir().join(format!("noon_slice1_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+fn fail_programs() {
+    let fail_dir = PathBuf::from("tests/fail");
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&fail_dir)
+        .expect("read tests/fail")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "tests/fail must contain .12pm tests");
 
-    let ok_path = dir.join("ok.12pm");
-    std::fs::write(&ok_path, "enum Kind\n  A\n  B\nend\n").unwrap();
-    let ok = Command::new(noon_bin())
-        .args(["check", ok_path.to_str().unwrap()])
-        .output()
-        .expect("run noon check ok");
-    assert!(
-        ok.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&ok.stderr)
-    );
-
-    let bad_path = dir.join("bad.12pm");
-    std::fs::write(&bad_path, "def f() -> Int\n  let x = 1\n  x\nend\n").unwrap();
-    let bad = Command::new(noon_bin())
-        .args(["check", bad_path.to_str().unwrap()])
-        .output()
-        .expect("run noon check bad");
-    assert!(!bad.status.success());
-    let stderr = String::from_utf8_lossy(&bad.stderr);
-    assert!(stderr.contains("bare assignment"), "stderr: {stderr}");
-
-    let _ = std::fs::remove_dir_all(&dir);
+    for path in entries {
+        let out = Command::new(noon_bin())
+            .args(["check", path.to_str().unwrap()])
+            .output()
+            .expect("run noon check");
+        assert!(
+            !out.status.success(),
+            "expected `{}` to fail `noon check`, but it succeeded",
+            path.display()
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let err_path = path.with_extension("err");
+        assert_golden(&err_path, &stderr);
+    }
 }
 
 #[test]
 fn sim_programs() {
-    // Runs every `tests/drive/*.12pm` and `examples/*.12pm` simulation once
-    // Slice 4 adds `noon drive`. In Slice 1 this verifies the check harness
-    // runs cleanly inside the Nix build sandbox.
     let drive_dir = PathBuf::from("tests/drive");
     if drive_dir.is_dir() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&drive_dir)

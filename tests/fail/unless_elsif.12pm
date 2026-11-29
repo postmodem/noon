@@ -1,0 +1,7 @@
+def bad(x: Bool) -> Int
+  unless x
+    1
+  elsif x
+    2
+  end
+end

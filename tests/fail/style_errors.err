@@ -1,0 +1,17 @@
+error: `margin` is banned in Noon styles
+  --> tests/fail/style_errors.12pm:13:3
+   |
+13 |   margin: 8px
+   |   ^^^^^^ use parent `gap:` and container `pad:` instead
+
+error: unknown theme token `color.inks`
+  --> tests/fail/style_errors.12pm:14:14
+   |
+14 |   ink: color.inks
+   |              ^^^^ did you mean `color.ink`?
+
+error: non-exhaustive `case` on `Tone`: missing `Tone.Bad`
+  --> tests/fail/style_errors.12pm:15:3
+   |
+15 |   case tone
+   |   ^^^^^^^^^ add the missing `when` arms or an `else` arm

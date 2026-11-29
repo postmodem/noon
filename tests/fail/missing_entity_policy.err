@@ -1,0 +1,5 @@
+error: global `synced entity Note` requires a `policy` block
+ --> tests/fail/missing_entity_policy.12pm:1:15
+  |
+1 | synced entity Note
+  |               ^^^^ add `policy ... end` or scope the entity with `in Scope`

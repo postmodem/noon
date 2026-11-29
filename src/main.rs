@@ -3,10 +3,13 @@
 #![forbid(unsafe_code)]
 
 mod ast;
+mod check;
 mod diag;
 mod lexer;
 mod parser;
 mod source;
+mod style;
+mod tir;
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -137,16 +140,24 @@ fn dispatch(args: &Args) -> u8 {
 
     let color = std::io::stderr().is_terminal();
     let text = sources.file(file_id).text.clone();
-    match parser::parse(file_id, &text) {
-        Ok(_program) => match args.command.as_str() {
-            "check" => 0,
-            other => {
-                eprintln!("noon: `{other}` is not implemented yet");
-                FAILURE
-            }
-        },
+    let program = match parser::parse(file_id, &text) {
+        Ok(program) => program,
         Err(errors) => {
             eprint!("{}", diag::render(&sources, &errors, color));
+            return FAILURE;
+        }
+    };
+    let _tir = match check::check(program) {
+        Ok(tir) => tir,
+        Err(errors) => {
+            eprint!("{}", diag::render(&sources, &errors, color));
+            return FAILURE;
+        }
+    };
+    match args.command.as_str() {
+        "check" => 0,
+        other => {
+            eprintln!("noon: `{other}` is not implemented yet");
             FAILURE
         }
     }

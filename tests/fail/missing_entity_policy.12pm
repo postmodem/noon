@@ -1,0 +1,3 @@
+synced entity Note
+  body: String
+end

@@ -1,0 +1,432 @@
+//! Typed intermediate representation (`TirProgram`) and type/visibility definitions.
+
+#![allow(dead_code)]
+
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::{self, ColumnModifier, StorageTier, TagTier};
+use crate::source::Span;
+
+/// Static type of any Noon expression, binding, column, or parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ty {
+    Int,
+    Float,
+    Bool,
+    String,
+    Instant,
+    OrderKey,
+    Unit,
+    Viewer,
+    Id(TableRef),
+    Scope(usize),
+    Entity(usize),
+    Component(usize),
+    Enum(usize),
+    Struct(usize),
+    LocalResource(usize),
+    Option(Box<Ty>),
+    Result(Box<Ty>, Box<Ty>),
+    ServerField(Box<Ty>),
+    List(Box<Ty>),
+    NamedTuple(Vec<(String, Ty)>),
+    RouteTarget,
+    StyleRef,
+    TagRef(usize),
+    ComponentRef(usize),
+    /// Placeholder used during error recovery to avoid cascading errors.
+    Error,
+}
+
+impl Ty {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Ty::Error)
+    }
+
+    pub fn is_valid_key_type(&self, tir: &TirProgram) -> bool {
+        match self {
+            Ty::Int | Ty::String | Ty::Id(_) | Ty::OrderKey => true,
+            Ty::Enum(idx) => tir.enums[*idx].is_unit,
+            _ => false,
+        }
+    }
+
+    pub fn display(&self, tir: &TirProgram) -> String {
+        match self {
+            Ty::Int => "Int".into(),
+            Ty::Float => "Float".into(),
+            Ty::Bool => "Bool".into(),
+            Ty::String => "String".into(),
+            Ty::Instant => "Instant".into(),
+            Ty::OrderKey => "OrderKey".into(),
+            Ty::Unit => "Unit".into(),
+            Ty::Viewer => "Viewer".into(),
+            Ty::Id(t) => format!("Id<{}>", tir.table_name(*t)),
+            Ty::Scope(i) => tir.scopes[*i].name.clone(),
+            Ty::Entity(i) => tir.entities[*i].name.clone(),
+            Ty::Component(i) => tir.components[*i].name.clone(),
+            Ty::Enum(i) => tir.enums[*i].name.clone(),
+            Ty::Struct(i) => tir.structs[*i].name.clone(),
+            Ty::LocalResource(i) => tir.local_resources[*i].name.clone(),
+            Ty::Option(inner) => format!("Option<{}>", inner.display(tir)),
+            Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(tir), err.display(tir)),
+            Ty::ServerField(inner) => format!("ServerField<{}>", inner.display(tir)),
+            Ty::List(inner) => format!("[{}]", inner.display(tir)),
+            Ty::NamedTuple(fields) => {
+                let parts: Vec<String> = fields
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", t.display(tir)))
+                    .collect();
+                format!("({})", parts.join(", "))
+            }
+            Ty::RouteTarget => "Route".into(),
+            Ty::StyleRef => "Style".into(),
+            Ty::TagRef(i) => tir.tags[*i].name.clone(),
+            Ty::ComponentRef(i) => tir.components[*i].name.clone(),
+            Ty::Error => "<error>".into(),
+        }
+    }
+}
+
+/// Identifies a table-backed schema declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TableRef {
+    Scope(usize),
+    Entity(usize),
+    Component(usize),
+    Tag(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Visibility {
+    Synced,
+    ServerOnly,
+    ClientLocal,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConstInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumVariantInfo {
+    pub name: String,
+    pub fields: Vec<(String, Ty, bool)>, // (name, ty, has_default)
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumInfo {
+    pub name: String,
+    pub is_unit: bool,
+    pub variants: Vec<EnumVariantInfo>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructInfo {
+    pub name: String,
+    pub fields: Vec<(String, Ty, bool)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub modifier: ColumnModifier,
+    pub has_default: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScopeInfo {
+    pub name: String,
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub has_policy: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct EntityInfo {
+    pub name: String,
+    pub tier: StorageTier,
+    pub scope: Option<usize>,
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub has_policy: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ComponentInfo {
+    pub name: String,
+    pub tier: StorageTier,
+    pub target: TableRef,
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub has_policy: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct TagInfo {
+    pub name: String,
+    pub tier: TagTier,
+    pub target: TableRef,
+    pub has_policy: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalResourceInfo {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct PredicateInfo {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub read_tables: HashSet<TableRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeriveKind {
+    Relational,
+    Compute,
+}
+
+#[derive(Clone, Debug)]
+pub struct DeriveInfo {
+    pub name: String,
+    pub kind: DeriveKind,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub deps: Vec<usize>,
+    pub reads_tables: HashSet<TableRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryInfo {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub reads_tables: HashSet<TableRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct DefInfo {
+    pub name: String,
+    pub local: bool,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct MutationInfo {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct RouteInfo {
+    pub path: String,
+    pub path_params: Vec<String>,
+    pub view_idx: usize,
+    pub params: Vec<(String, Ty)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ViewInfo {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub called_views: HashSet<usize>,
+    pub called_derives: HashSet<usize>,
+    pub called_queries: HashSet<usize>,
+    pub read_tables: HashSet<TableRef>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CheckedStyles {
+    pub theme: Option<CheckedTheme>,
+    pub page: Option<CheckedPage>,
+    pub styles: Vec<CheckedStyle>,
+    pub style_by_name: HashMap<String, usize>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedTheme {
+    pub name: String,
+    pub colors: Vec<(String, String)>,
+    pub dark: Vec<(String, String)>,
+    pub space: Vec<(String, ast::DimLit)>,
+    pub radius: Vec<(String, ast::DimLit)>,
+    pub fonts: Vec<(String, Vec<ast::FontItem>)>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedPage {
+    pub name: String,
+    pub size: String,
+    pub pad: [String; 4], // top, right, bottom, left
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckedStyle {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub span: Span,
+}
+
+/// Complete checked program ready for `rir.rs`, `vir.rs`, and emitters.
+pub struct TirProgram {
+    pub ast: ast::Program,
+    pub consts: Vec<ConstInfo>,
+    pub enums: Vec<EnumInfo>,
+    pub structs: Vec<StructInfo>,
+    pub auth_user: Option<usize>,
+    pub scopes: Vec<ScopeInfo>,
+    pub entities: Vec<EntityInfo>,
+    pub components: Vec<ComponentInfo>,
+    pub tags: Vec<TagInfo>,
+    pub local_resources: Vec<LocalResourceInfo>,
+    pub predicates: Vec<PredicateInfo>,
+    pub derives: Vec<DeriveInfo>,
+    pub derive_order: Vec<usize>,
+    pub queries: Vec<QueryInfo>,
+    pub defs: Vec<DefInfo>,
+    pub mutations: Vec<MutationInfo>,
+    pub routes: Vec<RouteInfo>,
+    pub views: Vec<ViewInfo>,
+    pub styles: CheckedStyles,
+    /// Maps the declaring span of every local variable to `true` if reassigned (`let`), `false` if single-assignment (`const`).
+    pub local_mutated: HashMap<Span, bool>,
+
+    // Name lookup maps
+    pub const_by_name: HashMap<String, usize>,
+    pub enum_by_name: HashMap<String, usize>,
+    pub struct_by_name: HashMap<String, usize>,
+    pub scope_by_name: HashMap<String, usize>,
+    pub entity_by_name: HashMap<String, usize>,
+    pub component_by_name: HashMap<String, usize>,
+    pub tag_by_name: HashMap<String, usize>,
+    pub local_resource_by_name: HashMap<String, usize>,
+    pub predicate_by_name: HashMap<String, usize>,
+    pub derive_by_name: HashMap<String, usize>,
+    pub query_by_name: HashMap<String, usize>,
+    pub def_by_name: HashMap<String, usize>,
+    pub mutation_by_name: HashMap<String, usize>,
+    pub view_by_name: HashMap<String, usize>,
+    pub route_by_view: HashMap<usize, usize>,
+}
+
+impl TirProgram {
+    pub fn empty(ast: ast::Program) -> TirProgram {
+        TirProgram {
+            ast,
+            consts: Vec::new(),
+            enums: Vec::new(),
+            structs: Vec::new(),
+            auth_user: None,
+            scopes: Vec::new(),
+            entities: Vec::new(),
+            components: Vec::new(),
+            tags: Vec::new(),
+            local_resources: Vec::new(),
+            predicates: Vec::new(),
+            derives: Vec::new(),
+            derive_order: Vec::new(),
+            queries: Vec::new(),
+            defs: Vec::new(),
+            mutations: Vec::new(),
+            routes: Vec::new(),
+            views: Vec::new(),
+            styles: CheckedStyles::default(),
+            local_mutated: HashMap::new(),
+            const_by_name: HashMap::new(),
+            enum_by_name: HashMap::new(),
+            struct_by_name: HashMap::new(),
+            scope_by_name: HashMap::new(),
+            entity_by_name: HashMap::new(),
+            component_by_name: HashMap::new(),
+            tag_by_name: HashMap::new(),
+            local_resource_by_name: HashMap::new(),
+            predicate_by_name: HashMap::new(),
+            derive_by_name: HashMap::new(),
+            query_by_name: HashMap::new(),
+            def_by_name: HashMap::new(),
+            mutation_by_name: HashMap::new(),
+            view_by_name: HashMap::new(),
+            route_by_view: HashMap::new(),
+        }
+    }
+
+    pub fn table_name(&self, t: TableRef) -> &str {
+        match t {
+            TableRef::Scope(i) => &self.scopes[i].name,
+            TableRef::Entity(i) => &self.entities[i].name,
+            TableRef::Component(i) => &self.components[i].name,
+            TableRef::Tag(i) => &self.tags[i].name,
+        }
+    }
+
+    pub fn table_visibility(&self, t: TableRef) -> Visibility {
+        match t {
+            TableRef::Scope(_) => Visibility::Synced,
+            TableRef::Entity(i) => match self.entities[i].tier {
+                StorageTier::Synced => Visibility::Synced,
+                StorageTier::Server => Visibility::ServerOnly,
+            },
+            TableRef::Component(i) => match self.components[i].tier {
+                StorageTier::Synced => Visibility::Synced,
+                StorageTier::Server => Visibility::ServerOnly,
+            },
+            TableRef::Tag(i) => match self.tags[i].tier {
+                TagTier::Synced => Visibility::Synced,
+                TagTier::Local => Visibility::ClientLocal,
+            },
+        }
+    }
+
+    pub fn table_columns(&self, t: TableRef) -> &[ColumnInfo] {
+        match t {
+            TableRef::Scope(i) => &self.scopes[i].columns,
+            TableRef::Entity(i) => &self.entities[i].columns,
+            TableRef::Component(i) => &self.components[i].columns,
+            TableRef::Tag(_) => &[],
+        }
+    }
+
+    pub fn table_ty(&self, t: TableRef) -> Ty {
+        match t {
+            TableRef::Scope(i) => Ty::Scope(i),
+            TableRef::Entity(i) => Ty::Entity(i),
+            TableRef::Component(i) => Ty::Component(i),
+            TableRef::Tag(i) => Ty::TagRef(i),
+        }
+    }
+}

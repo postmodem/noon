@@ -1,0 +1,13 @@
+synced entity Note
+  body: String
+
+  policy
+    allow read, update for public
+  end
+end
+
+local tag Selected on Note
+
+mutation select_note(note: Note)
+  add Selected to note
+end

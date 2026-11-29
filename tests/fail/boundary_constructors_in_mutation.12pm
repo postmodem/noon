@@ -1,0 +1,13 @@
+synced entity Note
+  body: String
+  created_at: Instant
+
+  policy
+    allow read, insert for public
+  end
+end
+
+mutation create_note(body: String)
+  new_id: Id<Note> = Id.new()
+  spawn Note(id: new_id, body: body, created_at: Instant.now())
+end

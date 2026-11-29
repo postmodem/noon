@@ -1,0 +1,7 @@
+view List(items: [String])
+  column do
+    each items do |item|
+      p(item)
+    end
+  end
+end

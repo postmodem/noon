@@ -1,0 +1,23 @@
+error: `p` cannot be nested inside `p`
+ --> tests/fail/html5_nesting.12pm:3:5
+  |
+3 |     p("nested")
+  |     ^ use `span` inside `p` or sibling `p` elements
+
+error: block element `column` cannot appear inside `span`
+ --> tests/fail/html5_nesting.12pm:6:5
+  |
+6 |     column do
+  |     ^^^^^^ use a container such as `column`, `row`, or `section` instead
+
+error: block element `p` cannot appear inside `span`
+ --> tests/fail/html5_nesting.12pm:7:7
+  |
+7 |       p("block in span")
+  |       ^ use a container such as `column`, `row`, or `section` instead
+
+error: interactive element `button` cannot be nested inside `button` or `link`
+  --> tests/fail/html5_nesting.12pm:11:5
+   |
+11 |     button("nested button")
+   |     ^^^^^^ move interactive controls outside the enclosing `button` or `link`

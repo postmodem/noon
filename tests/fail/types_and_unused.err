@@ -1,0 +1,11 @@
+error: cannot mix `Int` and `Float` without explicit conversion
+ --> tests/fail/types_and_unused.12pm:2:11
+  |
+2 |   titel = a + b
+  |           ^^^^^ convert explicitly with `.to_float()` or `.to_int()`
+
+error: unused variable `titel`
+ --> tests/fail/types_and_unused.12pm:2:3
+  |
+2 |   titel = a + b
+  |   ^^^^^ prefix with `_` if intentionally unused
