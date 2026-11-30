@@ -21,6 +21,7 @@ const MAX_PASSWORD_BYTES = 256;
 const MAX_VERIFY_MEM = 256 * 1024 * 1024;
 const MAX_SCRYPT_CONCURRENCY = 4;
 const DUMMY_SALT = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
+const NOON_NAMED_ID_NS = Buffer.from("6f2e8c1a4b7d5c9e8a1f0d3e5b7c9a2e", "hex");
 const PHC_B64_RE = /^[A-Za-z0-9+/]+$/;
 
 const DYNAMIC_HEADERS = {
@@ -169,6 +170,50 @@ export function bootstrapSystemTables(sql) {
   sql.exec(SYSTEM_TABLES_DDL);
 }
 
+export function isEmptyDb(sql) {
+  const row = sql.get(
+    "SELECT COUNT(*) AS cnt FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+  );
+  return Number(row ? row.cnt : 0) === 0;
+}
+
+export function hasTable(sql, name) {
+  return (
+    sql.get("SELECT 1 AS ok FROM sqlite_schema WHERE type = 'table' AND name = ?", [name]) !== null
+  );
+}
+
+export function getDbMeta(sql) {
+  if (!hasTable(sql, "noon_meta")) return null;
+  const rows = sql.all("SELECT key, value FROM noon_meta");
+  const out = {};
+  for (const r of rows) out[r.key] = r.value;
+  return out;
+}
+
+export function setDbMeta(sql, key, value) {
+  sql.run(
+    "INSERT INTO noon_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [key, String(value)]
+  );
+}
+
+export function uuidV5(sqlTableName, label) {
+  if (typeof label !== "string" || label.length === 0) {
+    const err = new Error("InvalidNamedId");
+    err.noonTrap = "InvalidNamedId";
+    throw err;
+  }
+  const h = createHash("sha1");
+  h.update(NOON_NAMED_ID_NS);
+  h.update(Buffer.from(`${sqlTableName}\0${label}`, "utf8"));
+  const bytes = h.digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x50;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 export function createSqliteHost(dbPath, ddl, opts = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
@@ -251,6 +296,7 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
   const crypto = {
     sha256Hex,
     randomBytes,
+    uuidV5,
     async hashPassword(plaintext) {
       const norm = String(plaintext).normalize("NFKC");
       const pwBuf = Buffer.from(norm, "utf8");

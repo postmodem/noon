@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{self, ColumnModifier, StorageTier, TagTier};
 use crate::source::Span;
@@ -285,6 +285,38 @@ pub struct ServerActionInfo {
     pub span: Span,
 }
 
+#[derive(Clone, Debug)]
+pub struct SeedInfo {
+    pub name: String,
+    pub is_bootstrap: bool,
+    pub params: Vec<(String, Ty, bool)>,
+    pub ret: Ty,
+    pub applies: BTreeSet<String>,
+    pub direct_writes: BTreeSet<TableRef>,
+    pub transitive_writes: BTreeSet<TableRef>,
+    pub uses_password_hash_direct: bool,
+    pub uses_password_hash_via: BTreeSet<String>,
+    pub may_hash: bool,
+    pub may_write: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum EnsureLookup {
+    Id,
+    UniqueIndex {
+        index_name: String,
+        /// `(arg_name_in_noon, sql_col_name, col_ty)` pairs for the WHERE clause.
+        key_cols: Vec<(String, String, Ty)>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct EnsureOp {
+    pub target: TableRef,
+    pub lookup: EnsureLookup,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RouteAuthGateInfo {
     pub kind: ast::RouteAuthGateKind,
@@ -468,6 +500,8 @@ pub struct TirProgram {
     pub defs: Vec<DefInfo>,
     pub mutations: Vec<MutationInfo>,
     pub server_actions: Vec<ServerActionInfo>,
+    pub seeds: Vec<SeedInfo>,
+    pub seed_order: Vec<usize>,
     pub routes: Vec<RouteInfo>,
     pub views: Vec<ViewInfo>,
     pub styles: CheckedStyles,
@@ -477,6 +511,10 @@ pub struct TirProgram {
     pub relational_queries: HashMap<Span, RelationalQuery>,
     /// Statement-position receiver entity mutation ops indexed by expression span.
     pub entity_ops: HashMap<Span, EntityOp>,
+    /// Resolved `ensure Table(by: ...)` operations indexed by expression span.
+    pub ensure_ops: HashMap<Span, EnsureOp>,
+    /// Resolved target tables for `Id.named(...)` calls indexed by expression span.
+    pub named_id_targets: HashMap<Span, TableRef>,
     /// Bare zero-arg `def`/`client def` calls indexed by identifier span.
     pub zero_arg_def_calls: HashMap<Span, usize>,
     /// Bare zero-arg `derive` calls indexed by identifier span.
@@ -507,6 +545,7 @@ pub struct TirProgram {
     pub def_by_name: HashMap<String, usize>,
     pub mutation_by_name: HashMap<String, usize>,
     pub server_action_by_name: HashMap<String, usize>,
+    pub seed_by_name: HashMap<String, usize>,
     pub view_by_name: HashMap<String, usize>,
     pub route_by_view: HashMap<usize, usize>,
 }
@@ -531,12 +570,16 @@ impl TirProgram {
             defs: Vec::new(),
             mutations: Vec::new(),
             server_actions: Vec::new(),
+            seeds: Vec::new(),
+            seed_order: Vec::new(),
             routes: Vec::new(),
             views: Vec::new(),
             styles: CheckedStyles::default(),
             policies: HashMap::new(),
             relational_queries: HashMap::new(),
             entity_ops: HashMap::new(),
+            ensure_ops: HashMap::new(),
+            named_id_targets: HashMap::new(),
             zero_arg_def_calls: HashMap::new(),
             zero_arg_derive_calls: HashMap::new(),
             zero_arg_predicate_calls: HashMap::new(),
@@ -558,6 +601,7 @@ impl TirProgram {
             def_by_name: HashMap::new(),
             mutation_by_name: HashMap::new(),
             server_action_by_name: HashMap::new(),
+            seed_by_name: HashMap::new(),
             view_by_name: HashMap::new(),
             route_by_view: HashMap::new(),
         }

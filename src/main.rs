@@ -24,13 +24,14 @@ use source::SourceMap;
 
 const USAGE: &str = "\
 Usage:
-  noon check FILE                         type-check, policy-check, and validate FILE
-  noon plan FILE                          print schema_version, guards, SQL slices, and CSS budget
-  noon build FILE [-o DIR]                compile server, client, SQL, and CSS bundle
-  noon run FILE [--port N] [--db PATH] [--secure-cookies]  compile and serve locally on Node 22+
-  noon drive FILE [SCRIPT | -]            run deterministic multi-client simulation
-  noon emit-sql FILE                      print generated SQLite DDL and query SQL
-  noon emit-css FILE                      print generated @layer atomic CSS
+  noon check FILE [--migrations DIR]                         type-check, policy-check, and validate FILE
+  noon plan FILE [--migrations DIR]                          print schema_version, guards, SQL slices, and CSS budget
+  noon build FILE [-o DIR] [--migrations DIR]                compile server, client, SQL, and CSS bundle
+  noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]
+  noon seed FILE <SeedName> --db PATH [--migrations DIR] [--env dev|prod] [--arg JSON] [--json]
+  noon drive FILE [SCRIPT | -] [--migrations DIR]            run deterministic multi-client simulation
+  noon emit-sql FILE                                         print generated SQLite DDL and query SQL
+  noon emit-css FILE                                         print generated @layer atomic CSS
   noon --version | --help
 
 Environment:
@@ -46,6 +47,11 @@ struct Args {
     out: Option<PathBuf>,
     port: Option<u16>,
     db: Option<PathBuf>,
+    migrations: Option<PathBuf>,
+    env: Option<String>,
+    seed_name: Option<String>,
+    arg_json: Option<String>,
+    json_out: bool,
     secure_cookies: bool,
     script: Option<PathBuf>,
 }
@@ -79,7 +85,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let command = iter.next().ok_or("no command given")?.clone();
     if !matches!(
         command.as_str(),
-        "check" | "plan" | "build" | "run" | "drive" | "emit-sql" | "emit-css"
+        "check" | "plan" | "build" | "run" | "seed" | "drive" | "emit-sql" | "emit-css"
     ) {
         return Err(format!("unknown command `{command}`"));
     }
@@ -88,6 +94,11 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out = None;
     let mut port = None;
     let mut db = None;
+    let mut migrations = None;
+    let mut env = None;
+    let mut seed_name = None;
+    let mut arg_json = None;
+    let mut json_out = false;
     let mut secure_cookies = false;
     let mut script = None;
 
@@ -104,9 +115,38 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .map_err(|_| format!("invalid port `{raw_port}`"))?;
                 port = Some(parsed);
             }
-            "--db" if command == "run" => {
+            "--db" if matches!(command.as_str(), "run" | "seed") => {
                 let p = iter.next().ok_or("`--db` needs a database path")?;
                 db = Some(PathBuf::from(p));
+            }
+            "--migrations"
+                if matches!(
+                    command.as_str(),
+                    "check" | "plan" | "build" | "run" | "seed" | "drive"
+                ) =>
+            {
+                let p = iter.next().ok_or("`--migrations` needs a directory path")?;
+                migrations = Some(PathBuf::from(p));
+            }
+            "--env" if matches!(command.as_str(), "run" | "seed") => {
+                let v = iter.next().ok_or("`--env` needs `dev` or `prod`")?;
+                if v != "dev" && v != "prod" {
+                    return Err(format!(
+                        "invalid `--env` value `{v}` (expected `dev` or `prod`)"
+                    ));
+                }
+                env = Some(v.clone());
+            }
+            "--seed" if command == "run" => {
+                let s = iter.next().ok_or("`--seed` needs a seed name")?;
+                seed_name = Some(s.clone());
+            }
+            "--arg" if command == "seed" => {
+                let j = iter.next().ok_or("`--arg` needs a JSON object")?;
+                arg_json = Some(j.clone());
+            }
+            "--json" if command == "seed" => {
+                json_out = true;
             }
             "--secure-cookies" if command == "run" => {
                 secure_cookies = true;
@@ -119,6 +159,8 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     file = Some(PathBuf::from(positional));
                 } else if command == "drive" && script.is_none() {
                     script = Some(PathBuf::from(positional));
+                } else if command == "seed" && seed_name.is_none() {
+                    seed_name = Some(positional.to_string());
                 } else {
                     return Err(format!("unexpected argument `{positional}`"));
                 }
@@ -127,19 +169,38 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     }
 
     let file = file.ok_or("no source file given")?;
+    if command == "seed" {
+        if seed_name.is_none() {
+            return Err("`noon seed` requires a `<SeedName>`".into());
+        }
+        if db.is_none() {
+            return Err("`noon seed` requires `--db PATH`".into());
+        }
+    }
     Ok(Args {
         command,
         file,
         out,
         port,
         db,
+        migrations,
+        env,
+        seed_name,
+        arg_json,
+        json_out,
         secure_cookies,
         script,
     })
 }
 
 fn dispatch(args: &Args) -> u8 {
-    let _ = (&args.out, args.port, &args.db, &args.script);
+    let _ = (
+        &args.out,
+        args.port,
+        &args.db,
+        &args.migrations,
+        &args.script,
+    );
     let mut sources = SourceMap::new();
     let file_id = match load_file(&mut sources, &args.file) {
         Ok(id) => id,
@@ -203,15 +264,63 @@ fn dispatch(args: &Args) -> u8 {
             }
         }
         "run" => {
+            if let Some(sname) = args.seed_name.as_deref() {
+                match tir.seed_by_name.get(sname) {
+                    None => {
+                        eprintln!("noon: unknown seed `{sname}`");
+                        return FAILURE;
+                    }
+                    Some(&idx) => {
+                        let req: Vec<&str> = tir.seeds[idx]
+                            .params
+                            .iter()
+                            .filter(|(_, _, has_def)| !has_def)
+                            .map(|(n, _, _)| n.as_str())
+                            .collect();
+                        if !req.is_empty() {
+                            eprintln!(
+                                "noon: `--seed {sname}` requires parameters ({}); use `noon seed` with `--arg` instead",
+                                req.join(", ")
+                            );
+                            return FAILURE;
+                        }
+                    }
+                }
+            }
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
             emit::run_server(
                 &tir,
                 &rir,
                 &vir,
-                args.port.unwrap_or(3000),
-                args.db.as_deref(),
-                args.secure_cookies,
+                &emit::RunServerOpts {
+                    port: args.port.unwrap_or(3000),
+                    db: args.db.as_deref(),
+                    secure_cookies: args.secure_cookies,
+                    env: args.env.as_deref(),
+                    seed: args.seed_name.as_deref(),
+                },
+            )
+        }
+        "seed" => {
+            let sname = args.seed_name.as_deref().unwrap();
+            if !tir.seed_by_name.contains_key(sname) {
+                eprintln!("noon: unknown seed `{sname}`");
+                return FAILURE;
+            }
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            emit::run_seed(
+                &tir,
+                &rir,
+                &vir,
+                &emit::RunSeedOpts {
+                    seed_name: sname,
+                    db: args.db.as_deref().unwrap(),
+                    env: args.env.as_deref(),
+                    arg_json: args.arg_json.as_deref(),
+                    json_out: args.json_out,
+                },
             )
         }
         "drive" => {

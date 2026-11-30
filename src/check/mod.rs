@@ -3,7 +3,7 @@
 mod expr;
 mod view;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
@@ -31,6 +31,7 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     check_queries(&mut tir, &mut errors);
     check_mutations(&mut tir, &mut errors);
     check_server_actions(&mut tir, &mut errors);
+    check_seeds(&mut tir, &mut errors);
     check_routes_and_views(&mut tir, &mut errors);
     check_client_viewer_policy(&tir, &mut errors);
 
@@ -303,6 +304,26 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         span: item.span,
                     });
                     tir.server_action_by_name.insert(a.name.name.clone(), idx);
+                }
+            }
+            ast::ItemKind::Seed(s) => {
+                if register_type(&s.name, errors) {
+                    let idx = tir.seeds.len();
+                    tir.seeds.push(SeedInfo {
+                        name: s.name.name.clone(),
+                        is_bootstrap: s.is_bootstrap,
+                        params: Vec::new(),
+                        ret: Ty::Unit,
+                        applies: BTreeSet::new(),
+                        direct_writes: BTreeSet::new(),
+                        transitive_writes: BTreeSet::new(),
+                        uses_password_hash_direct: false,
+                        uses_password_hash_via: BTreeSet::new(),
+                        may_hash: false,
+                        may_write: false,
+                        span: item.span,
+                    });
+                    tir.seed_by_name.insert(s.name.name.clone(), idx);
                 }
             }
             ast::ItemKind::View(v) => {
@@ -650,6 +671,37 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         .unwrap_or(Ty::Unit);
                     tir.server_actions[idx].params = params;
                     tir.server_actions[idx].ret = ret;
+                }
+            }
+            ast::ItemKind::Seed(s) => {
+                if let Some(ep) = s.empty_parens {
+                    let kind = if s.is_bootstrap {
+                        "zero-parameter `bootstrap seed`"
+                    } else {
+                        "zero-parameter `seed`"
+                    };
+                    errors.push(empty_parens_decl_diag(kind, &s.name.name, ep));
+                }
+                if let Some(&idx) = tir.seed_by_name.get(&s.name.name) {
+                    let mut seen = HashSet::new();
+                    let mut params = Vec::new();
+                    for p in &s.params {
+                        if !seen.insert(p.name.name.clone()) {
+                            errors.push(Diagnostic::new(
+                                format!("duplicate parameter `{}`", p.name.name),
+                                p.name.span,
+                            ));
+                        }
+                        let ty = resolve_type(tir, &p.ty, errors);
+                        params.push((p.name.name.clone(), ty, p.default.is_some()));
+                    }
+                    let ret = s
+                        .ret
+                        .as_ref()
+                        .map(|t| resolve_type(tir, t, errors))
+                        .unwrap_or(Ty::Unit);
+                    tir.seeds[idx].params = params;
+                    tir.seeds[idx].ret = ret;
                 }
             }
             ast::ItemKind::View(v) => {
@@ -2213,20 +2265,249 @@ fn check_server_actions(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
 
             // Enforce crypto-before-write invariant so async `Password.*` never executes
             // inside an open SQLite `BEGIN IMMEDIATE` transaction.
-            let _ = check_crypto_before_write_block(tir, &a.body, false, errors);
+            let _ = check_crypto_before_write_block(tir, &a.body, false, false, errors);
         }
     }
 }
 
-fn check_crypto_before_write_block(
+fn check_seeds(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
+    let items = tir.ast.items.clone();
+    let mut adj: Vec<Vec<(usize, Span)>> = vec![Vec::new(); tir.seeds.len()];
+    let mut seed_bodies: Vec<Option<ast::Block>> = vec![None; tir.seeds.len()];
+
+    for item in &items {
+        if let ast::ItemKind::Seed(s) = &item.kind
+            && let Some(&idx) = tir.seed_by_name.get(&s.name.name)
+        {
+            let params = tir.seeds[idx].params.clone();
+            let ret = tir.seeds[idx].ret.clone();
+
+            for (p_ast, (pname, pty, _)) in s.params.iter().zip(params.iter()) {
+                if let Some(bad) = forbidden_seed_type(tir, pty, false) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`seed {}` parameter `{pname}` cannot use type `{bad}`",
+                                s.name.name
+                            ),
+                            p_ast.span,
+                        )
+                        .label("seed parameters must be scalars, handles, `Id<T>`, records, enums, `Option`, or lists"),
+                    );
+                }
+                if let Some(def_expr) = &p_ast.default {
+                    let mut c = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
+                    let got = c.check_expr(def_expr, Some(pty));
+                    if !got.is_error() && !pty.is_error() && got != *pty {
+                        c.error(
+                            format!(
+                                "default for seed parameter `{pname}` has type `{}`, expected `{}`",
+                                got.display(c.tir),
+                                pty.display(c.tir)
+                            ),
+                            def_expr.span,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            if let Some(bad) = forbidden_seed_type(tir, &ret, true) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("`seed {}` cannot return type `{bad}`", s.name.name),
+                        s.ret.as_ref().map(|t| t.span).unwrap_or(s.name.span),
+                    )
+                    .label("seed return types cannot contain `Viewer`, `ClientResource`, `RouteTarget`, `Stamped`, `Component`, or `Result`"),
+                );
+            }
+
+            let mut checker = expr::ExprChecker::new(
+                tir,
+                expr::ContextKind::Seed {
+                    is_bootstrap: s.is_bootstrap,
+                },
+                errors,
+            );
+            checker.expected_return = Some(ret.clone());
+            for (p_ast, (pname, pty, _)) in s.params.iter().zip(params.iter()) {
+                checker.bind_param(pname.clone(), pty.clone(), p_ast.name.span);
+            }
+            let body_ty = checker.check_block(&s.body, Some(&ret));
+            checker.finish_scope_checks();
+            let written_tables = checker.written_tables.clone();
+            let applied_seeds = checker.applied_seeds.clone();
+            let uses_password = checker.uses_password;
+            if ret != Ty::Unit
+                && !body_ty.is_error()
+                && body_ty != Ty::Never
+                && !ret.is_error()
+                && body_ty != ret
+            {
+                checker.error(
+                    format!(
+                        "`seed {}` returns `{}`, expected `{}`",
+                        s.name.name,
+                        body_ty.display(checker.tir),
+                        ret.display(checker.tir)
+                    ),
+                    s.body.span,
+                    None,
+                );
+            }
+            drop(checker);
+
+            tir.seeds[idx].direct_writes = written_tables;
+            tir.seeds[idx].uses_password_hash_direct = uses_password;
+            for &(sub_idx, sp) in &applied_seeds {
+                let sub_name = tir.seeds[sub_idx].name.clone();
+                tir.seeds[idx].applies.insert(sub_name);
+                adj[idx].push((sub_idx, sp));
+            }
+            seed_bodies[idx] = Some(s.body.clone());
+        }
+    }
+
+    // Check acyclic seed DAG and compute topological order (callees before callers).
+    let n = tir.seeds.len();
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut order: Vec<usize> = Vec::new();
+    for i in 0..n {
+        if state[i] == 0 {
+            dfs_seed_dag(i, &adj, tir, &mut state, &mut stack, &mut order, errors);
+        }
+    }
+    tir.seed_order = order.clone();
+
+    // Propagate `(may_hash, may_write)`, `transitive_writes`, and `uses_password_hash_via` bottom-up.
+    for &idx in &order {
+        let mut may_hash = tir.seeds[idx].uses_password_hash_direct;
+        let mut may_write = !tir.seeds[idx].direct_writes.is_empty();
+        let mut trans_writes = tir.seeds[idx].direct_writes.clone();
+        let mut hash_via = BTreeSet::new();
+        for &(sub_idx, _) in &adj[idx] {
+            if tir.seeds[sub_idx].may_hash {
+                may_hash = true;
+                hash_via.insert(tir.seeds[sub_idx].name.clone());
+            }
+            if tir.seeds[sub_idx].may_write {
+                may_write = true;
+            }
+            let sub_w = tir.seeds[sub_idx].transitive_writes.clone();
+            trans_writes.extend(sub_w);
+        }
+        tir.seeds[idx].may_hash = may_hash;
+        tir.seeds[idx].may_write = may_write;
+        tir.seeds[idx].transitive_writes = trans_writes;
+        tir.seeds[idx].uses_password_hash_via = hash_via;
+    }
+
+    // Whole-DAG crypto-before-write check for every seed.
+    for body in seed_bodies.iter().flatten() {
+        let _ = check_crypto_before_write_block(tir, body, false, true, errors);
+    }
+}
+
+fn dfs_seed_dag(
+    u: usize,
+    adj: &[Vec<(usize, Span)>],
+    tir: &TirProgram,
+    state: &mut [u8],
+    stack: &mut Vec<usize>,
+    order: &mut Vec<usize>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    state[u] = 1;
+    stack.push(u);
+    for &(v, sp) in &adj[u] {
+        if state[v] == 1 {
+            let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+            let mut cycle_names: Vec<&str> = stack[pos..]
+                .iter()
+                .map(|&idx| tir.seeds[idx].name.as_str())
+                .collect();
+            cycle_names.push(tir.seeds[v].name.as_str());
+            errors.push(
+                Diagnostic::new(format!("seed cycle: {}", cycle_names.join(" -> ")), sp)
+                    .label("seed `apply` graph must be acyclic"),
+            );
+        } else if state[v] == 0 {
+            dfs_seed_dag(v, adj, tir, state, stack, order, errors);
+        }
+    }
+    stack.pop();
+    state[u] = 2;
+    order.push(u);
+}
+
+fn forbidden_seed_type(tir: &TirProgram, ty: &Ty, allow_unit: bool) -> Option<String> {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    forbidden_seed_type_rec(
+        tir,
+        ty,
+        allow_unit,
+        &mut visited_structs,
+        &mut visited_enums,
+    )
+}
+
+fn forbidden_seed_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    allow_unit: bool,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> Option<String> {
+    match ty {
+        Ty::Unit if allow_unit => None,
+        Ty::Unit
+        | Ty::Viewer
+        | Ty::ClientResource(_)
+        | Ty::RouteTarget
+        | Ty::Stamped(_)
+        | Ty::Component(_)
+        | Ty::TagRef(_)
+        | Ty::Result(_, _) => Some(ty.display(tir)),
+        Ty::Option(inner) | Ty::List(inner) => {
+            forbidden_seed_type_rec(tir, inner, false, visited_structs, visited_enums)
+        }
+        Ty::NamedTuple(fs) => fs.iter().find_map(|(_, t)| {
+            forbidden_seed_type_rec(tir, t, false, visited_structs, visited_enums)
+        }),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return None;
+            }
+            tir.structs[*i].fields.iter().find_map(|(_, t, _)| {
+                forbidden_seed_type_rec(tir, t, false, visited_structs, visited_enums)
+            })
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return None;
+            }
+            tir.enums[*i].variants.iter().find_map(|v| {
+                v.fields.iter().find_map(|(_, t, _)| {
+                    forbidden_seed_type_rec(tir, t, false, visited_structs, visited_enums)
+                })
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn check_crypto_before_write_block(
     tir: &TirProgram,
     block: &ast::Block,
     mut wrote: bool,
+    is_seed: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> (bool, bool) {
     let mut diverges = false;
     for stmt in &block.stmts {
-        let (st_wrote, st_div) = check_crypto_before_write_stmt(tir, stmt, wrote, errors);
+        let (st_wrote, st_div) = check_crypto_before_write_stmt(tir, stmt, wrote, is_seed, errors);
         wrote = st_wrote;
         if st_div {
             diverges = true;
@@ -2240,16 +2521,17 @@ fn check_crypto_before_write_stmt(
     tir: &TirProgram,
     stmt: &ast::Stmt,
     wrote: bool,
+    is_seed: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> (bool, bool) {
     match &stmt.kind {
         ast::StmtKind::Assign { value, .. } => {
-            let (w, d) = check_crypto_before_write_expr(tir, value, wrote, errors);
+            let (w, d) = check_crypto_before_write_expr(tir, value, wrote, is_seed, errors);
             (w, d)
         }
         ast::StmtKind::Return(opt) => {
             let w = if let Some(e) = opt {
-                check_crypto_before_write_expr(tir, e, wrote, errors).0
+                check_crypto_before_write_expr(tir, e, wrote, is_seed, errors).0
             } else {
                 wrote
             };
@@ -2257,14 +2539,15 @@ fn check_crypto_before_write_stmt(
         }
         ast::StmtKind::Break | ast::StmtKind::Continue | ast::StmtKind::Next => (wrote, false),
         ast::StmtKind::While { cond, body } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
-            let (body_w, body_div) = check_crypto_before_write_block(tir, body, w1, errors);
+            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
+            let (body_w, body_div) =
+                check_crypto_before_write_block(tir, body, w1, is_seed, errors);
             // If a non-diverging iteration can write, re-check the condition and body with `wrote = true`
             // so a second iteration cannot call `Password.*` after a write.
             if !w1 && body_w && !body_div {
                 let mut loop_errs = Vec::new();
-                let _ = check_crypto_before_write_expr(tir, cond, true, &mut loop_errs);
-                let _ = check_crypto_before_write_block(tir, body, true, &mut loop_errs);
+                let _ = check_crypto_before_write_expr(tir, cond, true, is_seed, &mut loop_errs);
+                let _ = check_crypto_before_write_block(tir, body, true, is_seed, &mut loop_errs);
                 errors.extend(loop_errs);
             }
             (w1 || (body_w && !body_div), false)
@@ -2272,56 +2555,57 @@ fn check_crypto_before_write_stmt(
         ast::StmtKind::Each {
             collection, body, ..
         } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, collection, wrote, errors);
-            let (body_w, body_div) = check_crypto_before_write_block(tir, body, w1, errors);
+            let (w1, _) = check_crypto_before_write_expr(tir, collection, wrote, is_seed, errors);
+            let (body_w, body_div) =
+                check_crypto_before_write_block(tir, body, w1, is_seed, errors);
             if !w1 && body_w && !body_div {
-                let _ = check_crypto_before_write_block(tir, body, true, errors);
+                let _ = check_crypto_before_write_block(tir, body, true, is_seed, errors);
             }
             (w1 || (body_w && !body_div), false)
         }
         ast::StmtKind::PostfixIf {
             stmt: inner, cond, ..
         } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
-            let (w2, d2) = check_crypto_before_write_stmt(tir, inner, w1, errors);
+            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
+            let (w2, d2) = check_crypto_before_write_stmt(tir, inner, w1, is_seed, errors);
             (w1 || (w2 && !d2), false)
         }
         ast::StmtKind::Spawn { args, scope, .. } => {
             let mut w = wrote;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             if let Some(sc) = scope {
-                w = check_crypto_before_write_expr(tir, sc, w, errors).0;
+                w = check_crypto_before_write_expr(tir, sc, w, is_seed, errors).0;
             }
             let _ = w;
             (true, false)
         }
         ast::StmtKind::Update { target, args } => {
-            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             let _ = w;
             (true, false)
         }
         ast::StmtKind::Despawn { target } => {
-            let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+            let _ = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors);
             (true, false)
         }
         ast::StmtKind::SetComponent { target, args, .. } => {
-            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             let _ = w;
             (true, false)
         }
         ast::StmtKind::Remove { target, .. } | ast::StmtKind::AddTag { target, .. } => {
-            let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+            let _ = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors);
             (true, false)
         }
-        ast::StmtKind::Expr(e) => check_crypto_before_write_expr(tir, e, wrote, errors),
+        ast::StmtKind::Expr(e) => check_crypto_before_write_expr(tir, e, wrote, is_seed, errors),
         _ => (wrote, false),
     }
 }
@@ -2330,6 +2614,7 @@ fn check_crypto_before_write_expr(
     tir: &TirProgram,
     expr: &ast::Expr,
     wrote: bool,
+    is_seed: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> (bool, bool) {
     if tir.entity_ops.contains_key(&expr.span) {
@@ -2337,14 +2622,14 @@ fn check_crypto_before_write_expr(
         // check sub-expressions first, then mark written.
         match &expr.kind {
             ast::ExprKind::MethodCall { target, args, .. } => {
-                let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+                let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
                 for a in args {
-                    w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                    w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
                 }
                 let _ = w;
             }
             ast::ExprKind::Field { target, .. } => {
-                let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+                let _ = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors);
             }
             _ => {}
         }
@@ -2352,6 +2637,39 @@ fn check_crypto_before_write_expr(
     }
 
     match &expr.kind {
+        ast::ExprKind::Ensure { args, .. } => {
+            let mut w = wrote;
+            for a in args.iter().skip(1) {
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::ExprKind::Apply { name, args, .. } => {
+            let mut w = wrote;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
+            }
+            if let Some(&s_idx) = tir.seed_by_name.get(&name.name) {
+                let sub = &tir.seeds[s_idx];
+                if w && sub.may_hash {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "cannot call `Password.hash` or hashing seed `{}` after a database write",
+                                name.name
+                            ),
+                            expr.span,
+                        )
+                        .label(
+                            "hash passwords and apply user-hashing seeds before writing to the database",
+                        ),
+                    );
+                }
+                return (w || sub.may_write, false);
+            }
+            (w, false)
+        }
         ast::ExprKind::Field { target, field } => {
             if let ast::ExprKind::TypeRef(tn) = &target.kind
                 && tn == "Session"
@@ -2359,7 +2677,7 @@ fn check_crypto_before_write_expr(
             {
                 return (true, false);
             }
-            check_crypto_before_write_expr(tir, target, wrote, errors)
+            check_crypto_before_write_expr(tir, target, wrote, is_seed, errors)
         }
         ast::ExprKind::MethodCall {
             target,
@@ -2371,16 +2689,26 @@ fn check_crypto_before_write_expr(
                 if tn == "Password" && matches!(method.name.as_str(), "hash" | "verify") {
                     let mut w = wrote;
                     for a in args {
-                        w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                        w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
                     }
                     if w {
-                        errors.push(
-                            Diagnostic::new(
-                                "`Password` calls cannot appear after database or session writes in a `server action`",
-                                expr.span,
-                            )
-                            .label("compute `Password.hash` or `Password.verify` before writing to the database or session"),
-                        );
+                        if is_seed {
+                            errors.push(
+                                Diagnostic::new(
+                                    "cannot call `Password.hash` after a database write",
+                                    expr.span,
+                                )
+                                .label("hash passwords and apply user-hashing seeds before writing to the database"),
+                            );
+                        } else {
+                            errors.push(
+                                Diagnostic::new(
+                                    "`Password` calls cannot appear after database or session writes in a `server action`",
+                                    expr.span,
+                                )
+                                .label("compute `Password.hash` or `Password.verify` before writing to the database or session"),
+                            );
+                        }
                     }
                     return (w, false);
                 }
@@ -2389,48 +2717,48 @@ fn check_crypto_before_write_expr(
                 {
                     let mut w = wrote;
                     for a in args {
-                        w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                        w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
                     }
                     let _ = w;
                     return (true, false);
                 }
             }
-            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             (w, false)
         }
         ast::ExprKind::MethodBlock {
             target, args, body, ..
         } => {
-            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
-            let (bw, _) = check_crypto_before_write_expr(tir, body, w, errors);
+            let (bw, _) = check_crypto_before_write_expr(tir, body, w, is_seed, errors);
             (w || bw, false)
         }
         ast::ExprKind::Call { callee, args, .. } => {
-            let mut w = check_crypto_before_write_expr(tir, callee, wrote, errors).0;
+            let mut w = check_crypto_before_write_expr(tir, callee, wrote, is_seed, errors).0;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             (w, false)
         }
         ast::ExprKind::EnumVariant { args, .. } => {
             let mut w = wrote;
             for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             (w, false)
         }
         ast::ExprKind::Unary { expr: inner, .. } => {
-            check_crypto_before_write_expr(tir, inner, wrote, errors)
+            check_crypto_before_write_expr(tir, inner, wrote, is_seed, errors)
         }
         ast::ExprKind::Binary { left, right, .. } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, left, wrote, errors);
-            let (w2, _) = check_crypto_before_write_expr(tir, right, w1, errors);
+            let (w1, _) = check_crypto_before_write_expr(tir, left, wrote, is_seed, errors);
+            let (w2, _) = check_crypto_before_write_expr(tir, right, w1, is_seed, errors);
             (w2, false)
         }
         ast::ExprKind::Ternary {
@@ -2438,27 +2766,27 @@ fn check_crypto_before_write_expr(
             then_expr,
             else_expr,
         } => {
-            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
-            let (wt, dt) = check_crypto_before_write_expr(tir, then_expr, w0, errors);
-            let (we, de) = check_crypto_before_write_expr(tir, else_expr, w0, errors);
+            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
+            let (wt, dt) = check_crypto_before_write_expr(tir, then_expr, w0, is_seed, errors);
+            let (we, de) = check_crypto_before_write_expr(tir, else_expr, w0, is_seed, errors);
             (w0 || (wt && !dt) || (we && !de), dt && de)
         }
         ast::ExprKind::Index { target, index } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, target, wrote, errors);
-            let (w2, _) = check_crypto_before_write_expr(tir, index, w1, errors);
+            let (w1, _) = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors);
+            let (w2, _) = check_crypto_before_write_expr(tir, index, w1, is_seed, errors);
             (w2, false)
         }
         ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
             let mut w = wrote;
             for x in xs {
-                w = check_crypto_before_write_expr(tir, x, w, errors).0;
+                w = check_crypto_before_write_expr(tir, x, w, is_seed, errors).0;
             }
             (w, false)
         }
         ast::ExprKind::NamedTuple(fs) => {
             let mut w = wrote;
             for (_, x) in fs {
-                w = check_crypto_before_write_expr(tir, x, w, errors).0;
+                w = check_crypto_before_write_expr(tir, x, w, is_seed, errors).0;
             }
             (w, false)
         }
@@ -2466,7 +2794,7 @@ fn check_crypto_before_write_expr(
             let mut w = wrote;
             for p in parts {
                 if let ast::StrPart::Expr(e) = p {
-                    w = check_crypto_before_write_expr(tir, e, w, errors).0;
+                    w = check_crypto_before_write_expr(tir, e, w, is_seed, errors).0;
                 }
             }
             (w, false)
@@ -2477,10 +2805,10 @@ fn check_crypto_before_write_expr(
             else_block,
             ..
         } => {
-            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
-            let (wt, dt) = check_crypto_before_write_block(tir, then_block, w0, errors);
+            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
+            let (wt, dt) = check_crypto_before_write_block(tir, then_block, w0, is_seed, errors);
             if let Some(eb) = else_block {
-                let (we, de) = check_crypto_before_write_block(tir, eb, w0, errors);
+                let (we, de) = check_crypto_before_write_block(tir, eb, w0, is_seed, errors);
                 (w0 || (wt && !dt) || (we && !de), dt && de)
             } else {
                 (w0 || (wt && !dt), false)
@@ -2491,11 +2819,11 @@ fn check_crypto_before_write_expr(
             arms,
             else_block,
         } => {
-            let (w0, _) = check_crypto_before_write_expr(tir, subject, wrote, errors);
+            let (w0, _) = check_crypto_before_write_expr(tir, subject, wrote, is_seed, errors);
             let mut any_non_div_wrote = false;
             let mut all_div = true;
             for arm in arms {
-                let (wa, da) = check_crypto_before_write_block(tir, &arm.body, w0, errors);
+                let (wa, da) = check_crypto_before_write_block(tir, &arm.body, w0, is_seed, errors);
                 if !da {
                     all_div = false;
                     if wa {
@@ -2504,7 +2832,7 @@ fn check_crypto_before_write_expr(
                 }
             }
             if let Some(eb) = else_block {
-                let (we, de) = check_crypto_before_write_block(tir, eb, w0, errors);
+                let (we, de) = check_crypto_before_write_block(tir, eb, w0, is_seed, errors);
                 if !de {
                     all_div = false;
                     if we {
@@ -2513,6 +2841,17 @@ fn check_crypto_before_write_expr(
                 }
             }
             (w0 || any_non_div_wrote, all_div && !arms.is_empty())
+        }
+        ast::ExprKind::Each {
+            collection, body, ..
+        } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, collection, wrote, is_seed, errors);
+            let (body_w, body_div) =
+                check_crypto_before_write_block(tir, body, w1, is_seed, errors);
+            if !w1 && body_w && !body_div {
+                let _ = check_crypto_before_write_block(tir, body, true, is_seed, errors);
+            }
+            (w1 || (body_w && !body_div), false)
         }
         _ => (wrote, false),
     }

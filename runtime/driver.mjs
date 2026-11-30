@@ -18,6 +18,61 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   });
   const server = createServerHandler(app, host, assets);
   const clients = new Map();
+  const bindings = new Map();
+
+  function expandBindings(str, escapeForJsonString, lineNo) {
+    let out = "";
+    let i = 0;
+    while (i < str.length) {
+      if (str[i] === "$") {
+        if (str[i + 1] === "$") {
+          out += "$";
+          i += 2;
+          continue;
+        }
+        const m = /^\$([a-z_][a-z0-9_]*(?:\.[a-z_][a-z0-9_]*)*)/.exec(str.slice(i));
+        if (m) {
+          const full = m[1];
+          const parts = full.split(".");
+          const alias = parts[0];
+          if (!bindings.has(alias)) {
+            throw new Error(`line ${lineNo + 1}: undefined binding \`$${alias}\``);
+          }
+          let cur = bindings.get(alias);
+          for (let p = 1; p < parts.length; p++) {
+            const key = parts[p];
+            if (
+              cur === null ||
+              typeof cur !== "object" ||
+              Array.isArray(cur) ||
+              !Object.prototype.hasOwnProperty.call(cur, key)
+            ) {
+              throw new Error(`line ${lineNo + 1}: missing field \`${key}\` on \`$${full}\``);
+            }
+            cur = cur[key];
+          }
+          if (
+            cur !== null &&
+            typeof cur !== "string" &&
+            typeof cur !== "number" &&
+            typeof cur !== "boolean"
+          ) {
+            throw new Error(`line ${lineNo + 1}: binding \`$${full}\` is not a primitive value`);
+          }
+          if (typeof cur === "string" && escapeForJsonString) {
+            out += JSON.stringify(cur).slice(1, -1);
+          } else {
+            out += String(cur);
+          }
+          i += m[0].length;
+          continue;
+        }
+      }
+      out += str[i];
+      i += 1;
+    }
+    return out;
+  }
 
   function getClient(name) {
     const c = clients.get(name);
@@ -116,10 +171,37 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     } else if (cmd === "advance") {
       host.clock.advance(Number(rest));
     } else if (cmd === "sql") {
-      host.sql.exec(rest);
+      host.sql.exec(expandBindings(rest, false, lineNo));
+    } else if (cmd === "run_seed") {
+      // run_seed <SeedName> [<json_args>] [as <alias>]
+      let body = rest;
+      let alias = null;
+      const asMatch = /\s+as\s+([a-z_][a-z0-9_]*)$/.exec(body);
+      if (asMatch) {
+        alias = asMatch[1];
+        body = body.slice(0, asMatch.index).trim();
+      }
+      const sp = body.search(/\s/);
+      const seedName = sp < 0 ? body : body.slice(0, sp);
+      const rawJson = sp < 0 ? "" : body.slice(sp + 1).trim();
+      if (!seedName) {
+        throw new Error(
+          `line ${lineNo + 1}: expected \`run_seed <SeedName> [<json_args>] [as <alias>]\``
+        );
+      }
+      const expandedJson = rawJson ? expandBindings(rawJson, true, lineNo) : "";
+      const seedArgs = expandedJson ? JSON.parse(expandedJson) : {};
+      const out = await app.executeSeed(host, seedName, seedArgs);
+      if (alias !== null) {
+        bindings.set(alias, out.result);
+        process.stdout.write(`run_seed ${seedName} ok as ${alias}\n`);
+      } else {
+        process.stdout.write(`run_seed ${seedName} ok\n`);
+      }
     } else if (cmd === "client") {
       // client <name> as <user_id | public>
-      const m = /^(\S+)\s+as\s+(\S+)$/.exec(rest);
+      const expanded = expandBindings(rest, false, lineNo);
+      const m = /^(\S+)\s+as\s+(\S+)$/.exec(expanded);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`client <name> as <user_id|public>\``);
       const [, name, who] = m;
       const cookies = new Map();
@@ -305,16 +387,18 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       };
       clients.set(name, client);
     } else if (cmd === "connect") {
-      const m = /^(\S+)\s+(\S+)$/.exec(rest);
+      const expanded = expandBindings(rest, false, lineNo);
+      const m = /^(\S+)\s+(\S+)$/.exec(expanded);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`connect <name> <path>\``);
       const client = getClient(m[1]);
       const { status, redirects } = await client.connectPath(m[2]);
       const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
       process.stdout.write(`connect ${m[1]} ${m[2]} -> ${chain.join(" -> ")}\n`);
     } else if (cmd === "click" || cmd === "focus" || cmd === "submit") {
-      const sp = rest.search(/\s/);
-      const cname = rest.slice(0, sp);
-      const sel = rest.slice(sp + 1).trim();
+      const expanded = expandBindings(rest, false, lineNo);
+      const sp = expanded.search(/\s/);
+      const cname = expanded.slice(0, sp);
+      const sel = expanded.slice(sp + 1).trim();
       const client = getClient(cname);
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: ${cmd} ${cname}: no element matches \`${sel}\``);
@@ -328,8 +412,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           `line ${lineNo + 1}: expected \`input <name> <selector> "<text>"\``
         );
       }
-      const [, cname, sel, rawText] = m;
-      const text = JSON.parse(`"${rawText}"`);
+      const [, cname, rawSel, rawText] = m;
+      const sel = expandBindings(rawSel, false, lineNo);
+      const expandedText = expandBindings(rawText, true, lineNo);
+      const text = JSON.parse(`"${expandedText}"`);
       const client = getClient(cname);
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: input ${cname}: no element matches \`${sel}\``);
@@ -342,7 +428,9 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       if (!m) {
         throw new Error(`line ${lineNo + 1}: expected \`mutate <name> <mut> <json> [overrides]\``);
       }
-      const [, cname, mutName, jsonStr, tail] = m;
+      const [, cname, mutName, rawJsonStr, rawTail] = m;
+      const jsonStr = expandBindings(rawJsonStr, true, lineNo);
+      const tail = expandBindings(rawTail, false, lineNo);
       const client = getClient(cname);
       const args = JSON.parse(jsonStr);
       const overrides = {};
@@ -365,7 +453,8 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       if (!m) {
         throw new Error(`line ${lineNo + 1}: expected \`action <name> <ActionName> [<json>]\``);
       }
-      const [, cname, actName, jsonStr] = m;
+      const [, cname, actName, rawJsonStr] = m;
+      const jsonStr = rawJsonStr ? expandBindings(rawJsonStr, true, lineNo) : "";
       const client = getClient(cname);
       const args = jsonStr ? JSON.parse(jsonStr) : {};
       const res = await client.dispatchActionRaw(actName, args);

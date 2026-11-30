@@ -1,8 +1,10 @@
 //! `noon plan` human- and agent-readable compilation report.
 
+use std::collections::BTreeSet;
+
 use crate::ast::{PolicyAudience, PolicyEffect, RouteAuthGateKind};
-use crate::rir::RirProgram;
-use crate::tir::{PolicyTarget, TirProgram};
+use crate::rir::{RirProgram, sql_table_name};
+use crate::tir::{PolicyTarget, TirProgram, Ty};
 use crate::vir::VirProgram;
 
 pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
@@ -140,6 +142,80 @@ pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Stri
                 format!(" [deps: {}]", d.deps.join(", "))
             };
             out.push_str(&format!("  - {}: {}{deps}\n", d.name, d.mode));
+        }
+    }
+
+    if !tir.seeds.is_empty() {
+        out.push('\n');
+        out.push_str("seeds:\n");
+        for seed in &tir.seeds {
+            let kw = if seed.is_bootstrap {
+                "bootstrap seed"
+            } else {
+                "seed"
+            };
+            let prof = if seed.is_bootstrap {
+                "prod"
+            } else {
+                "dev/test"
+            };
+            let params: Vec<String> = seed
+                .params
+                .iter()
+                .map(|(n, ty, _)| format!("{n}: {}", ty.display(tir)))
+                .collect();
+            let param_part = if params.is_empty() {
+                String::new()
+            } else {
+                format!("({})", params.join(", "))
+            };
+            let ret_part = if seed.ret == Ty::Unit {
+                String::new()
+            } else {
+                format!(" -> {}", seed.ret.display(tir))
+            };
+            out.push_str(&format!(
+                "  {kw} {}{param_part} [{prof}]{ret_part}\n",
+                seed.name
+            ));
+            if !seed.applies.is_empty() {
+                let list: Vec<&str> = seed.applies.iter().map(String::as_str).collect();
+                out.push_str(&format!("    applies: {}\n", list.join(", ")));
+            }
+            if !seed.transitive_writes.is_empty() {
+                let writes: BTreeSet<String> = seed
+                    .transitive_writes
+                    .iter()
+                    .map(|&tref| sql_table_name(tir.table_name(tref)))
+                    .collect();
+                let list: Vec<&str> = writes.iter().map(String::as_str).collect();
+                out.push_str(&format!("    writes: {}\n", list.join(", ")));
+            }
+            if seed.may_hash {
+                if seed.uses_password_hash_direct && seed.uses_password_hash_via.is_empty() {
+                    out.push_str("    uses: Password.hash\n");
+                } else if seed.uses_password_hash_direct {
+                    let via: Vec<&str> = seed
+                        .uses_password_hash_via
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    out.push_str(&format!(
+                        "    uses: Password.hash, Password.hash (via {})\n",
+                        via.join(", ")
+                    ));
+                } else {
+                    let via: Vec<&str> = seed
+                        .uses_password_hash_via
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    out.push_str(&format!(
+                        "    uses: Password.hash (via {})\n",
+                        via.join(", ")
+                    ));
+                }
+            }
         }
     }
 

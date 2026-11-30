@@ -31,6 +31,7 @@ pub fn emit_bundle(
     let client_js = build_client_mjs(tir, rir, vir);
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
+    let seed_js = build_seed_entry_mjs();
 
     write_file(out_dir, "schema.sql", &rir.ddl)?;
     write_file(out_dir, "app.css", &vir.css)?;
@@ -43,6 +44,7 @@ pub fn emit_bundle(
     write_file(out_dir, "client.mjs", &client_js)?;
     write_file(out_dir, "run.mjs", &run_js)?;
     write_file(out_dir, "drive_entry.mjs", &drive_js)?;
+    write_file(out_dir, "seed_entry.mjs", &seed_js)?;
     Ok(())
 }
 
@@ -101,12 +103,26 @@ fn build_run_entry_mjs() -> String {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as app from "./server.mjs";
-import { createSqliteHost, startHttpServer } from "./server_host.mjs";
+import {
+  bootstrapSystemTables,
+  createSqliteHost,
+  getDbMeta,
+  isEmptyDb,
+  setDbMeta,
+  startHttpServer,
+} from "./server_host.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] ?? "3000");
 const dbPath = process.argv[3] ?? ":memory:";
-const secureCookies = process.argv.includes("--secure-cookies");
+const rest = process.argv.slice(4);
+const secureCookies = rest.includes("--secure-cookies");
+let envArg = null;
+let seedArg = null;
+for (let i = 0; i < rest.length; i++) {
+  if (rest[i] === "--env" && i + 1 < rest.length) envArg = rest[++i];
+  else if (rest[i] === "--seed" && i + 1 < rest.length) seedArg = rest[++i];
+}
 
 const assets = {
   css: fs.readFileSync(path.join(dir, "app.css"), "utf8"),
@@ -118,8 +134,108 @@ const assets = {
   },
 };
 
-const host = createSqliteHost(dbPath, app.ddl);
+const host = createSqliteHost(dbPath, "");
+try {
+  if (isEmptyDb(host.sql)) {
+    bootstrapSystemTables(host.sql);
+    if (app.ddl && app.ddl.trim().length > 0) host.sql.exec(app.ddl);
+    setDbMeta(host.sql, "env", envArg ?? "dev");
+    setDbMeta(host.sql, "mode", "direct");
+    setDbMeta(host.sql, "schema_version", app.schemaVersion);
+  } else {
+    const meta = getDbMeta(host.sql);
+    if (meta && meta.env === "prod" && envArg === "dev") {
+      throw new Error("cannot downgrade production database to dev");
+    }
+    if (meta && meta.schema_version && meta.schema_version !== app.schemaVersion) {
+      throw new Error(
+        `database schema_version \`${meta.schema_version}\` does not match compiled \`${app.schemaVersion}\``
+      );
+    }
+    if (!meta && app.ddl && app.ddl.trim().length > 0) {
+      host.sql.exec(app.ddl);
+    }
+  }
+  if (seedArg) {
+    await app.executeSeed(host, seedArg, {}, { env: envArg ?? undefined });
+  }
+} catch (err) {
+  host.sql.close();
+  process.stderr.write(`noon: ${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+}
+
 startHttpServer(app, host, assets, port, { secureCookies });
+"#
+    .to_string()
+}
+
+fn build_seed_entry_mjs() -> String {
+    r#"import * as app from "./server.mjs";
+import {
+  bootstrapSystemTables,
+  createSqliteHost,
+  getDbMeta,
+  isEmptyDb,
+  setDbMeta,
+} from "./server_host.mjs";
+
+const args = process.argv.slice(2);
+const seedName = args[0];
+const dbPath = args[1];
+let envArg = null;
+let jsonArg = "{}";
+let jsonOut = false;
+for (let i = 2; i < args.length; i++) {
+  if (args[i] === "--env" && i + 1 < args.length) envArg = args[++i];
+  else if (args[i] === "--arg" && i + 1 < args.length) jsonArg = args[++i];
+  else if (args[i] === "--json") jsonOut = true;
+}
+
+if (!seedName || !dbPath) {
+  process.stderr.write("noon: seed_entry requires <SeedName> <dbPath>\n");
+  process.exit(2);
+}
+
+let parsedArgs;
+try {
+  parsedArgs = JSON.parse(jsonArg);
+} catch (e) {
+  process.stderr.write(`noon: invalid --arg JSON: ${e.message}\n`);
+  process.exit(1);
+}
+
+const host = createSqliteHost(dbPath, "");
+try {
+  if (isEmptyDb(host.sql)) {
+    bootstrapSystemTables(host.sql);
+    if (app.ddl && app.ddl.trim().length > 0) host.sql.exec(app.ddl);
+    setDbMeta(host.sql, "env", envArg ?? "dev");
+    setDbMeta(host.sql, "mode", "direct");
+    setDbMeta(host.sql, "schema_version", app.schemaVersion);
+  } else {
+    const meta = getDbMeta(host.sql);
+    if (meta && meta.env === "prod" && envArg === "dev") {
+      throw new Error("cannot downgrade production database to dev");
+    }
+    if (meta && meta.schema_version && meta.schema_version !== app.schemaVersion) {
+      throw new Error(
+        `database schema_version \`${meta.schema_version}\` does not match compiled \`${app.schemaVersion}\``
+      );
+    }
+  }
+  const out = await app.executeSeed(host, seedName, parsedArgs, { env: envArg ?? undefined });
+  if (jsonOut) {
+    process.stdout.write(`${JSON.stringify(out)}\n`);
+  } else {
+    process.stdout.write(`seed ${out.seed} ok\n`);
+  }
+} catch (err) {
+  process.stderr.write(`noon: ${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+} finally {
+  host.sql.close();
+}
 "#
     .to_string()
 }
@@ -186,13 +302,19 @@ pub fn run_drive(
     code
 }
 
+pub struct RunServerOpts<'a> {
+    pub port: u16,
+    pub db: Option<&'a Path>,
+    pub secure_cookies: bool,
+    pub env: Option<&'a str>,
+    pub seed: Option<&'a str>,
+}
+
 pub fn run_server(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
-    port: u16,
-    db: Option<&Path>,
-    secure_cookies: bool,
+    opts: &RunServerOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("run");
     if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
@@ -200,17 +322,73 @@ pub fn run_server(
         return 1;
     }
 
-    let db_arg = db
+    let db_arg = opts
+        .db
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| ":memory:".to_string());
 
     let mut cmd = crate::node_command();
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg(tmp.join("run.mjs"))
-        .arg(port.to_string())
+        .arg(opts.port.to_string())
         .arg(db_arg);
-    if secure_cookies {
+    if opts.secure_cookies {
         cmd.arg("--secure-cookies");
+    }
+    if let Some(e) = opts.env {
+        cmd.arg("--env").arg(e);
+    }
+    if let Some(s) = opts.seed {
+        cmd.arg("--seed").arg(s);
+    }
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let code = match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1) as u8,
+        Err(e) => {
+            eprintln!("noon: failed to launch node: {e}");
+            1
+        }
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    code
+}
+
+pub struct RunSeedOpts<'a> {
+    pub seed_name: &'a str,
+    pub db: &'a Path,
+    pub env: Option<&'a str>,
+    pub arg_json: Option<&'a str>,
+    pub json_out: bool,
+}
+
+pub fn run_seed(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    opts: &RunSeedOpts<'_>,
+) -> u8 {
+    let tmp = temp_bundle_dir("seed");
+    if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
+        eprintln!("noon: {msg}");
+        return 1;
+    }
+
+    let mut cmd = crate::node_command();
+    cmd.arg("--disable-warning=ExperimentalWarning")
+        .arg(tmp.join("seed_entry.mjs"))
+        .arg(opts.seed_name)
+        .arg(opts.db);
+    if let Some(e) = opts.env {
+        cmd.arg("--env").arg(e);
+    }
+    if let Some(j) = opts.arg_json {
+        cmd.arg("--arg").arg(j);
+    }
+    if opts.json_out {
+        cmd.arg("--json");
     }
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())

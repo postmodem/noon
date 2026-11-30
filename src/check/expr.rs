@@ -1,6 +1,6 @@
 //! Expression, statement, query, and pattern checker with visibility and purity enforcement.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, Expr, ExprKind, Pattern, PatternBinding,
@@ -24,6 +24,7 @@ pub(crate) enum ContextKind {
     LocalDef,
     Mutation,
     ServerAction,
+    Seed { is_bootstrap: bool },
     View,
     StaticRouteView,
     Handler,
@@ -33,12 +34,15 @@ impl ContextKind {
     fn allows_server_reads(self) -> bool {
         matches!(
             self,
-            ContextKind::Policy | ContextKind::Predicate | ContextKind::ServerAction
+            ContextKind::Policy
+                | ContextKind::Predicate
+                | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
         )
     }
 
     fn allows_server_writes(self) -> bool {
-        matches!(self, ContextKind::ServerAction)
+        matches!(self, ContextKind::ServerAction | ContextKind::Seed { .. })
     }
 
     fn allows_local_reads(self) -> bool {
@@ -67,16 +71,31 @@ impl ContextKind {
                 | ContextKind::Query
                 | ContextKind::Mutation
                 | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
                 | ContextKind::View
         )
     }
 
     fn allows_db_writes(self) -> bool {
-        matches!(self, ContextKind::Mutation | ContextKind::ServerAction)
+        matches!(
+            self,
+            ContextKind::Mutation | ContextKind::ServerAction | ContextKind::Seed { .. }
+        )
     }
 
     fn allows_boundary_constructors(self) -> bool {
-        matches!(self, ContextKind::Handler | ContextKind::ServerAction)
+        matches!(
+            self,
+            ContextKind::Handler | ContextKind::ServerAction | ContextKind::Seed { .. }
+        )
+    }
+
+    fn allows_ensure_and_named_id(self) -> bool {
+        matches!(self, ContextKind::Seed { .. })
+    }
+
+    fn is_seed(self) -> bool {
+        matches!(self, ContextKind::Seed { .. })
     }
 
     fn allows_pending_check(self) -> bool {
@@ -135,6 +154,8 @@ pub(crate) struct ExprChecker<'a, 'e> {
     in_rel_where: bool,
     pub in_view_each_depth: usize,
     pub read_tables: HashSet<TableRef>,
+    pub written_tables: BTreeSet<TableRef>,
+    pub applied_seeds: Vec<(usize, Span)>,
     pub called_predicates: Vec<(usize, Span)>,
     pub called_views: HashSet<usize>,
     pub called_derives: HashSet<usize>,
@@ -161,6 +182,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             in_rel_where: false,
             in_view_each_depth: 0,
             read_tables: HashSet::new(),
+            written_tables: BTreeSet::new(),
+            applied_seeds: Vec::new(),
             called_predicates: Vec::new(),
             called_views: HashSet::new(),
             called_derives: HashSet::new(),
@@ -845,6 +868,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return;
             };
+        self.written_tables.insert(table_ref);
 
         let mut provided = HashSet::new();
         let expected_id_ty = Ty::Id(table_ref);
@@ -1185,6 +1209,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
         let target_ty = self.check_expr(target, None);
         let tref = self.extract_synced_table_ref(&target_ty, target.span, "`.update`")?;
+        self.written_tables.insert(tref);
         if args.is_empty() {
             self.error(
                 "`.update` requires at least one field assignment",
@@ -1261,12 +1286,23 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     }
 
     fn check_despawn_ret(&mut self, target: &Expr, span: Span) -> Option<TableRef> {
+        if matches!(self.kind, ContextKind::Seed { is_bootstrap: true }) {
+            self.error(
+                "cannot call `.despawn` inside `bootstrap seed`",
+                span,
+                Some("bootstrap seeds must be non-destructive"),
+            );
+            let _ = self.check_expr(target, None);
+            return None;
+        }
         if !self.kind.allows_db_writes() {
             self.error("`.despawn` is only allowed inside a `mutation`", span, None);
             return None;
         }
         let ty = self.check_expr(target, None);
-        self.extract_synced_table_ref(&ty, target.span, "`.despawn`")
+        let tref = self.extract_synced_table_ref(&ty, target.span, "`.despawn`")?;
+        self.written_tables.insert(tref);
+        Some(tref)
     }
 
     fn check_set_component(
@@ -1302,6 +1338,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             return;
         }
         let expected_target = self.tir.components[c_idx].target;
+        self.written_tables.insert(TableRef::Component(c_idx));
         let target_ty = self.check_expr(target, None);
         self.check_attachment_match(&target_ty, expected_target, target.span, &comp.name);
 
@@ -1393,6 +1430,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 return;
             }
             let expected = self.tir.components[c_idx].target;
+            self.written_tables.insert(TableRef::Component(c_idx));
             let ty = self.check_expr(target, None);
             self.check_attachment_match(&ty, expected, target.span, &item.name);
         } else if let Some(&t_idx) = self.tir.tag_by_name.get(&item.name) {
@@ -1416,6 +1454,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                 }
                 _ => {}
+            }
+            if tier == ast::TagTier::Synced {
+                self.written_tables.insert(TableRef::Tag(t_idx));
             }
             let expected = self.tir.tags[t_idx].target;
             let ty = self.check_expr(target, None);
@@ -1458,6 +1499,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             _ => {}
         }
+        if tier == ast::TagTier::Synced {
+            self.written_tables.insert(TableRef::Tag(t_idx));
+        }
         let expected = self.tir.tags[t_idx].target;
         let ty = self.check_expr(target, None);
         self.check_attachment_match(&ty, expected, target.span, &tag.name);
@@ -1498,6 +1542,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         empty_parens: Option<Span>,
         span: Span,
     ) {
+        if self.tir.seed_by_name.contains_key(&name.name) {
+            self.error(
+                format!("`{}` is a `seed`, not a `mutation`", name.name),
+                name.span,
+                Some(&format!("use `apply {}` inside a `seed`", name.name)),
+            );
+            return;
+        }
         if !self.kind.allows_local_writes() {
             self.error(
                 "`run` is only allowed in event handlers and `client def`",
@@ -1543,6 +1595,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         empty_parens: Option<Span>,
         span: Span,
     ) -> Ty {
+        if self.tir.seed_by_name.contains_key(&name.name) {
+            self.error(
+                format!("`{}` is a `seed`, not a `server action`", name.name),
+                name.span,
+                Some(&format!("use `apply {}` inside a `seed`", name.name)),
+            );
+            return Ty::Error;
+        }
         if !self.kind.allows_local_writes() {
             self.error(
                 "`call` is only allowed in event handlers and `client def`",
@@ -1581,6 +1641,455 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
         self.check_call_args_against(&name.name, &params, args, span);
         ret
+    }
+
+    fn check_ensure(&mut self, target: &ast::Ident, args: &[CallArg], span: Span) -> Ty {
+        if !self.kind.allows_ensure_and_named_id() {
+            self.error(
+                "`ensure` is only allowed inside `seed`, `bootstrap seed`, or migration `backfill`",
+                span,
+                None,
+            );
+            return Ty::Error;
+        }
+        if self.tir.component_by_name.contains_key(&target.name) {
+            self.error(
+                format!("cannot use `ensure` on `component {}`", target.name),
+                target.span,
+                Some(&format!("use `entity.add({}(...))` instead", target.name)),
+            );
+            return Ty::Error;
+        }
+        if self.tir.tag_by_name.contains_key(&target.name) {
+            self.error(
+                format!("cannot use `ensure` on `tag {}`", target.name),
+                target.span,
+                Some(&format!("use `entity.add({})` instead", target.name)),
+            );
+            return Ty::Error;
+        }
+        let (table_ref, cols, indexes, expected_scope) =
+            if let Some(&s_idx) = self.tir.scope_by_name.get(&target.name) {
+                (
+                    TableRef::Scope(s_idx),
+                    self.tir.scopes[s_idx].columns.clone(),
+                    self.tir.scopes[s_idx].indexes.clone(),
+                    None,
+                )
+            } else if let Some(&e_idx) = self.tir.entity_by_name.get(&target.name) {
+                let ent = &self.tir.entities[e_idx];
+                (
+                    TableRef::Entity(e_idx),
+                    ent.columns.clone(),
+                    ent.indexes.clone(),
+                    ent.scope,
+                )
+            } else {
+                self.error(
+                    format!("unknown `scope` or `entity` `{}` in `ensure`", target.name),
+                    target.span,
+                    None,
+                );
+                return Ty::Error;
+            };
+
+        // First named argument MUST be `by: id` or `by: <unique_index>` (consumed before column checks).
+        let Some(first_arg) = args.first() else {
+            self.error(
+                format!(
+                    "`ensure {}` requires `by: id` or `by: <unique_index>` as its first argument",
+                    target.name
+                ),
+                span,
+                None,
+            );
+            return self.tir.table_ty(table_ref);
+        };
+        let by_ident = match (&first_arg.name, &first_arg.value.kind) {
+            (Some(k), ExprKind::Var(v)) if k.name == "by" => {
+                Some((v.as_str(), first_arg.value.span))
+            }
+            _ => None,
+        };
+        let Some((by_name, by_span)) = by_ident else {
+            self.error(
+                format!(
+                    "`ensure {}` requires `by: id` or `by: <unique_index>` as its first argument",
+                    target.name
+                ),
+                first_arg.span,
+                Some("pass `by: id` or `by: <unique_index_name>` first"),
+            );
+            return self.tir.table_ty(table_ref);
+        };
+
+        let lookup = if by_name == "id" {
+            Some(EnsureLookup::Id)
+        } else {
+            match indexes.iter().find(|idx| idx.name == by_name) {
+                Some(idx) if idx.unique => {
+                    let mut key_cols = Vec::new();
+                    let mut has_scope = false;
+                    if let Some(sc_idx) = expected_scope
+                        && !idx.columns.iter().any(|c| c == "scope" || c == "_scope")
+                    {
+                        has_scope = true;
+                        key_cols.push((
+                            "scope".to_string(),
+                            "_scope".to_string(),
+                            Ty::Scope(sc_idx),
+                        ));
+                    }
+                    let mut nullable_err = false;
+                    for col_name in &idx.columns {
+                        if col_name == "scope" || col_name == "_scope" {
+                            if let Some(sc_idx) = expected_scope
+                                && !has_scope
+                            {
+                                has_scope = true;
+                                key_cols.push((
+                                    "scope".to_string(),
+                                    "_scope".to_string(),
+                                    Ty::Scope(sc_idx),
+                                ));
+                            }
+                        } else if col_name == "id" {
+                            key_cols.push(("id".to_string(), "id".to_string(), Ty::Id(table_ref)));
+                        } else if let Some(col) = cols.iter().find(|c| &c.name == col_name) {
+                            if matches!(col.ty, Ty::Option(_)) {
+                                self.error(
+                                    format!(
+                                        "`ensure` index `{by_name}` contains nullable column `{}`",
+                                        col.name
+                                    ),
+                                    by_span,
+                                    Some(
+                                        "use `by: id` with `Id.named(...)` or a `unique index` over non-`Option` columns",
+                                    ),
+                                );
+                                nullable_err = true;
+                            } else {
+                                key_cols.push((col.name.clone(), col.name.clone(), col.ty.clone()));
+                            }
+                        }
+                    }
+                    if nullable_err {
+                        None
+                    } else {
+                        Some(EnsureLookup::UniqueIndex {
+                            index_name: idx.name.clone(),
+                            key_cols,
+                        })
+                    }
+                }
+                _ => {
+                    self.error(
+                        format!(
+                            "`ensure` requires `by: id` or a `unique index` on `{}`",
+                            target.name
+                        ),
+                        by_span,
+                        None,
+                    );
+                    None
+                }
+            }
+        };
+
+        let field_args = &args[1..];
+        let mut provided = HashSet::new();
+        let expected_id_ty = Ty::Id(table_ref);
+        let mut provided_scope = false;
+        for arg in field_args {
+            let Some(key) = &arg.name else {
+                self.error(
+                    "`ensure` requires named arguments",
+                    arg.span,
+                    Some("write `field: value`"),
+                );
+                continue;
+            };
+            if !provided.insert(key.name.clone()) {
+                self.error(
+                    format!("duplicate field `{}` in `ensure`", key.name),
+                    key.span,
+                    None,
+                );
+                continue;
+            }
+            if key.name == "id" {
+                let ty = self.check_expr(&arg.value, Some(&expected_id_ty));
+                if !ty.is_error() && ty != expected_id_ty {
+                    self.error(
+                        format!(
+                            "`id` has type `{}`, expected `{}`",
+                            ty.display(self.tir),
+                            expected_id_ty.display(self.tir)
+                        ),
+                        arg.value.span,
+                        None,
+                    );
+                }
+                continue;
+            }
+            if key.name == "scope" {
+                provided_scope = true;
+                if let Some(sc_idx) = expected_scope {
+                    let sc_ty = self.check_expr(&arg.value, Some(&Ty::Scope(sc_idx)));
+                    let ok = sc_ty == Ty::Scope(sc_idx) || sc_ty == Ty::Id(TableRef::Scope(sc_idx));
+                    if !sc_ty.is_error() && !ok {
+                        self.error(
+                            format!(
+                                "`scope:` has type `{}`, expected `{}`",
+                                sc_ty.display(self.tir),
+                                self.tir.scopes[sc_idx].name
+                            ),
+                            arg.value.span,
+                            None,
+                        );
+                    }
+                } else {
+                    self.error(
+                        format!(
+                            "`{}` is not a scoped entity and cannot take `scope:`",
+                            target.name
+                        ),
+                        key.span,
+                        None,
+                    );
+                }
+                continue;
+            }
+            let Some(col) = cols.iter().find(|c| c.name == key.name) else {
+                self.error(
+                    format!("unknown column `{}` on `{}`", key.name, target.name),
+                    key.span,
+                    None,
+                );
+                continue;
+            };
+            if col.modifier == ast::ColumnModifier::Stamped {
+                self.error(
+                    format!("cannot assign `stamped` column `{}` in `ensure`", col.name),
+                    key.span,
+                    Some("stamped columns are set automatically by the server"),
+                );
+                continue;
+            }
+            let got = self.check_expr(&arg.value, Some(&col.ty));
+            self.check_fk_compatible(&got, &col.ty, arg.value.span, &col.name);
+        }
+
+        if let Some(sc_idx) = expected_scope
+            && !provided_scope
+        {
+            self.error(
+                format!(
+                    "`ensure {}` requires `scope: <{}>`",
+                    target.name, self.tir.scopes[sc_idx].name
+                ),
+                span,
+                Some("pass the parent scope with `scope: <expr>` inside `ensure Entity(...)`"),
+            );
+        }
+
+        match &lookup {
+            Some(EnsureLookup::Id) if !provided.contains("id") => {
+                self.error(
+                    format!(
+                        "`ensure {}` with `by: id` requires an explicit `id:` argument",
+                        target.name
+                    ),
+                    span,
+                    Some("pass `id: Id.named(\"...\")` or `id: Id.new`"),
+                );
+            }
+            Some(EnsureLookup::UniqueIndex { key_cols, .. }) => {
+                for (arg_name, _, _) in key_cols {
+                    if !provided.contains(arg_name) {
+                        self.error(
+                            format!(
+                                "missing index key `{arg_name}` required by `by: {by_name}` in `ensure {}`",
+                                target.name
+                            ),
+                            span,
+                            None,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        for col in &cols {
+            let required = col.modifier != ast::ColumnModifier::Stamped
+                && !col.has_default
+                && !matches!(col.ty, Ty::Option(_));
+            if required && !provided.contains(&col.name) {
+                self.error(
+                    format!(
+                        "missing required column `{}` in `ensure {}`",
+                        col.name, target.name
+                    ),
+                    span,
+                    None,
+                );
+            }
+        }
+
+        self.written_tables.insert(table_ref);
+        if let Some(lookup) = lookup {
+            self.tir.ensure_ops.insert(
+                span,
+                EnsureOp {
+                    target: table_ref,
+                    lookup,
+                },
+            );
+        }
+        self.tir.table_ty(table_ref)
+    }
+
+    fn check_apply(
+        &mut self,
+        name: &ast::Ident,
+        args: &[CallArg],
+        empty_parens: Option<Span>,
+        span: Span,
+    ) -> Ty {
+        if !self.kind.is_seed() {
+            self.error(
+                "`apply` is only allowed inside a `seed` or `bootstrap seed`",
+                span,
+                None,
+            );
+            return Ty::Error;
+        }
+        let Some(&s_idx) = self.tir.seed_by_name.get(&name.name) else {
+            if self.tir.mutation_by_name.contains_key(&name.name) {
+                self.error(
+                    format!("`{}` is a `mutation`, not a `seed`", name.name),
+                    name.span,
+                    Some(&format!("use `run {}(...)` in an event handler", name.name)),
+                );
+                return Ty::Error;
+            }
+            if self.tir.server_action_by_name.contains_key(&name.name) {
+                self.error(
+                    format!("`{}` is a `server action`, not a `seed`", name.name),
+                    name.span,
+                    Some(&format!(
+                        "use `call {}(...)` in an event handler",
+                        name.name
+                    )),
+                );
+                return Ty::Error;
+            }
+            let candidates = self.tir.seed_by_name.keys().map(String::as_str);
+            let hint =
+                did_you_mean(&name.name, candidates, 2).map(|s| format!("did you mean `{s}`?"));
+            self.error(
+                format!("unknown seed `{}`", name.name),
+                name.span,
+                hint.as_deref(),
+            );
+            return Ty::Error;
+        };
+
+        let target_is_bootstrap = self.tir.seeds[s_idx].is_bootstrap;
+        if matches!(self.kind, ContextKind::Seed { is_bootstrap: true }) && !target_is_bootstrap {
+            self.error(
+                format!(
+                    "cannot apply dev/test seed `{}` from `bootstrap seed`",
+                    name.name
+                ),
+                name.span,
+                Some("bootstrap seeds may only apply other `bootstrap seed` declarations"),
+            );
+        }
+
+        let params = self.tir.seeds[s_idx].params.clone();
+        let ret = self.tir.seeds[s_idx].ret.clone();
+        if let Some(ep) = empty_parens {
+            self.errors
+                .push(empty_parens_call_diag(&format!("apply {}", name.name), ep));
+            return ret;
+        }
+        self.check_seed_call_args(&name.name, &params, args, span);
+        self.applied_seeds.push((s_idx, span));
+        ret
+    }
+
+    fn check_seed_call_args(
+        &mut self,
+        seed_name: &str,
+        params: &[(String, Ty, bool)],
+        args: &[CallArg],
+        span: Span,
+    ) {
+        let mut provided: HashSet<String> = HashSet::new();
+        let mut seen_named = false;
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(k) = &arg.name {
+                seen_named = true;
+                let Some((_, pty, _)) = params.iter().find(|(n, _, _)| n == &k.name) else {
+                    self.error(
+                        format!("unknown argument `{}` for seed `{seed_name}`", k.name),
+                        k.span,
+                        None,
+                    );
+                    let _ = self.check_expr(&arg.value, None);
+                    continue;
+                };
+                if !provided.insert(k.name.clone()) {
+                    self.error(
+                        format!("duplicate argument `{}` for seed `{seed_name}`", k.name),
+                        k.span,
+                        None,
+                    );
+                    let _ = self.check_expr(&arg.value, Some(pty));
+                    continue;
+                }
+                let got = self.check_expr(&arg.value, Some(pty));
+                self.check_fk_compatible(&got, pty, arg.value.span, &k.name);
+            } else {
+                if seen_named {
+                    self.error(
+                        "positional argument cannot follow named argument",
+                        arg.span,
+                        None,
+                    );
+                    let _ = self.check_expr(&arg.value, None);
+                    continue;
+                }
+                if i >= params.len() {
+                    self.error(
+                        format!(
+                            "`apply {seed_name}` expected at most {} argument(s), found {}",
+                            params.len(),
+                            args.len()
+                        ),
+                        arg.span,
+                        None,
+                    );
+                    let _ = self.check_expr(&arg.value, None);
+                    continue;
+                }
+                let (pname, pty, _) = &params[i];
+                provided.insert(pname.clone());
+                let got = self.check_expr(&arg.value, Some(pty));
+                self.check_fk_compatible(&got, pty, arg.value.span, pname);
+            }
+        }
+        for (pname, _, has_default) in params {
+            if !has_default && !provided.contains(pname) {
+                self.error(
+                    format!("missing required argument `{pname}` for `apply {seed_name}`"),
+                    span,
+                    None,
+                );
+            }
+        }
     }
 
     fn extract_synced_table_ref(&mut self, ty: &Ty, span: Span, op: &str) -> Option<TableRef> {
@@ -1882,29 +2391,38 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                         Ty::ClientResource(idx)
                     } else if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
-                        let allowed_in_action = self.kind == ContextKind::ServerAction
+                        let allowed_in_server = (self.kind == ContextKind::ServerAction
+                            || self.kind.is_seed())
                             && self.tir.derives[d_idx].kind == DeriveKind::Relational;
                         if !matches!(
                             self.kind,
                             ContextKind::View
                                 | ContextKind::DeriveCompute
                                 | ContextKind::DeriveRelational
-                        ) && !allowed_in_action
+                        ) && !allowed_in_server
                         {
                             self.error(
                                 format!("cannot call `derive {name}` in this context"),
                                 expr.span,
                                 Some(
-                                    "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s",
+                                    "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s and `seed`s",
                                 ),
                             );
-                        } else if allowed_in_action && self.tir.derives[d_idx].uses_client {
+                        } else if allowed_in_server && self.tir.derives[d_idx].uses_client {
                             self.error(
                                 format!(
-                                    "cannot call `derive {name}` in `server action` because it reads client state"
+                                    "cannot call `derive {name}` here because it reads client state"
                                 ),
                                 expr.span,
                                 Some("remove `client tag` or `client resource` references from the derive"),
+                            );
+                        } else if self.kind.is_seed() && self.tir.derives[d_idx].uses_viewer {
+                            self.error(
+                                format!(
+                                    "cannot call query/derive `{name}` in a seed because it reads `Viewer.current`"
+                                ),
+                                expr.span,
+                                None,
                             );
                         }
                         if self.kind == ContextKind::View
@@ -1941,13 +2459,22 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 | ContextKind::DeriveCompute
                                 | ContextKind::DeriveRelational
                                 | ContextKind::ServerAction
+                                | ContextKind::Seed { .. }
                         ) {
                             self.error(
                                 format!(
-                                    "`query {name}` can only be called from `view`, `derive`, or `server action`"
+                                    "`query {name}` can only be called from `view`, `derive`, `server action`, or `seed`"
                                 ),
                                 expr.span,
                                 Some("mutations use bounded PK reads (`Table.get`/`Table.get!`)"),
+                            );
+                        } else if self.kind.is_seed() && self.tir.queries[q_idx].uses_viewer {
+                            self.error(
+                                format!(
+                                    "cannot call query/derive `{name}` in a seed because it reads `Viewer.current`"
+                                ),
+                                expr.span,
+                                None,
                             );
                         }
                         if self.kind == ContextKind::View && self.in_view_each_depth > 0 {
@@ -1978,6 +2505,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             format!("mutation `{name}` must be dispatched with `run`"),
                             expr.span,
                             Some(&format!("write `run {name}` inside an event handler")),
+                        );
+                        Ty::Error
+                    } else if self.tir.seed_by_name.contains_key(name) {
+                        self.error(
+                            format!("seed `{name}` must be invoked with `apply`"),
+                            expr.span,
+                            Some(&format!("write `apply {name}` inside a `seed`")),
                         );
                         Ty::Error
                     } else {
@@ -2064,6 +2598,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 args,
                 empty_parens,
             } => self.check_call_action(name, args, *empty_parens, expr.span),
+            ExprKind::Ensure { target, args } => self.check_ensure(target, args, expr.span),
+            ExprKind::Apply {
+                name,
+                args,
+                empty_parens,
+            } => self.check_apply(name, args, *empty_parens, expr.span),
             ExprKind::Index { target, index } => {
                 let t_ty = self.check_expr(target, None);
                 let i_ty = self.check_expr(index, Some(&Ty::Int));
@@ -2880,6 +3420,33 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                     }
                 }
+                ("Id", "named") => {
+                    if !self.kind.allows_ensure_and_named_id() {
+                        self.error(
+                            "`Id.named` is only allowed inside `seed`, `bootstrap seed`, or migration `backfill`",
+                            span,
+                            None,
+                        );
+                    }
+                    let params = vec![("label".into(), Ty::String)];
+                    self.check_call_args_against("Id.named", &params, args, span);
+                    match expected {
+                        Some(Ty::Id(t)) => {
+                            self.tir.named_id_targets.insert(span, *t);
+                            return Ty::Id(*t);
+                        }
+                        _ => {
+                            self.error(
+                                "cannot infer type of `Id.named`",
+                                span,
+                                Some(
+                                    "add a type annotation such as `id: Id<Screenplay> = Id.named(\"...\")`",
+                                ),
+                            );
+                            return Ty::Error;
+                        }
+                    }
+                }
                 ("Instant", "now") => {
                     if !self.kind.allows_boundary_constructors() {
                         self.error(
@@ -2929,12 +3496,27 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return self.check_viewer_current(span);
                 }
                 ("Password", "hash") => {
-                    if self.kind != ContextKind::ServerAction {
-                        self.error(
-                            "`Password.hash` is only allowed inside `server action`",
-                            span,
-                            Some("move password and session operations into a `server action`"),
-                        );
+                    match self.kind {
+                        ContextKind::ServerAction
+                        | ContextKind::Seed {
+                            is_bootstrap: false,
+                        } => {}
+                        ContextKind::Seed { is_bootstrap: true } => {
+                            self.error(
+                                "cannot call `Password.hash` inside `bootstrap seed`",
+                                span,
+                                Some(
+                                    "bootstrap seeds populate reference data, not hardcoded credentials",
+                                ),
+                            );
+                        }
+                        _ => {
+                            self.error(
+                                "`Password.hash` is only allowed inside `server action` or dev/test `seed`",
+                                span,
+                                Some("move password and session operations into a `server action`"),
+                            );
+                        }
                     }
                     self.uses_password = true;
                     let params = vec![("plaintext".into(), Ty::String)];
@@ -3454,29 +4036,38 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
                 // Derive call: `OrderedBlocks(script)`
                 if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
-                    let allowed_in_action = self.kind == ContextKind::ServerAction
+                    let allowed_in_server = (self.kind == ContextKind::ServerAction
+                        || self.kind.is_seed())
                         && self.tir.derives[d_idx].kind == DeriveKind::Relational;
                     if !matches!(
                         self.kind,
                         ContextKind::View
                             | ContextKind::DeriveCompute
                             | ContextKind::DeriveRelational
-                    ) && !allowed_in_action
+                    ) && !allowed_in_server
                     {
                         self.error(
                             format!("cannot call `derive {name}` in this context"),
                             span,
                             Some(
-                                "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s",
+                                "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s and `seed`s",
                             ),
                         );
-                    } else if allowed_in_action && self.tir.derives[d_idx].uses_client {
+                    } else if allowed_in_server && self.tir.derives[d_idx].uses_client {
                         self.error(
                             format!(
-                                "cannot call `derive {name}` in `server action` because it reads client state"
+                                "cannot call `derive {name}` here because it reads client state"
                             ),
                             span,
                             Some("remove `client tag` or `client resource` references from the derive"),
+                        );
+                    } else if self.kind.is_seed() && self.tir.derives[d_idx].uses_viewer {
+                        self.error(
+                            format!(
+                                "cannot call query/derive `{name}` in a seed because it reads `Viewer.current`"
+                            ),
+                            span,
+                            None,
                         );
                     }
                     if self.kind == ContextKind::View
@@ -3512,11 +4103,20 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             | ContextKind::DeriveCompute
                             | ContextKind::DeriveRelational
                             | ContextKind::ServerAction
+                            | ContextKind::Seed { .. }
                     ) {
                         self.error(
-                            format!("`query {name}` can only be called from `view`, `derive`, or `server action`"),
+                            format!("`query {name}` can only be called from `view`, `derive`, `server action`, or `seed`"),
                             span,
                             Some("mutations use bounded PK reads (`Table.get`/`Table.get!`)"),
+                        );
+                    } else if self.kind.is_seed() && self.tir.queries[q_idx].uses_viewer {
+                        self.error(
+                            format!(
+                                "cannot call query/derive `{name}` in a seed because it reads `Viewer.current`"
+                            ),
+                            span,
+                            None,
                         );
                     }
                     if self.kind == ContextKind::View && self.in_view_each_depth > 0 {
@@ -4077,9 +4677,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 | ContextKind::DeriveCompute
                 | ContextKind::Query
                 | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
         ) {
             self.error(
-                "relational queries are only valid in `derive`, `query`, `policy`, `predicate`, and `server action`",
+                "relational queries are only valid in `derive`, `query`, `policy`, `predicate`, `server action`, and `seed`",
                 expr.span,
                 Some("extract a top-level `derive` or use `every` inside a `view`"),
             );
@@ -4140,13 +4741,23 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let (rel_source, row_ty, root_tref) = match &cur.kind {
             ExprKind::TypeRef(derive_name) if self.tir.derive_by_name.contains_key(derive_name) => {
                 let d_idx = self.tir.derive_by_name[derive_name];
-                if self.kind == ContextKind::ServerAction && self.tir.derives[d_idx].uses_client {
+                if (self.kind == ContextKind::ServerAction || self.kind.is_seed())
+                    && self.tir.derives[d_idx].uses_client
+                {
                     self.error(
                         format!(
-                            "cannot call `derive {derive_name}` in `server action` because it reads client state"
+                            "cannot call `derive {derive_name}` here because it reads client state"
                         ),
                         cur.span,
                         Some("remove `client tag` or `client resource` references from the derive"),
+                    );
+                } else if self.kind.is_seed() && self.tir.derives[d_idx].uses_viewer {
+                    self.error(
+                        format!(
+                            "cannot call query/derive `{derive_name}` in a seed because it reads `Viewer.current`"
+                        ),
+                        cur.span,
+                        None,
                     );
                 }
                 self.called_derives.insert(d_idx);
@@ -4407,13 +5018,23 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 };
                 self.called_derives.insert(d_idx);
                 let params = self.tir.derives[d_idx].params.clone();
-                if self.kind == ContextKind::ServerAction && self.tir.derives[d_idx].uses_client {
+                if (self.kind == ContextKind::ServerAction || self.kind.is_seed())
+                    && self.tir.derives[d_idx].uses_client
+                {
                     self.error(
                         format!(
-                            "cannot call `derive {derive_name}` in `server action` because it reads client state"
+                            "cannot call `derive {derive_name}` here because it reads client state"
                         ),
                         cur.span,
                         Some("remove `client tag` or `client resource` references from the derive"),
+                    );
+                } else if self.kind.is_seed() && self.tir.derives[d_idx].uses_viewer {
+                    self.error(
+                        format!(
+                            "cannot call query/derive `{derive_name}` in a seed because it reads `Viewer.current`"
+                        ),
+                        cur.span,
+                        None,
                     );
                 }
                 if params.is_empty()
@@ -5506,6 +6127,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     "`Viewer.current` is not allowed in compile-time constants",
                     span,
                     None,
+                );
+                Ty::Error
+            }
+            ContextKind::Seed { .. } => {
+                self.error(
+                    "`Viewer.current` is not allowed in `seed`",
+                    span,
+                    Some("seeds run outside an authenticated HTTP session"),
                 );
                 Ty::Error
             }

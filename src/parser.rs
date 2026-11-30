@@ -292,6 +292,21 @@ impl<'a> Parser<'a> {
                 }
                 "query" => ItemKind::Query(self.parse_query()?),
                 "page" => ItemKind::Page(self.parse_page()?),
+                "seed" => {
+                    self.advance();
+                    ItemKind::Seed(self.parse_seed(false)?)
+                }
+                "bootstrap" => {
+                    self.advance();
+                    if !self.eat_contextual("seed") {
+                        return Err(Diagnostic::new(
+                            "expected `seed` after `bootstrap`",
+                            self.peek().span,
+                        )
+                        .label("write `bootstrap seed Name ... end`"));
+                    }
+                    ItemKind::Seed(self.parse_seed(true)?)
+                }
                 "action" => {
                     let span = self.peek().span;
                     return Err(Diagnostic::new(
@@ -1133,6 +1148,65 @@ impl<'a> Parser<'a> {
         }
         let body = self.parse_block_until_end()?;
         Ok(ServerActionDecl {
+            name,
+            params,
+            empty_parens,
+            ret,
+            body,
+        })
+    }
+
+    fn parse_seed(&mut self, is_bootstrap: bool) -> Parse<SeedDecl> {
+        if let TokenKind::Ident(s) = &self.peek().kind {
+            return Err(Diagnostic::new(
+                format!("seed name `{s}` must be `PascalCase`"),
+                self.peek().span,
+            )
+            .label("use `PascalCase` for `seed` declarations"));
+        }
+        let name = self.expect_type_ident("expected `PascalCase` seed name")?;
+        let (params, empty_parens) = if self.at(&TokenKind::LParen) {
+            let lparen = self.expect(&TokenKind::LParen, "expected `(`")?;
+            let mut params = Vec::new();
+            while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                let p_start = self.peek().span;
+                let pname = self.expect_ident("expected `snake_case` parameter name")?;
+                self.expect(&TokenKind::Colon, "expected `:` after parameter name")?;
+                let ty = self.parse_type()?;
+                let default = if self.eat(&TokenKind::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                params.push(SeedParam {
+                    name: pname,
+                    ty,
+                    default,
+                    span: self.span_from(p_start),
+                });
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+            let rparen = self.expect(&TokenKind::RParen, "expected `)` after parameters")?;
+            let ep = if params.is_empty() {
+                Some(lparen.to(rparen))
+            } else {
+                None
+            };
+            (params, ep)
+        } else {
+            (Vec::new(), None)
+        };
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        let body = self.parse_block_until_end()?;
+        Ok(SeedDecl {
+            is_bootstrap,
             name,
             params,
             empty_parens,
@@ -2718,6 +2792,37 @@ impl<'a> Parser<'a> {
                         args,
                         empty_parens,
                     },
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Ident(s)
+                if s == "apply" && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) =>
+            {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` seed name")?;
+                let (args, empty_parens) = if self.at(&TokenKind::LParen) {
+                    self.parse_call_args(false)?
+                } else {
+                    (Vec::new(), None)
+                };
+                Ok(Expr {
+                    kind: ExprKind::Apply {
+                        name,
+                        args,
+                        empty_parens,
+                    },
+                    span: self.span_from(start),
+                })
+            }
+            TokenKind::Ident(s)
+                if s == "ensure" && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) =>
+            {
+                self.advance();
+                let target =
+                    self.expect_type_ident("expected `PascalCase` entity or scope name")?;
+                let (args, _) = self.parse_call_args(false)?;
+                Ok(Expr {
+                    kind: ExprKind::Ensure { target, args },
                     span: self.span_from(start),
                 })
             }

@@ -1,4 +1,4 @@
-error: `Password.hash` is only allowed inside `server action`
+error: `Password.hash` is only allowed inside `server action` or dev/test `seed`
   --> tests/fail/v04_crypto_rules.12pm:26:3
    |
 26 |   Password.hash(pw)

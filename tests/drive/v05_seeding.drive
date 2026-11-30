@@ -1,0 +1,20 @@
+seed 7
+clock 1700000000000
+
+run_seed DemoApp as demo
+
+# Re-run DemoApp after mutating title & advancing clock: existing rows must stay untouched.
+client alice as $demo.alice
+client anon as public
+connect alice /ws/$demo.ws
+assert ssr_parity alice
+
+advance 5000
+mutate alice RenameWorkspace {"ws":"$demo.ws","title":"HQ $$2 — $demo.label"}
+run_seed DemoApp as demo2
+refresh alice
+dom alice
+
+# Real Login action verifies Password.hash from DemoUsers.
+action anon Login {"email":"alice@example.com","password":"alice-secret"}
+action anon Login {"email":"alice@example.com","password":"wrong"}

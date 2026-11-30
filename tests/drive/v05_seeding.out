@@ -1,0 +1,15 @@
+run_seed DemoApp ok as demo
+connect alice /ws/3377cb99-9cb1-5680-9a6a-e32304e77fe4 -> ok
+assert ssr_parity alice -> ok
+mutate alice RenameWorkspace -> ok
+run_seed DemoApp ok as demo2
+refresh alice -> ok
+dom alice:
+  <main>
+    <h1>HQ $2 — cost: $10 "quoted"</h1>
+    <p>System</p>
+    <p>Owner</p>
+    <p>Reader</p>
+  </main>
+action anon Login -> ok
+action anon Login -> ok

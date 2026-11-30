@@ -258,7 +258,13 @@ fn build_determinism() {
             );
         }
 
-        for file in ["schema.sql", "app.css", "server.mjs", "client.mjs"] {
+        for file in [
+            "schema.sql",
+            "app.css",
+            "server.mjs",
+            "client.mjs",
+            "seed_entry.mjs",
+        ] {
             let a = std::fs::read(d1.join(file)).unwrap();
             let b = std::fs::read(d2.join(file)).unwrap();
             assert_eq!(
@@ -967,6 +973,170 @@ host.sql.close();
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v05_slice2_seed_cli_and_prod_guard() {
+    let base = std::env::temp_dir().join(format!("noon_v05_slice2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let prog = "tests/drive/v05_seeding.12pm";
+
+    // 1. `noon plan` includes sorted `seeds:` section.
+    let plan_out = Command::new(noon_bin())
+        .args(["plan", prog])
+        .output()
+        .expect("noon plan v05_seeding");
+    assert!(
+        plan_out.status.success(),
+        "noon plan failed:\n{}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan = String::from_utf8_lossy(&plan_out.stdout);
+    assert!(
+        plan.contains("seeds:\n"),
+        "expected seeds section in plan:\n{plan}"
+    );
+    assert!(
+        plan.contains("bootstrap seed BaseWorkspace(label: String) [prod] -> Workspace"),
+        "expected bootstrap seed line:\n{plan}"
+    );
+    assert!(
+        plan.contains("seed DemoUsers [dev/test] -> (alice: User, bob: User)\n    writes: user\n    uses: Password.hash"),
+        "expected DemoUsers plan entry:\n{plan}"
+    );
+    assert!(
+        plan.contains("applies: BaseWorkspace, DemoUsers\n    writes: member, user, workspace\n    uses: Password.hash (via DemoUsers)"),
+        "expected sorted DemoApp plan entry:\n{plan}"
+    );
+
+    // 2. `noon seed --json` executes dev seed on dev DB, returns handle IDs (no password_hash),
+    //    produces RFC 4122 UUIDv5 for Id.named, and is idempotent on re-run.
+    let dev_db = base.join("dev.db");
+    let run1 = Command::new(noon_bin())
+        .args([
+            "seed",
+            prog,
+            "DemoApp",
+            "--db",
+            dev_db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("noon seed DemoApp 1");
+    assert!(
+        run1.status.success(),
+        "noon seed DemoApp failed:\n{}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+    let s1 = String::from_utf8_lossy(&run1.stdout);
+    assert!(
+        !s1.contains("password_hash") && !s1.contains("$scrypt$"),
+        "seed JSON must never leak server columns:\n{s1}"
+    );
+
+    let run2 = Command::new(noon_bin())
+        .args([
+            "seed",
+            prog,
+            "DemoApp",
+            "--db",
+            dev_db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("noon seed DemoApp 2");
+    assert!(run2.status.success());
+    let s2 = String::from_utf8_lossy(&run2.stdout);
+    assert_eq!(
+        s1, s2,
+        "re-running idempotent DemoApp must return identical IDs"
+    );
+
+    // Verify UUIDv5 version nibble (5) and RFC 4122 variant nibble (8/9/a/b) on ws ID.
+    let check_uuid = format!(
+        r#"
+import assert from "node:assert/strict";
+const j = JSON.parse({s1:?});
+assert.equal(j.seed, "DemoApp");
+assert.match(j.result.ws, /^[0-9a-f]{{8}}-[0-9a-f]{{4}}-5[0-9a-f]{{3}}-[89ab][0-9a-f]{{3}}-[0-9a-f]{{12}}$/);
+assert.equal(typeof j.result.alice, "string");
+"#,
+    );
+    let u_script = base.join("check_uuid.mjs");
+    std::fs::write(&u_script, check_uuid).unwrap();
+    let u_out = Command::new(node_bin()).arg(&u_script).output().unwrap();
+    assert!(
+        u_out.status.success(),
+        "UUIDv5 check failed:\n{}",
+        String::from_utf8_lossy(&u_out.stderr)
+    );
+
+    // 3. Prod guard: dev/test seed refused with --env prod; bootstrap seed succeeds on prod DB;
+    //    subsequent dev/test seed without --env is STILL refused because noon_meta.env == 'prod'.
+    let prod_db = base.join("prod.db");
+    let refuse1 = Command::new(noon_bin())
+        .args([
+            "seed",
+            prog,
+            "DemoApp",
+            "--db",
+            prod_db.to_str().unwrap(),
+            "--env",
+            "prod",
+        ])
+        .output()
+        .expect("refuse dev seed on --env prod");
+    assert!(
+        !refuse1.status.success(),
+        "dev seed must fail with --env prod"
+    );
+    let err1 = String::from_utf8_lossy(&refuse1.stderr);
+    assert!(
+        err1.contains("cannot run dev/test seed `DemoApp` against a production database"),
+        "expected prod refusal diagnostic:\n{err1}"
+    );
+
+    let boot_ok = Command::new(noon_bin())
+        .args([
+            "seed",
+            prog,
+            "BaseWorkspace",
+            "--db",
+            prod_db.to_str().unwrap(),
+            "--env",
+            "prod",
+            "--arg",
+            r#"{"label":"prod-hq"}"#,
+            "--json",
+        ])
+        .output()
+        .expect("bootstrap seed on prod DB");
+    assert!(
+        boot_ok.status.success(),
+        "bootstrap seed must succeed on prod DB:\n{}",
+        String::from_utf8_lossy(&boot_ok.stderr)
+    );
+
+    let refuse2 = Command::new(noon_bin())
+        .args(["seed", prog, "DemoApp", "--db", prod_db.to_str().unwrap()])
+        .output()
+        .expect("refuse dev seed on prod-tagged DB");
+    assert!(
+        !refuse2.status.success(),
+        "dev seed must fail on prod-tagged DB even without --env prod"
+    );
+
+    // 4. `noon run --seed` validates unknown seed name before opening DB / binding port.
+    let bad_run = Command::new(noon_bin())
+        .args(["run", prog, "--seed", "NoSuchSeed"])
+        .output()
+        .expect("noon run --seed unknown");
+    assert!(!bad_run.status.success());
+    assert!(String::from_utf8_lossy(&bad_run.stderr).contains("unknown seed `NoSuchSeed`"));
 
     let _ = std::fs::remove_dir_all(&base);
 }

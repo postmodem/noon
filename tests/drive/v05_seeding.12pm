@@ -1,0 +1,124 @@
+enum Role
+  Owner
+  Editor
+  Reader
+end
+
+synced entity User
+  email: String
+  display_name: String
+  server password_hash: String
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+scope Workspace
+  title: String
+  by: String
+  stamped updated_at: Instant
+end
+
+policy Workspace
+  allow Action::Read, Action::Update, for: Public
+end
+
+synced entity Member, in: Workspace
+  user: User
+  role: Role
+  unique index by_user(user)
+end
+
+policy Member
+  allow Action::Read, for: Public
+end
+
+server action Login(email: String, password: String) -> Bool
+  u = User.all.where do |x| x.email == email end.first
+  h = case u
+  when Some(row) then Some(row.password_hash)
+  when None then None
+  end
+  ok = Password.verify(password, h)
+  case u
+  when Some(row)
+    if ok
+      Session.create(row)
+      true
+    else
+      false
+    end
+  when None then false
+  end
+end
+
+policy Login
+  allow Action::Call, for: Public
+end
+
+mutation RenameWorkspace(ws: Workspace, title: String)
+  ws.update(title: title)
+end
+
+bootstrap seed BaseWorkspace(label: String = "main") -> Workspace
+  ensure Workspace(
+    by: id,
+    id: Id.named(label),
+    title: "HQ",
+    by: "System",
+  )
+end
+
+seed DemoUsers -> (alice: User, bob: User)
+  ah = Password.hash("alice-secret")
+  bh = Password.hash("bob-secret")
+  alice = ensure User(
+    by: by_email,
+    email: "alice@example.com",
+    display_name: "Alice",
+    password_hash: ah,
+  )
+  bob = ensure User(
+    by: by_email,
+    email: "bob@example.com",
+    display_name: "Bob",
+    password_hash: bh,
+  )
+  (alice: alice, bob: bob)
+end
+
+seed DemoApp -> (alice: User, bob: User, ws: Workspace, label: String)
+  users = apply DemoUsers
+  ws = apply BaseWorkspace
+  ensure Member(by: by_user, scope: ws, user: users.alice, role: Role::Owner)
+  ensure Member(by: by_user, scope: ws, user: users.bob, role: Role::Reader)
+  (alice: users.alice, bob: users.bob, ws: ws, label: "cost: $10 \"quoted\"")
+end
+
+derive WorkspaceMembers(ws: Workspace)
+  Member.in(ws).order do |m| m.role end
+end
+
+route "/ws/:ws" -> WsView(ws: Workspace)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Not found")
+  end
+end
+
+view WsView(ws: Workspace)
+  members = WorkspaceMembers(ws)
+  Main do
+    H1(ws.title)
+    P(ws.by)
+    members.each(key: |m| m.id) do |m|
+      P(m.role.to_s)
+    end
+  end
+end

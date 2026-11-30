@@ -47,6 +47,7 @@ pub enum ItemKind {
     Def(DefDecl),
     Mutation(MutationDecl),
     ServerAction(ServerActionDecl),
+    Seed(SeedDecl),
     Theme(ThemeDecl),
     Page(PageDecl),
     Style(StyleDecl),
@@ -278,6 +279,24 @@ pub struct MutationDecl {
 pub struct ServerActionDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedParam {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeedDecl {
+    pub is_bootstrap: bool,
+    pub name: Ident,
+    pub params: Vec<SeedParam>,
     pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
@@ -642,6 +661,15 @@ pub enum ExprKind {
         empty_parens: Option<Span>,
     },
     CallAction {
+        name: Ident,
+        args: Vec<CallArg>,
+        empty_parens: Option<Span>,
+    },
+    Ensure {
+        target: Ident,
+        args: Vec<CallArg>,
+    },
+    Apply {
         name: Ident,
         args: Vec<CallArg>,
         empty_parens: Option<Span>,

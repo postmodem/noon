@@ -1,0 +1,77 @@
+synced entity User
+  email: String
+  ext_id: Option<String>
+  server password_hash: String
+  unique index by_email(email)
+  unique index by_ext(ext_id)
+  index by_email_nonuniq(email)
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+synced component Profile, on: User
+  bio: String
+end
+
+synced tag Verified, on: User
+
+mutation TouchUser(u: User)
+  u.update(email: "x@example.com")
+end
+
+query MyProfile
+  v = Viewer.current
+  case v
+  when Some(u) then u.email
+  when None then ""
+  end
+end
+
+policy MyProfile
+  allow Action::Read, for: Public
+end
+
+seed DevUsers
+  h = Password.hash("dev-pass")
+  ensure User(by: by_email, email: "a@example.com", password_hash: h)
+end
+
+bootstrap seed BadBootstrap
+  h = Password.hash("hardcoded")
+  u = ensure User(by: by_email, email: "b@example.com", password_hash: h)
+  u.despawn
+  apply DevUsers
+end
+
+seed BadEnsureAndIds
+  _ = ensure Profile(by: id, id: Id.named("p1"), bio: "x")
+  _ = ensure Verified(by: id, id: Id.named("v1"))
+  _ = ensure User(by: by_email_nonuniq, email: "c@example.com", password_hash: "x")
+  _ = ensure User(by: by_ext, ext_id: Some("e1"), email: "d@example.com", password_hash: "x")
+  _ = Id.named("untyped")
+  _ = Viewer.current
+  _ = MyProfile
+  apply TouchUser
+end
+
+seed BadZeroArg()
+  _ = apply DevUsers()
+end
+
+seed CycleA
+  apply CycleB
+end
+
+seed CycleB
+  apply CycleA
+end
+
+seed BadCryptoOrder
+  ensure User(by: by_email, email: "first@example.com", password_hash: "x")
+  _ = Password.hash("too-late")
+  apply DevUsers
+end

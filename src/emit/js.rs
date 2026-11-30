@@ -10,8 +10,8 @@ use crate::ast::{
 };
 use crate::rir::{RirProgram, SliceScopeBinding, sql_table_name};
 use crate::tir::{
-    CheckedStyle, ColumnInfo, DeriveKind, EntityOp, PolicyTarget, RelOrderKey, RelSourceKind,
-    RelStage, RelationalQuery, TableRef, TirProgram, Ty,
+    CheckedStyle, ColumnInfo, DeriveKind, EnsureLookup, EntityOp, PolicyTarget, RelOrderKey,
+    RelSourceKind, RelStage, RelationalQuery, TableRef, TirProgram, Ty,
 };
 use crate::vir::{CssLayer, VirProgram, class_for, prop_to_css_decls, style_state_layer_pseudo};
 
@@ -1014,11 +1014,12 @@ impl<'a> JsEmitter<'a> {
         // 3. Policy evaluation functions for every scope, synced entity, synced component, synced tag.
         out.push_str(&self.emit_policies());
 
-        // 4. Server-side pure-synced relational derives, queries, auth loader, wire projection/validation, and server actions.
+        // 4. Server-side pure-synced relational derives, queries, auth loader, wire projection/validation, server actions, and seeds.
         out.push_str(&self.emit_server_queries_and_derives());
         out.push_str(&self.emit_load_auth_user());
         out.push_str(&self.emit_wire_helpers());
         out.push_str(&self.emit_server_actions());
+        out.push_str(&self.emit_seeds());
 
         // 5. Mutation functions + idempotent envelope executor.
         out.push_str(&self.emit_mutations());
@@ -1520,6 +1521,67 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    }\n");
         out.push_str("    default: return v;\n");
         out.push_str("  }\n}\n\n");
+
+        out.push_str("function __serializeSeedResult(v, spec) {\n");
+        out.push_str("  if (v === null || v === undefined || !spec) return v ?? null;\n");
+        out.push_str("  switch (spec.k) {\n");
+        out.push_str("    case \"table\": return idOf(v);\n");
+        out.push_str(
+            "    case \"option\": return v === null ? null : __serializeSeedResult(v, spec.inner);\n",
+        );
+        out.push_str(
+            "    case \"list\": return v.map((x) => __serializeSeedResult(x, spec.inner));\n",
+        );
+        out.push_str("    case \"record\": {\n");
+        out.push_str("      const o = {};\n");
+        out.push_str(
+            "      for (const [n, s] of spec.fields) o[n] = __serializeSeedResult(v[n], s);\n",
+        );
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    case \"payload_enum\": {\n");
+        out.push_str("      const fields = spec.variants[v.__tag] || [];\n");
+        out.push_str("      const o = { __tag: v.__tag };\n");
+        out.push_str("      for (const [n, s] of fields) o[n] = __serializeSeedResult(v[n], s);\n");
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    default: return v;\n");
+        out.push_str("  }\n}\n\n");
+
+        out.push_str("const __TABLE_SQL = {\n");
+        for s in &self.tir.scopes {
+            out.push_str(&format!("  {}: {:?},\n", s.name, sql_table_name(&s.name)));
+        }
+        for e in &self.tir.entities {
+            out.push_str(&format!("  {}: {:?},\n", e.name, sql_table_name(&e.name)));
+        }
+        out.push_str("};\n\n");
+
+        out.push_str("function __resolveSeedVal(__host, v, spec, seedName, pname) {\n");
+        out.push_str("  if (v === null || v === undefined || !spec) return v ?? null;\n");
+        out.push_str("  switch (spec.k) {\n");
+        out.push_str("    case \"table\": {\n");
+        out.push_str("      if (typeof v === \"object\" && v !== null && typeof v.id === \"string\") return v;\n");
+        out.push_str("      const sqlTbl = __TABLE_SQL[spec.name];\n");
+        out.push_str("      const row = __srvGetRow(__host, sqlTbl, spec.name, v);\n");
+        out.push_str("      if (!row) throw new Error(`seed \\`${seedName}\\` parameter \\`${pname}\\`: ${spec.name} \\`${v}\\` not found`);\n");
+        out.push_str("      return row;\n");
+        out.push_str("    }\n");
+        out.push_str("    case \"option\": return v === null ? null : __resolveSeedVal(__host, v, spec.inner, seedName, pname);\n");
+        out.push_str("    case \"list\": return v.map((x) => __resolveSeedVal(__host, x, spec.inner, seedName, pname));\n");
+        out.push_str("    case \"record\": {\n");
+        out.push_str("      const o = {};\n");
+        out.push_str("      for (const [n, s] of spec.fields) o[n] = __resolveSeedVal(__host, v[n], s, seedName, pname);\n");
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    case \"payload_enum\": {\n");
+        out.push_str("      const fields = spec.variants[v.__tag] || [];\n");
+        out.push_str("      const o = { __tag: v.__tag };\n");
+        out.push_str("      for (const [n, s] of fields) o[n] = __resolveSeedVal(__host, v[n], s, seedName, pname);\n");
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    default: return v;\n");
+        out.push_str("  }\n}\n\n");
         out
     }
 
@@ -1865,6 +1927,302 @@ impl<'a> JsEmitter<'a> {
         );
 
         out
+    }
+
+    fn emit_seeds(&mut self) -> String {
+        let mut out = String::new();
+        let mut seed_entries = Vec::new();
+        let prev_sa = self.in_server_action;
+        self.in_server_action = true;
+
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::Seed(s) = &item.kind {
+                let s_idx = self.tir.seed_by_name[&s.name.name];
+                let info = self.tir.seeds[s_idx].clone();
+
+                self.push_vars();
+                out.push_str(&format!(
+                    "async function seed_{}(__host, __rt, __args) {{\n",
+                    info.name
+                ));
+                out.push_str("  const __viewer = null;\n");
+                out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
+                for (pname, pty, _) in &info.params {
+                    self.bind_var(pname, pty.clone());
+                    let pspec = self.emit_ty_spec(pty);
+                    out.push_str(&format!(
+                        "  const {pname} = __resolveSeedVal(__host, __args[{pname:?}], {pspec}, {:?}, {pname:?});\n",
+                        info.name
+                    ));
+                }
+                let body = self.emit_block_returning(&s.body, info.ret != Ty::Unit);
+                out.push_str(&body);
+                out.push_str("\n}\n\n");
+                self.pop_vars();
+
+                let mut param_descs = Vec::new();
+                for (p_ast, (pname, pty, has_def)) in s.params.iter().zip(info.params.iter()) {
+                    let pspec = self.emit_ty_spec(pty);
+                    let def_fn = if let Some(def_e) = &p_ast.default {
+                        format!("() => ({})", self.emit_expr(def_e))
+                    } else {
+                        "null".to_string()
+                    };
+                    param_descs.push(format!(
+                        "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
+                    ));
+                }
+                let ret_spec = self.emit_ty_spec(&info.ret);
+                seed_entries.push(format!(
+                    "  {0}: {{ name: {0:?}, isBootstrap: {1}, fn: seed_{0}, params: [{2}], ret: {ret_spec} }},",
+                    info.name,
+                    info.is_bootstrap,
+                    param_descs.join(", ")
+                ));
+            }
+        }
+        self.in_server_action = prev_sa;
+
+        out.push_str("export const seeds = {\n");
+        for entry in &seed_entries {
+            out.push_str(entry);
+            out.push('\n');
+        }
+        out.push_str("};\n\n");
+
+        out.push_str(
+            r#"export async function executeSeed(__host, seedName, rawArgs = {}, opts = {}) {
+  const desc = typeof seedName === "string" ? seeds[seedName] : null;
+  if (!desc) {
+    throw new Error(`unknown seed \`${seedName}\``);
+  }
+  let dbEnv = null;
+  if (__host.sql.get("SELECT 1 AS ok FROM sqlite_schema WHERE type = 'table' AND name = 'noon_meta'")) {
+    const row = __host.sql.get("SELECT value FROM noon_meta WHERE key = 'env'");
+    if (row) dbEnv = row.value;
+  }
+  if (!desc.isBootstrap && (opts.env === "prod" || dbEnv === "prod")) {
+    throw new Error(
+      `cannot run dev/test seed \`${seedName}\` against a production database\n  hint: only \`bootstrap seed\` declarations may run in production`
+    );
+  }
+  const input = rawArgs === undefined || rawArgs === null ? {} : rawArgs;
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new Error(`seed \`${seedName}\` arguments must be a JSON object`);
+  }
+  const known = new Set(desc.params.map((p) => p.name));
+  for (const k of Object.keys(input)) {
+    if (!known.has(k)) {
+      throw new Error(`unknown argument \`${k}\` for seed \`${seedName}\``);
+    }
+  }
+  const resolvedArgs = {};
+  for (const p of desc.params) {
+    if (Object.prototype.hasOwnProperty.call(input, p.name)) {
+      const val = input[p.name];
+      if (!__validateVal(val, p.spec)) {
+        throw new Error(`invalid value for parameter \`${p.name}\` of seed \`${seedName}\``);
+      }
+      resolvedArgs[p.name] = __resolveSeedVal(__host, val, p.spec, seedName, p.name);
+    } else if (p.hasDefault && p.defaultVal) {
+      resolvedArgs[p.name] = p.defaultVal();
+    } else {
+      throw new Error(`missing required parameter \`${p.name}\` for seed \`${seedName}\``);
+    }
+  }
+
+  let txOpen = false;
+  function ensureTx() {
+    if (txOpen) return;
+    __host.sql.exec("BEGIN IMMEDIATE");
+    txOpen = true;
+  }
+  function markAwait() {}
+  const rt = { ensureTx, markAwait };
+  try {
+    const rawVal = await desc.fn(__host, rt, resolvedArgs);
+    if (txOpen) {
+      __host.sql.exec("COMMIT");
+      txOpen = false;
+    }
+    const result = __serializeSeedResult(rawVal === undefined ? null : rawVal, desc.ret);
+    return { seed: seedName, result };
+  } catch (err) {
+    if (txOpen) {
+      try { __host.sql.exec("ROLLBACK"); } catch {}
+      txOpen = false;
+    }
+    throw err;
+  }
+}
+
+"#,
+        );
+        out
+    }
+
+    fn find_seed_param_default(&self, seed_name: &str, param_name: &str) -> Option<Expr> {
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::Seed(s) = &item.kind
+                && s.name.name == seed_name
+            {
+                for p in &s.params {
+                    if p.name.name == param_name {
+                        return p.default.clone();
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn emit_ensure_expr(
+        &mut self,
+        target: &ast::Ident,
+        args: &[CallArg],
+        span: crate::source::Span,
+    ) -> String {
+        let op = match self.tir.ensure_ops.get(&span) {
+            Some(op) => op.clone(),
+            None => return "null".to_string(),
+        };
+        let tname = &target.name;
+        let sql_tbl = sql_table_name(tname);
+        let (cols, is_scoped) = match op.target {
+            TableRef::Scope(s_idx) => (self.tir.scopes[s_idx].columns.clone(), false),
+            TableRef::Entity(e_idx) => (
+                self.tir.entities[e_idx].columns.clone(),
+                self.tir.entities[e_idx].scope.is_some(),
+            ),
+            _ => return "null".to_string(),
+        };
+
+        let field_args = if args.len() > 1 { &args[1..] } else { &[] };
+        let needs_async = field_args
+            .iter()
+            .any(|a| self.expr_contains_await(&a.value));
+
+        let mut stmts: Vec<String> = Vec::new();
+        let mut arg_vars: BTreeMap<String, String> = BTreeMap::new();
+        for arg in field_args {
+            if let Some(k) = &arg.name {
+                let v_js = self.emit_expr(&arg.value);
+                let var = format!("__ea_{}", k.name);
+                stmts.push(format!("const {var} = {v_js};"));
+                arg_vars.insert(k.name.clone(), var);
+            }
+        }
+
+        stmts.push("__ensureTx();".to_string());
+
+        let (where_sql, where_params): (String, Vec<String>) = match &op.lookup {
+            EnsureLookup::Id => {
+                let id_var = arg_vars.get("id").cloned().unwrap_or_else(|| "null".into());
+                ("id = ?".to_string(), vec![format!("idOf({id_var})")])
+            }
+            EnsureLookup::UniqueIndex { key_cols, .. } => {
+                let mut clauses = Vec::new();
+                let mut params = Vec::new();
+                for (arg_name, sql_col, col_ty) in key_cols {
+                    clauses.push(format!("{sql_col} = ?"));
+                    let var = arg_vars
+                        .get(arg_name)
+                        .cloned()
+                        .unwrap_or_else(|| "null".into());
+                    params.push(Self::sql_bind_expr(col_ty, &var));
+                }
+                (clauses.join(" AND "), params)
+            }
+        };
+        let select_sql = format!("SELECT * FROM {sql_tbl} WHERE {where_sql}");
+        stmts.push(format!(
+            "const __existing = __host.sql.get({select_sql:?}, [{}]);",
+            where_params.join(", ")
+        ));
+        stmts.push(format!(
+            "if (__existing) {{ __existing.__noon_table = {tname:?}; return __normBools({tname:?}, __existing); }}"
+        ));
+
+        let id_expr = if let Some(var) = arg_vars.get("id") {
+            format!("idOf({var})")
+        } else {
+            "newUuidV7(__host)".to_string()
+        };
+        stmts.push(format!("const __ins_id = {id_expr};"));
+
+        let mut col_names = vec!["id".to_string()];
+        let mut col_vals = vec!["__ins_id".to_string()];
+        if is_scoped {
+            let sc_var = arg_vars
+                .get("scope")
+                .cloned()
+                .unwrap_or_else(|| "null".into());
+            col_names.push("_scope".to_string());
+            col_vals.push(format!("idOf({sc_var})"));
+        }
+        for col in &cols {
+            let sql_js = if col.modifier == ColumnModifier::Stamped {
+                "__host.clock.now()".to_string()
+            } else if let Some(var) = arg_vars.get(&col.name) {
+                Self::sql_bind_expr(&col.ty, var)
+            } else if let Some(def_e) = self.find_column_default(tname, &col.name) {
+                let dv = self.emit_expr(&def_e);
+                Self::sql_bind_expr(&col.ty, &dv)
+            } else {
+                "null".to_string()
+            };
+            col_names.push(col.name.clone());
+            col_vals.push(sql_js);
+        }
+
+        let placeholders = vec!["?"; col_names.len()].join(", ");
+        let insert_sql = format!(
+            "INSERT INTO {sql_tbl}({}) VALUES ({placeholders})",
+            col_names.join(", ")
+        );
+        stmts.push(format!(
+            "__host.sql.run({insert_sql:?}, [{}]);",
+            col_vals.join(", ")
+        ));
+        stmts.push(format!(
+            "return __srvGetRow(__host, {sql_tbl:?}, {tname:?}, __ins_id);"
+        ));
+
+        let body = stmts.join(" ");
+        if needs_async {
+            format!("(await (async () => {{ {body} }})())")
+        } else {
+            format!("((() => {{ {body} }})())")
+        }
+    }
+
+    fn emit_apply_expr(&mut self, name: &ast::Ident, args: &[CallArg]) -> String {
+        let s_idx = self.tir.seed_by_name[&name.name];
+        let params = self.tir.seeds[s_idx].params.clone();
+        let mut map: BTreeMap<String, String> = BTreeMap::new();
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(k) = &arg.name {
+                map.insert(k.name.clone(), self.emit_expr(&arg.value));
+            } else if let Some((pname, _, _)) = params.get(i) {
+                map.insert(pname.clone(), self.emit_expr(&arg.value));
+            }
+        }
+        let mut pairs = Vec::new();
+        for (pname, _, _) in &params {
+            let v_js = if let Some(v) = map.get(pname) {
+                v.clone()
+            } else if let Some(def_e) = self.find_seed_param_default(&name.name, pname) {
+                self.emit_expr(&def_e)
+            } else {
+                "null".to_string()
+            };
+            pairs.push(format!("{pname}: {v_js}"));
+        }
+        format!(
+            "(await seed_{}(__host, __rt, {{ {} }}))",
+            name.name,
+            pairs.join(", ")
+        )
     }
 
     fn emit_route_auth_gates(&self) -> String {
@@ -3348,7 +3706,7 @@ impl<'a> JsEmitter<'a> {
                 method,
                 args,
                 ..
-            } => self.emit_method_call(target, method, args),
+            } => self.emit_method_call(target, method, args, expr.span),
             ExprKind::Call { callee, args, .. } => self.emit_call(callee, args),
             ExprKind::CallAction { name, args, .. } => {
                 let a_idx = self.tir.server_action_by_name[&name.name];
@@ -3359,6 +3717,8 @@ impl<'a> JsEmitter<'a> {
                     name.name
                 )
             }
+            ExprKind::Ensure { target, args } => self.emit_ensure_expr(target, args, expr.span),
+            ExprKind::Apply { name, args, .. } => self.emit_apply_expr(name, args),
             ExprKind::Index { target, index } => {
                 format!(
                     "listGet({}, {})",
@@ -3456,7 +3816,13 @@ impl<'a> JsEmitter<'a> {
         format!("toS({js})")
     }
 
-    fn emit_method_call(&mut self, target: &Expr, method: &ast::Ident, args: &[CallArg]) -> String {
+    fn emit_method_call(
+        &mut self,
+        target: &Expr,
+        method: &ast::Ident,
+        args: &[CallArg],
+        expr_span: crate::source::Span,
+    ) -> String {
         if let ExprKind::TypeRef(type_name) = &target.kind {
             match (type_name.as_str(), method.name.as_str()) {
                 ("Id", "new") => {
@@ -3465,6 +3831,16 @@ impl<'a> JsEmitter<'a> {
                     } else {
                         "newUuidV7(__ctx.host)".to_string()
                     };
+                }
+                ("Id", "named") => {
+                    let sql_tbl = self
+                        .tir
+                        .named_id_targets
+                        .get(&expr_span)
+                        .map(|&tref| sql_table_name(self.tir.table_name(tref)))
+                        .unwrap_or_default();
+                    let label = self.emit_expr(&args[0].value);
+                    return format!("__host.crypto.uuidV5({sql_tbl:?}, {label})");
                 }
                 ("Instant", "now") => {
                     return if self.in_server_action {
@@ -4098,6 +4474,24 @@ impl<'a> JsEmitter<'a> {
                 .get(&name.name)
                 .map(|&i| self.tir.server_actions[i].ret.clone())
                 .unwrap_or(Ty::Error),
+            ExprKind::Ensure { target, .. } => self
+                .tir
+                .scope_by_name
+                .get(&target.name)
+                .map(|&i| Ty::Scope(i))
+                .or_else(|| {
+                    self.tir
+                        .entity_by_name
+                        .get(&target.name)
+                        .map(|&i| Ty::Entity(i))
+                })
+                .unwrap_or(Ty::Error),
+            ExprKind::Apply { name, .. } => self
+                .tir
+                .seed_by_name
+                .get(&name.name)
+                .map(|&i| self.tir.seeds[i].ret.clone())
+                .unwrap_or(Ty::Error),
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::TypeRef(name) => self
                     .tir
@@ -4238,7 +4632,11 @@ impl<'a> JsEmitter<'a> {
 
     fn expr_contains_await(&self, expr: &Expr) -> bool {
         match &expr.kind {
-            ExprKind::CallAction { .. } => true,
+            ExprKind::CallAction { .. } | ExprKind::Apply { .. } => true,
+            ExprKind::Ensure { args, .. } => args
+                .iter()
+                .skip(1)
+                .any(|a| self.expr_contains_await(&a.value)),
             ExprKind::MethodCall {
                 target,
                 method,
