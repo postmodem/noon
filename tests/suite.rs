@@ -343,8 +343,8 @@ const hash = createHash("sha256").update(token).digest("hex");
 db.exec(`
   INSERT INTO user(id, email, display_name, password_hash) VALUES ('u1', 'a@example.com', 'Alice', 'super_secret');
   INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Pilot', 1700000000000);
-  INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u1', 0);
-  INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. LAB </script> - DAY', 1700000000000);
+  INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u1', 'Owner');
+  INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 'SceneHeading', 'INT. LAB </script> - DAY', 1700000000000);
 `);
 db.prepare("INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(hash, "u1", Date.now(), Date.now() + 3600_000);
 db.close();
@@ -744,6 +744,229 @@ end
             "expected `{expected}` in emitted CSS:\n{css}"
         );
     }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v05_slice1_enum_schema_version_and_pragmas() {
+    let base = std::env::temp_dir().join(format!("noon_v05_slice1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. Unit enum TEXT CHECK with sorted variants, COLLATE BINARY on ORDER BY,
+    //    declaration-order independence of schema_version, and true `_ =` discard.
+    let prog_a = r##"
+enum Role
+  Reader
+  Owner
+  Editor
+end
+
+scope Project
+  name: String
+  stamped updated_at: Instant
+end
+
+policy Project
+  allow Action::Read, for: Public
+end
+
+synced entity Member, in: Project
+  email: String
+  role: Role
+  server secret_note: String = ""
+  index by_role(role)
+  unique index by_email(email)
+end
+
+policy Member
+  allow Action::Read, for: Public
+end
+
+derive MembersByRole(p: Project)
+  Member.in(p).order do |m| m.role end
+end
+
+def discard_demo -> Int
+  _ = 42
+  _ = "different type"
+  _ = Role::Owner
+  7
+end
+
+route "/p/:p" -> Page(p: Project)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found")
+  end
+end
+view Page(p: Project)
+  rows = MembersByRole(p)
+  Main do
+    rows.each(key: |m| m.id) do |m|
+      P("#{m.email}:#{m.role}")
+    end
+  end
+end
+"##;
+
+    // Reorder enum variants, columns, indexes, and table declarations.
+    let prog_b = r##"
+enum Role
+  Owner
+  Editor
+  Reader
+end
+
+synced entity Member, in: Project
+  server secret_note: String = ""
+  role: Role
+  email: String
+  unique index by_email(email)
+  index by_role(role)
+end
+
+policy Member
+  allow Action::Read, for: Public
+end
+
+scope Project
+  stamped updated_at: Instant
+  name: String
+end
+
+policy Project
+  allow Action::Read, for: Public
+end
+
+derive MembersByRole(p: Project)
+  Member.in(p).order do |m| m.role end
+end
+
+route "/p/:p" -> Page(p: Project)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found")
+  end
+end
+view Page(p: Project)
+  rows = MembersByRole(p)
+  Main do
+    rows.each(key: |m| m.id) do |m|
+      P("#{m.email}:#{m.role}")
+    end
+  end
+end
+"##;
+
+    // Toggling `server` column -> `synced` must change schema_version.
+    let prog_c = prog_a.replace(
+        "server secret_note: String = \"\"",
+        "secret_note: String = \"\"",
+    );
+
+    // Toggling `stamped` must change schema_version.
+    let prog_d = prog_a.replace("stamped updated_at: Instant", "updated_at: Instant");
+
+    let pa = base.join("a.12pm");
+    let pb = base.join("b.12pm");
+    let pc = base.join("c.12pm");
+    let pd = base.join("d.12pm");
+    std::fs::write(&pa, prog_a).unwrap();
+    std::fs::write(&pb, prog_b).unwrap();
+    std::fs::write(&pc, &prog_c).unwrap();
+    std::fs::write(&pd, &prog_d).unwrap();
+
+    let extract_ver = |path: &Path| -> String {
+        let out = Command::new(noon_bin())
+            .args(["plan", path.to_str().unwrap()])
+            .output()
+            .expect("noon plan");
+        assert!(
+            out.status.success(),
+            "noon plan failed for {}:\n{}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.lines()
+            .find_map(|l| l.strip_prefix("schema_version: "))
+            .expect("schema_version line")
+            .to_string()
+    };
+
+    let va = extract_ver(&pa);
+    let vb = extract_ver(&pb);
+    let vc = extract_ver(&pc);
+    let vd = extract_ver(&pd);
+    assert_eq!(
+        va, vb,
+        "reordering enum variants, columns, indexes, and tables must preserve schema_version"
+    );
+    assert_ne!(
+        va, vc,
+        "toggling server/synced column modifier must change schema_version"
+    );
+    assert_ne!(
+        va, vd,
+        "toggling stamped column modifier must change schema_version"
+    );
+
+    let sql_out = Command::new(noon_bin())
+        .args(["emit-sql", pa.to_str().unwrap()])
+        .output()
+        .expect("emit-sql");
+    assert!(sql_out.status.success());
+    let sql = String::from_utf8_lossy(&sql_out.stdout);
+    assert!(
+        sql.contains("role TEXT NOT NULL CHECK(role IN ('Editor', 'Owner', 'Reader'))"),
+        "expected sorted TEXT CHECK for unit enum:\n{sql}"
+    );
+    assert!(
+        sql.contains("ORDER BY t.role COLLATE BINARY ASC"),
+        "expected COLLATE BINARY on unit enum ORDER BY:\n{sql}"
+    );
+
+    // 2. Verify SQLite PRAGMAs and bootstrapSystemTables in runtime/server_host.mjs.
+    let db_path = base.join("pragmas.db");
+    let host_js = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("runtime")
+        .join("server_host.mjs");
+    let probe = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ createSqliteHost, bootstrapSystemTables }} from {host_js:?};
+
+const host = createSqliteHost({db_path:?}, "");
+bootstrapSystemTables(host.sql);
+assert.equal(Number(host.sql.get("PRAGMA foreign_keys;").foreign_keys), 1);
+assert.equal(Number(host.sql.get("PRAGMA busy_timeout;").timeout), 5000);
+assert.equal(String(host.sql.get("PRAGMA journal_mode;").journal_mode).toLowerCase(), "wal");
+assert.equal(Number(host.sql.get("PRAGMA synchronous;").synchronous), 1);
+const tables = host.sql.all("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;").map((r) => r.name);
+assert.deepEqual(tables, ["noon_clients", "noon_meta", "noon_migrations"]);
+host.sql.close();
+"#,
+        host_js = host_js.to_str().unwrap(),
+        db_path = db_path.to_str().unwrap(),
+    );
+    let probe_path = base.join("probe.mjs");
+    std::fs::write(&probe_path, probe).unwrap();
+    let run = Command::new(node_bin())
+        .arg(&probe_path)
+        .output()
+        .expect("run pragma probe");
+    assert!(
+        run.status.success(),
+        "pragma probe failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

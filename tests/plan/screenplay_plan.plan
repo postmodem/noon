@@ -1,4 +1,4 @@
-schema_version: 9262d21ee951236f
+schema_version: b05775bfb4c2b9b0
 tables: 1 scopes, 3 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 

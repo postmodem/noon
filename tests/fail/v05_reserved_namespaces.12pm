@@ -1,0 +1,21 @@
+scope NoonMeta
+  title: String
+end
+
+synced entity NoonClients
+  name: String
+end
+
+synced entity SqliteTemp
+  name: String
+end
+
+synced component NoonData, on: SqliteTemp
+  val: Int
+end
+
+synced tag SqliteFlag, on: SqliteTemp
+
+def bad_discard -> Unit
+  _ += 1
+end

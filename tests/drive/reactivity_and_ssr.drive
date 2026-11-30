@@ -2,8 +2,8 @@ seed 1
 clock 1700000000000
 
 sql INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Midday', 1700000000000)
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. CAFE - DAY', 1700000000000)
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 1, 'Steam rises from two mugs.', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 'SceneHeading', 'INT. CAFE - DAY', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 'Action', 'Steam rises from two mugs.', 1700000000000)
 
 client alice as public
 connect alice /scripts/s1

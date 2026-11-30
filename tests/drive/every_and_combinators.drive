@@ -2,9 +2,9 @@ seed 99
 clock 1700000000000
 
 sql INSERT INTO project(id, name) VALUES ('p1', 'Atlas')
-sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n1', 'p1', 'Z', 0, 'Beta', 10)
-sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n2', 'p1', 'A', 1, 'Alpha', NULL)
-sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n3', 'p1', 'M', 1, 'Gamma', 30)
+sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n1', 'p1', 'Z', 'Heading', 'Beta', 10)
+sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n2', 'p1', 'A', 'Body', 'Alpha', NULL)
+sql INSERT INTO note(id, _scope, order_key, kind, title, rank) VALUES ('n3', 'p1', 'M', 'Body', 'Gamma', 30)
 sql INSERT INTO meta(entity_id, label, pinned) VALUES ('n1', NULL, 1)
 sql INSERT INTO meta(entity_id, label, pinned) VALUES ('n2', 'ok', 0)
 sql INSERT INTO tag_link(id, _scope, note, code) VALUES ('tl1', 'p1', 'n1', 'K1')

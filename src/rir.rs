@@ -70,7 +70,7 @@ pub struct DerivePlan {
 
 pub fn build(tir: &TirProgram) -> RirProgram {
     let ddl = emit_ddl(tir);
-    let schema_version = sha256::sha256_hex_prefix(ddl.as_bytes(), 16);
+    let schema_version = compute_schema_version_from_tir(tir);
 
     let mut routes = Vec::new();
     for (r_idx, route) in tir.routes.iter().enumerate() {
@@ -117,6 +117,273 @@ pub fn sql_table_name(name: &str) -> String {
         }
     }
     out
+}
+
+pub fn is_reserved_table_name(sql_name: &str) -> bool {
+    sql_name == "noon"
+        || sql_name.starts_with("noon_")
+        || sql_name == "sqlite"
+        || sql_name.starts_with("sqlite_")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CanonicalTableKind {
+    Scope,
+    GlobalEntity,
+    ScopedEntity,
+    Component,
+    SyncedTag,
+}
+
+impl CanonicalTableKind {
+    fn tag(self) -> &'static str {
+        match self {
+            CanonicalTableKind::Scope => "scope",
+            CanonicalTableKind::GlobalEntity => "global_entity",
+            CanonicalTableKind::ScopedEntity => "scoped_entity",
+            CanonicalTableKind::Component => "component",
+            CanonicalTableKind::SyncedTag => "synced_tag",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalColumn {
+    pub name: String,
+    pub ty_desc: String,
+    pub optional: bool,
+    pub modifier: ColumnModifier,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalIndex {
+    pub name: String,
+    pub unique: bool,
+    pub sql_columns: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalTable {
+    pub kind: CanonicalTableKind,
+    pub name: String,
+    pub sql_name: String,
+    pub tier: StorageTier,
+    pub parent_sql_name: Option<String>,
+    pub columns: Vec<CanonicalColumn>,
+    pub indexes: Vec<CanonicalIndex>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalSchema {
+    pub tables: Vec<CanonicalTable>,
+    pub auth_sql_name: Option<String>,
+}
+
+pub fn hash_canonical_schema(schema: &CanonicalSchema) -> String {
+    let mut tables = schema.tables.clone();
+    tables.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then_with(|| a.sql_name.cmp(&b.sql_name))
+    });
+
+    let mut desc = String::new();
+    for tbl in &mut tables {
+        tbl.columns.sort_by(|a, b| a.name.cmp(&b.name));
+        tbl.indexes.sort_by(|a, b| a.name.cmp(&b.name));
+        let tier_str = match tbl.tier {
+            StorageTier::Synced => "Synced",
+            StorageTier::Server => "Server",
+        };
+        let parent_str = tbl.parent_sql_name.as_deref().unwrap_or("-");
+        desc.push_str(&format!(
+            "T|{}|{}|{}|{}|{}\n",
+            tbl.kind.tag(),
+            tbl.name,
+            tbl.sql_name,
+            tier_str,
+            parent_str
+        ));
+        for col in &tbl.columns {
+            let mod_str = match col.modifier {
+                ColumnModifier::None => "None",
+                ColumnModifier::Server => "Server",
+                ColumnModifier::Stamped => "Stamped",
+            };
+            let opt_str = if col.optional { "opt" } else { "req" };
+            desc.push_str(&format!(
+                "C|{}|{}|{}|{}\n",
+                col.name, col.ty_desc, opt_str, mod_str
+            ));
+        }
+        for idx in &tbl.indexes {
+            let uniq_str = if idx.unique { "unique" } else { "index" };
+            desc.push_str(&format!(
+                "I|{}|{}|{}\n",
+                uniq_str,
+                idx.name,
+                idx.sql_columns.join(",")
+            ));
+        }
+    }
+    if let Some(auth) = &schema.auth_sql_name {
+        desc.push_str(&format!("A|{auth}\n"));
+    } else {
+        desc.push_str("A|-\n");
+    }
+    sha256::sha256_hex_prefix(desc.as_bytes(), 16)
+}
+
+fn canonical_index_sql_cols(idx: &IndexInfo, is_scoped: bool) -> Vec<String> {
+    let mut cols: Vec<String> = Vec::new();
+    if is_scoped && !idx.columns.iter().any(|c| c == "scope" || c == "_scope") {
+        cols.push("_scope".to_string());
+    }
+    for c in &idx.columns {
+        if c == "scope" {
+            cols.push("_scope".to_string());
+        } else {
+            cols.push(c.clone());
+        }
+    }
+    cols
+}
+
+fn canonical_col_from_tir(tir: &TirProgram, col: &ColumnInfo) -> CanonicalColumn {
+    let (inner, optional) = match &col.ty {
+        Ty::Option(i) => (i.as_ref(), true),
+        other => (other, false),
+    };
+    let ty_desc = match inner {
+        Ty::Int => "Int".to_string(),
+        Ty::Float => "Float".to_string(),
+        Ty::Bool => "Bool".to_string(),
+        Ty::String => "String".to_string(),
+        Ty::Instant => "Instant".to_string(),
+        Ty::OrderKey => "OrderKey".to_string(),
+        Ty::Id(tref) => format!("Id<{}>", sql_table_name(tir.table_name(*tref))),
+        Ty::Scope(s_idx) => format!("Scope<{}>", sql_table_name(&tir.scopes[*s_idx].name)),
+        Ty::Entity(e_idx) => format!("Entity<{}>", sql_table_name(&tir.entities[*e_idx].name)),
+        Ty::Enum(e_idx) => {
+            let e = &tir.enums[*e_idx];
+            let mut vars: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
+            vars.sort();
+            format!("Enum<{}[{}]>", e.name, vars.join(","))
+        }
+        other => format!("Other<{}>", other.display(tir)),
+    };
+    CanonicalColumn {
+        name: col.name.clone(),
+        ty_desc,
+        optional,
+        modifier: col.modifier,
+    }
+}
+
+pub fn canonical_schema_from_tir(tir: &TirProgram) -> CanonicalSchema {
+    let mut tables = Vec::new();
+    for scope in &tir.scopes {
+        tables.push(CanonicalTable {
+            kind: CanonicalTableKind::Scope,
+            name: scope.name.clone(),
+            sql_name: sql_table_name(&scope.name),
+            tier: StorageTier::Synced,
+            parent_sql_name: None,
+            columns: scope
+                .columns
+                .iter()
+                .map(|c| canonical_col_from_tir(tir, c))
+                .collect(),
+            indexes: scope
+                .indexes
+                .iter()
+                .map(|idx| CanonicalIndex {
+                    name: idx.name.clone(),
+                    unique: idx.unique,
+                    sql_columns: canonical_index_sql_cols(idx, false),
+                })
+                .collect(),
+        });
+    }
+    for ent in &tir.entities {
+        let (kind, parent_sql_name, is_scoped) = match ent.scope {
+            Some(sc_idx) => (
+                CanonicalTableKind::ScopedEntity,
+                Some(sql_table_name(&tir.scopes[sc_idx].name)),
+                true,
+            ),
+            None => (CanonicalTableKind::GlobalEntity, None, false),
+        };
+        tables.push(CanonicalTable {
+            kind,
+            name: ent.name.clone(),
+            sql_name: sql_table_name(&ent.name),
+            tier: ent.tier,
+            parent_sql_name,
+            columns: ent
+                .columns
+                .iter()
+                .map(|c| canonical_col_from_tir(tir, c))
+                .collect(),
+            indexes: ent
+                .indexes
+                .iter()
+                .map(|idx| CanonicalIndex {
+                    name: idx.name.clone(),
+                    unique: idx.unique,
+                    sql_columns: canonical_index_sql_cols(idx, is_scoped),
+                })
+                .collect(),
+        });
+    }
+    for comp in &tir.components {
+        tables.push(CanonicalTable {
+            kind: CanonicalTableKind::Component,
+            name: comp.name.clone(),
+            sql_name: sql_table_name(&comp.name),
+            tier: comp.tier,
+            parent_sql_name: Some(sql_table_name(tir.table_name(comp.target))),
+            columns: comp
+                .columns
+                .iter()
+                .map(|c| canonical_col_from_tir(tir, c))
+                .collect(),
+            indexes: comp
+                .indexes
+                .iter()
+                .map(|idx| CanonicalIndex {
+                    name: idx.name.clone(),
+                    unique: idx.unique,
+                    sql_columns: canonical_index_sql_cols(idx, false),
+                })
+                .collect(),
+        });
+    }
+    for tag in &tir.tags {
+        if tag.tier != TagTier::Synced {
+            continue;
+        }
+        tables.push(CanonicalTable {
+            kind: CanonicalTableKind::SyncedTag,
+            name: tag.name.clone(),
+            sql_name: sql_table_name(&tag.name),
+            tier: StorageTier::Synced,
+            parent_sql_name: Some(sql_table_name(tir.table_name(tag.target))),
+            columns: Vec::new(),
+            indexes: Vec::new(),
+        });
+    }
+    let auth_sql_name = tir
+        .auth_user
+        .map(|idx| sql_table_name(&tir.entities[idx].name));
+    CanonicalSchema {
+        tables,
+        auth_sql_name,
+    }
+}
+
+pub fn compute_schema_version_from_tir(tir: &TirProgram) -> String {
+    hash_canonical_schema(&canonical_schema_from_tir(tir))
 }
 
 fn emit_ddl(tir: &TirProgram) -> String {
@@ -247,10 +514,18 @@ fn sql_column_def(tir: &TirProgram, col: &ColumnInfo) -> String {
             )
         }
         Ty::Enum(e_idx) => {
-            let n = tir.enums[*e_idx].variants.len();
+            let mut names: Vec<&str> = tir.enums[*e_idx]
+                .variants
+                .iter()
+                .map(|v| v.name.as_str())
+                .collect();
+            names.sort();
+            let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
             format!(
-                "{} INTEGER{null_clause} CHECK({} >= 0 AND {} < {n})",
-                col.name, col.name, col.name
+                "{} TEXT{null_clause} CHECK({} IN ({}))",
+                col.name,
+                col.name,
+                quoted.join(", ")
             )
         }
         _ => format!("{} TEXT{null_clause}", col.name),
@@ -673,7 +948,7 @@ fn is_string_col(cols: &[ColumnInfo], name: &str) -> bool {
             Ty::Option(i) => i.as_ref(),
             other => other,
         };
-        matches!(inner, Ty::String | Ty::OrderKey | Ty::Id(_))
+        matches!(inner, Ty::String | Ty::OrderKey | Ty::Id(_) | Ty::Enum(_))
     })
 }
 

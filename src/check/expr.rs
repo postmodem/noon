@@ -614,6 +614,34 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         span: Span,
     ) {
         match target {
+            AssignTarget::Local(ident) if ident.name == "_" => {
+                if op != AssignOp::Assign {
+                    self.error(
+                        "cannot use compound assignment on discard `_`",
+                        ident.span,
+                        Some("use `_ = <expr>` to discard a value"),
+                    );
+                    let _ = self.check_expr(value, None);
+                    return;
+                }
+                let expected = ann.map(|t| super::resolve_type(self.tir, t, self.errors));
+                let val_ty = self.check_expr(value, expected.as_ref());
+                if let Some(exp) = expected
+                    && !exp.is_error()
+                    && !val_ty.is_error()
+                    && exp != val_ty
+                {
+                    self.error(
+                        format!(
+                            "discarded value has type `{}`, expected `{}`",
+                            val_ty.display(self.tir),
+                            exp.display(self.tir)
+                        ),
+                        value.span,
+                        None,
+                    );
+                }
+            }
             AssignTarget::Local(ident) => {
                 let existing = self
                     .lookup_any(&ident.name)

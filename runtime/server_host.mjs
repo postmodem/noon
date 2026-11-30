@@ -144,11 +144,38 @@ export function formatClearSessionCookie(secureCookies = false) {
   return `noon_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secureCookies ? "; Secure" : ""}`;
 }
 
+export const SYSTEM_TABLES_DDL = `CREATE TABLE IF NOT EXISTS noon_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS noon_migrations (
+  version TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  checksum TEXT NOT NULL,
+  target_schema_version TEXT NOT NULL,
+  applied_at INTEGER NOT NULL CHECK(applied_at >= -9007199254740991 AND applied_at <= 9007199254740991),
+  status TEXT NOT NULL CHECK(status IN ('applied', 'failed'))
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS noon_clients (
+  client_id TEXT PRIMARY KEY,
+  last_mutation_id INTEGER NOT NULL,
+  last_response_json TEXT NOT NULL
+) STRICT;
+`;
+
+export function bootstrapSystemTables(sql) {
+  sql.exec(SYSTEM_TABLES_DDL);
+}
+
 export function createSqliteHost(dbPath, ddl, opts = {}) {
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA foreign_keys = ON;");
-  if (dbPath !== ":memory:") {
+  db.exec("PRAGMA busy_timeout = 5000;");
+  if (dbPath !== ":memory:" && dbPath !== "") {
     db.exec("PRAGMA journal_mode = WAL;");
+    db.exec("PRAGMA synchronous = NORMAL;");
   }
   if (ddl && ddl.trim().length > 0) {
     db.exec(ddl);

@@ -119,6 +119,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Scope(s) => {
+                if crate::rir::is_reserved_table_name(&crate::rir::sql_table_name(&s.name.name)) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("table name `{}` is reserved for system tables", s.name.name),
+                            s.name.span,
+                        )
+                        .label("names mapping to `noon*` or `sqlite*` are reserved"),
+                    );
+                }
                 if register_type(&s.name, errors) {
                     let idx = tir.scopes.len();
                     tir.scopes.push(ScopeInfo {
@@ -132,6 +141,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Entity(e) => {
+                if crate::rir::is_reserved_table_name(&crate::rir::sql_table_name(&e.name.name)) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("table name `{}` is reserved for system tables", e.name.name),
+                            e.name.span,
+                        )
+                        .label("names mapping to `noon*` or `sqlite*` are reserved"),
+                    );
+                }
                 if register_type(&e.name, errors) {
                     let idx = tir.entities.len();
                     tir.entities.push(EntityInfo {
@@ -147,6 +165,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Component(c) => {
+                if crate::rir::is_reserved_table_name(&crate::rir::sql_table_name(&c.name.name)) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("table name `{}` is reserved for system tables", c.name.name),
+                            c.name.span,
+                        )
+                        .label("names mapping to `noon*` or `sqlite*` are reserved"),
+                    );
+                }
                 if register_type(&c.name, errors) {
                     let idx = tir.components.len();
                     tir.components.push(ComponentInfo {
@@ -162,6 +189,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Tag(t) => {
+                if crate::rir::is_reserved_table_name(&crate::rir::sql_table_name(&t.name.name)) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("table name `{}` is reserved for system tables", t.name.name),
+                            t.name.span,
+                        )
+                        .label("names mapping to `noon*` or `sqlite*` are reserved"),
+                    );
+                }
                 if register_type(&t.name, errors) {
                     let idx = tir.tags.len();
                     tir.tags.push(TagInfo {

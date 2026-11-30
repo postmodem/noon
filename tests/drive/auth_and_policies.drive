@@ -4,10 +4,10 @@ clock 1700000000000
 sql INSERT INTO user(id, email, display_name, password_hash) VALUES ('u_alice', 'alice@example.com', 'Alice', 'secret_hash_alice')
 sql INSERT INTO user(id, email, display_name, password_hash) VALUES ('u_bob', 'bob@example.com', 'Bob', 'secret_hash_bob')
 sql INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Sunset', 1700000000000)
-sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u_alice', 0)
-sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m2', 's1', 'u_bob', 2)
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. CAFE - DAY', 1700000000000)
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 1, 'Rain taps the window.', 1700000000000)
+sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u_alice', 'Owner')
+sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m2', 's1', 'u_bob', 'Reader')
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 'SceneHeading', 'INT. CAFE - DAY', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 'Action', 'Rain taps the window.', 1700000000000)
 
 client alice as u_alice
 client bob as u_bob

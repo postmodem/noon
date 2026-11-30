@@ -1,4 +1,4 @@
-schema_version: 2aceb444c4b73f56
+schema_version: 29e75d47aa5b1ebf
 tables: 0 scopes, 1 entities, 0 components, 0 tags
 
 route /tasks -> TaskList

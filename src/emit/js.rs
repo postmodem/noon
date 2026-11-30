@@ -1,7 +1,7 @@
 //! Shared `.12pm` → ESM JavaScript emitter for expressions, statements, policies,
 //! mutations, server queries, and incremental client derives.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, ColumnModifier, Expr, ExprKind, NullsOrder,
@@ -29,8 +29,8 @@ pub struct JsEmitter<'a> {
     pub in_mutation: bool,
     pub in_server_action: bool,
     pub in_view_or_compute: bool,
-    /// Maps enum name -> variant name -> u8 discriminant (for unit enums).
-    pub unit_enum_disc: HashMap<String, HashMap<String, usize>>,
+    /// Names of unit enums (represented at runtime and in SQLite as variant-name strings).
+    pub unit_enums: HashSet<String>,
     /// Tracks local variable types in current scope for exact operator/method lowering.
     pub var_types: Vec<HashMap<String, Ty>>,
 }
@@ -42,14 +42,10 @@ impl<'a> JsEmitter<'a> {
         vir: &'a VirProgram,
         side: EmitSide,
     ) -> JsEmitter<'a> {
-        let mut unit_enum_disc = HashMap::new();
+        let mut unit_enums = HashSet::new();
         for e in &tir.enums {
             if e.is_unit {
-                let mut m = HashMap::new();
-                for (idx, v) in e.variants.iter().enumerate() {
-                    m.insert(v.name.clone(), idx);
-                }
-                unit_enum_disc.insert(e.name.clone(), m);
+                unit_enums.insert(e.name.clone());
             }
         }
         JsEmitter {
@@ -60,7 +56,7 @@ impl<'a> JsEmitter<'a> {
             in_mutation: false,
             in_server_action: false,
             in_view_or_compute: false,
-            unit_enum_disc,
+            unit_enums,
             var_types: vec![HashMap::new()],
         }
     }
@@ -90,17 +86,6 @@ impl<'a> JsEmitter<'a> {
 
     pub fn emit_shared_header(&mut self) -> String {
         let mut out = String::new();
-
-        // Enum variant name tables for `.to_s`.
-        out.push_str("const __ENUM_NAMES = {\n");
-        for e in &self.tir.enums {
-            if e.is_unit {
-                let names: Vec<String> =
-                    e.variants.iter().map(|v| format!("{:?}", v.name)).collect();
-                out.push_str(&format!("  {}: [{}],\n", e.name, names.join(", ")));
-            }
-        }
-        out.push_str("};\n\n");
 
         // Top-level constants.
         for item in &self.tir.ast.items {
@@ -1502,7 +1487,7 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    case \"list\": return Array.isArray(v) && v.every((x) => __validateVal(x, spec.inner));\n");
         out.push_str("    case \"record\": return v !== null && typeof v === \"object\" && !Array.isArray(v) && spec.fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
         out.push_str(
-            "    case \"unit_enum\": return Number.isInteger(v) && v >= 0 && v < spec.count;\n",
+            "    case \"unit_enum\": return typeof v === \"string\" && spec.variants.includes(v);\n",
         );
         out.push_str("    case \"payload_enum\": {\n");
         out.push_str("      if (v === null || typeof v !== \"object\" || typeof v.__tag !== \"string\") return false;\n");
@@ -1577,7 +1562,10 @@ impl<'a> JsEmitter<'a> {
             Ty::Enum(i) => {
                 let e = &self.tir.enums[*i];
                 if e.is_unit {
-                    format!("{{ k: \"unit_enum\", count: {} }}", e.variants.len())
+                    let mut names: Vec<&str> = e.variants.iter().map(|v| v.name.as_str()).collect();
+                    names.sort();
+                    let quoted: Vec<String> = names.iter().map(|n| format!("{n:?}")).collect();
+                    format!("{{ k: \"unit_enum\", variants: [{}] }}", quoted.join(", "))
                 } else {
                     let vparts: Vec<String> = e
                         .variants
@@ -2362,6 +2350,10 @@ impl<'a> JsEmitter<'a> {
             StmtKind::Assign {
                 target, op, value, ..
             } => match target {
+                AssignTarget::Local(ident) if ident.name == "_" => {
+                    let v_js = self.emit_expr(value);
+                    format!("{pad}void ({v_js});")
+                }
                 AssignTarget::Local(ident) => {
                     let already_declared = self.lookup_var_ty(&ident.name).is_some();
                     if *op == AssignOp::Assign
@@ -3160,10 +3152,8 @@ impl<'a> JsEmitter<'a> {
                         _ => "null".to_string(),
                     };
                 }
-                if let Some(m) = self.unit_enum_disc.get(&enum_name.name)
-                    && let Some(&disc) = m.get(&variant.name)
-                {
-                    return format!("{disc}");
+                if self.unit_enums.contains(&enum_name.name) {
+                    return format!("{:?}", variant.name);
                 }
                 let fs = self.emit_enum_variant_fields(&enum_name.name, &variant.name, args);
                 if fs.is_empty() {
@@ -3306,10 +3296,8 @@ impl<'a> JsEmitter<'a> {
                     if self.tir.client_resource_by_name.contains_key(type_name) {
                         return format!("__store.resources.{type_name}.{}", field.name);
                     }
-                    if let Some(m) = self.unit_enum_disc.get(type_name)
-                        && let Some(&disc) = m.get(&field.name)
-                    {
-                        return format!("{disc}");
+                    if self.unit_enums.contains(type_name) {
+                        return format!("{:?}", field.name);
                     }
                     if self.tir.enum_by_name.contains_key(type_name) {
                         return format!("({{ __tag: {:?} }})", field.name);
@@ -3464,13 +3452,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     fn emit_to_s_expr(&mut self, expr: &Expr) -> String {
-        let ty = self.infer_expr_ty(expr);
         let js = self.emit_expr(expr);
-        if let Ty::Enum(idx) = ty
-            && self.tir.enums[idx].is_unit
-        {
-            return format!("toS({js}, __ENUM_NAMES.{})", self.tir.enums[idx].name);
-        }
         format!("toS({js})")
     }
 
@@ -3800,10 +3782,8 @@ impl<'a> JsEmitter<'a> {
             PatternKind::EnumVariant {
                 enum_name, variant, ..
             } => {
-                if let Some(m) = self.unit_enum_disc.get(&enum_name.name)
-                    && let Some(&disc) = m.get(&variant.name)
-                {
-                    return format!("{subj} === {disc}");
+                if self.unit_enums.contains(&enum_name.name) {
+                    return format!("{subj} === {:?}", variant.name);
                 }
                 format!("{subj} && {subj}.__tag === {:?}", variant.name)
             }
@@ -3939,7 +3919,7 @@ impl<'a> JsEmitter<'a> {
                     op: AssignOp::Assign,
                     value,
                     ..
-                } if !is_last => {
+                } if !is_last && id.name != "_" => {
                     let ty = self.infer_expr_ty_with_env(value, &env);
                     env.push((id.name.clone(), ty));
                 }
