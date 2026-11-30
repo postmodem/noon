@@ -263,6 +263,8 @@ fn build_determinism() {
             "app.css",
             "server.mjs",
             "client.mjs",
+            "migrator.mjs",
+            "migrate_entry.mjs",
             "seed_entry.mjs",
         ] {
             let a = std::fs::read(d1.join(file)).unwrap();
@@ -1456,6 +1458,1114 @@ end
     assert!(!bad_hdr.status.success());
     assert!(
         String::from_utf8_lossy(&bad_hdr.stderr).contains("expected a 4-digit decimal version")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v05_slice4_multi_version_migrations_and_drive() {
+    let base = std::env::temp_dir().join(format!("noon_v05_s4_multi_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mig_dir = base.join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+
+    let app_path = base.join("app.12pm");
+    std::fs::write(
+        &app_path,
+        r##"
+enum Priority
+  Medium
+  High
+  Urgent
+end
+
+synced entity User
+  email: String
+  display_name: String
+  server password_hash: String
+
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+auth User
+
+scope Project
+  name: String
+end
+
+synced entity Card, in: Project
+  heading: String
+  subtitle: Option<String>
+  tag_line: Option<String>
+  score: Int
+  body: String
+  priority: Priority
+  stamped updated_at: Instant
+
+  unique index by_heading(heading)
+end
+
+synced component Note, on: Card
+  memo: String
+end
+
+policy Project
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
+end
+
+policy Card
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
+end
+
+policy Note
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
+end
+
+seed SeedV2 -> (user: User, project: Project, card: Card)
+  pw = Password.hash("seed-pass")
+  u = ensure User(
+    by: by_email,
+    email: "seed@example.com",
+    display_name: "Seeder",
+    password_hash: pw,
+  )
+  p = ensure Project(by: id, id: Id.named("main"), name: "Seeded Project")
+  c = ensure Card(
+    by: by_heading,
+    scope: p,
+    heading: "Seeded Card",
+    subtitle: None,
+    tag_line: Some("seeded"),
+    score: 42,
+    body: "Ready",
+    priority: Priority::Urgent,
+  )
+  (user: u, project: p, card: c)
+end
+
+mutation BumpScore(card: Card)
+  card.update(score: card.score + 1)
+end
+
+server action Login(email: String, password: String) -> Result<User, String>
+  found = User.where do |u| u.email == email end.first
+  stored = case found
+  when Some(u) then Some(u.password_hash)
+  when None then None
+  end
+  if !Password.verify(password, stored)
+    return Err("invalid")
+  end
+  case found
+  when Some(u)
+    Session.create(u)
+    Ok(u)
+  when None
+    Err("invalid")
+  end
+end
+
+policy Login
+  allow Action::Call, for: Public
+end
+
+query ProjectCards(project: Project) -> [Card]
+  Card.in(project).order do |c| c.heading end
+end
+
+route "/projects/:project" -> ProjectPage(project: Project)
+  unauthenticated: Routes.LoginPage
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+route "/login" -> LoginPage
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view ProjectPage(project: Project)
+  cards = ProjectCards(project)
+  Column do
+    H1(project.name)
+    cards.each do |card|
+      tag_val = case card.tag_line
+      when Some(t) then t
+      when None then "none"
+      end
+      P("#{card.heading}|#{card.body}|#{card.score}|#{card.priority}|#{tag_val}")
+    end
+  end
+end
+
+view LoginPage
+  P("login")
+end
+"##,
+    )
+    .unwrap();
+
+    // 0001_initial: Board, Card(title, body: Option<String>, legacy_note, priority: Low|Med|High), Note, User.
+    std::fs::write(
+        mig_dir.join("0001_initial.12pm"),
+        r##"
+migration 0001, name: "initial"
+  create_enum Priority
+    Low
+    Med
+    High
+  end
+
+  create_entity synced User
+    email: String
+    display_name: String
+    server password_hash: String
+    unique index by_email(email)
+  end
+
+  set_auth User
+
+  create_scope Board
+    name: String
+  end
+
+  create_entity synced Card, in: Board
+    title: String
+    body: Option<String>
+    legacy_note: String
+    priority: Priority
+  end
+
+  create_component synced Note, on: Card
+    memo: String
+  end
+end
+"##,
+    )
+    .unwrap();
+
+    // 0002_evolve_schema: rename_table, rename_column, add_column (Option w/ & w/o fill, NOT NULL w/ fill, stamped),
+    // alter_column Option<String> -> String, enum add/rename/drop with map_to, add_unique_index, drop_column, and backfill.
+    std::fs::write(
+        mig_dir.join("0002_evolve_schema.12pm"),
+        r##"
+migration 0002, name: "evolve_schema"
+  rename_table Board, to: Project
+  rename_column Card.title, to: heading
+  add_column Card.subtitle: Option<String>
+  add_column Card.tag_line: Option<String>, fill: |r| Some("sub-#{r.heading}")
+  add_column Card.score: Int, fill: |r| 10
+  add_column Card.stamped updated_at: Instant
+  alter_column Card.body: String, using: |r| case r.body when Some(v) then v when None then "empty" end
+  add_enum_variant Priority::Urgent
+  rename_enum_variant Priority::Med, to: Medium
+  drop_enum_variant Priority::Low, map_to: Priority::Medium
+  add_unique_index Card.by_heading(heading)
+  drop_column Card.legacy_note
+
+  backfill
+    cards = Card.all
+    cards.each do |c|
+      if c.priority == Priority::High
+        c.update(score: c.score + 5)
+      end
+    end
+  end
+end
+"##,
+    )
+    .unwrap();
+
+    // 0003_hash_passwords: sole-step Password.hash backfill hashing a placeholder password for existing users.
+    std::fs::write(
+        mig_dir.join("0003_hash_passwords.12pm"),
+        r##"
+migration 0003, name: "hash_passwords"
+  backfill
+    new_hash = Password.hash("migrated-secret")
+    users = User.all
+    users.each do |u|
+      u.update(password_hash: new_hash)
+    end
+  end
+end
+"##,
+    )
+    .unwrap();
+
+    // 1. Static check passes.
+    let chk = Command::new(noon_bin())
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "check failed:\n{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // 2. End-to-end `noon drive` multi-version migration test (`migrate_to 0001` -> v1 rows -> `migrate_up --allow-destructive` -> v2).
+    let drive_path = base.join("multi.drive");
+    std::fs::write(
+        &drive_path,
+        r##"
+seed 7
+clock 1700000000000
+migrate_to 0001
+sql INSERT INTO user(id, email, display_name, password_hash) VALUES ('u1', 'alice@example.com', 'Alice', 'legacy_plain');
+sql INSERT INTO board(id, name) VALUES ('p1', 'Alpha');
+sql INSERT INTO card(id, _scope, title, body, legacy_note, priority) VALUES ('c1', 'p1', 'First', NULL, 'dropme', 'Low');
+sql INSERT INTO card(id, _scope, title, body, legacy_note, priority) VALUES ('c2', 'p1', 'Second', 'Hello', 'dropme2', 'High');
+sql INSERT INTO note(entity_id, memo) VALUES ('c1', 'keep-fk');
+sql INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES ('stale_c', 1, '{}');
+client alice as u1
+migrate_up --allow-destructive
+connect alice /projects/p1
+dom alice
+mutate alice BumpScore {"card":"c1"}
+dom alice
+assert ssr_parity alice
+client anon as public
+action anon Login {"email":"alice@example.com","password":"migrated-secret"}
+connect anon /projects/p1
+dom anon
+"##,
+    )
+    .unwrap();
+
+    let drive_out = Command::new(noon_bin())
+        .args([
+            "drive",
+            app_path.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        drive_out.status.success(),
+        "drive failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&drive_out.stdout),
+        String::from_utf8_lossy(&drive_out.stderr)
+    );
+    let drive_stdout = String::from_utf8_lossy(&drive_out.stdout);
+    assert!(
+        drive_stdout.contains("migrate_to 0001 -> ok (1 applied)"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("migrate_up -> ok (2 applied: 0002, 0003)"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("First|empty|10|Medium|sub-First"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("Second|Hello|15|High|sub-Second"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("First|empty|11|Medium|sub-First"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("assert ssr_parity alice -> ok"),
+        "{drive_stdout}"
+    );
+    assert!(
+        drive_stdout.contains("action anon Login -> ok (Ok)"),
+        "{drive_stdout}"
+    );
+
+    // 3. Offline `noon migrate plan` (no --db) prints full chain and SQL.
+    let plan_offline = Command::new(noon_bin())
+        .args(["migrate", "plan", app_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        plan_offline.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_offline.stderr)
+    );
+    let plan_offline_str = String::from_utf8_lossy(&plan_offline.stdout);
+    assert!(plan_offline_str.contains("\"0001\""), "{plan_offline_str}");
+    assert!(plan_offline_str.contains("\"0002\""), "{plan_offline_str}");
+    assert!(plan_offline_str.contains("\"0003\""), "{plan_offline_str}");
+    assert!(
+        plan_offline_str.contains("\"destructive\""),
+        "{plan_offline_str}"
+    );
+
+    // 4. File-backed DB with apostrophe in path: initialize at 0001, insert rows, test plan --db, destructive gate,
+    //    automatic WAL-safe VACUUM INTO ? backup, status, and verify.
+    let db_path = base.join("it's_app.db");
+    let init_0001_js = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+import {{ createHash }} from "node:crypto";
+
+const db = new DatabaseSync({db:?});
+db.exec(`
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE noon_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+  CREATE TABLE noon_migrations (
+    version TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    checksum TEXT NOT NULL,
+    target_schema_version TEXT NOT NULL,
+    applied_at INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('applied', 'failed'))
+  ) STRICT;
+  CREATE TABLE noon_clients (
+    client_id TEXT PRIMARY KEY,
+    last_mutation_id INTEGER NOT NULL,
+    last_response_json TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE user (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    password_hash TEXT NOT NULL
+  ) STRICT;
+  CREATE UNIQUE INDEX idx_user_by_email ON user(email);
+  CREATE TABLE noon_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  ) STRICT;
+  CREATE INDEX idx_noon_sessions_user_id ON noon_sessions(user_id);
+  CREATE INDEX idx_noon_sessions_expires_at ON noon_sessions(expires_at);
+  CREATE TABLE board (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE card (
+    id TEXT PRIMARY KEY,
+    _scope TEXT NOT NULL REFERENCES board(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    body TEXT,
+    legacy_note TEXT NOT NULL,
+    priority TEXT NOT NULL CHECK(priority IN ('High', 'Low', 'Med'))
+  ) STRICT;
+  CREATE INDEX idx_card__scope ON card(_scope);
+  CREATE TABLE note (
+    entity_id TEXT PRIMARY KEY REFERENCES card(id) ON DELETE CASCADE,
+    memo TEXT NOT NULL
+  ) STRICT;
+  INSERT INTO user(id, email, display_name, password_hash) VALUES ('u1', 'a@example.com', 'Alice', 'old_pw');
+  INSERT INTO board(id, name) VALUES ('p1', 'PreBackupBoard');
+  INSERT INTO card(id, _scope, title, body, legacy_note, priority) VALUES ('c1', 'p1', 'OrigTitle', NULL, 'legacy', 'Low');
+  INSERT INTO note(entity_id, memo) VALUES ('c1', 'fk-memo');
+  INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES ('stale_c', 7, '{{}}');
+`);
+const hash = createHash("sha256").update("keep_tok").digest("hex");
+db.prepare("INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(hash, "u1", 1000, 9999999999999);
+db.close();
+"#,
+        db = db_path.to_str().unwrap()
+    );
+    let init_st = Command::new("node")
+        .args(["--input-type=module", "-e", &init_0001_js])
+        .output()
+        .unwrap();
+    assert!(
+        init_st.status.success(),
+        "init_0001 failed:\n{}",
+        String::from_utf8_lossy(&init_st.stderr)
+    );
+
+    // Baseline it against 0001 first (so it sits cleanly at 0001 with 0002 & 0003 pending).
+    // Wait: remove noon_meta first so we exercise baseline on a pre-0.5-style DB as well, OR keep noon_meta empty.
+    // Here noon_meta is empty -> baseline handles it cleanly!
+    let bl = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "baseline",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bl.status.success(),
+        "baseline failed:\n{}",
+        String::from_utf8_lossy(&bl.stderr)
+    );
+
+    // `noon migrate plan --db` prints only pending (0002, 0003) and does not modify DB.
+    let plan_db = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "plan",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        plan_db.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plan_db.stderr)
+    );
+    let plan_db_str = String::from_utf8_lossy(&plan_db.stdout);
+    assert!(
+        !plan_db_str.contains("\"version\":\"0001\""),
+        "0001 should not be pending: {plan_db_str}"
+    );
+    assert!(
+        plan_db_str.contains("\"version\":\"0002\""),
+        "{plan_db_str}"
+    );
+    assert!(
+        plan_db_str.contains("\"version\":\"0003\""),
+        "{plan_db_str}"
+    );
+
+    // `noon migrate up` WITHOUT `--allow-destructive` refuses on populated DB!
+    let up_refused = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!up_refused.status.success());
+    let up_refused_err = String::from_utf8_lossy(&up_refused.stderr);
+    assert!(
+        up_refused_err.contains("--allow-destructive"),
+        "{up_refused_err}"
+    );
+
+    // `noon migrate up --allow-destructive --json` succeeds and creates readable WAL-safe `.bak.db`!
+    let up_ok = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--allow-destructive",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_ok.status.success(),
+        "migrate up failed:\n{}",
+        String::from_utf8_lossy(&up_ok.stderr)
+    );
+    let up_json_str = String::from_utf8_lossy(&up_ok.stdout).trim().to_string();
+    assert!(
+        up_json_str.contains(".pre-0002-") && up_json_str.contains(".bak.db"),
+        "expected backup_path in JSON: {up_json_str}"
+    );
+
+    // Verify backup contents AND live DB contents (including surviving noon_sessions, cleared noon_clients, FK check).
+    let check_backup_js = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ DatabaseSync }} from "node:sqlite";
+
+const res = JSON.parse({up_json:?});
+assert.ok(res.backup_path && res.backup_path.includes("it's_app.db.pre-0002-"));
+
+// Open backup and verify pre-migration `board` and `card` rows exist!
+const bak = new DatabaseSync(res.backup_path, {{ readOnly: true }});
+const oldBoard = bak.prepare("SELECT id, name FROM board WHERE id = 'p1'").get();
+assert.equal(oldBoard.name, "PreBackupBoard");
+const oldCard = bak.prepare("SELECT title, priority, legacy_note FROM card WHERE id = 'c1'").get();
+assert.equal(oldCard.title, "OrigTitle");
+assert.equal(oldCard.priority, "Low");
+assert.equal(oldCard.legacy_note, "legacy");
+bak.close();
+
+// Open live DB and verify post-migration state.
+const db = new DatabaseSync({db:?});
+assert.equal(db.prepare("PRAGMA foreign_key_check;").all().length, 0);
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM noon_clients").get().n, 0);
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM noon_sessions").get().n, 1);
+const proj = db.prepare("SELECT id, name FROM project WHERE id = 'p1'").get();
+assert.equal(proj.name, "PreBackupBoard");
+const card = db.prepare("SELECT heading, body, tag_line, score, priority FROM card WHERE id = 'c1'").get();
+assert.equal(card.heading, "OrigTitle");
+assert.equal(card.body, "empty");
+assert.equal(card.tag_line, "sub-OrigTitle");
+assert.equal(card.score, 10);
+assert.equal(card.priority, "Medium");
+const note = db.prepare("SELECT memo FROM note WHERE entity_id = 'c1'").get();
+assert.equal(note.memo, "fk-memo");
+const user = db.prepare("SELECT password_hash FROM user WHERE id = 'u1'").get();
+assert.ok(user.password_hash.startsWith("$scrypt$n=65536,"), "expected real OWASP scrypt hash from 0003 backfill");
+db.close();
+"#,
+        up_json = up_json_str,
+        db = db_path.to_str().unwrap()
+    );
+    let chk_bak = Command::new("node")
+        .args(["--input-type=module", "-e", &check_backup_js])
+        .output()
+        .unwrap();
+    assert!(
+        chk_bak.status.success(),
+        "backup/live verification failed:\n{}",
+        String::from_utf8_lossy(&chk_bak.stderr)
+    );
+
+    // `noon migrate status` and `noon migrate verify` both pass cleanly.
+    let st = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "status",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        st.status.success(),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let st_out = String::from_utf8_lossy(&st.stdout);
+    assert!(st_out.contains("\"pending\":[]"), "{st_out}");
+
+    let ver = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "verify",
+            app_path.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ver.status.success(),
+        "verify failed:\n{}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ver.stdout).contains("\"ok\":true"));
+
+    // 5. Brand-new empty DB: `noon migrate up` succeeds WITHOUT `--allow-destructive`, creates NO `.bak.db`,
+    //    and NEVER runs `SeedV2` automatically (user table stays empty).
+    let fresh_db = base.join("fresh.db");
+    let up_fresh = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_path.to_str().unwrap(),
+            "--db",
+            fresh_db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_fresh.status.success(),
+        "fresh migrate up failed:\n{}",
+        String::from_utf8_lossy(&up_fresh.stderr)
+    );
+    let fresh_json = String::from_utf8_lossy(&up_fresh.stdout);
+    assert!(
+        fresh_json.contains("\"backup_path\":null"),
+        "empty DB must not create backup: {fresh_json}"
+    );
+    let check_fresh_js = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?}, {{ readOnly: true }});
+assert.equal(db.prepare("SELECT COUNT(*) AS n FROM user").get().n, 0, "migrate up must never run seeds");
+db.close();
+"#,
+        db = fresh_db.to_str().unwrap()
+    );
+    let chk_fresh = Command::new("node")
+        .args(["--input-type=module", "-e", &check_fresh_js])
+        .output()
+        .unwrap();
+    assert!(
+        chk_fresh.status.success(),
+        "{}",
+        String::from_utf8_lossy(&chk_fresh.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v05_slice4_drift_tamper_startup_and_baseline() {
+    let base = std::env::temp_dir().join(format!("noon_v05_s4_guard_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mig_dir = base.join("migrations");
+    std::fs::create_dir_all(&mig_dir).unwrap();
+
+    let app_v1 = base.join("app_v1.12pm");
+    let app_v2 = base.join("app_v2.12pm");
+    std::fs::write(
+        &app_v1,
+        r#"
+synced entity Item
+  title: String
+end
+
+policy Item
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+route "/" -> Home
+  loading
+    P("loading")
+  end
+  not_found
+    P("not found")
+  end
+end
+
+view Home
+  P("ok")
+end
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &app_v2,
+        r#"
+synced entity Item
+  title: String
+  note: Option<String>
+end
+
+policy Item
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+route "/" -> Home
+  loading
+    P("loading")
+  end
+  not_found
+    P("not found")
+  end
+end
+
+view Home
+  P("ok")
+end
+"#,
+    )
+    .unwrap();
+
+    let m1_path = mig_dir.join("0001_initial.12pm");
+    let m1_src = r#"migration 0001, name: "initial"
+  create_entity synced Item
+    title: String
+  end
+end
+"#;
+    std::fs::write(&m1_path, m1_src).unwrap();
+    std::fs::write(
+        mig_dir.join("0002_add_note.12pm"),
+        r#"migration 0002, name: "add_note"
+  add_column Item.note: Option<String>
+end
+"#,
+    )
+    .unwrap();
+
+    // 1. Migrate a fresh DB to head (0002) and verify clean.
+    let db_clean = base.join("clean.db");
+    let up = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_v2.to_str().unwrap(),
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+
+    // 2. Checksum tampering: edit 0001_initial.12pm -> verify, migrate up, and noon run all fail!
+    std::fs::write(&m1_path, format!("{m1_src}# tampered\n")).unwrap();
+    for args in [
+        vec![
+            "migrate",
+            "verify",
+            app_v2.to_str().unwrap(),
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ],
+        vec![
+            "migrate",
+            "up",
+            app_v2.to_str().unwrap(),
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ],
+        vec![
+            "run",
+            app_v2.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ],
+    ] {
+        let out = Command::new(noon_bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("checksum mismatch"),
+            "expected checksum mismatch for {args:?}, got: {err}"
+        );
+    }
+    // Restore 0001_initial.12pm.
+    std::fs::write(&m1_path, m1_src).unwrap();
+
+    // 3. Out-of-band structural drift: ALTER TABLE item ADD COLUMN rogue TEXT -> verify & noon run fail!
+    let drift_js = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+db.exec("ALTER TABLE item ADD COLUMN rogue TEXT;");
+db.close();
+"#,
+        db = db_clean.to_str().unwrap()
+    );
+    let dr = Command::new("node")
+        .args(["--input-type=module", "-e", &drift_js])
+        .output()
+        .unwrap();
+    assert!(dr.status.success());
+
+    for args in [
+        vec![
+            "migrate",
+            "verify",
+            app_v2.to_str().unwrap(),
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ],
+        vec![
+            "run",
+            app_v2.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            db_clean.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ],
+    ] {
+        let out = Command::new(noon_bin()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected drift failure for {args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("database schema drift detected on table `item`"),
+            "got: {err}"
+        );
+    }
+
+    // 4. `noon migrate baseline` refuses empty DB & mismatched DB; adopts `direct`-mode DB matching 0001!
+    let empty_db = base.join("empty.db");
+    let bl_empty = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "baseline",
+            app_v2.to_str().unwrap(),
+            "--db",
+            empty_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bl_empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&bl_empty.stderr).contains("cannot baseline an empty database")
+    );
+
+    // Create a `direct`-mode DB using app_v1 (no migrations dir) via `noon run`, then stop it.
+    let direct_dir = base.join("direct_only");
+    std::fs::create_dir_all(&direct_dir).unwrap();
+    let direct_app = direct_dir.join("app.12pm");
+    std::fs::copy(&app_v1, &direct_app).unwrap();
+    let direct_db = base.join("direct.db");
+
+    let mut srv = Command::new(noon_bin())
+        .args([
+            "run",
+            direct_app.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            direct_db.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut reader = BufReader::new(srv.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("listening "), "{line}");
+    }
+    let _ = srv.kill();
+    let _ = srv.wait();
+
+    // `noon run` with app_v2 + migrations refuses `direct`-mode DB.
+    let run_direct_refused = Command::new(noon_bin())
+        .args([
+            "run",
+            app_v2.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            direct_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!run_direct_refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&run_direct_refused.stderr)
+            .contains("database is in `direct` mode")
+    );
+
+    // Baseline the `direct`-mode DB into `migrated` mode at 0001.
+    let bl_ok = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "baseline",
+            app_v2.to_str().unwrap(),
+            "--db",
+            direct_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bl_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bl_ok.stderr)
+    );
+
+    // Now `noon run` refuses because 0002 is pending!
+    let run_pending = Command::new(noon_bin())
+        .args([
+            "run",
+            app_v2.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            direct_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!run_pending.status.success());
+    assert!(
+        String::from_utf8_lossy(&run_pending.stderr).contains("pending migration(s)"),
+        "{}",
+        String::from_utf8_lossy(&run_pending.stderr)
+    );
+
+    // Apply 0002 with `--env prod` -> succeeds, promotes DB to `prod`.
+    let up_prod = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_v2.to_str().unwrap(),
+            "--db",
+            direct_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+            "--env",
+            "prod",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_prod.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_prod.stderr)
+    );
+
+    // Now `noon run --env dev` against the `prod`-tagged DB refuses!
+    let run_downgrade = Command::new(noon_bin())
+        .args([
+            "run",
+            app_v2.to_str().unwrap(),
+            "--port",
+            "0",
+            "--db",
+            direct_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+            "--env",
+            "dev",
+        ])
+        .output()
+        .unwrap();
+    assert!(!run_downgrade.status.success());
+    assert!(
+        String::from_utf8_lossy(&run_downgrade.stderr)
+            .contains("cannot downgrade production database to dev")
+    );
+
+    // Baseline refuses a DB whose live schema does not match 0001 (e.g., missing column).
+    let mismatch_db = base.join("mismatch.db");
+    let mm_js = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+db.exec("CREATE TABLE item (id TEXT PRIMARY KEY, wrong_col TEXT NOT NULL) STRICT;");
+db.close();
+"#,
+        db = mismatch_db.to_str().unwrap()
+    );
+    assert!(
+        Command::new("node")
+            .args(["--input-type=module", "-e", &mm_js])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bl_mm = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "baseline",
+            app_v2.to_str().unwrap(),
+            "--db",
+            mismatch_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bl_mm.status.success());
+    assert!(String::from_utf8_lossy(&bl_mm.stderr).contains("database schema drift detected"));
+
+    // Baseline adopts a pre-0.5 DB (matching 0001 tables + noon_clients, NO noon_meta) cleanly!
+    let legacy_db = base.join("legacy_pre05.db");
+    let leg_js = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+db.exec(`
+  CREATE TABLE noon_clients (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL, last_response_json TEXT NOT NULL) STRICT;
+  CREATE TABLE item (id TEXT PRIMARY KEY, title TEXT NOT NULL) STRICT;
+  INSERT INTO item(id, title) VALUES ('i1', 'LegacyRow');
+`);
+db.close();
+"#,
+        db = legacy_db.to_str().unwrap()
+    );
+    assert!(
+        Command::new("node")
+            .args(["--input-type=module", "-e", &leg_js])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let bl_leg = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "baseline",
+            app_v2.to_str().unwrap(),
+            "--db",
+            legacy_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        bl_leg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bl_leg.stderr)
+    );
+    let up_leg = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "up",
+            app_v2.to_str().unwrap(),
+            "--db",
+            legacy_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        up_leg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_leg.stderr)
+    );
+    let ver_leg = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "verify",
+            app_v2.to_str().unwrap(),
+            "--db",
+            legacy_db.to_str().unwrap(),
+            "--migrations",
+            mig_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ver_leg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ver_leg.stderr)
     );
 
     let _ = std::fs::remove_dir_all(&base);

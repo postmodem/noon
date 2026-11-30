@@ -4967,7 +4967,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         stage_start = 1;
                         src_span = *span;
                         if entity_scope.is_some()
-                            && !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate)
+                            && !matches!(
+                                self.kind,
+                                ContextKind::Policy
+                                    | ContextKind::Predicate
+                                    | ContextKind::Seed { .. }
+                                    | ContextKind::MigrationBackfill
+                            )
                         {
                             self.error(
                                 format!(
@@ -4991,7 +4997,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 .push(empty_parens_call_diag(&format!("{table_name}.all"), *ep));
                         }
                         if entity_scope.is_some()
-                            && !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate)
+                            && !matches!(
+                                self.kind,
+                                ContextKind::Policy
+                                    | ContextKind::Predicate
+                                    | ContextKind::Seed { .. }
+                                    | ContextKind::MigrationBackfill
+                            )
                         {
                             self.error(
                                 format!(
@@ -5012,7 +5024,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     step if matches!(step.name().name.as_str(), "where" | "any?") => {
                         // Shorthand `Table.where` / `Table.any?` == `Table.all.where` / `Table.all.any?`.
                         if entity_scope.is_some()
-                            && !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate)
+                            && !matches!(
+                                self.kind,
+                                ContextKind::Policy
+                                    | ContextKind::Predicate
+                                    | ContextKind::Seed { .. }
+                                    | ContextKind::MigrationBackfill
+                            )
                         {
                             self.error(
                                 format!(

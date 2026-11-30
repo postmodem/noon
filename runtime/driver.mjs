@@ -3,6 +3,7 @@
 import fs from "node:fs";
 import { createSeededRng } from "./core.mjs";
 import { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } from "./server_host.mjs";
+import { migrateUp, prepareRuntimeDb } from "./migrator.mjs";
 import {
   createSimDocument,
   parseFullSsrBody,
@@ -11,7 +12,7 @@ import {
 } from "./sim_dom.mjs";
 
 export async function runDriveScript(app, clientMod, assets, scriptText) {
-  const host = createSqliteHost(":memory:", app.ddl, {
+  const host = createSqliteHost(":memory:", "", {
     initialTime: 1700000000000,
     seed: 1n,
     deterministicCrypto: true,
@@ -19,6 +20,13 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   const server = createServerHandler(app, host, assets);
   const clients = new Map();
   const bindings = new Map();
+  let dbInitialized = false;
+
+  async function ensureDbReady() {
+    if (dbInitialized) return;
+    await prepareRuntimeDb(host, app, { env: "dev" });
+    dbInitialized = true;
+  }
 
   function expandBindings(str, escapeForJsonString, lineNo) {
     let out = "";
@@ -170,9 +178,41 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       host.clock.set(Number(rest));
     } else if (cmd === "advance") {
       host.clock.advance(Number(rest));
+    } else if (cmd === "migrate_to") {
+      if (dbInitialized) {
+        throw new Error(
+          `line ${lineNo + 1}: \`migrate_to\` can only run before the database is initialized`
+        );
+      }
+      const ver = rest.trim();
+      if (!ver) {
+        throw new Error(`line ${lineNo + 1}: expected \`migrate_to <version>\``);
+      }
+      const res = await migrateUp(host, app, ":memory:", {
+        toVersion: ver,
+        allowDestructive: true,
+        noBackup: true,
+      });
+      dbInitialized = true;
+      process.stdout.write(`migrate_to ${ver} -> ok (${res.applied.length} applied)\n`);
+    } else if (cmd === "migrate_up") {
+      await ensureDbReady();
+      const allowDestructive = rest.split(/\s+/).includes("--allow-destructive");
+      const res = await migrateUp(host, app, ":memory:", {
+        allowDestructive,
+        noBackup: true,
+      });
+      if (res.applied.length === 0) {
+        process.stdout.write("migrate_up -> ok (0 applied)\n");
+      } else {
+        const vers = res.applied.map((a) => a.version).join(", ");
+        process.stdout.write(`migrate_up -> ok (${res.applied.length} applied: ${vers})\n`);
+      }
     } else if (cmd === "sql") {
+      await ensureDbReady();
       host.sql.exec(expandBindings(rest, false, lineNo));
     } else if (cmd === "run_seed") {
+      await ensureDbReady();
       // run_seed <SeedName> [<json_args>] [as <alias>]
       let body = rest;
       let alias = null;
@@ -199,6 +239,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         process.stdout.write(`run_seed ${seedName} ok\n`);
       }
     } else if (cmd === "client") {
+      await ensureDbReady();
       // client <name> as <user_id | public>
       const expanded = expandBindings(rest, false, lineNo);
       const m = /^(\S+)\s+as\s+(\S+)$/.exec(expanded);

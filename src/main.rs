@@ -478,7 +478,7 @@ fn dispatch(args: &Args) -> u8 {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
             let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("dist"));
-            match emit::emit_bundle(&tir, &rir, &vir, &out_dir) {
+            match emit::emit_bundle(&tir, &rir, &vir, migrations.as_ref(), &out_dir) {
                 Ok(()) => 0,
                 Err(msg) => {
                     eprintln!("noon: {msg}");
@@ -516,6 +516,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                migrations.as_ref(),
                 &emit::RunServerOpts {
                     port: args.port.unwrap_or(3000),
                     db: args.db.as_deref(),
@@ -537,6 +538,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                migrations.as_ref(),
                 &emit::RunSeedOpts {
                     seed_name: sname,
                     db: args.db.as_deref().unwrap(),
@@ -546,10 +548,35 @@ fn dispatch(args: &Args) -> u8 {
                 },
             )
         }
+        "migrate" => {
+            let subcmd = args.subcommand.as_deref().unwrap_or("");
+            let rir = rir::build(&tir);
+            let vir = vir::build(&tir);
+            emit::run_migrate(
+                &tir,
+                &rir,
+                &vir,
+                migrations.as_ref(),
+                &emit::RunMigrateOpts {
+                    subcmd,
+                    db: args.db.as_deref(),
+                    env: args.env.as_deref(),
+                    allow_destructive: args.allow_destructive,
+                    no_backup: args.no_backup,
+                    json_out: args.json_out,
+                },
+            )
+        }
         "drive" => {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
-            emit::run_drive(&tir, &rir, &vir, args.script.as_deref())
+            emit::run_drive(
+                &tir,
+                &rir,
+                &vir,
+                migrations.as_ref(),
+                args.script.as_deref(),
+            )
         }
         other => {
             eprintln!("noon: `{other}` is not implemented yet");

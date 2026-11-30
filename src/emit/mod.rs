@@ -6,6 +6,9 @@ mod view;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::migrate::{
+    CatalogSnapshot, CompiledMigration, CompiledMigrationSet, CompiledStep, SqlParamKind,
+};
 use crate::rir::RirProgram;
 use crate::tir::TirProgram;
 use crate::vir::VirProgram;
@@ -16,6 +19,7 @@ const CORE_MJS: &str = include_str!("../../runtime/core.mjs");
 const SIM_DOM_MJS: &str = include_str!("../../runtime/sim_dom.mjs");
 const CLIENT_STORE_MJS: &str = include_str!("../../runtime/client_store.mjs");
 const SERVER_HOST_MJS: &str = include_str!("../../runtime/server_host.mjs");
+const MIGRATOR_MJS: &str = include_str!("../../runtime/migrator.mjs");
 const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
 
 pub fn emit_backfill_js(
@@ -30,16 +34,18 @@ pub fn emit_bundle(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
     out_dir: &Path,
 ) -> Result<(), String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
 
-    let server_js = build_server_mjs(tir, rir, vir);
+    let server_js = build_server_mjs(tir, rir, vir, migrations);
     let client_js = build_client_mjs(tir, rir, vir);
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
     let seed_js = build_seed_entry_mjs();
+    let migrate_js = build_migrate_entry_mjs();
 
     write_file(out_dir, "schema.sql", &rir.ddl)?;
     write_file(out_dir, "app.css", &vir.css)?;
@@ -47,12 +53,14 @@ pub fn emit_bundle(
     write_file(out_dir, "sim_dom.mjs", SIM_DOM_MJS)?;
     write_file(out_dir, "client_store.mjs", CLIENT_STORE_MJS)?;
     write_file(out_dir, "server_host.mjs", SERVER_HOST_MJS)?;
+    write_file(out_dir, "migrator.mjs", MIGRATOR_MJS)?;
     write_file(out_dir, "driver.mjs", DRIVER_MJS)?;
     write_file(out_dir, "server.mjs", &server_js)?;
     write_file(out_dir, "client.mjs", &client_js)?;
     write_file(out_dir, "run.mjs", &run_js)?;
     write_file(out_dir, "drive_entry.mjs", &drive_js)?;
     write_file(out_dir, "seed_entry.mjs", &seed_js)?;
+    write_file(out_dir, "migrate_entry.mjs", &migrate_js)?;
     Ok(())
 }
 
@@ -61,7 +69,12 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
     std::fs::write(&path, contents).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
 }
 
-fn build_server_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
+fn build_server_mjs(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
+) -> String {
     let mut js = JsEmitter::new(tir, rir, vir, EmitSide::Server);
     let mut out = String::new();
     out.push_str(
@@ -78,16 +91,174 @@ fn build_server_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     out.push_str("const SCHEMA_VERSION = schemaVersion;\n");
     out.push_str(&format!("export const ddl = {:?};\n", rir.ddl));
     out.push_str(&format!(
-        "export const hasAuth = {};\n\n",
+        "export const hasAuth = {};\n",
         tir.auth_user.is_some()
+    ));
+    out.push_str(&format!(
+        "export const hasMigrations = {};\n",
+        migrations.is_some()
+    ));
+    let direct_catalog = crate::migrate::fold::SchemaState::from_tir(tir).to_catalog_snapshot();
+    out.push_str(&format!(
+        "export const expectedDirectCatalog = {};\n\n",
+        serialize_catalog_js(&direct_catalog)
     ));
 
     out.push_str(&js.emit_initial_resources());
     out.push('\n');
     out.push_str(&js.emit_shared_header());
     out.push_str(&js.emit_server_logic());
+    out.push_str(&emit_migrations_js(migrations));
     out.push_str(&view::emit_ssr_views(&mut js));
     out
+}
+
+fn serialize_catalog_js(cat: &CatalogSnapshot) -> String {
+    let mut t_entries = Vec::new();
+    for (tname, tbl) in &cat.tables {
+        let mut c_entries = Vec::new();
+        for (cname, col) in &tbl.columns {
+            let ev = match &col.enum_variants {
+                Some(vars) => {
+                    let qs: Vec<String> = vars.iter().map(|v| format!("{v:?}")).collect();
+                    format!("[{}]", qs.join(", "))
+                }
+                None => "null".into(),
+            };
+            c_entries.push(format!(
+                "{cname:?}: {{ sqlite_type: {:?}, notnull: {}, pk: {}, enum_variants: {ev} }}",
+                col.sqlite_type, col.notnull, col.pk
+            ));
+        }
+        let mut i_entries = Vec::new();
+        for (iname, idx) in &tbl.indexes {
+            let cs: Vec<String> = idx.columns.iter().map(|c| format!("{c:?}")).collect();
+            i_entries.push(format!(
+                "{iname:?}: {{ unique: {}, columns: [{}] }}",
+                idx.unique,
+                cs.join(", ")
+            ));
+        }
+        let fks: Vec<String> = tbl
+            .fks
+            .iter()
+            .map(|fk| {
+                format!(
+                    "{{ from_col: {:?}, target_table: {:?}, to_col: {:?}, on_delete: {:?} }}",
+                    fk.from_col, fk.target_table, fk.to_col, fk.on_delete
+                )
+            })
+            .collect();
+        t_entries.push(format!(
+            "{tname:?}: {{ columns: {{ {} }}, indexes: {{ {} }}, fks: [{}] }}",
+            c_entries.join(", "),
+            i_entries.join(", "),
+            fks.join(", ")
+        ));
+    }
+    format!("{{ tables: {{ {} }} }}", t_entries.join(", "))
+}
+
+fn emit_migrations_js(migrations: Option<&CompiledMigrationSet>) -> String {
+    let Some(mset) = migrations else {
+        return "export const migrations = [];\n\n".into();
+    };
+    let mut out = String::new();
+    for m in &mset.migrations {
+        for step in &m.steps {
+            if let CompiledStep::Backfill { js_code, .. } = step {
+                out.push_str(js_code);
+                out.push('\n');
+            }
+        }
+    }
+    out.push_str("export const migrations = [\n");
+    for m in &mset.migrations {
+        out.push_str(&serialize_migration_js(m));
+        out.push_str(",\n");
+    }
+    out.push_str("];\n\n");
+    out
+}
+
+fn serialize_sql_params(params: &[SqlParamKind]) -> String {
+    let ps: Vec<&str> = params
+        .iter()
+        .map(|p| match p {
+            SqlParamKind::ClockNow => "\"clock_now\"",
+        })
+        .collect();
+    format!("[{}]", ps.join(", "))
+}
+
+fn serialize_migration_js(m: &CompiledMigration) -> String {
+    let rebuilds: Vec<String> = m.rebuild_tables.iter().map(|t| format!("{t:?}")).collect();
+    let mut step_js = Vec::new();
+    for step in &m.steps {
+        match step {
+            CompiledStep::Sql(stmts) => {
+                let s_list: Vec<String> = stmts
+                    .iter()
+                    .map(|s| {
+                        format!(
+                            "{{ sql: {:?}, displaySql: {:?}, params: {} }}",
+                            s.sql,
+                            s.display_sql,
+                            serialize_sql_params(&s.params)
+                        )
+                    })
+                    .collect();
+                step_js.push(format!(
+                    "{{ kind: \"sql\", statements: [{}] }}",
+                    s_list.join(", ")
+                ));
+            }
+            CompiledStep::Rebuild {
+                sql_table,
+                create_new_sql,
+                insert_select,
+                drop_old_sql,
+                rename_new_sql,
+                recreate_indexes_sql,
+            } => {
+                let idxs: Vec<String> = recreate_indexes_sql
+                    .iter()
+                    .map(|s| format!("{s:?}"))
+                    .collect();
+                step_js.push(format!(
+                    "{{ kind: \"rebuild\", sqlTable: {sql_table:?}, createNewSql: {create_new_sql:?}, insertSelect: {{ sql: {:?}, displaySql: {:?}, params: {} }}, dropOldSql: {drop_old_sql:?}, renameNewSql: {rename_new_sql:?}, recreateIndexesSql: [{}] }}",
+                    insert_select.sql,
+                    insert_select.display_sql,
+                    serialize_sql_params(&insert_select.params),
+                    idxs.join(", ")
+                ));
+            }
+            CompiledStep::Backfill {
+                fn_name,
+                uses_password,
+                ..
+            } => {
+                step_js.push(format!(
+                    "{{ kind: \"backfill\", fnName: {fn_name:?}, usesPassword: {uses_password}, fn: {fn_name} }}"
+                ));
+            }
+        }
+    }
+    let cat_js = serialize_catalog_js(&m.target_catalog);
+    format!(
+        "  {{ version: {:?}, name: {:?}, checksum: {:?}, targetSchemaVersion: {:?}, risk: {:?}, stepCount: {}, rebuildTables: [{}], hasRebuild: {}, hasPasswordBackfill: {}, exposesServerData: {}, steps: [{}], targetCatalog: {cat_js} }}",
+        m.version,
+        m.name,
+        m.checksum,
+        m.target_schema_version,
+        m.risk.as_str(),
+        m.step_count,
+        rebuilds.join(", "),
+        m.has_rebuild,
+        m.has_password_backfill,
+        m.exposes_server_data,
+        step_js.join(", ")
+    )
 }
 
 fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
@@ -111,14 +282,8 @@ fn build_run_entry_mjs() -> String {
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as app from "./server.mjs";
-import {
-  bootstrapSystemTables,
-  createSqliteHost,
-  getDbMeta,
-  isEmptyDb,
-  setDbMeta,
-  startHttpServer,
-} from "./server_host.mjs";
+import { createSqliteHost, startHttpServer } from "./server_host.mjs";
+import { prepareRuntimeDb } from "./migrator.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] ?? "3000");
@@ -144,26 +309,7 @@ const assets = {
 
 const host = createSqliteHost(dbPath, "");
 try {
-  if (isEmptyDb(host.sql)) {
-    bootstrapSystemTables(host.sql);
-    if (app.ddl && app.ddl.trim().length > 0) host.sql.exec(app.ddl);
-    setDbMeta(host.sql, "env", envArg ?? "dev");
-    setDbMeta(host.sql, "mode", "direct");
-    setDbMeta(host.sql, "schema_version", app.schemaVersion);
-  } else {
-    const meta = getDbMeta(host.sql);
-    if (meta && meta.env === "prod" && envArg === "dev") {
-      throw new Error("cannot downgrade production database to dev");
-    }
-    if (meta && meta.schema_version && meta.schema_version !== app.schemaVersion) {
-      throw new Error(
-        `database schema_version \`${meta.schema_version}\` does not match compiled \`${app.schemaVersion}\``
-      );
-    }
-    if (!meta && app.ddl && app.ddl.trim().length > 0) {
-      host.sql.exec(app.ddl);
-    }
-  }
+  await prepareRuntimeDb(host, app, { env: envArg ?? undefined });
   if (seedArg) {
     await app.executeSeed(host, seedArg, {}, { env: envArg ?? undefined });
   }
@@ -180,13 +326,8 @@ startHttpServer(app, host, assets, port, { secureCookies });
 
 fn build_seed_entry_mjs() -> String {
     r#"import * as app from "./server.mjs";
-import {
-  bootstrapSystemTables,
-  createSqliteHost,
-  getDbMeta,
-  isEmptyDb,
-  setDbMeta,
-} from "./server_host.mjs";
+import { createSqliteHost } from "./server_host.mjs";
+import { prepareRuntimeDb } from "./migrator.mjs";
 
 const args = process.argv.slice(2);
 const seedName = args[0];
@@ -215,23 +356,7 @@ try {
 
 const host = createSqliteHost(dbPath, "");
 try {
-  if (isEmptyDb(host.sql)) {
-    bootstrapSystemTables(host.sql);
-    if (app.ddl && app.ddl.trim().length > 0) host.sql.exec(app.ddl);
-    setDbMeta(host.sql, "env", envArg ?? "dev");
-    setDbMeta(host.sql, "mode", "direct");
-    setDbMeta(host.sql, "schema_version", app.schemaVersion);
-  } else {
-    const meta = getDbMeta(host.sql);
-    if (meta && meta.env === "prod" && envArg === "dev") {
-      throw new Error("cannot downgrade production database to dev");
-    }
-    if (meta && meta.schema_version && meta.schema_version !== app.schemaVersion) {
-      throw new Error(
-        `database schema_version \`${meta.schema_version}\` does not match compiled \`${app.schemaVersion}\``
-      );
-    }
-  }
+  await prepareRuntimeDb(host, app, { env: envArg ?? undefined });
   const out = await app.executeSeed(host, seedName, parsedArgs, { env: envArg ?? undefined });
   if (jsonOut) {
     process.stdout.write(`${JSON.stringify(out)}\n`);
@@ -243,6 +368,158 @@ try {
   process.exit(1);
 } finally {
   host.sql.close();
+}
+"#
+    .to_string()
+}
+
+fn build_migrate_entry_mjs() -> String {
+    r#"import * as app from "./server.mjs";
+import { createSqliteHost } from "./server_host.mjs";
+import {
+  formatMigrationSqlLines,
+  migrateBaseline,
+  migrateUp,
+  preflightCheck,
+} from "./migrator.mjs";
+
+const args = process.argv.slice(2);
+const subcmd = args[0];
+let dbPath = null;
+let envArg = null;
+let allowDestructive = false;
+let noBackup = false;
+let jsonOut = false;
+for (let i = 1; i < args.length; i++) {
+  if (args[i] === "--db" && i + 1 < args.length) dbPath = args[++i];
+  else if (args[i] === "--env" && i + 1 < args.length) envArg = args[++i];
+  else if (args[i] === "--allow-destructive") allowDestructive = true;
+  else if (args[i] === "--no-backup") noBackup = true;
+  else if (args[i] === "--json") jsonOut = true;
+}
+
+function renderMigrationPlanItem(m) {
+  const tags = [m.risk];
+  if (m.rebuildTables.length > 0) tags.push(`rebuild: ${m.rebuildTables.join(", ")}`);
+  if (m.exposesServerData) tags.push("exposes server data to clients");
+  return {
+    version: m.version,
+    name: m.name,
+    risk: m.risk,
+    rebuild_tables: m.rebuildTables,
+    exposes_server_data: m.exposesServerData,
+    checksum: m.checksum,
+    target_schema_version: m.targetSchemaVersion,
+    sql: formatMigrationSqlLines(m),
+    header: `${m.version}_${m.name} [${tags.join(", ")}]`,
+  };
+}
+
+let host = null;
+try {
+  if (subcmd === "plan") {
+    if (!app.hasMigrations) {
+      throw new Error("no `migrations/` directory was loaded; pass `--migrations DIR`");
+    }
+    let list;
+    if (dbPath) {
+      host = createSqliteHost(dbPath, "");
+      const st = preflightCheck(host, app);
+      list = st.pending;
+    } else {
+      list = app.migrations;
+    }
+    const items = list.map(renderMigrationPlanItem);
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify({ pending: items })}\n`);
+    } else if (items.length === 0) {
+      process.stdout.write("no pending migrations\n");
+    } else {
+      for (const it of items) {
+        process.stdout.write(`-- ${it.header}\n`);
+        for (const line of it.sql) {
+          process.stdout.write(`${line}\n`);
+        }
+        process.stdout.write("\n");
+      }
+    }
+  } else if (subcmd === "up") {
+    host = createSqliteHost(dbPath, "");
+    const res = await migrateUp(host, app, dbPath, {
+      env: envArg ?? undefined,
+      allowDestructive,
+      noBackup,
+    });
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else {
+      if (res.backup_path) {
+        process.stdout.write(`backup: ${res.backup_path}\n`);
+      }
+      if (res.applied.length === 0) {
+        process.stdout.write("database is up to date (0 applied)\n");
+      } else {
+        for (const a of res.applied) {
+          process.stdout.write(`applied ${a.version}_${a.name} [${a.risk}]\n`);
+        }
+      }
+    }
+  } else if (subcmd === "status") {
+    host = createSqliteHost(dbPath, "");
+    const st = preflightCheck(host, app);
+    const out = {
+      empty: st.empty,
+      env: st.env,
+      mode: st.mode,
+      schema_version: st.schema_version,
+      applied: st.applied.map((a) => `${a.version}_${a.name}`),
+      pending: st.pending.map((m) => `${m.version}_${m.name}`),
+    };
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify(out)}\n`);
+    } else {
+      process.stdout.write(`env: ${out.env}\n`);
+      process.stdout.write(`mode: ${out.mode}\n`);
+      process.stdout.write(`schema_version: ${out.schema_version ?? "none"}\n`);
+      process.stdout.write(`applied (${out.applied.length}): ${out.applied.join(", ") || "none"}\n`);
+      process.stdout.write(`pending (${out.pending.length}): ${out.pending.join(", ") || "none"}\n`);
+    }
+  } else if (subcmd === "verify") {
+    host = createSqliteHost(dbPath, "");
+    const st = preflightCheck(host, app);
+    const out = {
+      ok: true,
+      mode: st.mode,
+      env: st.env,
+      schema_version: st.schema_version,
+      applied: st.applied.length,
+      pending: st.pending.length,
+    };
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify(out)}\n`);
+    } else {
+      process.stdout.write(
+        `verify ok (mode: ${out.mode}, env: ${out.env}, schema_version: ${out.schema_version ?? "none"}, applied: ${out.applied}, pending: ${out.pending})\n`
+      );
+    }
+  } else if (subcmd === "baseline") {
+    host = createSqliteHost(dbPath, "");
+    const res = migrateBaseline(host, app, { env: envArg ?? undefined });
+    if (jsonOut) {
+      process.stdout.write(`${JSON.stringify(res)}\n`);
+    } else {
+      process.stdout.write(
+        `baselined ${res.baselined} (mode: ${res.mode}, env: ${res.env}, schema_version: ${res.schema_version})\n`
+      );
+    }
+  } else {
+    throw new Error(`unknown migrate subcommand \`${subcmd}\``);
+  }
+} catch (err) {
+  process.stderr.write(`noon: ${err && err.message ? err.message : String(err)}\n`);
+  process.exit(1);
+} finally {
+  if (host) host.sql.close();
 }
 "#
     .to_string()
@@ -279,10 +556,11 @@ pub fn run_drive(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
     script: Option<&Path>,
 ) -> u8 {
     let tmp = temp_bundle_dir("drive");
-    if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -322,10 +600,11 @@ pub fn run_server(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
     opts: &RunServerOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("run");
-    if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -376,10 +655,11 @@ pub fn run_seed(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
     opts: &RunSeedOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("seed");
-    if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -394,6 +674,62 @@ pub fn run_seed(
     }
     if let Some(j) = opts.arg_json {
         cmd.arg("--arg").arg(j);
+    }
+    if opts.json_out {
+        cmd.arg("--json");
+    }
+    cmd.stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit());
+
+    let code = match cmd.status() {
+        Ok(status) => status.code().unwrap_or(1) as u8,
+        Err(e) => {
+            eprintln!("noon: failed to launch node: {e}");
+            1
+        }
+    };
+    let _ = std::fs::remove_dir_all(&tmp);
+    code
+}
+
+pub struct RunMigrateOpts<'a> {
+    pub subcmd: &'a str,
+    pub db: Option<&'a Path>,
+    pub env: Option<&'a str>,
+    pub allow_destructive: bool,
+    pub no_backup: bool,
+    pub json_out: bool,
+}
+
+pub fn run_migrate(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
+    opts: &RunMigrateOpts<'_>,
+) -> u8 {
+    let tmp = temp_bundle_dir("migrate");
+    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
+        eprintln!("noon: {msg}");
+        return 1;
+    }
+
+    let mut cmd = crate::node_command();
+    cmd.arg("--disable-warning=ExperimentalWarning")
+        .arg(tmp.join("migrate_entry.mjs"))
+        .arg(opts.subcmd);
+    if let Some(db) = opts.db {
+        cmd.arg("--db").arg(db);
+    }
+    if let Some(e) = opts.env {
+        cmd.arg("--env").arg(e);
+    }
+    if opts.allow_destructive {
+        cmd.arg("--allow-destructive");
+    }
+    if opts.no_backup {
+        cmd.arg("--no-backup");
     }
     if opts.json_out {
         cmd.arg("--json");
