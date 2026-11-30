@@ -2225,6 +2225,100 @@ impl<'a> JsEmitter<'a> {
         )
     }
 
+    pub fn emit_backfill_function(
+        synth_tir: &TirProgram,
+        block: &ast::Block,
+        fn_name: &str,
+    ) -> String {
+        let rir = crate::rir::build(synth_tir);
+        let vir = crate::vir::build(synth_tir);
+        let mut js = JsEmitter::new(synth_tir, &rir, &vir, EmitSide::Server);
+        js.in_server_action = true;
+
+        let mut out = String::new();
+        out.push_str(&format!("async function {fn_name}(__host, __rt) {{\n"));
+        out.push_str("  const __viewer = null;\n");
+        out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
+
+        // Intermediate-schema `__BOOL_COLS` and row helpers scoped strictly to this backfill (S_i).
+        out.push_str("  const __BOOL_COLS = {\n");
+        for s in &synth_tir.scopes {
+            let bcols: Vec<String> = s
+                .columns
+                .iter()
+                .filter(|c| {
+                    matches!(&c.ty, Ty::Bool) || matches!(&c.ty, Ty::Option(i) if **i == Ty::Bool)
+                })
+                .map(|c| format!("{:?}", c.name))
+                .collect();
+            if !bcols.is_empty() {
+                out.push_str(&format!("    {}: [{}],\n", s.name, bcols.join(", ")));
+            }
+        }
+        for e in &synth_tir.entities {
+            let bcols: Vec<String> = e
+                .columns
+                .iter()
+                .filter(|c| {
+                    matches!(&c.ty, Ty::Bool) || matches!(&c.ty, Ty::Option(i) if **i == Ty::Bool)
+                })
+                .map(|c| format!("{:?}", c.name))
+                .collect();
+            if !bcols.is_empty() {
+                out.push_str(&format!("    {}: [{}],\n", e.name, bcols.join(", ")));
+            }
+        }
+        for c in &synth_tir.components {
+            let bcols: Vec<String> = c
+                .columns
+                .iter()
+                .filter(|col| {
+                    matches!(&col.ty, Ty::Bool)
+                        || matches!(&col.ty, Ty::Option(i) if **i == Ty::Bool)
+                })
+                .map(|col| format!("{:?}", col.name))
+                .collect();
+            if !bcols.is_empty() {
+                out.push_str(&format!("    {}: [{}],\n", c.name, bcols.join(", ")));
+            }
+        }
+        out.push_str("  };\n");
+        out.push_str("  function __normBools(tableName, row) {\n");
+        out.push_str("    if (!row) return null;\n");
+        out.push_str("    const cols = __BOOL_COLS[tableName];\n");
+        out.push_str("    if (cols) { for (const c of cols) { if (row[c] !== null && row[c] !== undefined) row[c] = Boolean(row[c]); } }\n");
+        out.push_str("    return row;\n");
+        out.push_str("  }\n");
+        out.push_str("  function __srvHasTag(__h, tagTable, entityId) {\n");
+        out.push_str("    return __h.sql.get(`SELECT 1 AS ok FROM ${tagTable} WHERE entity_id = ?`, [idOf(entityId)]) !== null;\n");
+        out.push_str("  }\n");
+        out.push_str("  function __srvGetComp(__h, compTable, compName, entityId) {\n");
+        out.push_str("    const row = __h.sql.get(`SELECT * FROM ${compTable} WHERE entity_id = ?`, [idOf(entityId)]);\n");
+        out.push_str("    return __normBools(compName, row);\n");
+        out.push_str("  }\n");
+        out.push_str("  function __srvGetRow(__h, sqlTable, tableName, id) {\n");
+        out.push_str(
+            "    const row = __h.sql.get(`SELECT * FROM ${sqlTable} WHERE id = ?`, [idOf(id)]);\n",
+        );
+        out.push_str("    if (!row) return null;\n");
+        out.push_str("    row.__noon_table = tableName;\n");
+        out.push_str("    return __normBools(tableName, row);\n");
+        out.push_str("  }\n");
+        out.push_str("  function __srvAllRows(__h, sqlTable, tableName) {\n");
+        out.push_str("    return __h.sql.all(`SELECT * FROM ${sqlTable}`).map((row) => {\n");
+        out.push_str("      row.__noon_table = tableName;\n");
+        out.push_str("      return __normBools(tableName, row);\n");
+        out.push_str("    });\n");
+        out.push_str("  }\n");
+
+        js.push_vars();
+        let body = js.emit_block_returning(block, false);
+        js.pop_vars();
+        out.push_str(&body);
+        out.push_str("\n}\n");
+        out
+    }
+
     fn emit_route_auth_gates(&self) -> String {
         let mut out = String::from("export function checkRouteAuthGate(matched, __viewer) {\n");
         for route in &self.tir.routes {

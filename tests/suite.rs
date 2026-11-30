@@ -1140,3 +1140,323 @@ assert.equal(typeof j.result.alice, "string");
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v05_slice3_migration_fold_and_create() {
+    let base = std::env::temp_dir().join(format!("noon_v05_slice3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let app_path = base.join("app.12pm");
+    let mig_dir = base.join("migrations");
+
+    let v1 = r#"
+enum Role
+  Owner
+  Reader
+  Guest
+end
+
+enum UiTone
+  Info
+  Warn
+end
+
+synced entity User
+  email: String
+  server password_hash: String
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+scope Screenplay
+  title: String
+  subtitle: Option<String>
+  stamped updated_at: Instant
+end
+
+policy Screenplay
+  allow Action::Read, for: Public
+end
+
+synced entity Block, in: Screenplay
+  text: String
+  role: Role
+  server internal_flag: Bool = false
+end
+
+policy Block
+  allow Action::Read, for: Public
+end
+
+def clean_label(s: String) -> String
+  s.trim.to_lower
+end
+
+def read_user_email(u: User) -> String
+  u.email
+end
+"#;
+    std::fs::write(&app_path, v1).unwrap();
+
+    // 1. `noon migrate create` scaffolds `0001_initial.12pm` cleanly and passes `noon check`.
+    let c1 = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "create",
+            app_path.to_str().unwrap(),
+            "--name",
+            "initial",
+            "--json",
+        ])
+        .output()
+        .expect("migrate create 0001");
+    assert!(
+        c1.status.success(),
+        "migrate create 0001 failed:\n{}",
+        String::from_utf8_lossy(&c1.stderr)
+    );
+    let c1_out = String::from_utf8_lossy(&c1.stdout);
+    assert!(
+        c1_out.contains("\"version\":\"0001\"") && c1_out.contains("\"risk\":\"safe\""),
+        "{c1_out}"
+    );
+    let m1_src = std::fs::read_to_string(mig_dir.join("0001_initial.12pm")).unwrap();
+    assert!(
+        !m1_src.contains("UiTone"),
+        "UI-only enum must not appear in migration:\n{m1_src}"
+    );
+
+    let chk1 = Command::new(noon_bin())
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk1.status.success(),
+        "noon check after 0001 failed:\n{}",
+        String::from_utf8_lossy(&chk1.stderr)
+    );
+
+    // 2. Re-running `migrate create` when up-to-date reports up_to_date.
+    let c_noop = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "create",
+            app_path.to_str().unwrap(),
+            "--name",
+            "noop",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c_noop.status.success());
+    assert!(String::from_utf8_lossy(&c_noop.stdout).contains("\"up_to_date\":true"));
+
+    // 3. Evolve schema: rename Block.text -> body, add Screenplay.archived (no default),
+    //    drop Role::Guest, expose Block.internal_flag (`server -> synced`).
+    let v2 = v1
+        .replace("  Guest\n", "")
+        .replace("  text: String\n", "  body: String\n")
+        .replace("  title: String\n", "  title: String\n  archived: Bool\n")
+        .replace(
+            "  server internal_flag: Bool = false\n",
+            "  internal_flag: Bool = false\n",
+        );
+    std::fs::write(&app_path, &v2).unwrap();
+
+    // `noon check` must fail with concrete divergence + create hint.
+    let div_chk = Command::new(noon_bin())
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!div_chk.status.success());
+    let div_err = String::from_utf8_lossy(&div_chk.stderr);
+    assert!(
+        div_err.contains("migration schema diverges") && div_err.contains("noon migrate create"),
+        "{div_err}"
+    );
+
+    // Without flags, `migrate create` refuses ambiguous column drop+add without writing a file.
+    let amb = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "create",
+            app_path.to_str().unwrap(),
+            "--name",
+            "v2_evolve",
+        ])
+        .output()
+        .unwrap();
+    assert!(!amb.status.success());
+    assert!(!mig_dir.join("0002_v2_evolve.12pm").exists());
+
+    // With explicit `--rename`, `--map-variant`, `--fill`, `migrate create` succeeds!
+    let c2 = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "create",
+            app_path.to_str().unwrap(),
+            "--name",
+            "v2_evolve",
+            "--rename",
+            "Block.text=body",
+            "--map-variant",
+            "Role::Guest=Reader",
+            "--fill",
+            "Screenplay.archived=false",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        c2.status.success(),
+        "migrate create 0002 failed:\n{}",
+        String::from_utf8_lossy(&c2.stderr)
+    );
+
+    // `noon plan` lists both migrations, rebuild tables, and `exposes server data to clients`!
+    let plan_out = Command::new(noon_bin())
+        .args(["plan", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        plan_out.status.success(),
+        "noon plan failed:\n{}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan = String::from_utf8_lossy(&plan_out.stdout);
+    assert!(
+        plan.contains("migrations: 2 (head: 0002_v2_evolve)"),
+        "{plan}"
+    );
+    assert!(plan.contains("0001_initial [safe]"), "{plan}");
+    assert!(plan.contains("exposes server data to clients"), "{plan}");
+    assert!(plan.contains("rebuild: block, screenplay"), "{plan}");
+
+    // 4. Narrowing `Screenplay.subtitle: Option<String> -> String` is refused by `migrate create`
+    //    and succeeds with explicit `alter_column ..., using: |r| case r.subtitle ...` + `backfill` calling schema-independent `clean_label`.
+    let v3 = v2.replace("  subtitle: Option<String>\n", "  subtitle: String\n");
+    std::fs::write(&app_path, &v3).unwrap();
+    let narrow_refuse = Command::new(noon_bin())
+        .args([
+            "migrate",
+            "create",
+            app_path.to_str().unwrap(),
+            "--name",
+            "narrow_sub",
+        ])
+        .output()
+        .unwrap();
+    assert!(!narrow_refuse.status.success());
+    assert!(String::from_utf8_lossy(&narrow_refuse.stderr).contains("using: |r|"));
+
+    let m3_path = mig_dir.join("0003_narrow_sub.12pm");
+    std::fs::write(
+        &m3_path,
+        r##"migration 0003, name: "narrow_sub"
+  alter_column Screenplay.subtitle: String, using: |r| case r.subtitle when Some(v) then v.trim.to_lower when None then "default-#{r.title}" end
+  backfill
+    rows = Screenplay.all
+    rows.each do |s|
+      s.update(subtitle: clean_label(s.subtitle))
+    end
+  end
+end
+"##,
+    )
+    .unwrap();
+    let chk3 = Command::new(noon_bin())
+        .args(["check", app_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        chk3.status.success(),
+        "noon check on 0003 alter_column + backfill failed:\n{}",
+        String::from_utf8_lossy(&chk3.stderr)
+    );
+
+    // 5. Negative static checks: schema-dependent def in backfill, `.despawn` in rebuild migration,
+    //    `Password.hash` with DDL, and bad header `migration 1`.
+    let bad_dir = base.join("bad_migs");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::copy(
+        mig_dir.join("0001_initial.12pm"),
+        bad_dir.join("0001_initial.12pm"),
+    )
+    .unwrap();
+    std::fs::copy(
+        mig_dir.join("0002_v2_evolve.12pm"),
+        bad_dir.join("0002_v2_evolve.12pm"),
+    )
+    .unwrap();
+    std::fs::write(
+        bad_dir.join("0003_bad_backfill.12pm"),
+        r#"migration 0003, name: "bad_backfill"
+  alter_column Screenplay.subtitle: String, using: |r| case r.subtitle when Some(v) then v when None then "" end
+  backfill
+    _ = Password.hash("secret")
+    users = User.all
+    users.each do |u|
+      _ = read_user_email(u)
+      u.despawn
+    end
+  end
+end
+"#,
+    )
+    .unwrap();
+    let bad_chk = Command::new(noon_bin())
+        .args([
+            "check",
+            app_path.to_str().unwrap(),
+            "--migrations",
+            bad_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_chk.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_chk.stderr);
+    assert!(
+        bad_err.contains("cannot call schema-dependent `def` `read_user_email` inside `backfill`"),
+        "{bad_err}"
+    );
+    assert!(
+        bad_err.contains(
+            "cannot call `.despawn` inside `backfill` in a migration that rebuilds tables"
+        ),
+        "{bad_err}"
+    );
+    assert!(
+        bad_err
+            .contains("`backfill` calling `Password.hash` must be the only step in its migration"),
+        "{bad_err}"
+    );
+
+    // Strict 4-digit header check (`migration 1` rejected).
+    let bad_hdr_dir = base.join("bad_hdr");
+    std::fs::create_dir_all(&bad_hdr_dir).unwrap();
+    std::fs::write(
+        bad_hdr_dir.join("0001_bad.12pm"),
+        "migration 1, name: \"bad\"\nend\n",
+    )
+    .unwrap();
+    let bad_hdr = Command::new(noon_bin())
+        .args([
+            "check",
+            app_path.to_str().unwrap(),
+            "--migrations",
+            bad_hdr_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_hdr.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_hdr.stderr).contains("expected a 4-digit decimal version")
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

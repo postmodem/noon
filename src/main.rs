@@ -7,6 +7,7 @@ mod check;
 mod diag;
 mod emit;
 mod lexer;
+mod migrate;
 mod parser;
 mod plan;
 mod rir;
@@ -29,6 +30,8 @@ Usage:
   noon build FILE [-o DIR] [--migrations DIR]                compile server, client, SQL, and CSS bundle
   noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]
   noon seed FILE <SeedName> --db PATH [--migrations DIR] [--env dev|prod] [--arg JSON] [--json]
+  noon migrate create FILE --name <slug> [--migrations DIR] [diff flags] [--json]
+  noon migrate plan|up|status|verify|baseline FILE [--db PATH] [--migrations DIR] [flags] [--json]
   noon drive FILE [SCRIPT | -] [--migrations DIR]            run deterministic multi-client simulation
   noon emit-sql FILE                                         print generated SQLite DDL and query SQL
   noon emit-css FILE                                         print generated @layer atomic CSS
@@ -43,6 +46,7 @@ const USAGE_ERROR: u8 = 2;
 
 struct Args {
     command: String,
+    subcommand: Option<String>,
     file: PathBuf,
     out: Option<PathBuf>,
     port: Option<u16>,
@@ -53,6 +57,9 @@ struct Args {
     arg_json: Option<String>,
     json_out: bool,
     secure_cookies: bool,
+    allow_destructive: bool,
+    no_backup: bool,
+    migrate_create: migrate::create::MigrateCreateOpts,
     script: Option<PathBuf>,
 }
 
@@ -85,10 +92,26 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let command = iter.next().ok_or("no command given")?.clone();
     if !matches!(
         command.as_str(),
-        "check" | "plan" | "build" | "run" | "seed" | "drive" | "emit-sql" | "emit-css"
+        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-sql" | "emit-css"
     ) {
         return Err(format!("unknown command `{command}`"));
     }
+
+    let subcommand = if command == "migrate" {
+        let sub = iter
+            .next()
+            .ok_or("`noon migrate` requires a subcommand (`create`, `plan`, `up`, `status`, `verify`, `baseline`)")?
+            .clone();
+        if !matches!(
+            sub.as_str(),
+            "create" | "plan" | "up" | "status" | "verify" | "baseline"
+        ) {
+            return Err(format!("unknown `migrate` subcommand `{sub}`"));
+        }
+        Some(sub)
+    } else {
+        None
+    };
 
     let mut file = None;
     let mut out = None;
@@ -100,6 +123,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut arg_json = None;
     let mut json_out = false;
     let mut secure_cookies = false;
+    let mut allow_destructive = false;
+    let mut no_backup = false;
+    let mut migrate_create = migrate::create::MigrateCreateOpts::default();
     let mut script = None;
 
     while let Some(arg) = iter.next() {
@@ -115,20 +141,31 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                     .map_err(|_| format!("invalid port `{raw_port}`"))?;
                 port = Some(parsed);
             }
-            "--db" if matches!(command.as_str(), "run" | "seed") => {
+            "--db"
+                if matches!(command.as_str(), "run" | "seed")
+                    || (command == "migrate"
+                        && matches!(
+                            subcommand.as_deref(),
+                            Some("plan" | "up" | "status" | "verify" | "baseline")
+                        )) =>
+            {
                 let p = iter.next().ok_or("`--db` needs a database path")?;
                 db = Some(PathBuf::from(p));
             }
             "--migrations"
                 if matches!(
                     command.as_str(),
-                    "check" | "plan" | "build" | "run" | "seed" | "drive"
+                    "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive"
                 ) =>
             {
                 let p = iter.next().ok_or("`--migrations` needs a directory path")?;
                 migrations = Some(PathBuf::from(p));
             }
-            "--env" if matches!(command.as_str(), "run" | "seed") => {
+            "--env"
+                if matches!(command.as_str(), "run" | "seed")
+                    || (command == "migrate"
+                        && matches!(subcommand.as_deref(), Some("up" | "baseline"))) =>
+            {
                 let v = iter.next().ok_or("`--env` needs `dev` or `prod`")?;
                 if v != "dev" && v != "prod" {
                     return Err(format!(
@@ -145,11 +182,57 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 let j = iter.next().ok_or("`--arg` needs a JSON object")?;
                 arg_json = Some(j.clone());
             }
-            "--json" if command == "seed" => {
+            "--json" if command == "seed" || command == "migrate" => {
                 json_out = true;
+                migrate_create.json = true;
             }
             "--secure-cookies" if command == "run" => {
                 secure_cookies = true;
+            }
+            "--allow-destructive"
+                if command == "migrate" && subcommand.as_deref() == Some("up") =>
+            {
+                allow_destructive = true;
+            }
+            "--no-backup" if command == "migrate" && subcommand.as_deref() == Some("up") => {
+                no_backup = true;
+            }
+            "--name" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                let n = iter.next().ok_or("`--name` needs a snake_case slug")?;
+                migrate_create.name = n.clone();
+            }
+            "--rename" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                let raw = iter.next().ok_or("`--rename` needs `Table.old=new`")?;
+                migrate_create.renames.push(parse_col_rename_flag(raw)?);
+            }
+            "--rename-table" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                let raw = iter.next().ok_or("`--rename-table` needs `Old=New`")?;
+                migrate_create
+                    .table_renames
+                    .push(parse_pair_eq(raw, "--rename-table")?);
+            }
+            "--rename-variant"
+                if command == "migrate" && subcommand.as_deref() == Some("create") =>
+            {
+                let raw = iter
+                    .next()
+                    .ok_or("`--rename-variant` needs `Enum::Old=New`")?;
+                migrate_create
+                    .variant_renames
+                    .push(parse_variant_flag(raw, "--rename-variant")?);
+            }
+            "--map-variant" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                let raw = iter.next().ok_or("`--map-variant` needs `Enum::Old=New`")?;
+                migrate_create
+                    .variant_maps
+                    .push(parse_variant_flag(raw, "--map-variant")?);
+            }
+            "--fill" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                let raw = iter.next().ok_or("`--fill` needs `Table.col=<expr>`")?;
+                migrate_create.fills.push(parse_fill_flag(raw)?);
+            }
+            "--accept-drops" if command == "migrate" && subcommand.as_deref() == Some("create") => {
+                migrate_create.accept_drops = true;
             }
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown option `{flag}` for `{command}`"));
@@ -177,8 +260,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             return Err("`noon seed` requires `--db PATH`".into());
         }
     }
+    if command == "migrate" {
+        match subcommand.as_deref() {
+            Some("create") if migrate_create.name.is_empty() => {
+                return Err("`noon migrate create` requires `--name <snake_name>`".into());
+            }
+            Some("up" | "status" | "verify" | "baseline") if db.is_none() => {
+                return Err(format!(
+                    "`noon migrate {}` requires `--db PATH`",
+                    subcommand.as_deref().unwrap()
+                ));
+            }
+            _ => {}
+        }
+    }
     Ok(Args {
         command,
+        subcommand,
         file,
         out,
         port,
@@ -189,18 +287,86 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         arg_json,
         json_out,
         secure_cookies,
+        allow_destructive,
+        no_backup,
+        migrate_create,
         script,
     })
 }
 
+fn parse_pair_eq(raw: &str, flag: &str) -> Result<(String, String), String> {
+    let Some((lhs, rhs)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (expected `Old=New`)"
+        ));
+    };
+    if lhs.is_empty() || rhs.is_empty() {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (expected `Old=New`)"
+        ));
+    }
+    Ok((lhs.to_string(), rhs.to_string()))
+}
+
+fn parse_col_rename_flag(raw: &str) -> Result<(String, String, String), String> {
+    let Some((left, new_col)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `--rename` value `{raw}` (expected `Table.old=new`)"
+        ));
+    };
+    let Some((tbl, old_col)) = left.split_once('.') else {
+        return Err(format!(
+            "invalid `--rename` value `{raw}` (expected `Table.old=new`)"
+        ));
+    };
+    if tbl.is_empty() || old_col.is_empty() || new_col.is_empty() {
+        return Err(format!(
+            "invalid `--rename` value `{raw}` (expected `Table.old=new`)"
+        ));
+    }
+    Ok((tbl.to_string(), old_col.to_string(), new_col.to_string()))
+}
+
+fn parse_variant_flag(raw: &str, flag: &str) -> Result<(String, String, String), String> {
+    let Some((left, new_var)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (expected `Enum::Old=New`)"
+        ));
+    };
+    let Some((en, old_var)) = left.split_once("::") else {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (expected `Enum::Old=New`)"
+        ));
+    };
+    if en.is_empty() || old_var.is_empty() || new_var.is_empty() {
+        return Err(format!(
+            "invalid `{flag}` value `{raw}` (expected `Enum::Old=New`)"
+        ));
+    }
+    Ok((en.to_string(), old_var.to_string(), new_var.to_string()))
+}
+
+fn parse_fill_flag(raw: &str) -> Result<(String, String, String), String> {
+    let Some((left, expr)) = raw.split_once('=') else {
+        return Err(format!(
+            "invalid `--fill` value `{raw}` (expected `Table.col=<expr>`)"
+        ));
+    };
+    let Some((tbl, col)) = left.split_once('.') else {
+        return Err(format!(
+            "invalid `--fill` value `{raw}` (expected `Table.col=<expr>`)"
+        ));
+    };
+    if tbl.is_empty() || col.is_empty() || expr.is_empty() {
+        return Err(format!(
+            "invalid `--fill` value `{raw}` (expected `Table.col=<expr>`)"
+        ));
+    }
+    Ok((tbl.to_string(), col.to_string(), expr.to_string()))
+}
+
 fn dispatch(args: &Args) -> u8 {
-    let _ = (
-        &args.out,
-        args.port,
-        &args.db,
-        &args.migrations,
-        &args.script,
-    );
+    let _ = (args.allow_destructive, args.no_backup);
     let mut sources = SourceMap::new();
     let file_id = match load_file(&mut sources, &args.file) {
         Ok(id) => id,
@@ -226,12 +392,69 @@ fn dispatch(args: &Args) -> u8 {
             return FAILURE;
         }
     };
+
+    if args.command == "migrate" && args.subcommand.as_deref() == Some("create") {
+        let dir = args.migrations.clone().unwrap_or_else(|| {
+            args.file
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("migrations")
+        });
+        return match migrate::create::run_migrate_create(
+            &mut sources,
+            &args.file,
+            file_id,
+            &dir,
+            &tir,
+            &args.migrate_create,
+        ) {
+            Ok(code) => code,
+            Err(msg) => {
+                eprintln!("noon: {msg}");
+                FAILURE
+            }
+        };
+    }
+
+    let migrations = if matches!(
+        args.command.as_str(),
+        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive"
+    ) {
+        match migrate::load_and_verify_migrations(
+            &mut sources,
+            &args.file,
+            args.migrations.as_deref(),
+            &tir,
+        ) {
+            Ok(m) => m,
+            Err(migrate::MigrationLoadError::Message(msg)) => {
+                eprintln!("noon: {msg}");
+                return FAILURE;
+            }
+            Err(migrate::MigrationLoadError::Messages(msgs)) => {
+                for m in msgs {
+                    eprintln!("noon: {m}");
+                }
+                return FAILURE;
+            }
+            Err(migrate::MigrationLoadError::Diagnostics(errs)) => {
+                eprint!("{}", diag::render(&sources, &errs, color));
+                return FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
     match args.command.as_str() {
         "check" => 0,
         "plan" => {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
-            print!("{}", plan::format_plan(&tir, &rir, &vir));
+            print!(
+                "{}",
+                plan::format_plan(&tir, &rir, &vir, migrations.as_ref())
+            );
             0
         }
         "emit-sql" => {

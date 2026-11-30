@@ -25,6 +25,7 @@ pub(crate) enum ContextKind {
     Mutation,
     ServerAction,
     Seed { is_bootstrap: bool },
+    MigrationBackfill,
     View,
     StaticRouteView,
     Handler,
@@ -38,11 +39,15 @@ impl ContextKind {
                 | ContextKind::Predicate
                 | ContextKind::ServerAction
                 | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
         )
     }
 
     fn allows_server_writes(self) -> bool {
-        matches!(self, ContextKind::ServerAction | ContextKind::Seed { .. })
+        matches!(
+            self,
+            ContextKind::ServerAction | ContextKind::Seed { .. } | ContextKind::MigrationBackfill
+        )
     }
 
     fn allows_local_reads(self) -> bool {
@@ -72,6 +77,7 @@ impl ContextKind {
                 | ContextKind::Mutation
                 | ContextKind::ServerAction
                 | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
                 | ContextKind::View
         )
     }
@@ -79,19 +85,28 @@ impl ContextKind {
     fn allows_db_writes(self) -> bool {
         matches!(
             self,
-            ContextKind::Mutation | ContextKind::ServerAction | ContextKind::Seed { .. }
+            ContextKind::Mutation
+                | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
         )
     }
 
     fn allows_boundary_constructors(self) -> bool {
         matches!(
             self,
-            ContextKind::Handler | ContextKind::ServerAction | ContextKind::Seed { .. }
+            ContextKind::Handler
+                | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
         )
     }
 
     fn allows_ensure_and_named_id(self) -> bool {
-        matches!(self, ContextKind::Seed { .. })
+        matches!(
+            self,
+            ContextKind::Seed { .. } | ContextKind::MigrationBackfill
+        )
     }
 
     fn is_seed(self) -> bool {
@@ -164,6 +179,8 @@ pub(crate) struct ExprChecker<'a, 'e> {
     pub uses_client: bool,
     pub uses_password: bool,
     pub uses_session: bool,
+    pub uses_despawn: bool,
+    pub forbidden_schema_deps: HashSet<String>,
 }
 
 impl<'a, 'e> ExprChecker<'a, 'e> {
@@ -192,6 +209,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             uses_client: false,
             uses_password: false,
             uses_session: false,
+            uses_despawn: false,
+            forbidden_schema_deps: HashSet::new(),
         }
     }
 
@@ -1302,6 +1321,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let ty = self.check_expr(target, None);
         let tref = self.extract_synced_table_ref(&ty, target.span, "`.despawn`")?;
         self.written_tables.insert(tref);
+        self.uses_despawn = true;
         Some(tref)
     }
 
@@ -2339,6 +2359,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.read_tables.extend(reads);
                     self.tir.zero_arg_predicate_calls.insert(expr.span, p_idx);
                     Ty::Bool
+                } else if self.forbidden_schema_deps.contains(name) {
+                    self.error(
+                        format!("cannot reference schema-dependent `def` `{name}` inside `backfill`"),
+                        expr.span,
+                        Some("inline the logic directly against the intermediate schema in `backfill`"),
+                    );
+                    Ty::Error
                 } else {
                     let live = self.all_visible_names();
                     let hint = did_you_mean(name, live.iter().map(String::as_str), 2)
@@ -2354,6 +2381,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             ExprKind::Const(name) => {
                 if let Some(&idx) = self.tir.const_by_name.get(name) {
                     self.tir.consts[idx].ty.clone()
+                } else if self.forbidden_schema_deps.contains(name) {
+                    self.error(
+                        format!(
+                            "cannot reference schema-dependent constant `{name}` inside `backfill`"
+                        ),
+                        expr.span,
+                        Some("inline the value directly in `backfill`"),
+                    );
+                    Ty::Error
                 } else {
                     self.error(format!("unknown constant `{name}`"), expr.span, None);
                     Ty::Error
@@ -3500,7 +3536,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         ContextKind::ServerAction
                         | ContextKind::Seed {
                             is_bootstrap: false,
-                        } => {}
+                        }
+                        | ContextKind::MigrationBackfill => {}
                         ContextKind::Seed { is_bootstrap: true } => {
                             self.error(
                                 "cannot call `Password.hash` inside `bootstrap seed`",
@@ -4370,7 +4407,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return Ty::Error;
                 }
 
-                self.error(format!("unknown function `{name}`"), callee.span, None);
+                if self.forbidden_schema_deps.contains(name) {
+                    self.error(
+                        format!("cannot call schema-dependent `def` `{name}` inside `backfill`"),
+                        callee.span,
+                        Some("inline the logic directly against the intermediate schema in `backfill`"),
+                    );
+                } else {
+                    self.error(format!("unknown function `{name}`"), callee.span, None);
+                }
                 Ty::Error
             }
             _ => {
@@ -4678,6 +4723,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 | ContextKind::Query
                 | ContextKind::ServerAction
                 | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
         ) {
             self.error(
                 "relational queries are only valid in `derive`, `query`, `policy`, `predicate`, `server action`, and `seed`",
@@ -6135,6 +6181,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     "`Viewer.current` is not allowed in `seed`",
                     span,
                     Some("seeds run outside an authenticated HTTP session"),
+                );
+                Ty::Error
+            }
+            ContextKind::MigrationBackfill => {
+                self.error(
+                    "`Viewer.current` is not allowed in migration `backfill`",
+                    span,
+                    Some("migrations run outside an authenticated HTTP session"),
                 );
                 Ty::Error
             }

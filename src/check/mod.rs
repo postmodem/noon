@@ -2857,6 +2857,43 @@ fn check_crypto_before_write_expr(
     }
 }
 
+pub(crate) struct BackfillCheckResult {
+    pub uses_password: bool,
+    pub uses_despawn: bool,
+}
+
+pub(crate) fn check_backfill_block(
+    synth_tir: &mut TirProgram,
+    block: &ast::Block,
+    forbidden_schema_deps: HashSet<String>,
+    errors: &mut Vec<Diagnostic>,
+) -> BackfillCheckResult {
+    let mut checker =
+        expr::ExprChecker::new(synth_tir, expr::ContextKind::MigrationBackfill, errors);
+    checker.forbidden_schema_deps = forbidden_schema_deps;
+    checker.expected_return = Some(Ty::Unit);
+    let _ = checker.check_block(block, Some(&Ty::Unit));
+    checker.finish_scope_checks();
+    let uses_password = checker.uses_password;
+    let uses_despawn = checker.uses_despawn;
+    drop(checker);
+    let _ = check_crypto_before_write_block(synth_tir, block, false, true, errors);
+    BackfillCheckResult {
+        uses_password,
+        uses_despawn,
+    }
+}
+
+pub(crate) fn check_const_expr_in_tir(
+    tir: &mut TirProgram,
+    expr: &ast::Expr,
+    expected: &Ty,
+    errors: &mut Vec<Diagnostic>,
+) -> Ty {
+    let mut c = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
+    c.check_expr(expr, Some(expected))
+}
+
 fn check_client_viewer_policy(tir: &TirProgram, errors: &mut Vec<Diagnostic>) {
     let Some(span) = tir.uses_client_viewer else {
         return;

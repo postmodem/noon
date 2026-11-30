@@ -18,6 +18,14 @@ const CLIENT_STORE_MJS: &str = include_str!("../../runtime/client_store.mjs");
 const SERVER_HOST_MJS: &str = include_str!("../../runtime/server_host.mjs");
 const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
 
+pub fn emit_backfill_js(
+    synth_tir: &TirProgram,
+    block: &crate::ast::Block,
+    fn_name: &str,
+) -> String {
+    JsEmitter::emit_backfill_function(synth_tir, block, fn_name)
+}
+
 pub fn emit_bundle(
     tir: &TirProgram,
     rir: &RirProgram,

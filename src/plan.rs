@@ -3,11 +3,17 @@
 use std::collections::BTreeSet;
 
 use crate::ast::{PolicyAudience, PolicyEffect, RouteAuthGateKind};
+use crate::migrate::CompiledMigrationSet;
 use crate::rir::{RirProgram, sql_table_name};
 use crate::tir::{PolicyTarget, TirProgram, Ty};
 use crate::vir::VirProgram;
 
-pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
+pub fn format_plan(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    migrations: Option<&CompiledMigrationSet>,
+) -> String {
     let mut out = String::new();
     out.push_str(&format!("schema_version: {}\n", rir.schema_version));
     out.push_str(&format!(
@@ -142,6 +148,34 @@ pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Stri
                 format!(" [deps: {}]", d.deps.join(", "))
             };
             out.push_str(&format!("  - {}: {}{deps}\n", d.name, d.mode));
+        }
+    }
+
+    if let Some(mset) = migrations {
+        out.push('\n');
+        let head = mset
+            .head()
+            .map(|m| format!(" (head: {}_{})", m.version, m.name))
+            .unwrap_or_default();
+        out.push_str(&format!("migrations: {}{head}\n", mset.migrations.len()));
+        for m in &mset.migrations {
+            let mut tags = vec![m.risk.as_str().to_string()];
+            if !m.rebuild_tables.is_empty() {
+                let r: Vec<&str> = m.rebuild_tables.iter().map(String::as_str).collect();
+                tags.push(format!("rebuild: {}", r.join(", ")));
+            }
+            if m.exposes_server_data {
+                tags.push("exposes server data to clients".to_string());
+            }
+            let sha_short = &m.checksum[..8.min(m.checksum.len())];
+            let step_word = if m.step_count == 1 { "step" } else { "steps" };
+            out.push_str(&format!(
+                "  {}_{} [{}] (sha256:{sha_short}, {} {step_word})\n",
+                m.version,
+                m.name,
+                tags.join(", "),
+                m.step_count
+            ));
         }
     }
 

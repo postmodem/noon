@@ -3578,6 +3578,487 @@ fn describe_token(kind: &TokenKind) -> String {
     }
 }
 
+pub fn parse_migration(
+    file: FileId,
+    text: &str,
+) -> Result<crate::migrate::MigrationDecl, Vec<Diagnostic>> {
+    let tokens = lexer::lex(file, text)?;
+    let mut parser = Parser::new(file, &tokens);
+    match parser.parse_migration_file(text) {
+        Ok(decl) if parser.errors.is_empty() => Ok(decl),
+        Ok(_) => Err(parser.errors),
+        Err(diag) => {
+            parser.errors.push(diag);
+            Err(parser.errors)
+        }
+    }
+}
+
+impl<'a> Parser<'a> {
+    fn parse_migration_file(&mut self, text: &str) -> Parse<crate::migrate::MigrationDecl> {
+        use crate::migrate::{MigrationDecl, MigrationStep};
+        self.skip_newlines();
+        let start = self.peek().span;
+        if !self.eat_contextual("migration") {
+            return Err(self.unexpected("expected `migration NNNN, name: \"...\"` declaration"));
+        }
+
+        // Strict 4-digit ASCII source-slice validation (`0001..=9999`, rejecting `0000`, `2`, `00_02`, `0x02`).
+        let ver_tok = self.peek();
+        let version_span = ver_tok.span;
+        let raw_slice = text
+            .get(version_span.start as usize..version_span.end as usize)
+            .unwrap_or("");
+        let (version_raw, version_num) = match &ver_tok.kind {
+            TokenKind::Int(_)
+                if raw_slice.len() == 4
+                    && raw_slice.bytes().all(|b| b.is_ascii_digit())
+                    && raw_slice != "0000" =>
+            {
+                let num: u16 = raw_slice.parse().unwrap_or(0);
+                self.advance();
+                (raw_slice.to_string(), num)
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    format!(
+                        "invalid migration version `{raw_slice}`; expected a 4-digit decimal version in `0001..=9999`"
+                    ),
+                    version_span,
+                )
+                .label("write a 4-digit version like `migration 0001, name: \"initial\"`"));
+            }
+        };
+
+        self.expect(&TokenKind::Comma, "expected `,` after migration version")?;
+        self.expect_contextual("name")?;
+        self.expect(&TokenKind::Colon, "expected `:` after `name`")?;
+        let name_tok = self.peek();
+        let (name, name_span) = match &name_tok.kind {
+            TokenKind::Str(pieces) => {
+                let sp = name_tok.span;
+                let s = extract_static_string(pieces, sp)?;
+                self.advance();
+                (s, sp)
+            }
+            _ => {
+                return Err(self.unexpected("expected static string literal for migration `name:`"));
+            }
+        };
+        if !crate::migrate::is_valid_migration_slug(&name) {
+            return Err(
+                Diagnostic::new(format!("invalid migration name `{name}`"), name_span)
+                    .label("migration names must match `^[a-z][a-z0-9_]*$`"),
+            );
+        }
+        self.expect_stmt_end()?;
+        self.skip_newlines();
+
+        let mut steps: Vec<MigrationStep> = Vec::new();
+        while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
+            steps.push(self.parse_migration_step()?);
+            self.skip_newlines();
+        }
+        self.expect_kw(Kw::End)?;
+        let decl_span = self.span_from(start);
+        self.skip_newlines();
+        if !self.at(&TokenKind::Eof) {
+            return Err(self
+                .unexpected("migration file must contain exactly one `migration ... end` block"));
+        }
+        Ok(MigrationDecl {
+            version_raw,
+            version_num,
+            version_span,
+            name,
+            name_span,
+            steps,
+            span: decl_span,
+        })
+    }
+
+    fn parse_migration_step(&mut self) -> Parse<crate::migrate::MigrationStep> {
+        use crate::migrate::{MigrationStep, MigrationStepKind};
+        let start = self.peek().span;
+        let kw = match &self.peek().kind {
+            TokenKind::Ident(s) => s.clone(),
+            _ => {
+                return Err(self.unexpected("expected a migration step inside `migration ... end`"));
+            }
+        };
+        let kind = match kw.as_str() {
+            "create_enum" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` enum name")?;
+                self.skip_newlines();
+                let mut variants = Vec::new();
+                while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
+                    let v_start = self.peek().span;
+                    let v_name = self.expect_type_ident("expected `PascalCase` variant name")?;
+                    if self.at(&TokenKind::LParen) {
+                        return Err(Diagnostic::new(
+                            "migration `create_enum` supports unit enums only",
+                            self.peek().span,
+                        )
+                        .label(
+                            "payload enums are not column-backed and do not appear in migrations",
+                        ));
+                    }
+                    self.expect_stmt_end()?;
+                    variants.push(EnumVariant {
+                        name: v_name,
+                        fields: Vec::new(),
+                        empty_parens: None,
+                        span: self.span_from(v_start),
+                    });
+                    self.skip_newlines();
+                }
+                self.expect_kw(Kw::End)?;
+                MigrationStepKind::CreateEnum(EnumDecl { name, variants })
+            }
+            "drop_enum" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` enum name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropEnum(name)
+            }
+            "add_enum_variant" => {
+                self.advance();
+                let enum_name = self.expect_type_ident("expected `PascalCase` enum name")?;
+                self.expect(&TokenKind::ColonColon, "expected `::` before variant name")?;
+                let variant = self.expect_type_ident("expected `PascalCase` variant name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::AddEnumVariant { enum_name, variant }
+            }
+            "rename_enum_variant" => {
+                self.advance();
+                let enum_name = self.expect_type_ident("expected `PascalCase` enum name")?;
+                self.expect(&TokenKind::ColonColon, "expected `::` before variant name")?;
+                let old_variant = self.expect_type_ident("expected `PascalCase` variant name")?;
+                self.expect(&TokenKind::Comma, "expected `, to: NewVariant`")?;
+                self.expect_contextual("to")?;
+                self.expect(&TokenKind::Colon, "expected `:` after `to`")?;
+                let new_variant =
+                    self.expect_type_ident("expected `PascalCase` new variant name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::RenameEnumVariant {
+                    enum_name,
+                    old_variant,
+                    new_variant,
+                }
+            }
+            "drop_enum_variant" => {
+                self.advance();
+                let enum_name = self.expect_type_ident("expected `PascalCase` enum name")?;
+                self.expect(&TokenKind::ColonColon, "expected `::` before variant name")?;
+                let old_variant = self.expect_type_ident("expected `PascalCase` variant name")?;
+                let map_to = if self.eat(&TokenKind::Comma) {
+                    self.expect_contextual("map_to")?;
+                    self.expect(&TokenKind::Colon, "expected `:` after `map_to`")?;
+                    let target_enum =
+                        self.expect_type_ident("expected `Enum::Variant` after `map_to:`")?;
+                    self.expect(
+                        &TokenKind::ColonColon,
+                        "expected `::` in `map_to: Enum::New`",
+                    )?;
+                    let target_var =
+                        self.expect_type_ident("expected `PascalCase` replacement variant name")?;
+                    Some((target_enum, target_var))
+                } else {
+                    None
+                };
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropEnumVariant {
+                    enum_name,
+                    old_variant,
+                    map_to,
+                }
+            }
+            "create_scope" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` scope name")?;
+                let (columns, indexes) = self.parse_table_body()?;
+                MigrationStepKind::CreateScope(ScopeDecl {
+                    name,
+                    columns,
+                    indexes,
+                    policy: None,
+                })
+            }
+            "create_entity" => {
+                self.advance();
+                let tier = self.parse_migration_storage_tier()?;
+                let decl = self.parse_entity(tier)?;
+                MigrationStepKind::CreateEntity(decl)
+            }
+            "create_component" => {
+                self.advance();
+                let tier = self.parse_migration_storage_tier()?;
+                let decl = self.parse_component(tier)?;
+                MigrationStepKind::CreateComponent(decl)
+            }
+            "create_tag" => {
+                self.advance();
+                if !self.eat_contextual("synced") {
+                    return Err(Diagnostic::new(
+                        "`create_tag` requires `synced`",
+                        self.peek().span,
+                    )
+                    .label("write `create_tag synced Name, on: Target` (`client tag` has no SQL table)"));
+                }
+                let decl = self.parse_tag(TagTier::Synced)?;
+                MigrationStepKind::CreateTag(decl)
+            }
+            "drop_scope" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` scope name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropScope(name)
+            }
+            "drop_entity" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` entity name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropEntity(name)
+            }
+            "drop_component" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` component name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropComponent(name)
+            }
+            "drop_tag" => {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` tag name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropTag(name)
+            }
+            "rename_table" => {
+                self.advance();
+                let old = self.expect_type_ident("expected `PascalCase` existing table name")?;
+                self.expect(&TokenKind::Comma, "expected `, to: NewName`")?;
+                self.expect_contextual("to")?;
+                self.expect(&TokenKind::Colon, "expected `:` after `to`")?;
+                let new = self.expect_type_ident("expected `PascalCase` new table name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::RenameTable { old, new }
+            }
+            "change_tier" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Comma, "expected `, to: synced | server`")?;
+                self.expect_contextual("to")?;
+                self.expect(&TokenKind::Colon, "expected `:` after `to`")?;
+                let to = self.parse_migration_storage_tier()?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::ChangeTier { table, to }
+            }
+            "add_column" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let col_start = self.peek().span;
+                let modifier = if self.at_contextual("server")
+                    && self.peek_at(1).kind != TokenKind::Colon
+                {
+                    self.advance();
+                    ColumnModifier::Server
+                } else if self.at_contextual("stamped") && self.peek_at(1).kind != TokenKind::Colon
+                {
+                    self.advance();
+                    ColumnModifier::Stamped
+                } else {
+                    ColumnModifier::None
+                };
+                let col_name = self.expect_ident("expected `snake_case` column name")?;
+                self.expect(&TokenKind::Colon, "expected `:` after column name")?;
+                let ty = self.parse_type()?;
+                let default = if self.eat(&TokenKind::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let col_span = self.span_from(col_start);
+                let fill = if self.eat(&TokenKind::Comma) {
+                    self.expect_contextual("fill")?;
+                    self.expect(&TokenKind::Colon, "expected `:` after `fill`")?;
+                    Some(self.parse_fill_expr()?)
+                } else {
+                    None
+                };
+                self.expect_stmt_end()?;
+                MigrationStepKind::AddColumn {
+                    table,
+                    col: ColumnDecl {
+                        modifier,
+                        name: col_name,
+                        ty,
+                        default,
+                        span: col_span,
+                    },
+                    fill,
+                }
+            }
+            "drop_column" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let col = self.expect_ident("expected `snake_case` column name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropColumn { table, col }
+            }
+            "rename_column" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let old = self.expect_ident("expected `snake_case` column name")?;
+                self.expect(&TokenKind::Comma, "expected `, to: new_col`")?;
+                self.expect_contextual("to")?;
+                self.expect(&TokenKind::Colon, "expected `:` after `to`")?;
+                let new = self.expect_ident("expected `snake_case` new column name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::RenameColumn { table, old, new }
+            }
+            "alter_column" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let col = self.expect_ident("expected `snake_case` column name")?;
+                self.expect(&TokenKind::Colon, "expected `:` after column name")?;
+                let new_ty = self.parse_type()?;
+                let default = if self.eat(&TokenKind::Eq) {
+                    Some(self.parse_expr()?)
+                } else {
+                    None
+                };
+                let using = if self.eat(&TokenKind::Comma) {
+                    self.expect_contextual("using")?;
+                    self.expect(&TokenKind::Colon, "expected `:` after `using`")?;
+                    Some(self.parse_fill_expr()?)
+                } else {
+                    None
+                };
+                self.expect_stmt_end()?;
+                MigrationStepKind::AlterColumn {
+                    table,
+                    col,
+                    new_ty,
+                    default,
+                    using,
+                }
+            }
+            "change_column_modifier" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let col = self.expect_ident("expected `snake_case` column name")?;
+                self.expect(
+                    &TokenKind::Comma,
+                    "expected `, to: synced | server | stamped`",
+                )?;
+                self.expect_contextual("to")?;
+                self.expect(&TokenKind::Colon, "expected `:` after `to`")?;
+                let to = if self.eat_contextual("synced") {
+                    ColumnModifier::None
+                } else if self.eat_contextual("server") {
+                    ColumnModifier::Server
+                } else if self.eat_contextual("stamped") {
+                    ColumnModifier::Stamped
+                } else {
+                    return Err(self.unexpected("expected `synced`, `server`, or `stamped`"));
+                };
+                self.expect_stmt_end()?;
+                MigrationStepKind::ChangeColumnModifier { table, col, to }
+            }
+            "add_index" | "add_unique_index" => {
+                let unique = kw == "add_unique_index";
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let name = self.expect_ident("expected `snake_case` index name")?;
+                self.expect(&TokenKind::LParen, "expected `(` after index name")?;
+                let mut columns = Vec::new();
+                while !self.at(&TokenKind::RParen) && !self.at(&TokenKind::Eof) {
+                    columns.push(self.expect_ident("expected `snake_case` column name")?);
+                    if !self.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected `)` after index columns")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::AddIndex {
+                    table,
+                    unique,
+                    name,
+                    columns,
+                }
+            }
+            "drop_index" => {
+                self.advance();
+                let table = self.expect_type_ident("expected `PascalCase` table name")?;
+                self.expect(&TokenKind::Dot, "expected `.` after table name")?;
+                let name = self.expect_ident("expected `snake_case` index name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropIndex { table, name }
+            }
+            "set_auth" => {
+                self.advance();
+                let entity = self.expect_type_ident("expected `PascalCase` user entity name")?;
+                self.expect_stmt_end()?;
+                MigrationStepKind::SetAuth(entity)
+            }
+            "drop_auth" => {
+                self.advance();
+                self.expect_stmt_end()?;
+                MigrationStepKind::DropAuth
+            }
+            "backfill" => {
+                self.advance();
+                self.expect_stmt_end()?;
+                let body = self.parse_block_until_end()?;
+                MigrationStepKind::Backfill { body }
+            }
+            _ => {
+                return Err(
+                    Diagnostic::new(format!("unknown migration operator `{kw}`"), start)
+                        .label("use a valid Noon schema operator or `backfill ... end`"),
+                );
+            }
+        };
+        Ok(MigrationStep {
+            kind,
+            span: self.span_from(start),
+        })
+    }
+
+    fn parse_migration_storage_tier(&mut self) -> Parse<StorageTier> {
+        if self.eat_contextual("synced") {
+            Ok(StorageTier::Synced)
+        } else if self.eat_contextual("server") {
+            Ok(StorageTier::Server)
+        } else {
+            Err(self.unexpected("expected `synced` or `server`"))
+        }
+    }
+
+    fn parse_fill_expr(&mut self) -> Parse<crate::migrate::FillExpr> {
+        let start = self.peek().span;
+        if self.eat(&TokenKind::Pipe) {
+            let param = self.expect_ident("expected row parameter name after `|`")?;
+            self.expect(&TokenKind::Pipe, "expected `|` after row parameter")?;
+            let body = self.parse_expr()?;
+            Ok(crate::migrate::FillExpr::RowLambda {
+                param,
+                body,
+                span: self.span_from(start),
+            })
+        } else {
+            let expr = self.parse_expr()?;
+            Ok(crate::migrate::FillExpr::Pure(expr))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
