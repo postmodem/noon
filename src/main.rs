@@ -27,7 +27,7 @@ Usage:
   noon check FILE                         type-check, policy-check, and validate FILE
   noon plan FILE                          print schema_version, guards, SQL slices, and CSS budget
   noon build FILE [-o DIR]                compile server, client, SQL, and CSS bundle
-  noon run FILE [--port N] [--db PATH]    compile and serve locally on Node 22+
+  noon run FILE [--port N] [--db PATH] [--secure-cookies]  compile and serve locally on Node 22+
   noon drive FILE [SCRIPT | -]            run deterministic multi-client simulation
   noon emit-sql FILE                      print generated SQLite DDL and query SQL
   noon emit-css FILE                      print generated @layer atomic CSS
@@ -46,6 +46,7 @@ struct Args {
     out: Option<PathBuf>,
     port: Option<u16>,
     db: Option<PathBuf>,
+    secure_cookies: bool,
     script: Option<PathBuf>,
 }
 
@@ -87,6 +88,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut out = None;
     let mut port = None;
     let mut db = None;
+    let mut secure_cookies = false;
     let mut script = None;
 
     while let Some(arg) = iter.next() {
@@ -105,6 +107,9 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--db" if command == "run" => {
                 let p = iter.next().ok_or("`--db` needs a database path")?;
                 db = Some(PathBuf::from(p));
+            }
+            "--secure-cookies" if command == "run" => {
+                secure_cookies = true;
             }
             flag if flag.starts_with('-') && flag != "-" => {
                 return Err(format!("unknown option `{flag}` for `{command}`"));
@@ -128,6 +133,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         out,
         port,
         db,
+        secure_cookies,
         script,
     })
 }
@@ -205,6 +211,7 @@ fn dispatch(args: &Args) -> u8 {
                 &vir,
                 args.port.unwrap_or(3000),
                 args.db.as_deref(),
+                args.secure_cookies,
             )
         }
         "drive" => {

@@ -1,8 +1,9 @@
-# Noon Language Reference (`0.3`)
+# Noon Language Reference (`0.4`)
 
 Noon (`.12pm`) is a compiled full-stack web language spanning SQLite schemas,
 declarative authorization policies, relational derivations, pure deterministic
-mutations, compiler-owned styling, and compiled reactive views.
+mutations, server actions with first-party authentication, compiler-owned
+styling, and compiled reactive views.
 
 ## 1. Lexical structure
 
@@ -20,12 +21,12 @@ mutations, compiler-owned styling, and compiled reactive views.
   - `UPPER_CASE` (`MAX_PAGES`, `V2`): top-level compile-time constants.
   - `PascalCase` (`Screenplay`, `BlockKind`, `H1`..`H6`, `X`): types, scopes,
     entities, components, tags, enums, variants, structs, client resources,
-    derives, queries, mutations, themes, pages, styles, built-in view elements,
-    and views.
-  - `snake_case` (`order_key`, `next_block_kind`, `has?`, `any?`): locals,
-    parameters, columns, functions (`def`/`client def`), predicates, style
-    properties, and methods. Trailing `?` is allowed only on boolean
-    methods/predicates (`has?`, `any?`, user predicates).
+    derives, queries, mutations, server actions, themes, pages, styles, built-in
+    view elements, and views.
+  - `snake_case` (`order_key`, `next_block_kind`, `has?`, `any?`, `pending?`):
+    locals, parameters, columns, functions (`def`/`client def`), predicates,
+    style properties, and methods. Trailing `?` is allowed only on boolean
+    methods/predicates (`has?`, `any?`, `pending?`, user predicates).
   - `get!` is a built-in contextual method name (`Table.get!(id)`); `!` is not
     allowed on user names.
 - Hard reserved keywords (29):
@@ -33,8 +34,9 @@ mutations, compiler-owned styling, and compiled reactive views.
   `enum`, `every`, `false`, `if`, `mutation`, `next`, `policy`, `predicate`,
   `return`, `route`, `scope`, `struct`, `style`, `then`, `theme`, `true`,
   `unless`, `view`, `when`, `while`.
-  Tier words (`synced`, `server`, `client`) are contextual at declaration
-  starts and remain valid as lowercase local, parameter, and column names.
+  Tier words (`synced`, `server`, `client`), `action` (after `server`), and
+  `call` (before a `PascalCase` action name) are contextual and remain valid as
+  lowercase local, parameter, and column names.
 - Literals:
   - `Int`: decimal (`42`, `1_000`), hex (`0xff`), binary (`0b1010`), checked
     within `[-9_007_199_254_740_991, 9_007_199_254_740_991]`.
@@ -53,21 +55,22 @@ mutations, compiler-owned styling, and compiled reactive views.
 All values have value semantics. There is no implicit `Int -> Float` coercion.
 
 Every zero-parameter declaration (`def`, `client def`, `predicate`, `derive`,
-`query`, `mutation`, `style`, `view`, `route`, and unit `enum` variants) and
-every zero-argument call, member, element, `run`, `Routes.<View>`, unit enum
-variant, or `do`-block method has one canonical bare spelling without `()`.
-Empty `()` is a compile error everywhere except zero-argument value
-constructors (`StructName()`, `ComponentName()`, or payload `Enum::Variant()`)
-whose fields all have defaults.
+`query`, `mutation`, `server action`, `style`, `view`, `route`, and unit `enum`
+variants) and every zero-argument call, member, element, `run`, `call`,
+`Routes.<View>`, unit enum variant, or `do`-block method has one canonical bare
+spelling without `()`. Empty `()` is a compile error everywhere except
+zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
+`Enum::Variant()`) whose fields all have defaults.
 
 | Type | Semantics |
 |---|---|
+| `Unit` | Singleton value `Unit` (e.g. `Ok(Unit)`) |
 | `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); explicit `.to_f` |
 | `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero) |
 | `Bool` | `true` or `false` |
-| `String` | Valid UTF-8; `.length` and `.slice(start, end)` operate on Unicode scalar values (trapping `OutOfBounds`); `<`/`>` compare by code point (`COLLATE BINARY`) |
+| `String` | Valid UTF-8; `.length` and `.slice(start, end)` operate on Unicode scalar values (trapping `OutOfBounds`); `.trim` and `.to_lower` (Unicode whitespace / lowercase); `<`/`>` compare by code point (`COLLATE BINARY`) |
 | `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
-| `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers) |
+| `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers and `server action`s) |
 | `OrderKey` | Pure lexicographic base-62 ASCII key: `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` (traps `InvalidOrderKeyRange` if `a >= b`) |
 | `Option<T>` | `Some(T) \| None` |
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
@@ -88,10 +91,11 @@ whose fields all have defaults.
   a zero-parameter `def`, `client def`, or `predicate`, the binding takes
   precedence and calling `name()` is a shadowing error until the binding is
   renamed.
-- Compile-time built-in names (16: `Color`, `Action`, `State`, `Media`,
+- Compile-time built-in names (17: `Color`, `Action`, `State`, `Media`,
   `Nulls`, `Layout`, `Align`, `Justify`, `TextAlign`, `Weight`, `Size`,
-  `FontSize`, `Line`, `Paper`, `Font`, `Public`) are reserved across all
-  `PascalCase` declarations and cannot be used as runtime types. `Pending`,
+  `FontSize`, `Line`, `Paper`, `Font`, `Public`, `InputKind`) are reserved
+  across all `PascalCase` declarations and cannot be used as runtime types.
+  `Password` and `Session` are reserved built-in namespaces. `Pending`,
   `Confirmed`, and `ServerField` are not reserved and may be declared freely.
 
 ## 3. Scoped Web-ECS & policies
@@ -111,7 +115,13 @@ whose fields all have defaults.
   client.
 - `client resource Name ... end`: Client-only UI state with typed defaulted fields.
 - `auth <UserEntity>`: Declares the global `synced entity` backing `Viewer`
-  sessions (`noon_sessions`).
+  sessions (`noon_sessions`). Policies and predicates may read `user.id` and
+  any non-`server` column on `Viewer`. Views, derives, queries, client handlers
+  / `client def`s, and `server action`s read the signed-in user via
+  `Viewer.current -> Option<UserEntity>` (with non-`server` columns projected on
+  the client, and all columns including `server` columns accessible inside
+  `server action`). Reading `Viewer.current` in client code requires `UserEntity`
+  to allow `Action::Read, for: Viewer`.
 - Column modifiers on synced tables:
   - `server col: Type`: Server-only column; reading it in views, client derives,
     or synced mutations is a compile error.
@@ -126,7 +136,8 @@ whose fields all have defaults.
   - `allow <actions>, for: Public [do |row| <Bool> end]`
   - `forbid <actions>[, for: Viewer] do |...| <Bool> end`
   - Actions use `Action::Read`, `Action::Insert`, `Action::Update`,
-    `Action::Delete` (duplicates in one rule are rejected). Block parameters
+    `Action::Delete` on tables/components/tags, and `Action::Call` exclusively
+    on `server action`s (duplicates in one rule are rejected). Block parameters
     are explicit and unused non-`_` names are compile errors.
 - `predicate name[(params...)] -> Bool ... end`: Non-recursive boolean helpers
   using relational `.any?` chains for reuse in `policy` blocks.
@@ -156,8 +167,8 @@ whose fields all have defaults.
   postfix `if` / `unless` on single non-block statements (cannot declare new
   locals).
 - `client def name[(params...)] ... end`: Client-only helper for event handlers
-  that may mutate `client tag`s, `client resource`s, and dispatch `run` /
-  `navigate`.
+  that may mutate `client tag`s, `client resource`s, and dispatch `run` / `call`
+  / `navigate`.
 - `mutation Name[(params...)] [-> Type] ... end`: `PascalCase` pure
   deterministic synced write operation (dispatched with `run Name` or
   `run Name(args...)`).
@@ -171,6 +182,26 @@ whose fields all have defaults.
     missing or denied); write failures abort with `Denied`.
   - Cannot touch `server` tables/columns, `client` tags/resources, `stamped`
     columns, `while`, `Id.new`, or `Instant.now`.
+- `server action Name[(params...)] -> RetType ... end`: `PascalCase`
+  server-only RPC invoked from event handlers and `client def`s via
+  `call Name` / `call Name(args...)` (result is must-use when `Result<T, E>`).
+  `Name.pending? -> Bool` tracks in-flight calls in views, compute derives, and
+  handlers.
+  - Requires a top-level `policy Name` using `Action::Call` only. Synced
+    entity/scope parameters resolve with `Action::Read` (`NotFound` on missing
+    or denied) before evaluating `Action::Call` (`Denied` on policy failure).
+  - Parameters and return values must be wire-safe (no `server` tables,
+    `Viewer`, `ClientResource`, `RouteTarget`, or `Stamped<T>`); returned
+    synced rows strip all `server` columns.
+  - Runs with server authority: may read/write `server` entities, `server`
+    components, and `server` columns, call `Id.new`, `Instant.now`, `query`
+    declarations, pure-synced relational `derive`s, `Password.hash(String) ->
+    String`, `Password.verify(String, Option<String>) -> Bool`,
+    `Session.create(User)`, `Session.revoke`, and `Session.revoke_all(User)`.
+  - `Password.hash` and `Password.verify` must execute before any database write
+    or `Session.*` call on every control-flow path (statically verified).
+  - Returning `Err(...)` commits database writes made in the action (e.g. audit
+    logs); traps and policy denials roll back.
 
 ## 5. Styling, routes & views
 
@@ -198,9 +229,11 @@ whose fields all have defaults.
   banned. Overlay order is declaration-order independent.
 - `route "/path" -> ViewName ... end` /
   `route "/path/:param" -> ViewName(param: Type, ...) ... end`: Declares
-  required static `loading ... end` and `not_found ... end` blocks. Typed URLs
-  are constructed via `Routes.ViewName` (zero parameters) or
-  `Routes.ViewName(...)` (parameterized).
+  required static `loading ... end` and `not_found ... end` blocks, plus an
+  optional route auth gate (`unauthenticated: Routes.Target` or
+  `authenticated: Routes.Target`, pointing to a zero-parameter route with no
+  static redirect cycle). Typed URLs are constructed via `Routes.ViewName`
+  (zero parameters) or `Routes.ViewName(...)` (parameterized).
 - `view Name[(params...)] ... end`: Transitively read-only UI component.
   - All 27 built-in elements are `PascalCase`: containers (`Main`, `Header`,
     `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`,
@@ -219,6 +252,9 @@ whose fields all have defaults.
   - `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either a direct
     `String` text argument or a `do ... end` body, never both.
   - `Input` and `TextArea` require `label: String` or an enclosing `Label`.
+    `Input` accepts optional `kind: InputKind::Text | InputKind::Email |
+    InputKind::Password` (default `InputKind::Text`; `InputKind::Password`
+    never serializes `value` into SSR HTML).
   - Iteration in views:
     - `collection.each[(key: |item| expr)] do |item| ... end` (auto-keyed on
       entity/scope rows; `key:` required on non-entity lists).
@@ -229,16 +265,19 @@ whose fields all have defaults.
     - Zero-N+1: `Table.get`, `Table.get!`, `query`, relational `derive` calls,
       and nested `every` cannot appear inside `.each` or `every` in a `view`.
   - Event handlers (`on_click`, `on_focus`, `on_submit` on `Form`, `on_input:
-    do |val| ... end` on `Input`/`TextArea`) are the only place where `Id.new`
-    and `Instant.now` may be called.
+    do |val| ... end` on `Input`/`TextArea`) and `server action`s are the only
+    places where `Id.new` and `Instant.now` may be called.
 
 ## 6. CLI commands
 
 - `noon check FILE` — parse, type-check, policy-check, and validate `FILE`.
-- `noon plan FILE` — print `schema_version`, hoisted guards, policy
-  dependencies, shredded SQL slices, derive DAG, index warnings, and CSS budget.
+- `noon plan FILE` — print `schema_version`, auth summary, server actions,
+  route auth gates, hoisted guards, policy dependencies, shredded SQL slices,
+  derive DAG, index warnings, and CSS budget.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
 - `noon build FILE [-o DIR]` — emit self-contained Node 22+ ESM bundle.
-- `noon run FILE [--port N] [--db PATH]` — compile and serve locally.
+- `noon run FILE [--port N] [--db PATH] [--secure-cookies]` — compile and
+  serve locally (`--secure-cookies` adds `Secure` to `noon_session` cookies and
+  `Clear-Site-Data: "cookies", "storage"` on logout/revoke).
 - `noon drive FILE [SCRIPT | -]` — run deterministic multi-client simulation.

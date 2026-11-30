@@ -1,0 +1,7 @@
+server action Ping
+  Unit
+end
+
+policy Ping
+  allow Action::Execute, for: Public
+end

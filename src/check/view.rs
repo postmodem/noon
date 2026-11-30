@@ -870,6 +870,46 @@ fn check_element(
                         }
                     }
                 }
+                "kind" => {
+                    if el != "Input" {
+                        checker.error(
+                            "`kind` is only valid on `Input`",
+                            key.span,
+                            Some("remove `kind:` or use `Input`"),
+                        );
+                    } else {
+                        match &arg.value.kind {
+                            ExprKind::EnumVariant {
+                                enum_name,
+                                variant,
+                                args: vargs,
+                                empty_parens,
+                            } if enum_name.name == "InputKind"
+                                && matches!(
+                                    variant.name.as_str(),
+                                    "Text" | "Email" | "Password"
+                                )
+                                && vargs.is_empty() =>
+                            {
+                                if let Some(ep) = empty_parens {
+                                    checker.errors.push(crate::diag::empty_parens_variant_diag(
+                                        &format!("InputKind::{}", variant.name),
+                                        *ep,
+                                    ));
+                                }
+                            }
+                            _ => {
+                                checker.error(
+                                    "invalid `kind` value on `Input`",
+                                    arg.value.span,
+                                    Some(
+                                        "use `InputKind::Text`, `InputKind::Email`, or `InputKind::Password`",
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
                 "value" | "placeholder" => {
                     if !matches!(el, "Input" | "TextArea") {
                         checker.error(

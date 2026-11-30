@@ -1,0 +1,18 @@
+synced entity User
+  email: String
+end
+
+policy User
+  allow Action::Update, for: Viewer do |user, u| u.id == user.id end
+end
+
+auth User
+
+view Home
+  case Viewer.current
+  when Some(u)
+    P(u.email)
+  when None
+    P("anon")
+  end
+end

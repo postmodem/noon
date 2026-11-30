@@ -34,6 +34,8 @@ pub enum Ty {
     StyleRef,
     TagRef(usize),
     ComponentRef(usize),
+    /// Diverging control-flow type (`return`, exhaustive returning `if`/`case`).
+    Never,
     /// Placeholder used during error recovery to avoid cascading errors.
     Error,
 }
@@ -102,6 +104,7 @@ impl Ty {
             Ty::StyleRef => "Style".into(),
             Ty::TagRef(i) => tir.tags[*i].name.clone(),
             Ty::ComponentRef(i) => tir.components[*i].name.clone(),
+            Ty::Never => "<never>".into(),
             Ty::Error => "<error>".into(),
         }
     }
@@ -238,6 +241,8 @@ pub struct DeriveInfo {
     pub ret: Ty,
     pub deps: Vec<usize>,
     pub reads_tables: HashSet<TableRef>,
+    pub uses_viewer: bool,
+    pub uses_client: bool,
     pub span: Span,
 }
 
@@ -247,6 +252,7 @@ pub struct QueryInfo {
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub reads_tables: HashSet<TableRef>,
+    pub uses_viewer: bool,
     pub has_policy: bool,
     pub span: Span,
 }
@@ -269,11 +275,30 @@ pub struct MutationInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct ServerActionInfo {
+    pub name: String,
+    pub params: Vec<(String, Ty)>,
+    pub ret: Ty,
+    pub has_policy: bool,
+    pub uses_password: bool,
+    pub uses_session: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RouteAuthGateInfo {
+    pub kind: ast::RouteAuthGateKind,
+    pub target_route_idx: usize,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
 pub struct RouteInfo {
     pub path: String,
     pub path_params: Vec<String>,
     pub view_idx: usize,
     pub params: Vec<(String, Ty)>,
+    pub auth_gate: Option<RouteAuthGateInfo>,
     pub span: Span,
 }
 
@@ -322,6 +347,7 @@ pub enum PolicyTarget {
     Component(usize),
     Tag(usize),
     Query(usize),
+    ServerAction(usize),
 }
 
 #[derive(Clone, Debug)]
@@ -441,6 +467,7 @@ pub struct TirProgram {
     pub queries: Vec<QueryInfo>,
     pub defs: Vec<DefInfo>,
     pub mutations: Vec<MutationInfo>,
+    pub server_actions: Vec<ServerActionInfo>,
     pub routes: Vec<RouteInfo>,
     pub views: Vec<ViewInfo>,
     pub styles: CheckedStyles,
@@ -462,6 +489,8 @@ pub struct TirProgram {
     pub zero_arg_route_calls: HashMap<Span, usize>,
     /// Maps the declaring span of every local variable to `true` if reassigned (`let`), `false` if single-assignment (`const`).
     pub local_mutated: HashMap<Span, bool>,
+    /// First span where `Viewer.current` is read in a client-facing context (`view`, `derive`, `query`, `client def`, handler).
+    pub uses_client_viewer: Option<Span>,
 
     // Name lookup maps
     pub const_by_name: HashMap<String, usize>,
@@ -477,6 +506,7 @@ pub struct TirProgram {
     pub query_by_name: HashMap<String, usize>,
     pub def_by_name: HashMap<String, usize>,
     pub mutation_by_name: HashMap<String, usize>,
+    pub server_action_by_name: HashMap<String, usize>,
     pub view_by_name: HashMap<String, usize>,
     pub route_by_view: HashMap<usize, usize>,
 }
@@ -500,6 +530,7 @@ impl TirProgram {
             queries: Vec::new(),
             defs: Vec::new(),
             mutations: Vec::new(),
+            server_actions: Vec::new(),
             routes: Vec::new(),
             views: Vec::new(),
             styles: CheckedStyles::default(),
@@ -512,6 +543,7 @@ impl TirProgram {
             zero_arg_view_calls: HashMap::new(),
             zero_arg_route_calls: HashMap::new(),
             local_mutated: HashMap::new(),
+            uses_client_viewer: None,
             const_by_name: HashMap::new(),
             enum_by_name: HashMap::new(),
             struct_by_name: HashMap::new(),
@@ -525,6 +557,7 @@ impl TirProgram {
             query_by_name: HashMap::new(),
             def_by_name: HashMap::new(),
             mutation_by_name: HashMap::new(),
+            server_action_by_name: HashMap::new(),
             view_by_name: HashMap::new(),
             route_by_view: HashMap::new(),
         }
@@ -580,7 +613,7 @@ impl TirProgram {
     }
 }
 
-/// Returns true for the 16 compile-time-only built-in names (`Color`, `Public`, and 14 enums).
+/// Returns true for the 17 compile-time-only built-in names (`Color`, `Public`, and 15 enums).
 pub fn is_compile_time_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -600,6 +633,7 @@ pub fn is_compile_time_builtin(name: &str) -> bool {
             | "Line"
             | "Paper"
             | "Font"
+            | "InputKind"
     )
 }
 
@@ -620,6 +654,8 @@ pub fn is_reserved_pascal_name(name: &str) -> bool {
             | "Result"
             | "Stamped"
             | "Routes"
+            | "Password"
+            | "Session"
             | "Some"
             | "None"
             | "Ok"

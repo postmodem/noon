@@ -1,6 +1,6 @@
 # 0004 — Server actions and first-party authentication
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0003-client-tier-and-syntax-cleanup.md`
 
 ## Goal
@@ -1166,35 +1166,76 @@ style with actionable labels:
 
 ## Acceptance Criteria
 
-- [ ] `noon check` accepts valid `server action`s, `policy ActionName`
+- [x] `noon check` accepts valid `server action`s, `policy ActionName`
       (`Action::Call`), `call`, `ActionName.pending?`, `Viewer.current`,
       `Password.hash`, `Password.verify(pw, Option<String>)`, `Session.create`,
       `Session.revoke`, `Session.revoke_all`, route `unauthenticated:` /
       `authenticated:`, `InputKind`, `Ok(Unit)`, and `String.trim`/`.to_lower`.
-- [ ] Every diagnostic row in §8 has a `.12pm` / `.err` regression fixture in
+- [x] Every diagnostic row in §8 has a `.12pm` / `.err` regression fixture in
       `tests/fail/`.
-- [ ] `noon plan` prints `auth`, `server actions` (signature + policy), and
+- [x] `noon plan` prints `auth`, `server actions` (signature + policy), and
       route auth gates, verified by updated `.plan` goldens.
-- [ ] Production `Host.crypto` uses `node:crypto.randomBytes` (never seeded
+- [x] Production `Host.crypto` uses `node:crypto.randomBytes` (never seeded
       `1n`) and OWASP `scrypt` (`N=65536, r=8, p=2`) with `maxmem = 128 * r *
       (N + p + 2)` in PHC format; `Password.verify` runs constant-time dummy
       verification on `None` and malformed hashes, verified by unit/live tests.
-- [ ] `POST /_noon/action` and `POST /_noon/mutate` enforce all 4 CSRF checks
+- [x] `POST /_noon/action` and `POST /_noon/mutate` enforce all 4 CSRF checks
       (`Content-Type`, `X-Noon-Request: 1`, `Sec-Fetch-Site: same-origin`,
       `Origin`/`Host`), and all dynamic routes/actions emit
       `Cache-Control: private, no-store` and `Vary: Cookie`.
-- [ ] `server action`s strip `server` columns from returned entities, commit
+- [x] `server action`s strip `server` columns from returned entities, commit
       writes on `Err(...)`, roll back with zero `Set-Cookie` on traps, and
       map SQLite `UNIQUE`/`FOREIGN KEY` conflicts cleanly to HTTP `409`.
-- [ ] `ClientStore.resetAll()` wipes tables, `client tag`s, derives, `viewer`,
+- [x] `ClientStore.resetAll()` wipes tables, `client tag`s, derives, `viewer`,
       and `client resource`s and rotates `client_id` on `session_changed: true`
       (verified in a multi-account `noon drive` test).
-- [ ] Session fixation rotation, extend-at-half-life sliding renewal (`30d`
+- [x] Session fixation rotation, extend-at-half-life sliding renewal (`30d`
       idle / `90d` absolute), `Session.revoke`, and `Session.revoke_all(user)`
       are verified deterministically via `advance` in `noon drive`.
-- [ ] `examples/screenplay.12pm` exercises full signup, login, logout, password
+- [x] `examples/screenplay.12pm` exercises full signup, login, logout, password
       change, `CreateScreenplay`, `Viewer.current`, and route auth redirects in
       both `noon drive` (with `assert ssr_parity` and `build_determinism`) and
       `live_http_server_smoke`.
-- [ ] `cargo test`, `cargo clippy --all-targets -- -D warnings`,
+- [x] `cargo test`, `cargo clippy --all-targets -- -D warnings`,
       `cargo fmt --check`, and `nix flake check -L` all pass with zero warnings.
+
+## Outcome
+
+Implemented in `0.4.0`.
+
+- Added `server action` declarations, mandatory `policy ActionName` rules using
+  `Action::Call`, client `call` expressions with must-use `Result<T, E>`
+  checking, reactive `ActionName.pending?`, `Viewer.current`, `Viewer`
+  non-`server` column reads in policies and predicates, route
+  `unauthenticated:` / `authenticated:` gates with static redirect-cycle
+  detection, `InputKind::{Text, Email, Password}`, `Unit` value expressions,
+  and `String.trim` / `.to_lower` across AST, parser, TIR, checker, RIR,
+  `noon plan`, and JS/view codegen.
+- Added static crypto-before-write analysis (`Password.hash` and
+  `Password.verify` must run before database writes or `Session.*`), recursive
+  wire-safety validation, fail-closed non-`server` wire projectors, `Ty::Never`
+  branch unification, and direct statement lowering for `if`/`case` local
+  assignments containing early `return`.
+- Upgraded the Node 22+ runtime (`runtime/server_host.mjs`,
+  `runtime/client_store.mjs`, `runtime/driver.mjs`, `runtime/sim_dom.mjs`):
+  production `node:crypto.randomBytes`, RFC 7914 `scrypt` PHC hashing/constant-time
+  verification (with fixed-salt dummy verify on `None`/malformed hashes and
+  deterministic `N=1024` simulation mode), `noon_sessions` with `created_at`
+  and 30-day idle / 90-day absolute extend-at-half-life sliding renewal,
+  `POST /_noon/action` with lazy `BEGIN IMMEDIATE` and post-`await` session
+  re-verification, 4-layer CSRF (`Sec-Fetch-Site: same-origin`),
+  `Cache-Control: private, no-store` + `Vary: Cookie`, `--secure-cookies`,
+  `ClientStore.resetAll()` with `client_id` rotation, `routeGeneration`
+  cancellation, and browser input focus preservation.
+- Upgraded `examples/screenplay.12pm` and `examples/screenplay.drive` with full
+  signup, login, logout, password change, `CreateScreenplay`, and route auth
+  redirects, and added `tests/drive/v04_auth_and_actions.12pm` covering failed
+  login audit commits, duplicate signup, `Session.revoke_all`, sliding session
+  renewal and 90-day expiry, 404 vs. 403 entity action authorization, and
+  multi-account `ClientStore.resetAll()`.
+- Verified with 16 unit tests, 48 `tests/fail/` diagnostics, 3 plan goldens, 7
+  deterministic simulations (`tests/drive/` + `examples/screenplay.12pm`),
+  `primitive_exactness` (including `Host.crypto`), `build_determinism`,
+  `live_http_server_smoke` (end-to-end live HTTP auth/actions/CSRF/scrypt),
+  `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, and
+  `nix flake check -L` with zero warnings.

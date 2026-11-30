@@ -1,0 +1,19 @@
+synced entity Note
+  body: String
+end
+
+policy Note
+  allow Action::Call, for: Public
+end
+
+server action MissingPolicy
+  Unit
+end
+
+server action WrongAction
+  Unit
+end
+
+policy WrongAction
+  allow Action::Read, for: Public
+end

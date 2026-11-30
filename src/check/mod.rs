@@ -8,7 +8,10 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
 };
-use crate::diag::{Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag};
+use crate::diag::{
+    Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_decl_diag,
+    empty_parens_variant_diag,
+};
 use crate::source::Span;
 use crate::style;
 use crate::tir::*;
@@ -27,7 +30,9 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     check_derives(&mut tir, &mut errors);
     check_queries(&mut tir, &mut errors);
     check_mutations(&mut tir, &mut errors);
+    check_server_actions(&mut tir, &mut errors);
     check_routes_and_views(&mut tir, &mut errors);
+    check_client_viewer_policy(&tir, &mut errors);
 
     if errors.is_empty() {
         Ok(tir)
@@ -202,6 +207,8 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         ret: Ty::Error,
                         deps: Vec::new(),
                         reads_tables: HashSet::new(),
+                        uses_viewer: false,
+                        uses_client: false,
                         span: item.span,
                     });
                     tir.derive_by_name.insert(d.name.name.clone(), idx);
@@ -215,6 +222,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         params: Vec::new(),
                         ret: Ty::Error,
                         reads_tables: HashSet::new(),
+                        uses_viewer: false,
                         has_policy: false,
                         span: item.span,
                     });
@@ -244,6 +252,21 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         span: item.span,
                     });
                     tir.mutation_by_name.insert(m.name.name.clone(), idx);
+                }
+            }
+            ast::ItemKind::ServerAction(a) => {
+                if register_type(&a.name, errors) {
+                    let idx = tir.server_actions.len();
+                    tir.server_actions.push(ServerActionInfo {
+                        name: a.name.name.clone(),
+                        params: Vec::new(),
+                        ret: Ty::Unit,
+                        has_policy: false,
+                        uses_password: false,
+                        uses_session: false,
+                        span: item.span,
+                    });
+                    tir.server_action_by_name.insert(a.name.name.clone(), idx);
                 }
             }
             ast::ItemKind::View(v) => {
@@ -574,6 +597,25 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     tir.mutations[idx].ret = ret;
                 }
             }
+            ast::ItemKind::ServerAction(a) => {
+                if let Some(ep) = a.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `server action`",
+                        &a.name.name,
+                        ep,
+                    ));
+                }
+                if let Some(&idx) = tir.server_action_by_name.get(&a.name.name) {
+                    let params = resolve_params(tir, &a.params, errors);
+                    let ret = a
+                        .ret
+                        .as_ref()
+                        .map(|t| resolve_type(tir, t, errors))
+                        .unwrap_or(Ty::Unit);
+                    tir.server_actions[idx].params = params;
+                    tir.server_actions[idx].ret = ret;
+                }
+            }
             ast::ItemKind::View(v) => {
                 if let Some(ep) = v.empty_parens {
                     errors.push(empty_parens_decl_diag(
@@ -645,10 +687,12 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             } else if let Some(&idx) = tir.query_by_name.get(tname) {
                 Some(PolicyTarget::Query(idx))
+            } else if let Some(&idx) = tir.server_action_by_name.get(tname) {
+                Some(PolicyTarget::ServerAction(idx))
             } else {
                 errors.push(
                     Diagnostic::new(format!("unknown policy target `{tname}`"), pol.target.span)
-                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, or `query`"),
+                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, `query`, or `server action`"),
                 );
                 None
             };
@@ -670,6 +714,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         PolicyTarget::Component(i) => tir.components[i].has_policy = true,
                         PolicyTarget::Tag(i) => tir.tags[i].has_policy = true,
                         PolicyTarget::Query(i) => tir.queries[i].has_policy = true,
+                        PolicyTarget::ServerAction(i) => tir.server_actions[i].has_policy = true,
                     }
                     tir.policies.insert(target, pol.clone());
                 }
@@ -721,6 +766,23 @@ fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 .label(format!(
                     "add top-level `policy {} ... end` or scope the entity with `, in: Scope`",
                     e.name
+                )),
+            );
+        }
+    }
+    for a in &tir.server_actions {
+        if !a.has_policy {
+            errors.push(
+                Diagnostic::new(
+                    format!(
+                        "`server action {}` requires a `policy {}` declaration",
+                        a.name, a.name
+                    ),
+                    a.span,
+                )
+                .label(format!(
+                    "add `policy {}` with `allow Action::Call, for: ...`",
+                    a.name
                 )),
             );
         }
@@ -1262,6 +1324,8 @@ fn check_policies(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 PolicyTarget::Tag(idx)
             } else if let Some(&idx) = tir.query_by_name.get(tname) {
                 PolicyTarget::Query(idx)
+            } else if let Some(&idx) = tir.server_action_by_name.get(tname) {
+                PolicyTarget::ServerAction(idx)
             } else {
                 continue;
             };
@@ -1279,6 +1343,8 @@ fn check_policy_decl(
     errors: &mut Vec<Diagnostic>,
 ) {
     let is_query = matches!(target, PolicyTarget::Query(_));
+    let is_action = matches!(target, PolicyTarget::ServerAction(_));
+    let is_param_target = is_query || is_action;
     for rule in &policy.rules {
         // Check duplicate actions and empty `()` within one rule.
         let mut seen_actions = HashSet::new();
@@ -1299,7 +1365,25 @@ fn check_policy_decl(
             }
         }
 
-        if is_query && rule.actions.iter().any(|&a| a != PolicyAction::Read) {
+        if is_action && rule.actions.iter().any(|&a| a != PolicyAction::Call) {
+            errors.push(
+                Diagnostic::new(
+                    "`server action` policies support only `Action::Call`",
+                    rule.span,
+                )
+                .label("use `allow Action::Call, ...` or `forbid Action::Call ...`"),
+            );
+        } else if !is_action && rule.actions.contains(&PolicyAction::Call) {
+            errors.push(
+                Diagnostic::new(
+                    "`Action::Call` is only valid in `server action` policies",
+                    rule.span,
+                )
+                .label(
+                    "use `Action::Read`, `Action::Insert`, `Action::Update`, or `Action::Delete`",
+                ),
+            );
+        } else if is_query && rule.actions.iter().any(|&a| a != PolicyAction::Read) {
             errors.push(
                 Diagnostic::new("`query` policies support only `Action::Read`", rule.span)
                     .label("use `allow Action::Read, ...` or `forbid Action::Read ...`"),
@@ -1350,7 +1434,7 @@ fn check_policy_decl(
                 }
             }
 
-            let expected_arity = match (is_query, rule.audience) {
+            let expected_arity = match (is_param_target, rule.audience) {
                 (true, PolicyAudience::User) => 1,
                 (true, PolicyAudience::Public | PolicyAudience::Any) => 0,
                 (false, PolicyAudience::User) => 2,
@@ -1358,7 +1442,7 @@ fn check_policy_decl(
             };
 
             if rule.params.len() != expected_arity {
-                let hint = match (is_query, expected_arity) {
+                let hint = match (is_param_target, expected_arity) {
                     (true, 1) => "write `do |user| <Bool> end`",
                     (true, 0) => "omit `|...|` and write `do <Bool> end`",
                     (false, 2) => "write `do |user, row| <Bool> end`",
@@ -1408,6 +1492,34 @@ fn check_policy_decl(
                             }
                         }
                     }
+                    PolicyTarget::ServerAction(a_idx) => {
+                        let aparams = checker.tir.server_actions[a_idx].params.clone();
+                        let aparam_names: HashSet<String> =
+                            aparams.iter().map(|(n, _)| n.clone()).collect();
+                        for (name, ty) in aparams {
+                            checker.bind_param(name, ty, rule.span);
+                        }
+                        if let Some(viewer_p) = rule.params.first() {
+                            if aparam_names.contains(&viewer_p.name) {
+                                checker.error(
+                                    format!(
+                                        "policy parameter `{}` cannot shadow server action parameter `{}`",
+                                        viewer_p.name, viewer_p.name
+                                    ),
+                                    viewer_p.span,
+                                    Some(
+                                        "choose a distinct binding name for the `Viewer` parameter",
+                                    ),
+                                );
+                            } else {
+                                checker.bind_policy_param(
+                                    viewer_p.name.clone(),
+                                    Ty::Viewer,
+                                    viewer_p.span,
+                                );
+                            }
+                        }
+                    }
                     _ => {
                         let row_ty = match target {
                             PolicyTarget::Scope(idx) => Ty::Scope(idx),
@@ -1416,7 +1528,9 @@ fn check_policy_decl(
                             PolicyTarget::Tag(idx) => {
                                 checker.tir.table_ty(checker.tir.tags[idx].target)
                             }
-                            PolicyTarget::Query(_) => unreachable!(),
+                            PolicyTarget::Query(_) | PolicyTarget::ServerAction(_) => {
+                                unreachable!()
+                            }
                         };
                         if expected_arity == 2 {
                             checker.bind_policy_param(
@@ -1463,6 +1577,26 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         {
             let params = tir.defs[idx].params.clone();
             let ret = tir.defs[idx].ret.clone();
+            for (pname, pty) in &params {
+                if contains_viewer_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Viewer` cannot be used in parameter `{pname}` of `def {}`", d.name.name),
+                            d.name.span,
+                        )
+                        .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings; pass the `auth` user entity type instead"),
+                    );
+                }
+            }
+            if contains_viewer_type(tir, &ret) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("`Viewer` cannot be used in the return type of `def {}`", d.name.name),
+                        d.name.span,
+                    )
+                    .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings"),
+                );
+            }
             let ctx_kind = if d.client {
                 expr::ContextKind::LocalDef
             } else {
@@ -1475,7 +1609,12 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             }
             let body_ty = checker.check_block(&d.body, Some(&ret));
             checker.finish_scope_checks();
-            if ret != Ty::Unit && !body_ty.is_error() && !ret.is_error() && body_ty != ret {
+            if ret != Ty::Unit
+                && !body_ty.is_error()
+                && body_ty != Ty::Never
+                && !ret.is_error()
+                && body_ty != ret
+            {
                 checker.error(
                     format!(
                         "`def {}` returns `{}`, expected `{}`",
@@ -1535,8 +1674,35 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         tir.derives[idx].deps = deps[idx].iter().map(|(d_idx, _)| *d_idx).collect();
 
         let params = tir.derives[idx].params.clone();
+        for (pname, pty) in &params {
+            if contains_viewer_type(tir, pty) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`Viewer` cannot be used in parameter `{pname}` of `derive {}`",
+                            d.name.name
+                        ),
+                        d.name.span,
+                    )
+                    .label("use `Viewer.current` or pass the `auth` user entity type instead"),
+                );
+            }
+        }
         let declared_ret = if d.ret.is_some() {
-            Some(tir.derives[idx].ret.clone())
+            let rt = tir.derives[idx].ret.clone();
+            if contains_viewer_type(tir, &rt) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`Viewer` cannot be used in the return type of `derive {}`",
+                            d.name.name
+                        ),
+                        d.name.span,
+                    )
+                    .label("return the `auth` user entity type instead"),
+                );
+            }
+            Some(rt)
         } else {
             None
         };
@@ -1554,6 +1720,7 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         if let Some(exp) = &declared_ret
             && !exp.is_error()
             && !got.is_error()
+            && got != Ty::Never
             && &got != exp
         {
             checker.error(
@@ -1568,9 +1735,23 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             );
         }
         let reads = checker.read_tables.clone();
+        let own_uses_viewer = checker.uses_viewer;
+        let own_uses_client = checker.uses_client;
         drop(checker);
+        let uses_viewer = own_uses_viewer
+            || tir.derives[idx]
+                .deps
+                .iter()
+                .any(|&dep| tir.derives[dep].uses_viewer);
+        let uses_client = own_uses_client
+            || tir.derives[idx]
+                .deps
+                .iter()
+                .any(|&dep| tir.derives[dep].uses_client);
         tir.derives[idx].ret = declared_ret.unwrap_or(got);
         tir.derives[idx].reads_tables = reads;
+        tir.derives[idx].uses_viewer = uses_viewer;
+        tir.derives[idx].uses_client = uses_client;
     }
 }
 
@@ -1788,8 +1969,35 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             && let Some(&idx) = tir.query_by_name.get(&q.name.name)
         {
             let params = tir.queries[idx].params.clone();
+            for (pname, pty) in &params {
+                if contains_viewer_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`Viewer` cannot be used in parameter `{pname}` of `query {}`",
+                                q.name.name
+                            ),
+                            q.name.span,
+                        )
+                        .label("use `Viewer.current` inside the query or pass the `auth` user entity type"),
+                    );
+                }
+            }
             let declared_ret = if q.ret.is_some() {
-                Some(tir.queries[idx].ret.clone())
+                let rt = tir.queries[idx].ret.clone();
+                if contains_viewer_type(tir, &rt) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`Viewer` cannot be used in the return type of `query {}`",
+                                q.name.name
+                            ),
+                            q.name.span,
+                        )
+                        .label("return the `auth` user entity type instead"),
+                    );
+                }
+                Some(rt)
             } else {
                 None
             };
@@ -1802,6 +2010,7 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             if let Some(exp) = &declared_ret
                 && !exp.is_error()
                 && !got.is_error()
+                && got != Ty::Never
                 && &got != exp
             {
                 checker.error(
@@ -1816,9 +2025,11 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 );
             }
             let reads = checker.read_tables.clone();
+            let uses_viewer = checker.uses_viewer;
             drop(checker);
             tir.queries[idx].ret = declared_ret.unwrap_or(got);
             tir.queries[idx].reads_tables = reads;
+            tir.queries[idx].uses_viewer = uses_viewer;
         }
     }
 }
@@ -1831,7 +2042,7 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         {
             let params = tir.mutations[idx].params.clone();
             let ret = tir.mutations[idx].ret.clone();
-            // Reject server-only types in mutation parameters.
+            // Reject server-only and Viewer types in mutation parameters/returns.
             for (pname, pty) in &params {
                 if is_server_only_type(tir, pty) {
                     errors.push(
@@ -1845,6 +2056,30 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         .label("mutations operate strictly on synced scopes and entities"),
                     );
                 }
+                if contains_viewer_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`Viewer` cannot be used in parameter `{pname}` of `mutation {}`",
+                                m.name.name
+                            ),
+                            m.name.span,
+                        )
+                        .label("pass the `auth` user entity type instead"),
+                    );
+                }
+            }
+            if contains_viewer_type(tir, &ret) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`Viewer` cannot be used in the return type of `mutation {}`",
+                            m.name.name
+                        ),
+                        m.name.span,
+                    )
+                    .label("return the `auth` user entity type instead"),
+                );
             }
             let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Mutation, errors);
             checker.expected_return = Some(ret.clone());
@@ -1853,7 +2088,12 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             }
             let body_ty = checker.check_block(&m.body, Some(&ret));
             checker.finish_scope_checks();
-            if ret != Ty::Unit && !body_ty.is_error() && !ret.is_error() && body_ty != ret {
+            if ret != Ty::Unit
+                && !body_ty.is_error()
+                && body_ty != Ty::Never
+                && !ret.is_error()
+                && body_ty != ret
+            {
                 checker.error(
                     format!(
                         "`mutation {}` returns `{}`, expected `{}`",
@@ -1866,6 +2106,407 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 );
             }
         }
+    }
+}
+
+fn check_server_actions(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
+    let items = tir.ast.items.clone();
+    for item in &items {
+        if let ast::ItemKind::ServerAction(a) = &item.kind
+            && let Some(&idx) = tir.server_action_by_name.get(&a.name.name)
+        {
+            let params = tir.server_actions[idx].params.clone();
+            let ret = tir.server_actions[idx].ret.clone();
+            for ((_, pty), ast_p) in params.iter().zip(a.params.iter()) {
+                if let Some(offender) = forbidden_wire_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`server action {}` cannot expose `{offender}` across the wire",
+                                a.name.name
+                            ),
+                            ast_p.ty.span,
+                        )
+                        .label("`server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types"),
+                    );
+                }
+            }
+            if let Some(offender) = forbidden_wire_type(tir, &ret) {
+                let ret_span = a.ret.as_ref().map(|t| t.span).unwrap_or(a.name.span);
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`server action {}` cannot expose `{offender}` across the wire",
+                            a.name.name
+                        ),
+                        ret_span,
+                    )
+                    .label("`server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types"),
+                );
+            }
+
+            let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::ServerAction, errors);
+            checker.expected_return = Some(ret.clone());
+            for (name, ty) in params {
+                checker.bind_param(name, ty, a.name.span);
+            }
+            let body_ty = checker.check_block(&a.body, Some(&ret));
+            checker.finish_scope_checks();
+            let uses_password = checker.uses_password;
+            let uses_session = checker.uses_session;
+            if ret != Ty::Unit
+                && !body_ty.is_error()
+                && body_ty != Ty::Never
+                && !ret.is_error()
+                && body_ty != ret
+            {
+                checker.error(
+                    format!(
+                        "`server action {}` returns `{}`, expected `{}`",
+                        a.name.name,
+                        body_ty.display(checker.tir),
+                        ret.display(checker.tir)
+                    ),
+                    a.body.span,
+                    None,
+                );
+            }
+            drop(checker);
+            tir.server_actions[idx].uses_password = uses_password;
+            tir.server_actions[idx].uses_session = uses_session;
+
+            // Enforce crypto-before-write invariant so async `Password.*` never executes
+            // inside an open SQLite `BEGIN IMMEDIATE` transaction.
+            let _ = check_crypto_before_write_block(tir, &a.body, false, errors);
+        }
+    }
+}
+
+fn check_crypto_before_write_block(
+    tir: &TirProgram,
+    block: &ast::Block,
+    mut wrote: bool,
+    errors: &mut Vec<Diagnostic>,
+) -> (bool, bool) {
+    let mut diverges = false;
+    for stmt in &block.stmts {
+        let (st_wrote, st_div) = check_crypto_before_write_stmt(tir, stmt, wrote, errors);
+        wrote = st_wrote;
+        if st_div {
+            diverges = true;
+            break;
+        }
+    }
+    (wrote, diverges)
+}
+
+fn check_crypto_before_write_stmt(
+    tir: &TirProgram,
+    stmt: &ast::Stmt,
+    wrote: bool,
+    errors: &mut Vec<Diagnostic>,
+) -> (bool, bool) {
+    match &stmt.kind {
+        ast::StmtKind::Assign { value, .. } => {
+            let (w, d) = check_crypto_before_write_expr(tir, value, wrote, errors);
+            (w, d)
+        }
+        ast::StmtKind::Return(opt) => {
+            let w = if let Some(e) = opt {
+                check_crypto_before_write_expr(tir, e, wrote, errors).0
+            } else {
+                wrote
+            };
+            (w, true)
+        }
+        ast::StmtKind::Break | ast::StmtKind::Continue | ast::StmtKind::Next => (wrote, false),
+        ast::StmtKind::While { cond, body } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
+            let (body_w, body_div) = check_crypto_before_write_block(tir, body, w1, errors);
+            // If a non-diverging iteration can write, re-check the condition and body with `wrote = true`
+            // so a second iteration cannot call `Password.*` after a write.
+            if !w1 && body_w && !body_div {
+                let mut loop_errs = Vec::new();
+                let _ = check_crypto_before_write_expr(tir, cond, true, &mut loop_errs);
+                let _ = check_crypto_before_write_block(tir, body, true, &mut loop_errs);
+                errors.extend(loop_errs);
+            }
+            (w1 || (body_w && !body_div), false)
+        }
+        ast::StmtKind::Each {
+            collection, body, ..
+        } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, collection, wrote, errors);
+            let (body_w, body_div) = check_crypto_before_write_block(tir, body, w1, errors);
+            if !w1 && body_w && !body_div {
+                let _ = check_crypto_before_write_block(tir, body, true, errors);
+            }
+            (w1 || (body_w && !body_div), false)
+        }
+        ast::StmtKind::PostfixIf {
+            stmt: inner, cond, ..
+        } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
+            let (w2, d2) = check_crypto_before_write_stmt(tir, inner, w1, errors);
+            (w1 || (w2 && !d2), false)
+        }
+        ast::StmtKind::Spawn { args, scope, .. } => {
+            let mut w = wrote;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            if let Some(sc) = scope {
+                w = check_crypto_before_write_expr(tir, sc, w, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::StmtKind::Update { target, args } => {
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::StmtKind::Despawn { target } => {
+            let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+            (true, false)
+        }
+        ast::StmtKind::SetComponent { target, args, .. } => {
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::StmtKind::Remove { target, .. } | ast::StmtKind::AddTag { target, .. } => {
+            let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+            (true, false)
+        }
+        ast::StmtKind::Expr(e) => check_crypto_before_write_expr(tir, e, wrote, errors),
+        _ => (wrote, false),
+    }
+}
+
+fn check_crypto_before_write_expr(
+    tir: &TirProgram,
+    expr: &ast::Expr,
+    wrote: bool,
+    errors: &mut Vec<Diagnostic>,
+) -> (bool, bool) {
+    if tir.entity_ops.contains_key(&expr.span) {
+        // Entity mutation statement (`.update`, `.add`, `.remove`, `.despawn`):
+        // check sub-expressions first, then mark written.
+        match &expr.kind {
+            ast::ExprKind::MethodCall { target, args, .. } => {
+                let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+                for a in args {
+                    w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                }
+                let _ = w;
+            }
+            ast::ExprKind::Field { target, .. } => {
+                let _ = check_crypto_before_write_expr(tir, target, wrote, errors);
+            }
+            _ => {}
+        }
+        return (true, false);
+    }
+
+    match &expr.kind {
+        ast::ExprKind::Field { target, field } => {
+            if let ast::ExprKind::TypeRef(tn) = &target.kind
+                && tn == "Session"
+                && field.name == "revoke"
+            {
+                return (true, false);
+            }
+            check_crypto_before_write_expr(tir, target, wrote, errors)
+        }
+        ast::ExprKind::MethodCall {
+            target,
+            method,
+            args,
+            ..
+        } => {
+            if let ast::ExprKind::TypeRef(tn) = &target.kind {
+                if tn == "Password" && matches!(method.name.as_str(), "hash" | "verify") {
+                    let mut w = wrote;
+                    for a in args {
+                        w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                    }
+                    if w {
+                        errors.push(
+                            Diagnostic::new(
+                                "`Password` calls cannot appear after database or session writes in a `server action`",
+                                expr.span,
+                            )
+                            .label("compute `Password.hash` or `Password.verify` before writing to the database or session"),
+                        );
+                    }
+                    return (w, false);
+                }
+                if tn == "Session"
+                    && matches!(method.name.as_str(), "create" | "revoke" | "revoke_all")
+                {
+                    let mut w = wrote;
+                    for a in args {
+                        w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+                    }
+                    let _ = w;
+                    return (true, false);
+                }
+            }
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            (w, false)
+        }
+        ast::ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            let mut w = check_crypto_before_write_expr(tir, target, wrote, errors).0;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            let (bw, _) = check_crypto_before_write_expr(tir, body, w, errors);
+            (w || bw, false)
+        }
+        ast::ExprKind::Call { callee, args, .. } => {
+            let mut w = check_crypto_before_write_expr(tir, callee, wrote, errors).0;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            (w, false)
+        }
+        ast::ExprKind::EnumVariant { args, .. } => {
+            let mut w = wrote;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, errors).0;
+            }
+            (w, false)
+        }
+        ast::ExprKind::Unary { expr: inner, .. } => {
+            check_crypto_before_write_expr(tir, inner, wrote, errors)
+        }
+        ast::ExprKind::Binary { left, right, .. } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, left, wrote, errors);
+            let (w2, _) = check_crypto_before_write_expr(tir, right, w1, errors);
+            (w2, false)
+        }
+        ast::ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
+            let (wt, dt) = check_crypto_before_write_expr(tir, then_expr, w0, errors);
+            let (we, de) = check_crypto_before_write_expr(tir, else_expr, w0, errors);
+            (w0 || (wt && !dt) || (we && !de), dt && de)
+        }
+        ast::ExprKind::Index { target, index } => {
+            let (w1, _) = check_crypto_before_write_expr(tir, target, wrote, errors);
+            let (w2, _) = check_crypto_before_write_expr(tir, index, w1, errors);
+            (w2, false)
+        }
+        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+            let mut w = wrote;
+            for x in xs {
+                w = check_crypto_before_write_expr(tir, x, w, errors).0;
+            }
+            (w, false)
+        }
+        ast::ExprKind::NamedTuple(fs) => {
+            let mut w = wrote;
+            for (_, x) in fs {
+                w = check_crypto_before_write_expr(tir, x, w, errors).0;
+            }
+            (w, false)
+        }
+        ast::ExprKind::Str(parts) => {
+            let mut w = wrote;
+            for p in parts {
+                if let ast::StrPart::Expr(e) = p {
+                    w = check_crypto_before_write_expr(tir, e, w, errors).0;
+                }
+            }
+            (w, false)
+        }
+        ast::ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, errors);
+            let (wt, dt) = check_crypto_before_write_block(tir, then_block, w0, errors);
+            if let Some(eb) = else_block {
+                let (we, de) = check_crypto_before_write_block(tir, eb, w0, errors);
+                (w0 || (wt && !dt) || (we && !de), dt && de)
+            } else {
+                (w0 || (wt && !dt), false)
+            }
+        }
+        ast::ExprKind::Case {
+            subject,
+            arms,
+            else_block,
+        } => {
+            let (w0, _) = check_crypto_before_write_expr(tir, subject, wrote, errors);
+            let mut any_non_div_wrote = false;
+            let mut all_div = true;
+            for arm in arms {
+                let (wa, da) = check_crypto_before_write_block(tir, &arm.body, w0, errors);
+                if !da {
+                    all_div = false;
+                    if wa {
+                        any_non_div_wrote = true;
+                    }
+                }
+            }
+            if let Some(eb) = else_block {
+                let (we, de) = check_crypto_before_write_block(tir, eb, w0, errors);
+                if !de {
+                    all_div = false;
+                    if we {
+                        any_non_div_wrote = true;
+                    }
+                }
+            }
+            (w0 || any_non_div_wrote, all_div && !arms.is_empty())
+        }
+        _ => (wrote, false),
+    }
+}
+
+fn check_client_viewer_policy(tir: &TirProgram, errors: &mut Vec<Diagnostic>) {
+    let Some(span) = tir.uses_client_viewer else {
+        return;
+    };
+    let Some(auth_idx) = tir.auth_user else {
+        return;
+    };
+    let uname = &tir.entities[auth_idx].name;
+    let has_read_allow = tir
+        .policy_for(PolicyTarget::Entity(auth_idx))
+        .is_some_and(|pol| {
+            pol.rules
+                .iter()
+                .any(|r| r.effect == PolicyEffect::Allow && r.actions.contains(&PolicyAction::Read))
+        });
+    if !has_read_allow {
+        errors.push(
+            Diagnostic::new(
+                format!("`Viewer.current` requires an `allow Action::Read` rule on `policy {uname}`"),
+                span,
+            )
+            .label(format!(
+                "add `allow Action::Read, for: Viewer do |user, u| u.id == user.id end` to `policy {uname}`"
+            )),
+        );
     }
 }
 
@@ -1959,6 +2600,7 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     path_params,
                     view_idx,
                     params,
+                    auth_gate: None,
                     span: item.span,
                 });
                 if tir.route_by_view.insert(view_idx, r_idx).is_some() {
@@ -1972,6 +2614,189 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     format!("unknown view `{}` in `route`", r.view.name),
                     r.view.span,
                 ));
+            }
+        }
+    }
+
+    // Validate `unauthenticated:` / `authenticated:` route auth gates and detect redirect cycles.
+    for item in &items {
+        if let ast::ItemKind::Route(r) = &item.kind
+            && let Some(&view_idx) = tir.view_by_name.get(&r.view.name)
+            && let Some(&r_idx) = tir.route_by_view.get(&view_idx)
+        {
+            if r.auth_gates.is_empty() {
+                continue;
+            }
+            if tir.auth_user.is_none() {
+                errors.push(
+                    Diagnostic::new(
+                        "route auth redirect requires an `auth <UserEntity>` declaration",
+                        r.auth_gates[0].span,
+                    )
+                    .label("declare `auth <UserEntity>` at top level"),
+                );
+                continue;
+            }
+            let has_unauth = r
+                .auth_gates
+                .iter()
+                .any(|g| g.kind == ast::RouteAuthGateKind::Unauthenticated);
+            let has_auth = r
+                .auth_gates
+                .iter()
+                .any(|g| g.kind == ast::RouteAuthGateKind::Authenticated);
+            if has_unauth && has_auth {
+                errors.push(
+                    Diagnostic::new(
+                        "route cannot declare both `unauthenticated:` and `authenticated:`",
+                        r.auth_gates[1].span,
+                    )
+                    .label("keep only one auth redirect clause per route"),
+                );
+                continue;
+            }
+            if r.auth_gates.len() > 1 {
+                let label = if has_unauth {
+                    "duplicate `unauthenticated:` clause on `route`"
+                } else {
+                    "duplicate `authenticated:` clause on `route`"
+                };
+                errors.push(Diagnostic::new(label, r.auth_gates[1].span));
+                continue;
+            }
+            let gate = &r.auth_gates[0];
+            let target_route_idx = match &gate.target.kind {
+                ast::ExprKind::Field { target, field } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") => {
+                    if let Some(&tv_idx) = tir.view_by_name.get(&field.name) {
+                        if let Some(&tr_idx) = tir.route_by_view.get(&tv_idx) {
+                            if !tir.routes[tr_idx].params.is_empty() {
+                                errors.push(
+                                    Diagnostic::new(
+                                        "route auth redirect target must be a zero-parameter `Routes.<View>`",
+                                        gate.target.span,
+                                    )
+                                    .label("use `Routes.<View>` targeting a route with no `:param` segments"),
+                                );
+                                None
+                            } else {
+                                Some(tr_idx)
+                            }
+                        } else {
+                            errors.push(Diagnostic::new(
+                                format!("view `{}` has no `route` declaration", field.name),
+                                field.span,
+                            ));
+                            None
+                        }
+                    } else {
+                        errors.push(Diagnostic::new(
+                            format!("unknown route view `Routes.{}`", field.name),
+                            field.span,
+                        ));
+                        None
+                    }
+                }
+                ast::ExprKind::MethodCall {
+                    target,
+                    method,
+                    empty_parens: Some(ep),
+                    ..
+                } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") => {
+                    errors.push(empty_parens_call_diag(
+                        &format!("Routes.{}", method.name),
+                        *ep,
+                    ));
+                    None
+                }
+                _ => {
+                    errors.push(
+                        Diagnostic::new(
+                            "route auth redirect target must be a zero-parameter `Routes.<View>`",
+                            gate.target.span,
+                        )
+                        .label("use `Routes.<View>` targeting a route with no `:param` segments"),
+                    );
+                    None
+                }
+            };
+            if let Some(tr_idx) = target_route_idx {
+                tir.routes[r_idx].auth_gate = Some(RouteAuthGateInfo {
+                    kind: gate.kind,
+                    target_route_idx: tr_idx,
+                    span: gate.span,
+                });
+            }
+        }
+    }
+
+    // Detect static redirect cycles separately for `unauthenticated:` and `authenticated:`.
+    let mut reported_cycle_routes = HashSet::new();
+    for start_idx in 0..tir.routes.len() {
+        let Some(start_gate) = tir.routes[start_idx].auth_gate else {
+            continue;
+        };
+        let kind = start_gate.kind;
+        let mut visited = HashSet::new();
+        visited.insert(start_idx);
+        let mut cur = start_gate.target_route_idx;
+        loop {
+            if cur == start_idx {
+                if reported_cycle_routes.insert(start_idx) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "redirect cycle detected on route `{}`",
+                                tir.routes[start_idx].path
+                            ),
+                            start_gate.span,
+                        )
+                        .label(
+                            "break the cycle so auth redirects terminate at an unredirected route",
+                        ),
+                    );
+                }
+                break;
+            }
+            if !visited.insert(cur) {
+                break;
+            }
+            match tir.routes[cur].auth_gate {
+                Some(next_g) if next_g.kind == kind => cur = next_g.target_route_idx,
+                _ => break,
+            }
+        }
+    }
+
+    // Forbid `Viewer` in route/view parameter types.
+    for r in &tir.routes {
+        for (pname, pty) in &r.params {
+            if contains_viewer_type(tir, pty) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`Viewer` cannot be used in route parameter `{pname}` on `{}`",
+                            r.path
+                        ),
+                        r.span,
+                    )
+                    .label("use `Viewer.current` inside the view instead"),
+                );
+            }
+        }
+    }
+    for v in &tir.views {
+        for (pname, pty) in &v.params {
+            if contains_viewer_type(tir, pty) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`Viewer` cannot be used in parameter `{pname}` of `view {}`",
+                            v.name
+                        ),
+                        v.span,
+                    )
+                    .label("use `Viewer.current` or pass the `auth` user entity type instead"),
+                );
             }
         }
     }
@@ -1995,14 +2820,147 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
 }
 
 pub(crate) fn is_server_only_type(tir: &TirProgram, ty: &Ty) -> bool {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    is_server_only_type_rec(tir, ty, &mut visited_structs, &mut visited_enums)
+}
+
+fn is_server_only_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> bool {
     match ty {
         Ty::Entity(i) => tir.entities[*i].tier == StorageTier::Server,
         Ty::Component(i) => tir.components[*i].tier == StorageTier::Server,
         Ty::Id(t) => tir.table_visibility(*t) == Visibility::ServerOnly,
-        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => is_server_only_type(tir, inner),
-        Ty::Result(a, b) => is_server_only_type(tir, a) || is_server_only_type(tir, b),
-        Ty::NamedTuple(fs) => fs.iter().any(|(_, t)| is_server_only_type(tir, t)),
+        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
+            is_server_only_type_rec(tir, inner, visited_structs, visited_enums)
+        }
+        Ty::Result(a, b) => {
+            is_server_only_type_rec(tir, a, visited_structs, visited_enums)
+                || is_server_only_type_rec(tir, b, visited_structs, visited_enums)
+        }
+        Ty::NamedTuple(fs) => fs
+            .iter()
+            .any(|(_, t)| is_server_only_type_rec(tir, t, visited_structs, visited_enums)),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return false;
+            }
+            tir.structs[*i]
+                .fields
+                .iter()
+                .any(|(_, t, _)| is_server_only_type_rec(tir, t, visited_structs, visited_enums))
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return false;
+            }
+            tir.enums[*i].variants.iter().any(|v| {
+                v.fields.iter().any(|(_, t, _)| {
+                    is_server_only_type_rec(tir, t, visited_structs, visited_enums)
+                })
+            })
+        }
         _ => false,
+    }
+}
+
+pub(crate) fn contains_viewer_type(tir: &TirProgram, ty: &Ty) -> bool {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    contains_viewer_type_rec(tir, ty, &mut visited_structs, &mut visited_enums)
+}
+
+fn contains_viewer_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> bool {
+    match ty {
+        Ty::Viewer => true,
+        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
+            contains_viewer_type_rec(tir, inner, visited_structs, visited_enums)
+        }
+        Ty::Result(a, b) => {
+            contains_viewer_type_rec(tir, a, visited_structs, visited_enums)
+                || contains_viewer_type_rec(tir, b, visited_structs, visited_enums)
+        }
+        Ty::NamedTuple(fs) => fs
+            .iter()
+            .any(|(_, t)| contains_viewer_type_rec(tir, t, visited_structs, visited_enums)),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return false;
+            }
+            tir.structs[*i]
+                .fields
+                .iter()
+                .any(|(_, t, _)| contains_viewer_type_rec(tir, t, visited_structs, visited_enums))
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return false;
+            }
+            tir.enums[*i].variants.iter().any(|v| {
+                v.fields.iter().any(|(_, t, _)| {
+                    contains_viewer_type_rec(tir, t, visited_structs, visited_enums)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn forbidden_wire_type(tir: &TirProgram, ty: &Ty) -> Option<String> {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    forbidden_wire_type_rec(tir, ty, &mut visited_structs, &mut visited_enums)
+}
+
+fn forbidden_wire_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> Option<String> {
+    match ty {
+        Ty::Entity(i) if tir.entities[*i].tier == StorageTier::Server => Some(ty.display(tir)),
+        Ty::Component(i) if tir.components[*i].tier == StorageTier::Server => Some(ty.display(tir)),
+        Ty::Id(t) if tir.table_visibility(*t) == Visibility::ServerOnly => Some(ty.display(tir)),
+        Ty::Viewer | Ty::ClientResource(_) | Ty::RouteTarget | Ty::Stamped(_) => {
+            Some(ty.display(tir))
+        }
+        Ty::Option(inner) | Ty::List(inner) => {
+            forbidden_wire_type_rec(tir, inner, visited_structs, visited_enums)
+        }
+        Ty::Result(a, b) => forbidden_wire_type_rec(tir, a, visited_structs, visited_enums)
+            .or_else(|| forbidden_wire_type_rec(tir, b, visited_structs, visited_enums)),
+        Ty::NamedTuple(fs) => fs
+            .iter()
+            .find_map(|(_, t)| forbidden_wire_type_rec(tir, t, visited_structs, visited_enums)),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return None;
+            }
+            tir.structs[*i].fields.iter().find_map(|(_, t, _)| {
+                forbidden_wire_type_rec(tir, t, visited_structs, visited_enums)
+            })
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return None;
+            }
+            tir.enums[*i].variants.iter().find_map(|v| {
+                v.fields.iter().find_map(|(_, t, _)| {
+                    forbidden_wire_type_rec(tir, t, visited_structs, visited_enums)
+                })
+            })
+        }
+        _ => None,
     }
 }
 

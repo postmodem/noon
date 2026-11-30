@@ -1,0 +1,74 @@
+synced entity User
+  email: String
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
+end
+
+auth User
+
+scope Project
+  name: String
+end
+
+policy Project
+  allow Action::Read, for: Public
+end
+
+route "/a" -> PageA
+  unauthenticated: Routes.PageB
+  loading
+    P("L")
+  end
+  not_found
+    P("N")
+  end
+end
+
+route "/b" -> PageB
+  unauthenticated: Routes.PageA
+  loading
+    P("L")
+  end
+  not_found
+    P("N")
+  end
+end
+
+route "/both" -> PageBoth
+  unauthenticated: Routes.PageA
+  authenticated: Routes.PageB
+  loading
+    P("L")
+  end
+  not_found
+    P("N")
+  end
+end
+
+route "/p/:proj" -> ProjPage(proj: Project)
+  unauthenticated: Routes.ProjPage(proj)
+  loading
+    P("L")
+  end
+  not_found
+    P("N")
+  end
+end
+
+view PageA
+  P("A")
+end
+
+view PageB
+  P("B")
+end
+
+view PageBoth
+  P("Both")
+end
+
+view ProjPage(proj: Project)
+  P(proj.name)
+end

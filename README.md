@@ -224,7 +224,7 @@ noon plan FILE                       print guards, policy deps, SQL slices, deri
 noon emit-sql FILE                   print generated SQLite DDL and route slice SQL
 noon emit-css FILE                   print generated @layer atomic CSS
 noon build FILE [-o DIR]             emit a self-contained Node 22+ ESM bundle
-noon run FILE [--port N] [--db PATH] compile and serve locally
+noon run FILE [--port N] [--db PATH] [--secure-cookies] compile and serve locally
 noon drive FILE [SCRIPT | -]         run a deterministic multi-client simulation
 noon --version | --help
 ```
@@ -250,7 +250,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 | Read this | For |
 | --- | --- |
-| [`docs/language.md`](docs/language.md) | The `0.3` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.4` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
@@ -260,7 +260,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 ## Status
 
-Noon is at `0.3` and young. Until `1.0`, a cleaner syntax is worth a breaking
+Noon is at `0.4` and young. Until `1.0`, a cleaner syntax is worth a breaking
 change, and every spec that changes the language raises the minor version.
 
 It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,

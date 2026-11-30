@@ -19,10 +19,24 @@ enum BadgeTone
   Saved
 end
 
+enum AuthError
+  InvalidCredentials
+  EmailTaken
+  PasswordTooShort
+  PasswordTooLong
+end
+
+enum ScreenplayError
+  EmptyTitle
+  Unauthenticated
+end
+
 synced entity User
   email: String
   display_name: String
   server password_hash: String
+
+  unique index by_email(email)
 end
 
 policy User
@@ -97,6 +111,24 @@ client resource EditorState
   show_outline: Bool = true
 end
 
+client resource LoginForm
+  email: String = ""
+  password: String = ""
+  error: Option<AuthError> = None
+end
+
+client resource SignUpForm
+  email: String = ""
+  display_name: String = ""
+  password: String = ""
+  error: Option<AuthError> = None
+end
+
+client resource NewScriptForm
+  title: String = ""
+  error: Option<ScreenplayError> = None
+end
+
 server entity AuditLog
   actor: User
   event: String
@@ -121,6 +153,10 @@ predicate is_owner(user: Viewer, script: Screenplay) -> Bool
     .where do |m| m.screenplay == script && m.user == user.id end
     .where do |m| m.role == Role::Owner end
     .any?
+end
+
+derive AllScreenplays
+  Screenplay.all
 end
 
 derive OrderedBlocks(script: Screenplay)
@@ -158,6 +194,15 @@ def next_order_key(blocks: [Block], current: Block) -> OrderKey
   OrderKey.after(current.order_key)
 end
 
+def auth_error_text(err: AuthError) -> String
+  case err
+  when AuthError::InvalidCredentials then "Invalid email or password."
+  when AuthError::EmailTaken then "An account with that email already exists."
+  when AuthError::PasswordTooShort then "Password must be at least 8 characters."
+  when AuthError::PasswordTooLong then "Password must be at most 128 characters."
+  end
+end
+
 mutation UpdateBlockText(block: Block, text: String)
   block.update(text: text)
 end
@@ -182,6 +227,111 @@ end
 
 mutation ArchiveScreenplay(script: Screenplay)
   script.add(Archived)
+end
+
+server action SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError>
+  norm = email.trim.to_lower
+  name = display_name.trim
+  return Err(AuthError::InvalidCredentials) if norm.length == 0 || name.length == 0
+  return Err(AuthError::PasswordTooShort) if password.length < 8
+  return Err(AuthError::PasswordTooLong) if password.length > 128
+  existing = User.where do |u| u.email == norm end.first
+  case existing
+  when Some(_)
+    return Err(AuthError::EmailTaken)
+  when None
+  end
+  hash = Password.hash(password)
+  uid: Id<User> = Id.new
+  spawn User(id: uid, email: norm, display_name: name, password_hash: hash)
+  spawn AuditLog(id: Id.new, actor: uid, event: "signup", created_at: Instant.now)
+  created = User.get!(uid)
+  Session.create(created)
+  Ok(created)
+end
+
+policy SignUp
+  allow Action::Call, for: Public
+end
+
+server action Login(email: String, password: String) -> Result<User, AuthError>
+  norm = email.trim.to_lower
+  found = User.where do |u| u.email == norm end.first
+  stored = case found
+  when Some(u) then Some(u.password_hash)
+  when None then None
+  end
+  if !Password.verify(password, stored)
+    case found
+    when Some(u)
+      spawn AuditLog(id: Id.new, actor: u, event: "login_failed", created_at: Instant.now)
+    when None
+    end
+    return Err(AuthError::InvalidCredentials)
+  end
+  case found
+  when Some(u)
+    spawn AuditLog(id: Id.new, actor: u, event: "login", created_at: Instant.now)
+    Session.create(u)
+    Ok(u)
+  when None
+    Err(AuthError::InvalidCredentials)
+  end
+end
+
+policy Login
+  allow Action::Call, for: Public
+end
+
+server action Logout
+  Session.revoke
+end
+
+policy Logout
+  allow Action::Call, for: Viewer
+end
+
+server action ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError>
+  return Err(AuthError::PasswordTooShort) if new_password.length < 8
+  return Err(AuthError::PasswordTooLong) if new_password.length > 128
+  case Viewer.current
+  when Some(me)
+    if !Password.verify(current_password, Some(me.password_hash))
+      spawn AuditLog(id: Id.new, actor: me, event: "password_change_failed", created_at: Instant.now)
+      return Err(AuthError::InvalidCredentials)
+    end
+    next_hash = Password.hash(new_password)
+    me.update(password_hash: next_hash)
+    spawn AuditLog(id: Id.new, actor: me, event: "password_changed", created_at: Instant.now)
+    Session.revoke_all(me)
+    Session.create(me)
+    Ok(Unit)
+  when None
+    Err(AuthError::InvalidCredentials)
+  end
+end
+
+policy ChangePassword
+  allow Action::Call, for: Viewer
+end
+
+server action CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError>
+  clean = title.trim
+  return Err(ScreenplayError::EmptyTitle) if clean.length == 0
+  case Viewer.current
+  when Some(me)
+    sid: Id<Screenplay> = Id.new
+    spawn Screenplay(id: sid, title: clean)
+    spawn Membership(id: Id.new, screenplay: sid, user: me, role: Role::Owner)
+    spawn AuditLog(id: Id.new, actor: me, event: "create_screenplay", created_at: Instant.now)
+    Ok(Screenplay.get!(sid))
+  when None
+    Err(ScreenplayError::Unauthenticated)
+  end
+end
+
+policy CreateScreenplay
+  allow Action::Call, for: Viewer
 end
 
 client def select_only(target: Block)
@@ -263,6 +413,33 @@ end
 
 style Sidebar, when: Media::Print
   hide: true
+end
+
+style AuthCard
+  bg: color.surface
+  border: (1px, Line::Solid, color.border)
+  radius: radius.md
+  pad: space.lg
+end
+
+style TextField
+  bg: color.bg
+  ink: color.ink
+  border: (1px, Line::Solid, color.border)
+  radius: radius.sm
+  pad: (y: space.xs, x: space.sm)
+end
+
+style PrimaryButton
+  bg: color.accent
+  ink: color.surface
+  weight: Weight::Medium
+  radius: radius.sm
+  pad: (y: space.xs, x: space.md)
+end
+
+style PrimaryButton, when: State::Disabled
+  opacity: 0.5
 end
 
 style OutlineItem(selected: Bool)
@@ -381,12 +558,231 @@ style GhostButton, when: Media::Print
   hide: true
 end
 
+route "/" -> WorkspaceHome
+  unauthenticated: Routes.LoginPage
+  loading
+    P("Loading workspace...", pad: space.lg)
+  end
+  not_found
+    P("Workspace unavailable.", pad: space.lg)
+  end
+end
+
+route "/login" -> LoginPage
+  authenticated: Routes.WorkspaceHome
+  loading
+    P("Loading...", pad: space.lg)
+  end
+  not_found
+    P("Not found.", pad: space.lg)
+  end
+end
+
+route "/signup" -> SignUpPage
+  authenticated: Routes.WorkspaceHome
+  loading
+    P("Loading...", pad: space.lg)
+  end
+  not_found
+    P("Not found.", pad: space.lg)
+  end
+end
+
 route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
+  unauthenticated: Routes.LoginPage
   loading
     P("Loading script...", pad: space.lg)
   end
   not_found
     P("Screenplay not found or access denied.", pad: space.lg)
+  end
+end
+
+view LoginPage
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) do
+    Section(Layout::Column, width: 360px, gap: space.md, style: AuthCard) do
+      H1("Sign in", font_size: 20px, weight: Weight::Semibold)
+      Form(
+        Layout::Column,
+        gap: space.sm,
+        on_submit: do
+          return if Login.pending?
+          LoginForm.error = None
+          case call Login(email: LoginForm.email, password: LoginForm.password)
+          when Ok(_)
+            navigate(Routes.WorkspaceHome)
+          when Err(err)
+            LoginForm.error = Some(err)
+          end
+        end,
+      ) do
+        Input(
+          kind: InputKind::Email,
+          label: "Email",
+          value: LoginForm.email,
+          style: TextField,
+          on_input: do |v| LoginForm.email = v end,
+        )
+        Input(
+          kind: InputKind::Password,
+          label: "Password",
+          value: LoginForm.password,
+          style: TextField,
+          on_input: do |v| LoginForm.password = v end,
+        )
+        case LoginForm.error
+        when Some(err)
+          P(auth_error_text(err), style: Badge(BadgeTone::Warning))
+        when None
+        end
+        Button(
+          Login.pending? ? "Signing in..." : "Sign in",
+          submit: true,
+          disabled: Login.pending?,
+          style: PrimaryButton,
+        )
+      end
+      Link("Create an account", to: Routes.SignUpPage, font_size: 13px, ink: color.muted)
+    end
+  end
+end
+
+view SignUpPage
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) do
+    Section(Layout::Column, width: 360px, gap: space.md, style: AuthCard) do
+      H1("Create account", font_size: 20px, weight: Weight::Semibold)
+      Form(
+        Layout::Column,
+        gap: space.sm,
+        on_submit: do
+          return if SignUp.pending?
+          SignUpForm.error = None
+          case call SignUp(
+            email: SignUpForm.email,
+            display_name: SignUpForm.display_name,
+            password: SignUpForm.password,
+          )
+          when Ok(_)
+            navigate(Routes.WorkspaceHome)
+          when Err(err)
+            SignUpForm.error = Some(err)
+          end
+        end,
+      ) do
+        Input(
+          kind: InputKind::Email,
+          label: "Email",
+          value: SignUpForm.email,
+          style: TextField,
+          on_input: do |v| SignUpForm.email = v end,
+        )
+        Input(
+          kind: InputKind::Text,
+          label: "Display name",
+          value: SignUpForm.display_name,
+          style: TextField,
+          on_input: do |v| SignUpForm.display_name = v end,
+        )
+        Input(
+          kind: InputKind::Password,
+          label: "Password",
+          value: SignUpForm.password,
+          style: TextField,
+          on_input: do |v| SignUpForm.password = v end,
+        )
+        case SignUpForm.error
+        when Some(err)
+          P(auth_error_text(err), style: Badge(BadgeTone::Warning))
+        when None
+        end
+        Button(
+          SignUp.pending? ? "Creating..." : "Create account",
+          submit: true,
+          disabled: SignUp.pending?,
+          style: PrimaryButton,
+        )
+      end
+      Link("Already have an account?", to: Routes.LoginPage, font_size: 13px, ink: color.muted)
+    end
+  end
+end
+
+view WorkspaceHome
+  scripts = AllScreenplays
+  Main(Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) do
+    Header(
+      Layout::Row,
+      width: Size::Fill,
+      align: Align::Center,
+      justify: Justify::Between,
+      pad: (y: space.md, x: space.lg),
+      style: TopBar,
+    ) do
+      H1("Screenplays", font_size: 18px, weight: Weight::Semibold)
+      Row(gap: space.sm, align: Align::Center) do
+        case Viewer.current
+        when Some(me)
+          Span(me.display_name, font_size: 13px, ink: color.muted)
+        when None
+        end
+        Button(
+          "Sign out",
+          style: GhostButton,
+          disabled: Logout.pending?,
+          on_click: do
+            _ = call Logout
+            navigate(Routes.LoginPage)
+          end,
+        )
+      end
+    end
+
+    Section(Layout::Column, pad: space.lg, gap: space.md, max_width: 640px) do
+      Form(
+        Layout::Row,
+        gap: space.sm,
+        on_submit: do
+          return if CreateScreenplay.pending?
+          NewScriptForm.error = None
+          case call CreateScreenplay(title: NewScriptForm.title)
+          when Ok(created)
+            NewScriptForm.title = ""
+            navigate(Routes.ScriptWorkspace(created))
+          when Err(err)
+            NewScriptForm.error = Some(err)
+          end
+        end,
+      ) do
+        Input(
+          label: "New screenplay title",
+          placeholder: "Title",
+          value: NewScriptForm.title,
+          style: TextField,
+          on_input: do |v| NewScriptForm.title = v end,
+        )
+        Button(
+          "New screenplay",
+          submit: true,
+          disabled: CreateScreenplay.pending?,
+          style: PrimaryButton,
+        )
+      end
+      case NewScriptForm.error
+      when Some(err)
+        case err
+        when ScreenplayError::EmptyTitle
+          P("Title is required.", style: Badge(BadgeTone::Warning))
+        when ScreenplayError::Unauthenticated
+          P("Please sign in.", style: Badge(BadgeTone::Warning))
+        end
+      when None
+      end
+      Column(gap: space.xs) do
+        scripts.each do |s|
+          Link(s.title, to: Routes.ScriptWorkspace(s))
+        end
+      end
+    end
   end
 end
 
@@ -405,6 +801,11 @@ view ScriptWorkspace(script: Screenplay)
         ScriptStats(script)
       end
       Row(gap: space.sm, align: Align::Center) do
+        case Viewer.current
+        when Some(me)
+          Span(me.display_name, font_size: 12px, ink: color.muted)
+        when None
+        end
         Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
         case script.updated_at
         when Stamped::Pending
@@ -417,6 +818,15 @@ view ScriptWorkspace(script: Screenplay)
           style: GhostButton,
           disabled: script.has?(Archived),
           on_click: run ArchiveScreenplay(script),
+        )
+        Button(
+          "Sign out",
+          style: GhostButton,
+          disabled: Logout.pending?,
+          on_click: do
+            _ = call Logout
+            navigate(Routes.LoginPage)
+          end,
         )
       end
     end

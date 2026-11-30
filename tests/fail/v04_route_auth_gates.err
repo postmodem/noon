@@ -1,0 +1,23 @@
+error: route cannot declare both `unauthenticated:` and `authenticated:`
+  --> tests/fail/v04_route_auth_gates.12pm:41:3
+   |
+41 |   authenticated: Routes.PageB
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep only one auth redirect clause per route
+
+error: route auth redirect target must be a zero-parameter `Routes.<View>`
+  --> tests/fail/v04_route_auth_gates.12pm:51:20
+   |
+51 |   unauthenticated: Routes.ProjPage(proj)
+   |                    ^^^^^^^^^^^^^^^^^^^^^ use `Routes.<View>` targeting a route with no `:param` segments
+
+error: redirect cycle detected on route `/a`
+  --> tests/fail/v04_route_auth_gates.12pm:20:3
+   |
+20 |   unauthenticated: Routes.PageB
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+
+error: redirect cycle detected on route `/b`
+  --> tests/fail/v04_route_auth_gates.12pm:30:3
+   |
+30 |   unauthenticated: Routes.PageA
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route

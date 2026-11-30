@@ -29,11 +29,15 @@ suites run via `cargo test` and `nix flake check`.
   `text_align:`, `font_size:`, `FontSize::Inherit`, `Size::Fill`/`Hug`, and
   `Paper::Letter`.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
-  identical `schema.sql`, `app.css`, `server.mjs`, and `client.mjs`.
+  identical `schema.sql`, `app.css`, `server.mjs`, and `client.mjs` on both
+  `tests/drive/reactivity_and_ssr.12pm` and `examples/screenplay.12pm`.
 - **`live_http_server_smoke`:** Launches `noon run examples/screenplay.12pm
-  --port 0 --db <tmp>`, seeds SQLite with an XSS payload (`</script>`), verifies
-  SSR HTML escaping, JSON snapshot, CSS, CSRF `403`, authenticated mutation
-  persistence, and updated SSR output.
+  --port 0 --db <tmp>`, verifies XSS-safe SSR HTML escaping, JSON snapshot,
+  CSS, `Cache-Control: private, no-store` + `Vary: Cookie`, anonymous `302` and
+  JSON redirects, CSRF `403` on `/_noon/mutate` and `/_noon/action`, live
+  `SignUp` (real RFC 7914 `scrypt` + `Set-Cookie` + zero `password_hash` leak),
+  `CreateScreenplay`, `ChangePassword` (session rotation), `Logout`
+  (`Max-Age=0`), `Login`, and authenticated mutation persistence.
 
 To regenerate expected golden files for review:
 
@@ -48,14 +52,15 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 | `seed <u64>` | Seed virtual PRNG |
 | `clock <ms>` / `advance <ms>` | Set or advance virtual clock (epoch ms) |
 | `sql <SQL>` | Execute raw SQL against the in-memory SQLite DB |
-| `client <name> as <user_id \| public>` | Create a simulated browser client and session |
-| `connect <name> <path>` | Fetch SSR HTML, hydrate `SimDOM`, print status |
-| `click <name> <selector>` | Dispatch `click` on first matching element |
+| `client <name> as <user_id \| public>` | Create a simulated browser client with per-client cookie jar and session |
+| `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), hydrate `SimDOM`, print chain |
+| `click <name> <selector>` | Dispatch `click` on first matching element (submits enclosing `Form` for enabled `submit` buttons) |
 | `input <name> <selector> "<text>"` | Set `.value` and dispatch `input` |
 | `focus <name> <selector>` | Dispatch `focus` |
 | `submit <name> <selector>` | Dispatch `submit` |
 | `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Call `/_noon/mutate` directly |
-| `refresh <name>` | Fetch fresh route snapshot and apply delta diff |
+| `action <name> <ActionName> [<json>]` | Call `/_noon/action` directly, updating cookies and refreshing on `session_changed` |
+| `refresh <name>` | Fetch fresh route snapshot (following redirects) and apply delta diff |
 | `dom <name>` | Print canonical `SimDOM` snapshot |
 | `tags <name> <ClientTag>` | Print sorted entity IDs holding `<ClientTag>` |
 | `derive_stats <name> <Derive>` | Print `recomputations=<N> deltas=<M>` from last step |

@@ -13,8 +13,30 @@ client alice as u_alice
 client bob as u_bob
 client anon as public
 
-# Unauthenticated client gets not_found.
+# Unauthenticated client redirects to /login with zero existence leak and SSR parity.
 connect anon /scripts/s1
+assert ssr_parity anon
+
+# Real SignUp -> CreateScreenplay -> ChangePassword -> Logout -> Login flow for a new writer.
+connect anon /signup
+assert ssr_parity anon
+input anon input[aria-label="Email"] "Clara@Example.com"
+input anon input[aria-label="Display name"] "Clara"
+input anon input[aria-label="Password"] "sunset_pass_42"
+click anon button[type="submit"]
+assert ssr_parity anon
+
+input anon input[aria-label="New screenplay title"] "Midnight Train"
+click anon button[type="submit"]
+assert ssr_parity anon
+
+action anon ChangePassword {"current_password":"sunset_pass_42","new_password":"midnight_pass_99"}
+action anon Logout
+connect anon /
+input anon input[aria-label="Email"] "clara@example.com"
+input anon input[aria-label="Password"] "midnight_pass_99"
+click anon button[type="submit"]
+assert ssr_parity anon
 
 # Reader can read, cannot edit or archive.
 connect bob /scripts/s1
@@ -40,8 +62,12 @@ click alice aside button
 tags alice Selected
 
 # Archiving forbids subsequent writes and renders Archived badge.
-click alice header button
+click alice header button:nth-of-type(1)
 mutate alice UpdateBlockText {"block":"b2","text":"after archive"}
 refresh bob
 dom bob
+
+# Session expires after 31 days -> refresh redirects back to /login.
+advance 2678400000
+refresh anon
 quit

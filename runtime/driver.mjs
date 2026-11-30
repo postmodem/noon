@@ -2,7 +2,7 @@
 
 import fs from "node:fs";
 import { createSeededRng } from "./core.mjs";
-import { createSqliteHost, createServerHandler } from "./server_host.mjs";
+import { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } from "./server_host.mjs";
 import {
   createSimDocument,
   parseFullSsrBody,
@@ -14,6 +14,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   const host = createSqliteHost(":memory:", app.ddl, {
     initialTime: 1700000000000,
     seed: 1n,
+    deterministicCrypto: true,
   });
   const server = createServerHandler(app, host, assets);
   const clients = new Map();
@@ -24,35 +25,76 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     return c;
   }
 
-  function makeClientSessionCookie(clientName, userId) {
-    if (!userId || userId === "public") return "";
-    const token = `tok_${clientName}_${userId}`;
-    const hash = host.crypto.sha256Hex(token);
-    const expires = host.clock.now() + 86400000 * 365;
-    host.sql.run(
-      "INSERT OR REPLACE INTO noon_sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-      [hash, userId, expires]
-    );
-    return `noon_session=${token}`;
+  function cookieHeader(client) {
+    const parts = [];
+    for (const [k, v] of client.cookies.entries()) {
+      parts.push(`${k}=${v}`);
+    }
+    return parts.join("; ");
   }
 
-  function refreshClient(client) {
-    if (!client.path) return;
-    const res = server.handleRequest({
+  function applySetCookie(client, headerVal) {
+    if (!headerVal) return;
+    const list = Array.isArray(headerVal) ? headerVal : [headerVal];
+    for (const raw of list) {
+      const segs = String(raw)
+        .split(";")
+        .map((s) => s.trim());
+      if (segs.length === 0) continue;
+      const eq = segs[0].indexOf("=");
+      if (eq <= 0) continue;
+      const name = segs[0].slice(0, eq).trim();
+      const val = segs[0].slice(eq + 1).trim();
+      let maxAgeZero = false;
+      for (let i = 1; i < segs.length; i++) {
+        const m = /^max-age\s*=\s*(-?\d+)$/i.exec(segs[i]);
+        if (m && Number(m[1]) <= 0) maxAgeZero = true;
+      }
+      if (maxAgeZero || val === "") {
+        client.cookies.delete(name);
+      } else {
+        client.cookies.set(name, val);
+      }
+    }
+  }
+
+  function seedClientSessionCookie(clientName, userId, cookies) {
+    if (!userId || userId === "public") return;
+    const token = `tok_${clientName}_${userId}`;
+    const hash = host.crypto.sha256Hex(token);
+    const now = host.clock.now();
+    const expires = now + SESSION_IDLE_TTL_MS;
+    host.sql.run(
+      "INSERT OR REPLACE INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+      [hash, userId, now, expires]
+    );
+    cookies.set("noon_session", token);
+  }
+
+  async function refreshClient(client) {
+    if (!client.path) return { status: client.lastStatus, redirects: [] };
+    const res = await server.handleRequest({
       method: "GET",
       url: client.path,
       headers: {
         accept: "application/vnd.noon+json",
-        cookie: client.cookie,
+        cookie: cookieHeader(client),
       },
     });
+    applySetCookie(client, res.headers["set-cookie"]);
     const data = JSON.parse(res.body);
+    if (data.status === "redirect" && data.location) {
+      const conn = await client.connectPath(data.location);
+      return { status: conn.status, redirects: [data.location, ...conn.redirects] };
+    }
     client.lastStatus = data.status;
     if (data.status === "ok") {
-      client.store.applySnapshot(data.slices);
+      client.store.applySnapshot(data.slices, data.viewer ?? null);
     } else {
+      client.store.awaitingSessionSync = false;
       client.mountNotFound();
     }
+    return { status: client.lastStatus, redirects: [] };
   }
 
   const lines = scriptText.split(/\r?\n/);
@@ -80,15 +122,17 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const m = /^(\S+)\s+as\s+(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`client <name> as <user_id|public>\``);
       const [, name, who] = m;
-      const cookie = makeClientSessionCookie(name, who);
+      const cookies = new Map();
+      seedClientSessionCookie(name, who, cookies);
       const doc = createSimDocument();
       const rng = createSeededRng(BigInt(clients.size + 100));
       const client = {
         name,
         user: who,
         clientId: `client_${name}`,
+        clientSeq: 0,
         nextMutationId: 1,
-        cookie,
+        cookies,
         doc,
         path: null,
         lastStatus: null,
@@ -96,6 +140,12 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         rng,
         mounted: null,
         mountNotFound: () => {},
+        hostObj: null,
+        rotateClientId() {
+          client.clientSeq += 1;
+          client.clientId = `client_${client.name}_${client.clientSeq}`;
+          client.nextMutationId = 1;
+        },
         async dispatchMutation(mutName, args, overrides = {}) {
           const clientId = overrides.client_id ?? client.clientId;
           const mutationId =
@@ -103,13 +153,13 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
               ? overrides.mutation_id
               : client.nextMutationId++;
           const schemaVersion = overrides.schema_version ?? app.schemaVersion;
-          const res = server.handleRequest({
+          const res = await server.handleRequest({
             method: "POST",
             url: "/_noon/mutate",
             headers: {
               "content-type": "application/json",
               "x-noon-request": "1",
-              cookie: client.cookie,
+              cookie: cookieHeader(client),
             },
             body: JSON.stringify({
               client_id: clientId,
@@ -119,40 +169,127 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
               args,
             }),
           });
+          applySetCookie(client, res.headers["set-cookie"]);
           const parsed = JSON.parse(res.body);
           if (parsed.status === "ok" && client.path) {
             client.store.resetStepStats();
-            refreshClient(client);
+            await refreshClient(client);
           }
           return parsed;
         },
-        async navigate(path) {
-          client.connectPath(path);
+        async dispatchAction(actionName, args, inv) {
+          const startGen = client.hostObj ? client.hostObj.routeGeneration : 0;
+          client.store.beginAction(actionName);
+          try {
+            const res = await server.handleRequest({
+              method: "POST",
+              url: "/_noon/action",
+              headers: {
+                "content-type": "application/json",
+                "x-noon-request": "1",
+                cookie: cookieHeader(client),
+              },
+              body: JSON.stringify({
+                schema_version: app.schemaVersion,
+                action: actionName,
+                args,
+              }),
+            });
+            applySetCookie(client, res.headers["set-cookie"]);
+            const data = JSON.parse(res.body);
+            if (data.status !== "ok") {
+              throw clientMod.__NOON_CANCEL;
+            }
+            if (inv) inv.calledAction = true;
+            if (data.session_changed) {
+              if (inv) inv.sessionChanged = true;
+              client.store.resetAll();
+              client.rotateClientId();
+              if (client.hostObj && client.hostObj.routeGeneration !== startGen) {
+                await refreshClient(client);
+                throw clientMod.__NOON_CANCEL;
+              }
+            } else if (client.hostObj && client.hostObj.routeGeneration !== startGen) {
+              throw clientMod.__NOON_CANCEL;
+            }
+            return data.value;
+          } finally {
+            client.store.endAction(actionName);
+          }
         },
-        connectPath(path) {
-          client.path = path;
-          const ssrRes = server.handleRequest({
-            method: "GET",
-            url: path,
-            headers: { cookie: client.cookie },
+        async dispatchActionRaw(actionName, args) {
+          const res = await server.handleRequest({
+            method: "POST",
+            url: "/_noon/action",
+            headers: {
+              "content-type": "application/json",
+              "x-noon-request": "1",
+              cookie: cookieHeader(client),
+            },
+            body: JSON.stringify({
+              schema_version: app.schemaVersion,
+              action: actionName,
+              args,
+            }),
           });
+          applySetCookie(client, res.headers["set-cookie"]);
+          const data = JSON.parse(res.body);
+          if (data.status === "ok" && data.session_changed) {
+            client.store.resetAll();
+            client.rotateClientId();
+          }
+          if (data.status === "ok" && client.path) {
+            client.store.resetStepStats();
+            await refreshClient(client);
+          }
+          return data;
+        },
+        async navigate(path) {
+          if (client.hostObj) client.hostObj.routeGeneration += 1;
+          await client.connectPath(path);
+        },
+        async connectPath(path) {
+          let curPath = path;
+          const redirects = [];
+          let ssrRes = null;
+          for (let hop = 0; hop < 8; hop++) {
+            client.path = curPath;
+            ssrRes = await server.handleRequest({
+              method: "GET",
+              url: curPath,
+              headers: { cookie: cookieHeader(client) },
+            });
+            applySetCookie(client, ssrRes.headers["set-cookie"]);
+            if (ssrRes.status === 302 && ssrRes.headers["location"]) {
+              curPath = ssrRes.headers["location"];
+              redirects.push(curPath);
+              continue;
+            }
+            break;
+          }
           const initMatch = /<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/.exec(
             ssrRes.body
           );
-          const init = initMatch ? JSON.parse(initMatch[1]) : { status: "not_found", slices: {} };
+          const init = initMatch
+            ? JSON.parse(initMatch[1])
+            : { status: "not_found", slices: {}, viewer: null };
           client.lastStatus = init.status;
           client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
           if (init.status === "ok") {
-            client.store.applySnapshot(init.slices);
+            client.store.applySnapshot(init.slices, init.viewer ?? null);
           }
           const clientHost = {
+            routeGeneration: client.hostObj ? client.hostObj.routeGeneration : 0,
             clock: host.clock,
             rng: client.rng,
             doc: client.doc,
             dispatchMutation: (mName, args) => client.dispatchMutation(mName, args),
+            dispatchAction: (aName, args, inv) => client.dispatchAction(aName, args, inv),
+            refreshRoute: () => refreshClient(client),
             navigate: (p) => client.navigate(p),
           };
+          client.hostObj = clientHost;
           client.mounted = clientMod.mountRoute(client.doc.body, client.store, clientHost, init);
           client.mountNotFound = () => {
             client.doc.body.childNodes = [];
@@ -160,9 +297,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
               ...init,
               status: "not_found",
               slices: {},
+              viewer: null,
             });
           };
-          return init.status;
+          return { status: init.status, redirects };
         },
       };
       clients.set(name, client);
@@ -170,8 +308,9 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const m = /^(\S+)\s+(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`connect <name> <path>\``);
       const client = getClient(m[1]);
-      const status = client.connectPath(m[2]);
-      process.stdout.write(`connect ${m[1]} ${m[2]} -> ${status}\n`);
+      const { status, redirects } = await client.connectPath(m[2]);
+      const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
+      process.stdout.write(`connect ${m[1]} ${m[2]} -> ${chain.join(" -> ")}\n`);
     } else if (cmd === "click" || cmd === "focus" || cmd === "submit") {
       const sp = rest.search(/\s/);
       const cname = rest.slice(0, sp);
@@ -182,7 +321,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       client.store.resetStepStats();
       await el.dispatchEvent(cmd);
     } else if (cmd === "input") {
-      // input <name> <selector> "<text>" OR input <name> <selector> <text>
+      // input <name> <selector> "<text>"
       const m = /^(\S+)\s+(.+?)\s+"((?:[^"\\]|\\.)*)"$/.exec(rest);
       if (!m) {
         throw new Error(
@@ -220,11 +359,28 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       if (res.idempotent) label = "ok (idempotent)";
       else if (res.already_applied) label = "ok (already_applied)";
       process.stdout.write(`mutate ${cname} ${mutName} -> ${label}\n`);
+    } else if (cmd === "action") {
+      // action <name> <ActionName> [<json>]
+      const m = /^(\S+)\s+(\S+)(?:\s+(\{[\s\S]*\}))?$/.exec(rest);
+      if (!m) {
+        throw new Error(`line ${lineNo + 1}: expected \`action <name> <ActionName> [<json>]\``);
+      }
+      const [, cname, actName, jsonStr] = m;
+      const client = getClient(cname);
+      const args = jsonStr ? JSON.parse(jsonStr) : {};
+      const res = await client.dispatchActionRaw(actName, args);
+      let label = res.status;
+      if (res.status === "ok" && res.value && typeof res.value === "object") {
+        if (res.value.__tag === "Ok") label = "ok (Ok)";
+        else if (res.value.__tag === "Err") label = "ok (Err)";
+      }
+      process.stdout.write(`action ${cname} ${actName} -> ${label}\n`);
     } else if (cmd === "refresh") {
       const client = getClient(rest);
       client.store.resetStepStats();
-      refreshClient(client);
-      process.stdout.write(`refresh ${rest} -> ${client.lastStatus}\n`);
+      const { status, redirects } = await refreshClient(client);
+      const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
+      process.stdout.write(`refresh ${rest} -> ${chain.join(" -> ")}\n`);
     } else if (cmd === "dom") {
       const client = getClient(rest);
       process.stdout.write(`dom ${rest}:\n${serializeSimDOM(client.doc.body, 1)}\n`);
@@ -246,10 +402,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const m = /^ssr_parity\s+(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`assert ssr_parity <name>\``);
       const client = getClient(m[1]);
-      const ssrRes = server.handleRequest({
+      const ssrRes = await server.handleRequest({
         method: "GET",
         url: client.path,
-        headers: { cookie: client.cookie },
+        headers: { cookie: cookieHeader(client) },
       });
       const ssrTree = parseFullSsrBody(ssrRes.body);
       const ssrSnap = serializeSimDOM(ssrTree);

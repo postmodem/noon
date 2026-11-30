@@ -110,7 +110,10 @@ export class SimElement extends SimNode {
   set value(v) {
     const s = String(v);
     this._value = s;
-    if (this.tagName === "input" || this.tagName === "textarea") {
+    if (
+      this.tagName === "textarea" ||
+      (this.tagName === "input" && this.attributes.get("type") !== "password")
+    ) {
       this.attributes.set("value", s);
     }
   }
@@ -165,15 +168,36 @@ export class SimElement extends SimNode {
   }
 
   async dispatchEvent(type, payload = {}) {
+    if (type === "click" && this.tagName === "button" && this._disabled) {
+      return;
+    }
     const list = this.listeners.get(type) ?? [];
+    let defaultPrevented = false;
     const ev = {
       type,
       target: this,
-      preventDefault() {},
+      preventDefault() {
+        defaultPrevented = true;
+      },
       ...payload,
     };
     for (const fn of list) {
       await fn(ev);
+    }
+    if (
+      type === "click" &&
+      !defaultPrevented &&
+      this.tagName === "button" &&
+      this.attributes.get("type") === "submit"
+    ) {
+      let cur = this.parentNode;
+      while (cur) {
+        if (cur.tagName === "form") {
+          await cur.dispatchEvent("submit");
+          break;
+        }
+        cur = cur.parentNode;
+      }
     }
   }
 

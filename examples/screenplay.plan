@@ -1,7 +1,44 @@
-schema_version: ebe3bd8940def4d1
+schema_version: baefaa76daa0e1d9
 tables: 1 scopes, 4 entities, 2 components, 2 tags
+auth: User (noon_sessions)
+
+server actions (5):
+  - SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
+  - Login(email: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
+  - Logout -> Unit (policy: Viewer) [Session]
+  - ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> (policy: Viewer) [Password, Session]
+  - CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError> (policy: Viewer)
+
+route / -> WorkspaceHome
+  auth gate: unauthenticated -> /login
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Screenplay
+       sql: SELECT t.id, t.title FROM screenplay AS t ORDER BY t.id COLLATE BINARY ASC
+       wire: [id, title]
+       index: PRIMARY KEY (screenplay.id)
+  index warnings: 0
+
+route /login -> LoginPage
+  auth gate: authenticated -> /
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+route /signup -> SignUpPage
+  auth gate: authenticated -> /
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
 
 route /scripts/:script -> ScriptWorkspace
+  auth gate: unauthenticated -> /login
   hoisted guards (1):
     - Screenplay.read (script) via is_member
   read-revocation deps: Membership, Screenplay
@@ -18,9 +55,10 @@ route /scripts/:script -> ScriptWorkspace
        index: idx_block_by_script_order
   index warnings: 0
 
-derives (3):
+derives (4):
+  - AllScreenplays: incremental (relational filter/sort)
   - OrderedBlocks: incremental (relational filter/sort)
   - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
-css: 82 atomic rules, 3069 bytes
+css: 92 atomic rules, 3339 bytes

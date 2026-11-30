@@ -1,0 +1,30 @@
+synced entity Item
+  name: String
+end
+
+policy Item
+  allow Action::Read, for: Public
+end
+
+server action NeedAuth
+  Session.revoke
+end
+
+policy NeedAuth
+  allow Action::Call, for: Public
+end
+
+route "/home" -> Home
+  unauthenticated: Routes.Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Not found")
+  end
+end
+
+view Home
+  _v = Viewer.current
+  P("hi")
+end

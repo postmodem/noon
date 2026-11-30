@@ -1,0 +1,28 @@
+synced entity User
+  email: String
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
+end
+
+auth User
+
+server action Logout()
+  Session.revoke()
+  _v = Viewer.current()
+  _s = "Hi".trim().to_lower()
+  _u = Unit()
+end
+
+policy Logout
+  allow Action::Call, for: Viewer
+end
+
+view Home
+  Button(
+    "Out",
+    disabled: Logout.pending?(),
+    on_click: call Logout(),
+  )
+end

@@ -1,5 +1,5 @@
 // Client reactive store: snapshot-to-delta diffing, incremental derive engine with stats,
-// client tags, client resources, and fine-grained DOM update subscriptions.
+// viewer & pending-action state, client tags, client resources, and fine-grained DOM subscriptions.
 
 import { strCmp } from "./core.mjs";
 
@@ -25,11 +25,18 @@ function structuralEq(a, b) {
 
 export class ClientStore {
   constructor(initialResources = {}) {
+    this._initialResources = initialResources;
     // Map<TableName, Map<id, rowObject>>
     this.tables = new Map();
     // Map<TagName, Set<id>>
     this.localTags = new Map();
-    // Local resources by name
+    // Authenticated viewer (projected non-server User row or null)
+    this.viewer = null;
+    // Map<ActionName, number> in-flight RPC reference counts (owned by dispatchAction try/finally)
+    this.pendingActions = new Map();
+    // Pauses subscriber renders between session_changed resetAll() and navigate/applySnapshot
+    this.awaitingSessionSync = false;
+    // Client resources by name
     this.resources = {};
     for (const [k, v] of Object.entries(initialResources)) {
       this.resources[k] = { ...v };
@@ -56,6 +63,43 @@ export class ClientStore {
       this.deriveStatsByName.set(name, { recomputations: 0, deltas: 0 });
     }
     return this.deriveStatsByName.get(name);
+  }
+
+  getViewer() {
+    return this.viewer;
+  }
+
+  isActionPending(name) {
+    return (this.pendingActions.get(name) ?? 0) > 0;
+  }
+
+  beginAction(name) {
+    this.pendingActions.set(name, (this.pendingActions.get(name) ?? 0) + 1);
+    this.notifyLocalChange();
+  }
+
+  endAction(name) {
+    const prev = this.pendingActions.get(name) ?? 0;
+    const next = prev > 1 ? prev - 1 : 0;
+    if (next === 0) this.pendingActions.delete(name);
+    else this.pendingActions.set(name, next);
+    if (!this.awaitingSessionSync) {
+      this.notifyLocalChange();
+    }
+  }
+
+  // Hard sync-cache reset on session_changed (login, logout, account switch).
+  // Leaves pendingActions and listeners intact, and pauses renders until navigate/applySnapshot.
+  resetAll() {
+    this.tables.clear();
+    this.localTags.clear();
+    this.derives.clear();
+    this.viewer = null;
+    this.resources = {};
+    for (const [k, v] of Object.entries(this._initialResources)) {
+      this.resources[k] = { ...v };
+    }
+    this.awaitingSessionSync = true;
   }
 
   getRow(table, id) {
@@ -114,20 +158,36 @@ export class ClientStore {
   }
 
   notify() {
+    if (this.awaitingSessionSync) return;
     for (const fn of this.listeners) fn();
   }
 
   notifyLocalChange() {
-    this.propagateDeltas(new Map(), true);
+    this.propagateDeltas(new Map(), true, false);
     this.notify();
   }
 
-  // Applies a fresh snapshot (map of tableName -> array of row objects), computing exact
-  // row-level deltas and propagating incrementally through registered derives.
-  applySnapshot(snapshotTables) {
+  // Applies a fresh snapshot (map of tableName -> array of row objects) and optional viewer,
+  // computing exact row-level deltas and propagating incrementally through registered derives.
+  applySnapshot(snapshotTables, viewer = undefined) {
     const tableDeltas = new Map();
+    const nextTableNames = new Set(Object.keys(snapshotTables || {}));
 
-    for (const [tableName, rows] of Object.entries(snapshotTables)) {
+    // Clear tables that were previously present but absent from the new snapshot.
+    for (const [tableName, prevMap] of Array.from(this.tables.entries())) {
+      if (!nextTableNames.has(tableName)) {
+        const deltas = [];
+        for (const [id, prev] of prevMap) {
+          deltas.push({ op: "delete", id, oldRow: prev, newRow: null });
+        }
+        this.tables.delete(tableName);
+        if (deltas.length > 0) {
+          tableDeltas.set(tableName, deltas);
+        }
+      }
+    }
+
+    for (const [tableName, rows] of Object.entries(snapshotTables || {})) {
       const prevMap = this.tables.get(tableName) ?? new Map();
       const nextMap = new Map();
       const deltas = [];
@@ -153,7 +213,13 @@ export class ClientStore {
       }
     }
 
-    this.propagateDeltas(tableDeltas, false);
+    const viewerChanged = viewer !== undefined && !structuralEq(this.viewer, viewer);
+    if (viewer !== undefined) {
+      this.viewer = viewer;
+    }
+    this.awaitingSessionSync = false;
+
+    this.propagateDeltas(tableDeltas, false, viewerChanged);
     this.notify();
   }
 
@@ -193,7 +259,7 @@ export class ClientStore {
     return node.value;
   }
 
-  propagateDeltas(tableDeltas, localChanged) {
+  propagateDeltas(tableDeltas, localChanged, viewerChanged = false) {
     // Evaluate registered derives in insertion (topological) order.
     const deriveDeltas = new Map();
 
@@ -213,7 +279,11 @@ export class ClientStore {
         const anyUpstreamChanged =
           (upstream && upstream.length > 0) || extraTableChanged;
 
-        if ((node.spec.usesLocal && localChanged) || (node.spec.fullRecompute && anyUpstreamChanged)) {
+        if (
+          (node.spec.usesLocal && localChanged) ||
+          (node.spec.usesViewer && viewerChanged) ||
+          (node.spec.fullRecompute && anyUpstreamChanged)
+        ) {
           const nextRows = node.spec.computeFull(this);
           if (Array.isArray(nextRows) && Array.isArray(node.rows) && !node.spec.noIdRows) {
             const outDeltas = diffRowArrays(node.rows, nextRows);
@@ -272,6 +342,7 @@ export class ClientStore {
       } else if (node.kind === "compute") {
         const depChanged =
           (node.spec.usesLocal && localChanged) ||
+          (node.spec.usesViewer && viewerChanged) ||
           node.spec.depKeys.some((dk) => (deriveDeltas.get(dk)?.length ?? 0) > 0);
         if (depChanged) {
           const nextVal = node.spec.compute(this);

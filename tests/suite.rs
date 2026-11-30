@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.3.0"));
+    assert!(stdout.starts_with("noon 0.4.0"));
 }
 
 #[test]
@@ -205,6 +205,19 @@ const mid = OrderKey.between(k1, k2);
 assert.ok(strCmp(k1, mid) < 0 && strCmp(mid, k2) < 0);
 assert.throws(() => OrderKey.between(k2, k1), (e) => e instanceof NoonTrap && e.code === "InvalidOrderKeyRange");
 assert.throws(() => OrderKey.between(k1, k1), (e) => e instanceof NoonTrap && e.code === "InvalidOrderKeyRange");
+
+import { createSqliteHost } from "./runtime/server_host.mjs";
+const prodHost = createSqliteHost(":memory:", "");
+const rA = prodHost.crypto.randomBytes(16).toString("hex");
+const rB = prodHost.crypto.randomBytes(16).toString("hex");
+assert.notEqual(rA, rB, "production randomBytes must not reuse a fixed seed");
+const phc = await prodHost.crypto.hashPassword("correct-horse");
+assert.ok(phc.startsWith("$scrypt$n=65536,r=8,p=2$"), `expected OWASP scrypt PHC, got ${phc}`);
+assert.equal(await prodHost.crypto.verifyPassword("correct-horse", phc), true);
+assert.equal(await prodHost.crypto.verifyPassword("wrong-horse", phc), false);
+assert.equal(await prodHost.crypto.verifyPassword("any-password", null), false);
+assert.equal(await prodHost.crypto.verifyPassword("any-password", "not-a-phc-hash"), false);
+prodHost.sql.close();
 "#;
     let out = Command::new(node_bin())
         .args(["--input-type=module", "-e", script])
@@ -221,31 +234,38 @@ assert.throws(() => OrderKey.between(k1, k1), (e) => e instanceof NoonTrap && e.
 #[test]
 fn build_determinism() {
     let base = std::env::temp_dir().join(format!("noon_det_{}", std::process::id()));
-    let d1 = base.join("a");
-    let d2 = base.join("b");
     let _ = std::fs::remove_dir_all(&base);
 
-    for d in [&d1, &d2] {
-        let out = Command::new(noon_bin())
-            .args([
-                "build",
-                "tests/drive/reactivity_and_ssr.12pm",
-                "-o",
-                d.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run noon build");
-        assert!(
-            out.status.success(),
-            "noon build failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    for (idx, prog) in [
+        "tests/drive/reactivity_and_ssr.12pm",
+        "examples/screenplay.12pm",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let d1 = base.join(format!("a_{idx}"));
+        let d2 = base.join(format!("b_{idx}"));
 
-    for file in ["schema.sql", "app.css", "server.mjs", "client.mjs"] {
-        let a = std::fs::read(d1.join(file)).unwrap();
-        let b = std::fs::read(d2.join(file)).unwrap();
-        assert_eq!(a, b, "non-deterministic build output in `{file}`");
+        for d in [&d1, &d2] {
+            let out = Command::new(noon_bin())
+                .args(["build", prog, "-o", d.to_str().unwrap()])
+                .output()
+                .expect("run noon build");
+            assert!(
+                out.status.success(),
+                "noon build `{prog}` failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        for file in ["schema.sql", "app.css", "server.mjs", "client.mjs"] {
+            let a = std::fs::read(d1.join(file)).unwrap();
+            let b = std::fs::read(d2.join(file)).unwrap();
+            assert_eq!(
+                a, b,
+                "non-deterministic build output in `{prog}` -> `{file}`"
+            );
+        }
     }
 
     let _ = std::fs::remove_dir_all(&base);
@@ -326,7 +346,7 @@ db.exec(`
   INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u1', 0);
   INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 0, 'INT. LAB </script> - DAY', 1700000000000);
 `);
-db.prepare("INSERT INTO noon_sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)").run(hash, "u1", Date.now() + 3600_000);
+db.prepare("INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(hash, "u1", Date.now(), Date.now() + 3600_000);
 db.close();
 
 const base = {base_url:?};
@@ -368,11 +388,121 @@ assert.equal(r5.status, 200);
 const j5 = await r5.json();
 assert.equal(j5.status, "ok");
 
-// 6. Subsequent SSR reflects updated text
+// 6. Subsequent SSR reflects updated text + auth cache headers
 const r6 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie }} }});
 assert.equal(r6.status, 200);
+assert.equal(r6.headers.get("cache-control"), "private, no-store");
+assert.ok((r6.headers.get("vary") ?? "").toLowerCase().includes("cookie"));
 const html6 = await r6.text();
 assert.ok(html6.includes("EXT. ROOFTOP - NIGHT"));
+
+// 7. Anonymous GET on protected route returns 302 -> /login (HTML) and JSON redirect
+const r7a = await fetch(`${{base}}/scripts/s1`, {{ redirect: "manual" }});
+assert.equal(r7a.status, 302);
+assert.equal(r7a.headers.get("location"), "/login");
+assert.equal(r7a.headers.get("cache-control"), "private, no-store");
+assert.ok((r7a.headers.get("vary") ?? "").toLowerCase().includes("cookie"));
+
+const r7b = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ accept: "application/vnd.noon+json" }} }});
+assert.equal(r7b.status, 200);
+const j7b = await r7b.json();
+assert.equal(j7b.status, "redirect");
+assert.equal(j7b.location, "/login");
+
+// 8. CSRF rejection on /_noon/action (missing X-Noon-Request & cross-site Sec-Fetch-Site)
+const r8a = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
+}});
+assert.equal(r8a.status, 403);
+
+const r8b = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json", "x-noon-request": "1", "sec-fetch-site": "cross-site" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
+}});
+assert.equal(r8b.status, 403);
+
+// 9. Live SignUp via POST /_noon/action -> real scrypt hash + Set-Cookie + zero password_hash in payload
+const r9 = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "Live@Example.com", display_name: "Live User", password: "live-password-1" }} }}),
+}});
+assert.equal(r9.status, 200);
+const setCookie9 = r9.headers.get("set-cookie") ?? "";
+assert.ok(setCookie9.startsWith("noon_session="), `expected noon_session cookie, got ${{setCookie9}}`);
+assert.ok(setCookie9.includes("HttpOnly") && setCookie9.includes("SameSite=Lax"));
+const liveCookie = setCookie9.split(";")[0];
+const j9 = await r9.json();
+assert.equal(j9.status, "ok");
+assert.equal(j9.session_changed, true);
+assert.equal(j9.value.__tag, "Ok");
+assert.equal(j9.value.value.email, "live@example.com");
+assert.equal("password_hash" in j9.value.value, false);
+
+// 10. CreateScreenplay with new session cookie + SSR view renders display_name & never password_hash
+const r10 = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ cookie: liveCookie, "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "CreateScreenplay", args: {{ title: "Live Script" }} }}),
+}});
+assert.equal(r10.status, 200);
+const j10 = await r10.json();
+assert.equal(j10.status, "ok");
+assert.equal(j10.value.__tag, "Ok");
+const newScriptId = j10.value.value.id;
+
+const r10b = await fetch(`${{base}}/scripts/${{newScriptId}}`, {{ headers: {{ cookie: liveCookie }} }});
+assert.equal(r10b.status, 200);
+const html10 = await r10b.text();
+assert.ok(html10.includes("Live Script"));
+assert.ok(html10.includes("Live User"));
+assert.ok(!html10.includes("$scrypt$"));
+
+// 11. ChangePassword rotates session cookie, Logout clears cookie, Login verifies new password
+const r11a = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ cookie: liveCookie, "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "ChangePassword", args: {{ current_password: "live-password-1", new_password: "live-password-2" }} }}),
+}});
+assert.equal(r11a.status, 200);
+const rotatedCookie = (r11a.headers.get("set-cookie") ?? "").split(";")[0];
+assert.ok(rotatedCookie.startsWith("noon_session=") && rotatedCookie !== liveCookie);
+
+const r11b = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ cookie: rotatedCookie, "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Logout", args: {{}} }}),
+}});
+assert.equal(r11b.status, 200);
+assert.ok((r11b.headers.get("set-cookie") ?? "").includes("Max-Age=0"));
+
+// Old cookie after Logout redirects to /login
+const r11c = await fetch(`${{base}}/scripts/${{newScriptId}}`, {{ headers: {{ cookie: rotatedCookie }}, redirect: "manual" }});
+assert.equal(r11c.status, 302);
+assert.equal(r11c.headers.get("location"), "/login");
+
+// Login with wrong password returns Err; Login with new password returns Ok + fresh cookie
+const r11d = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "live@example.com", password: "live-password-1" }} }}),
+}});
+assert.equal(r11d.status, 200);
+const j11d = await r11d.json();
+assert.equal(j11d.value.__tag, "Err");
+
+const r11e = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "live@example.com", password: "live-password-2" }} }}),
+}});
+assert.equal(r11e.status, 200);
+const j11e = await r11e.json();
+assert.equal(j11e.value.__tag, "Ok");
+assert.ok((r11e.headers.get("set-cookie") ?? "").startsWith("noon_session="));
 "#,
         db = db_path.to_str().unwrap(),
         base_url = base_url,

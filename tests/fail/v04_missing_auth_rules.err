@@ -1,0 +1,17 @@
+error: `Session.revoke` requires an `auth <UserEntity>` declaration
+  --> tests/fail/v04_missing_auth_rules.12pm:10:3
+   |
+10 |   Session.revoke
+   |   ^^^^^^^^^^^^^^ declare `auth <UserEntity>` at top level
+
+error: route auth redirect requires an `auth <UserEntity>` declaration
+  --> tests/fail/v04_missing_auth_rules.12pm:18:3
+   |
+18 |   unauthenticated: Routes.Home
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ declare `auth <UserEntity>` at top level
+
+error: `Viewer.current` requires an `auth <UserEntity>` declaration
+  --> tests/fail/v04_missing_auth_rules.12pm:28:8
+   |
+28 |   _v = Viewer.current
+   |        ^^^^^^^^^^^^^^ declare `auth <UserEntity>` at top level

@@ -27,6 +27,7 @@ pub struct JsEmitter<'a> {
     pub vir: &'a VirProgram,
     pub side: EmitSide,
     pub in_mutation: bool,
+    pub in_server_action: bool,
     pub in_view_or_compute: bool,
     /// Maps enum name -> variant name -> u8 discriminant (for unit enums).
     pub unit_enum_disc: HashMap<String, HashMap<String, usize>>,
@@ -57,6 +58,7 @@ impl<'a> JsEmitter<'a> {
             vir,
             side,
             in_mutation: false,
+            in_server_action: false,
             in_view_or_compute: false,
             unit_enum_disc,
             var_types: vec![HashMap::new()],
@@ -201,8 +203,13 @@ impl<'a> JsEmitter<'a> {
         let body = self.emit_block_returning(&d.body, info.ret != Ty::Unit);
         self.pop_vars();
         let async_kw = if d.client { "async " } else { "" };
+        let store_bind = if d.client {
+            "  const __store = __ctx.store;\n"
+        } else {
+            ""
+        };
         format!(
-            "{async_kw}function fn_{}({}) {{\n{body}\n}}\n",
+            "{async_kw}function fn_{}({}) {{\n{store_bind}{body}\n}}\n",
             js_ident(&d.name.name),
             params.join(", ")
         )
@@ -373,7 +380,7 @@ impl<'a> JsEmitter<'a> {
                 }) = decl.body.stmts.first()
                     && let Some(rq) = self.tir.relational_queries.get(&expr.span).cloned()
                 {
-                    let spec_js = self.emit_client_relational_derive_spec(&rq);
+                    let spec_js = self.emit_client_relational_derive_spec(&rq, info.uses_viewer);
                     out.push_str(&format!(
                         "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalRelationalDerive({:?}, __key, {spec_js});\n}}\n\n",
                         info.name,
@@ -398,8 +405,9 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
                 let body = self.emit_block_returning(&decl.body, true);
+                let uses_viewer = info.uses_viewer;
                 out.push_str(&format!(
-                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalComputeDerive({:?}, __key, {{\n    usesLocal: true,\n    depKeys: [{}],\n    compute(__store) {{\n{body}\n    }},\n  }});\n}}\n\n",
+                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalComputeDerive({:?}, __key, {{\n    usesLocal: true,\n    usesViewer: {uses_viewer},\n    depKeys: [{}],\n    compute(__store) {{\n{body}\n    }},\n  }});\n}}\n\n",
                     info.name,
                     param_names.join(", "),
                     info.name,
@@ -409,11 +417,36 @@ impl<'a> JsEmitter<'a> {
             self.pop_vars();
         }
 
+        // Client/SSR `query` evaluators over `__store`.
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::Query(q) = &item.kind {
+                let q_idx = self.tir.query_by_name[&q.name.name];
+                let info = self.tir.queries[q_idx].clone();
+                self.push_vars();
+                let mut param_names = vec!["__store".to_string()];
+                for (pname, pty) in &info.params {
+                    self.bind_var(pname, pty.clone());
+                    param_names.push(pname.clone());
+                }
+                let body = self.emit_block_returning(&q.body, true);
+                self.pop_vars();
+                out.push_str(&format!(
+                    "function query_{}({}) {{\n{body}\n}}\n\n",
+                    info.name,
+                    param_names.join(", ")
+                ));
+            }
+        }
+
         self.in_view_or_compute = prev_vc;
         out
     }
 
-    fn emit_client_relational_derive_spec(&mut self, rq: &RelationalQuery) -> String {
+    fn emit_client_relational_derive_spec(
+        &mut self,
+        rq: &RelationalQuery,
+        uses_viewer: bool,
+    ) -> String {
         let (source_table_js, source_derive_key_js, fetch_rows_js, row_ty) = match &rq.source.kind {
             RelSourceKind::Entity(e_idx) => {
                 let ename = self.tir.entities[*e_idx].name.clone();
@@ -552,7 +585,7 @@ impl<'a> JsEmitter<'a> {
             };
 
             return format!(
-                "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    usesLocal: {uses_local},\n    fullRecompute: false,\n    noIdRows: false,\n    matches(__row, __store) {{ return {match_expr}; }},\n    compare: {compare_js},\n    computeFull(__store) {{\n      const __src = {fetch_rows_js};\n      const __res = __src.filter((__row) => {match_expr});\n      __res.sort({compare_js});\n      return __res;\n    }},\n  }}"
+                "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    usesLocal: {uses_local},\n    usesViewer: {uses_viewer},\n    fullRecompute: false,\n    noIdRows: false,\n    matches(__row, __store) {{ return {match_expr}; }},\n    compare: {compare_js},\n    computeFull(__store) {{\n      const __src = {fetch_rows_js};\n      const __res = __src.filter((__row) => {match_expr});\n      __res.sort({compare_js});\n      return __res;\n    }},\n  }}"
             );
         }
 
@@ -573,7 +606,7 @@ impl<'a> JsEmitter<'a> {
             self.emit_relational_pipeline_body(rq, &fetch_rows_js, &source_filters, &row_ty, false);
 
         format!(
-            "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    extraTables: [{}],\n    usesLocal: {uses_local},\n    fullRecompute: true,\n    noIdRows: {no_id_rows},\n    matches() {{ return true; }},\n    compare: null,\n    computeFull(__store) {{\n{compute_body}\n    }},\n  }}",
+            "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    extraTables: [{}],\n    usesLocal: {uses_local},\n    usesViewer: {uses_viewer},\n    fullRecompute: true,\n    noIdRows: {no_id_rows},\n    matches() {{ return true; }},\n    compare: null,\n    computeFull(__store) {{\n{compute_body}\n    }},\n  }}",
             extra_tables.join(", ")
         )
     }
@@ -818,16 +851,25 @@ impl<'a> JsEmitter<'a> {
             RelSourceKind::Derive { idx, args } => {
                 let dname = self.tir.derives[*idx].name.clone();
                 let params = self.tir.derives[*idx].params.clone();
-                let mut call_args = vec!["__store".to_string()];
-                call_args.extend(self.order_call_args(&params, args));
                 let inner_ty = match &self.tir.derives[*idx].ret {
                     Ty::List(inner) => (**inner).clone(),
                     other => other.clone(),
                 };
-                (
-                    format!("derive_{dname}({})", call_args.join(", ")),
-                    inner_ty,
-                )
+                if self.side == EmitSide::Server && !self.in_view_or_compute {
+                    let mut call_args = vec!["__host".to_string(), "__viewer".to_string()];
+                    call_args.extend(self.order_call_args(&params, args));
+                    (
+                        format!("srv_derive_{dname}({})", call_args.join(", ")),
+                        inner_ty,
+                    )
+                } else {
+                    let mut call_args = vec!["__store".to_string()];
+                    call_args.extend(self.order_call_args(&params, args));
+                    (
+                        format!("derive_{dname}({})", call_args.join(", ")),
+                        inner_ty,
+                    )
+                }
             }
         };
 
@@ -987,10 +1029,17 @@ impl<'a> JsEmitter<'a> {
         // 3. Policy evaluation functions for every scope, synced entity, synced component, synced tag.
         out.push_str(&self.emit_policies());
 
-        // 4. Mutation functions + idempotent envelope executor.
+        // 4. Server-side pure-synced relational derives, queries, auth loader, wire projection/validation, and server actions.
+        out.push_str(&self.emit_server_queries_and_derives());
+        out.push_str(&self.emit_load_auth_user());
+        out.push_str(&self.emit_wire_helpers());
+        out.push_str(&self.emit_server_actions());
+
+        // 5. Mutation functions + idempotent envelope executor.
         out.push_str(&self.emit_mutations());
 
-        // 5. Route matching & snapshot loaders.
+        // 6. Route matching, auth gates, & snapshot loaders.
+        out.push_str(&self.emit_route_auth_gates());
         out.push_str(&self.emit_route_loaders());
 
         out
@@ -1084,6 +1133,7 @@ impl<'a> JsEmitter<'a> {
                     PolicyAction::Insert => "\"insert\"".into(),
                     PolicyAction::Update => "\"update\"".into(),
                     PolicyAction::Delete => "\"delete\"".into(),
+                    PolicyAction::Call => "\"call\"".into(),
                 })
                 .collect();
             let act_check = format!("[{}].includes(action)", acts.join(", "));
@@ -1296,6 +1346,10 @@ impl<'a> JsEmitter<'a> {
         result = { httpStatus: 404, body: { status: "not_found" } };
       } else if (err instanceof __NoonDenied) {
         result = { httpStatus: 403, body: { status: "denied" } };
+      } else if (err && (err.errcode === 2067 || err.errcode === 1555)) {
+        result = { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
+      } else if (err && err.errcode === 787) {
+        result = { httpStatus: 409, body: { status: "conflict", reason: "foreign_key_violation" } };
       } else {
         throw err;
       }
@@ -1315,6 +1369,532 @@ impl<'a> JsEmitter<'a> {
 "#,
         );
 
+        out
+    }
+
+    fn emit_server_queries_and_derives(&mut self) -> String {
+        let mut out = String::new();
+        let prev_vc = self.in_view_or_compute;
+        self.in_view_or_compute = false;
+
+        for &d_idx in &self.tir.derive_order {
+            let info = self.tir.derives[d_idx].clone();
+            if info.kind != DeriveKind::Relational || info.uses_client {
+                continue;
+            }
+            let decl = self
+                .tir
+                .ast
+                .items
+                .iter()
+                .find_map(|item| match &item.kind {
+                    ast::ItemKind::Derive(d) if d.name.name == info.name => Some(d.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            self.push_vars();
+            let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
+            for (pn, pt) in &info.params {
+                self.bind_var(pn, pt.clone());
+                pnames.push(pn.clone());
+            }
+            let body = self.emit_block_returning(&decl.body, true);
+            self.pop_vars();
+            out.push_str(&format!(
+                "function srv_derive_{}({}) {{\n{body}\n}}\n\n",
+                info.name,
+                pnames.join(", ")
+            ));
+        }
+
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::Query(q) = &item.kind {
+                let q_idx = self.tir.query_by_name[&q.name.name];
+                let info = self.tir.queries[q_idx].clone();
+                self.push_vars();
+                let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
+                for (pn, pt) in &info.params {
+                    self.bind_var(pn, pt.clone());
+                    pnames.push(pn.clone());
+                }
+                let body = self.emit_block_returning(&q.body, true);
+                self.pop_vars();
+                out.push_str(&format!(
+                    "function srv_query_{}({}) {{\n{body}\n}}\n\n",
+                    info.name,
+                    pnames.join(", ")
+                ));
+            }
+        }
+
+        self.in_view_or_compute = prev_vc;
+        out
+    }
+
+    fn emit_load_auth_user(&self) -> String {
+        if let Some(u_idx) = self.tir.auth_user {
+            let uname = &self.tir.entities[u_idx].name;
+            let usql = sql_table_name(uname);
+            format!(
+                "export function loadAuthUser(__host, userId) {{\n  return __srvGetRow(__host, {usql:?}, {uname:?}, userId);\n}}\n\n"
+            )
+        } else {
+            "export function loadAuthUser() { return null; }\n\n".to_string()
+        }
+    }
+
+    fn emit_wire_helpers(&self) -> String {
+        let mut out = String::new();
+        // Fail-closed per-table non-server column allowlist projectors.
+        out.push_str("const __TABLE_PROJECTORS = {\n");
+        for s in &self.tir.scopes {
+            let mut fields = vec!["id: r.id".to_string()];
+            for col in &s.columns {
+                if col.modifier != ColumnModifier::Server {
+                    fields.push(format!("{0}: r.{0}", col.name));
+                }
+            }
+            out.push_str(&format!(
+                "  {}: (r) => (r == null ? null : ({{ {} }})),\n",
+                s.name,
+                fields.join(", ")
+            ));
+        }
+        for e in &self.tir.entities {
+            if e.tier != StorageTier::Synced {
+                continue;
+            }
+            let mut fields = vec!["id: r.id".to_string()];
+            if e.scope.is_some() {
+                fields.push("_scope: r._scope".to_string());
+            }
+            for col in &e.columns {
+                if col.modifier != ColumnModifier::Server {
+                    fields.push(format!("{0}: r.{0}", col.name));
+                }
+            }
+            out.push_str(&format!(
+                "  {}: (r) => (r == null ? null : ({{ {} }})),\n",
+                e.name,
+                fields.join(", ")
+            ));
+        }
+        out.push_str("};\n\n");
+
+        // Enum/Struct metadata for recursive wire validation and projection.
+        out.push_str("const __ORDER_KEY_RE = /^[0-9A-Za-z]+$/;\n");
+        out.push_str("function __isSafeInt(v) { return typeof v === \"number\" && Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991; }\n");
+        out.push_str("function __validateVal(v, spec) {\n");
+        out.push_str("  if (!spec) return true;\n");
+        out.push_str("  switch (spec.k) {\n");
+        out.push_str("    case \"int\": case \"instant\": return __isSafeInt(v);\n");
+        out.push_str("    case \"float\": return typeof v === \"number\" && Number.isFinite(v);\n");
+        out.push_str("    case \"bool\": return typeof v === \"boolean\";\n");
+        out.push_str(
+            "    case \"string\": case \"id\": case \"table\": return typeof v === \"string\";\n",
+        );
+        out.push_str(
+            "    case \"order_key\": return typeof v === \"string\" && __ORDER_KEY_RE.test(v);\n",
+        );
+        out.push_str("    case \"unit\": return v === null;\n");
+        out.push_str("    case \"option\": return v === null || __validateVal(v, spec.inner);\n");
+        out.push_str("    case \"result\": return v !== null && typeof v === \"object\" && ((v.__tag === \"Ok\" && __validateVal(v.value, spec.ok)) || (v.__tag === \"Err\" && __validateVal(v.value, spec.err)));\n");
+        out.push_str("    case \"list\": return Array.isArray(v) && v.every((x) => __validateVal(x, spec.inner));\n");
+        out.push_str("    case \"record\": return v !== null && typeof v === \"object\" && !Array.isArray(v) && spec.fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
+        out.push_str(
+            "    case \"unit_enum\": return Number.isInteger(v) && v >= 0 && v < spec.count;\n",
+        );
+        out.push_str("    case \"payload_enum\": {\n");
+        out.push_str("      if (v === null || typeof v !== \"object\" || typeof v.__tag !== \"string\") return false;\n");
+        out.push_str("      const fields = spec.variants[v.__tag];\n");
+        out.push_str("      if (!fields) return false;\n");
+        out.push_str("      return fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
+        out.push_str("    }\n");
+        out.push_str("    default: return false;\n");
+        out.push_str("  }\n}\n\n");
+
+        out.push_str("function __projectVal(v, spec) {\n");
+        out.push_str("  if (v === null || v === undefined || !spec) return v ?? null;\n");
+        out.push_str("  switch (spec.k) {\n");
+        out.push_str("    case \"table\": return __TABLE_PROJECTORS[spec.name] ? __TABLE_PROJECTORS[spec.name](v) : v;\n");
+        out.push_str(
+            "    case \"option\": return v === null ? null : __projectVal(v, spec.inner);\n",
+        );
+        out.push_str("    case \"result\": return v.__tag === \"Ok\" ? { __tag: \"Ok\", value: __projectVal(v.value, spec.ok) } : { __tag: \"Err\", value: __projectVal(v.value, spec.err) };\n");
+        out.push_str("    case \"list\": return v.map((x) => __projectVal(x, spec.inner));\n");
+        out.push_str("    case \"record\": {\n");
+        out.push_str("      const o = {};\n");
+        out.push_str("      for (const [n, s] of spec.fields) o[n] = __projectVal(v[n], s);\n");
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    case \"payload_enum\": {\n");
+        out.push_str("      const fields = spec.variants[v.__tag] || [];\n");
+        out.push_str("      const o = { __tag: v.__tag };\n");
+        out.push_str("      for (const [n, s] of fields) o[n] = __projectVal(v[n], s);\n");
+        out.push_str("      return o;\n");
+        out.push_str("    }\n");
+        out.push_str("    default: return v;\n");
+        out.push_str("  }\n}\n\n");
+        out
+    }
+
+    fn emit_ty_spec(&self, ty: &Ty) -> String {
+        match ty {
+            Ty::Int => "{ k: \"int\" }".into(),
+            Ty::Float => "{ k: \"float\" }".into(),
+            Ty::Bool => "{ k: \"bool\" }".into(),
+            Ty::String => "{ k: \"string\" }".into(),
+            Ty::Instant => "{ k: \"instant\" }".into(),
+            Ty::OrderKey => "{ k: \"order_key\" }".into(),
+            Ty::Unit => "{ k: \"unit\" }".into(),
+            Ty::Id(_) => "{ k: \"id\" }".into(),
+            Ty::Scope(i) => format!("{{ k: \"table\", name: {:?} }}", self.tir.scopes[*i].name),
+            Ty::Entity(i) => format!("{{ k: \"table\", name: {:?} }}", self.tir.entities[*i].name),
+            Ty::Option(inner) => {
+                format!("{{ k: \"option\", inner: {} }}", self.emit_ty_spec(inner))
+            }
+            Ty::Result(ok, err) => format!(
+                "{{ k: \"result\", ok: {}, err: {} }}",
+                self.emit_ty_spec(ok),
+                self.emit_ty_spec(err)
+            ),
+            Ty::List(inner) => format!("{{ k: \"list\", inner: {} }}", self.emit_ty_spec(inner)),
+            Ty::NamedTuple(fs) => {
+                let parts: Vec<String> = fs
+                    .iter()
+                    .map(|(n, t)| format!("[{n:?}, {}]", self.emit_ty_spec(t)))
+                    .collect();
+                format!("{{ k: \"record\", fields: [{}] }}", parts.join(", "))
+            }
+            Ty::Struct(i) => {
+                let parts: Vec<String> = self.tir.structs[*i]
+                    .fields
+                    .iter()
+                    .map(|(n, t, _)| format!("[{n:?}, {}]", self.emit_ty_spec(t)))
+                    .collect();
+                format!("{{ k: \"record\", fields: [{}] }}", parts.join(", "))
+            }
+            Ty::Enum(i) => {
+                let e = &self.tir.enums[*i];
+                if e.is_unit {
+                    format!("{{ k: \"unit_enum\", count: {} }}", e.variants.len())
+                } else {
+                    let vparts: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            let fparts: Vec<String> = v
+                                .fields
+                                .iter()
+                                .map(|(n, t, _)| format!("[{n:?}, {}]", self.emit_ty_spec(t)))
+                                .collect();
+                            format!("{}: [{}]", v.name, fparts.join(", "))
+                        })
+                        .collect();
+                    format!(
+                        "{{ k: \"payload_enum\", variants: {{ {} }} }}",
+                        vparts.join(", ")
+                    )
+                }
+            }
+            _ => "{ k: \"unit\" }".into(),
+        }
+    }
+
+    fn emit_server_actions(&mut self) -> String {
+        let mut out = String::new();
+        let mut action_entries = Vec::new();
+        let prev_sa = self.in_server_action;
+        self.in_server_action = true;
+
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::ServerAction(a) = &item.kind {
+                let a_idx = self.tir.server_action_by_name[&a.name.name];
+                let info = self.tir.server_actions[a_idx].clone();
+
+                // Emit policy function for this server action.
+                out.push_str(&format!(
+                    "function policy_action_{}(__host, __viewer, action, __args) {{\n",
+                    info.name
+                ));
+                if let Some(pol) = self
+                    .tir
+                    .policy_for(PolicyTarget::ServerAction(a_idx))
+                    .cloned()
+                {
+                    out.push_str("  let __allowed = false;\n  let __forbidden = false;\n");
+                    for rule in &pol.rules {
+                        let act_check = "action === \"call\"";
+                        let aud_check = match rule.audience {
+                            PolicyAudience::User => "__viewer !== null",
+                            PolicyAudience::Public | PolicyAudience::Any => "true",
+                        };
+                        let flag = match rule.effect {
+                            PolicyEffect::Allow => "__allowed = true;",
+                            PolicyEffect::Forbid => "__forbidden = true;",
+                        };
+                        if let Some(cond) = &rule.condition {
+                            self.push_vars();
+                            let mut bindings = Vec::new();
+                            for (pname, pty) in &info.params {
+                                self.bind_var(pname, pty.clone());
+                                bindings.push(format!("const {pname} = __args[{pname:?}];"));
+                            }
+                            if rule.audience == PolicyAudience::User
+                                && let Some(p0) = rule.params.first()
+                                && p0.name != "_"
+                            {
+                                self.bind_var(&p0.name, Ty::Viewer);
+                                bindings.push(format!("const {} = __viewer;", p0.name));
+                            }
+                            let prev_in_sa = self.in_server_action;
+                            self.in_server_action = false;
+                            let cond_js = self.emit_expr(cond);
+                            self.in_server_action = prev_in_sa;
+                            self.pop_vars();
+                            out.push_str(&format!(
+                                "  if ({act_check} && ({aud_check})) {{ {} if ({cond_js}) {{ {flag} }} }}\n",
+                                bindings.join(" ")
+                            ));
+                        } else {
+                            out.push_str(&format!(
+                                "  if ({act_check} && ({aud_check})) {{ {flag} }}\n"
+                            ));
+                        }
+                    }
+                    out.push_str("  return __allowed && !__forbidden;\n}\n\n");
+                } else {
+                    out.push_str("  return false;\n}\n\n");
+                }
+
+                // Emit async server action body function.
+                self.push_vars();
+                out.push_str(&format!(
+                    "async function act_{}(__host, __viewer, __args, __rt) {{\n",
+                    info.name
+                ));
+                out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
+                for (pname, pty) in &info.params {
+                    self.bind_var(pname, pty.clone());
+                    out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+                }
+                let body = self.emit_block_returning(&a.body, info.ret != Ty::Unit);
+                out.push_str(&body);
+                out.push_str("\n}\n\n");
+                self.pop_vars();
+
+                // Emit action metadata descriptor (param specs, table resolvers, return spec).
+                let mut param_specs = Vec::new();
+                let mut table_resolvers = Vec::new();
+                for (pname, pty) in &info.params {
+                    param_specs.push(format!("[{pname:?}, {}]", self.emit_ty_spec(pty)));
+                    match pty {
+                        Ty::Scope(s_idx) => {
+                            let sname = &self.tir.scopes[*s_idx].name;
+                            let ssql = sql_table_name(sname);
+                            table_resolvers.push(format!(
+                                "{{ name: {pname:?}, table: {sname:?}, sql: {ssql:?}, policy: policy_{sname} }}"
+                            ));
+                        }
+                        Ty::Entity(e_idx) => {
+                            let ename = &self.tir.entities[*e_idx].name;
+                            let esql = sql_table_name(ename);
+                            table_resolvers.push(format!(
+                                "{{ name: {pname:?}, table: {ename:?}, sql: {esql:?}, policy: policy_{ename} }}"
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                let ret_spec = self.emit_ty_spec(&info.ret);
+                action_entries.push(format!(
+                    "  {0}: {{ fn: act_{0}, policy: policy_action_{0}, params: [{1}], resolvers: [{2}], ret: {ret_spec} }},",
+                    info.name,
+                    param_specs.join(", "),
+                    table_resolvers.join(", ")
+                ));
+            }
+        }
+        self.in_server_action = prev_sa;
+
+        out.push_str("const __SERVER_ACTIONS = {\n");
+        for entry in &action_entries {
+            out.push_str(entry);
+            out.push('\n');
+        }
+        out.push_str("};\n\n");
+
+        out.push_str(
+            r#"export async function executeServerAction(__host, __viewer, payload, reqOpts = {}) {
+  const { schema_version, action, args } = payload || {};
+  if (schema_version !== SCHEMA_VERSION) {
+    return { httpStatus: 409, body: { status: "schema_mismatch" } };
+  }
+  const desc = typeof action === "string" ? __SERVER_ACTIONS[action] : null;
+  if (!desc) {
+    return { httpStatus: 400, body: { status: "error", message: "unknown action" } };
+  }
+  const rawArgs = args === undefined ? {} : args;
+  if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
+    return { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
+  }
+  for (const [pname, pspec] of desc.params) {
+    if (!Object.prototype.hasOwnProperty.call(rawArgs, pname) || !__validateVal(rawArgs[pname], pspec)) {
+      return { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
+    }
+  }
+
+  // Resolve synced entity/scope parameters with Action::Read BEFORE evaluating policy ActionName.
+  const resolvedArgs = { ...rawArgs };
+  for (const r of desc.resolvers) {
+    const row = __srvGetRow(__host, r.sql, r.table, rawArgs[r.name]);
+    if (!row || !r.policy(__host, __viewer, "read", row)) {
+      return { httpStatus: 404, body: { status: "not_found" } };
+    }
+    resolvedArgs[r.name] = row;
+  }
+
+  if (!desc.policy(__host, __viewer, "call", resolvedArgs)) {
+    return { httpStatus: 403, body: { status: "denied", reason: "policy" } };
+  }
+
+  const secureCookies = reqOpts.secureCookies === true;
+  let txOpen = false;
+  let didAwait = false;
+  let sessionEffect = null;
+  let sessionChanged = false;
+  let activeTokenHash = __viewer ? __viewer.tokenHash : null;
+
+  function ensureTx() {
+    if (txOpen) return;
+    __host.sql.exec("BEGIN IMMEDIATE");
+    txOpen = true;
+    if (didAwait && __viewer && __viewer.tokenHash) {
+      const now = __host.clock.now();
+      const srow = __host.sql.get(
+        "SELECT token_hash, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
+        [__viewer.tokenHash]
+      );
+      if (!srow || srow.expires_at <= now || srow.created_at + SESSION_ABSOLUTE_TTL_MS <= now) {
+        if (!desc.policy(__host, null, "call", resolvedArgs)) {
+          throw new __NoonDenied();
+        }
+      }
+    }
+  }
+
+  function markAwait() {
+    didAwait = true;
+  }
+
+  function sessionCreate(user) {
+    ensureTx();
+    const uid = idOf(user);
+    if (activeTokenHash) {
+      __host.sql.run("DELETE FROM noon_sessions WHERE token_hash = ?", [activeTokenHash]);
+    }
+    const token = __host.crypto.randomBytes(32).toString("base64url");
+    const tokenHash = __host.crypto.sha256Hex(token);
+    const now = __host.clock.now();
+    const expiresAt = now + SESSION_IDLE_TTL_MS;
+    __host.sql.run(
+      "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+      [tokenHash, uid, now, expiresAt]
+    );
+    activeTokenHash = tokenHash;
+    sessionEffect = {
+      setCookie: formatSessionCookie(token, expiresAt, now, secureCookies),
+      clearSiteData: false,
+    };
+    sessionChanged = true;
+  }
+
+  function sessionRevoke() {
+    ensureTx();
+    if (activeTokenHash) {
+      __host.sql.run("DELETE FROM noon_sessions WHERE token_hash = ?", [activeTokenHash]);
+      activeTokenHash = null;
+    }
+    sessionEffect = {
+      setCookie: formatClearSessionCookie(secureCookies),
+      clearSiteData: true,
+    };
+    sessionChanged = true;
+  }
+
+  function sessionRevokeAll(user) {
+    ensureTx();
+    const uid = idOf(user);
+    __host.sql.run("DELETE FROM noon_sessions WHERE user_id = ?", [uid]);
+    if (__viewer && __viewer.id === uid) {
+      activeTokenHash = null;
+      sessionEffect = {
+        setCookie: formatClearSessionCookie(secureCookies),
+        clearSiteData: true,
+      };
+      sessionChanged = true;
+    }
+  }
+
+  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll };
+  try {
+    const rawVal = await desc.fn(__host, __viewer, resolvedArgs, rt);
+    if (txOpen) {
+      __host.sql.exec("COMMIT");
+      txOpen = false;
+    }
+    const value = __projectVal(rawVal === undefined ? null : rawVal, desc.ret);
+    return {
+      httpStatus: 200,
+      body: { status: "ok", value, session_changed: sessionChanged },
+      sessionEffect,
+    };
+  } catch (err) {
+    if (txOpen) {
+      try { __host.sql.exec("ROLLBACK"); } catch {}
+      txOpen = false;
+    }
+    if (err instanceof __NoonNotFound) {
+      return { httpStatus: 404, body: { status: "not_found" } };
+    }
+    if (err instanceof __NoonDenied) {
+      return { httpStatus: 403, body: { status: "denied", reason: "policy" } };
+    }
+    if (err && (err.errcode === 2067 || err.errcode === 1555)) {
+      return { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
+    }
+    if (err && err.errcode === 787) {
+      return { httpStatus: 409, body: { status: "conflict", reason: "foreign_key_violation" } };
+    }
+    return {
+      httpStatus: 500,
+      body: { status: "error", message: (err && (err.noonTrap || err.message)) || "internal error" },
+    };
+  }
+}
+
+"#,
+        );
+
+        out
+    }
+
+    fn emit_route_auth_gates(&self) -> String {
+        let mut out = String::from("export function checkRouteAuthGate(matched, __viewer) {\n");
+        for route in &self.tir.routes {
+            if let Some(gate) = route.auth_gate {
+                let vname = &self.tir.views[route.view_idx].name;
+                let target_path = &self.tir.routes[gate.target_route_idx].path;
+                let cond = match gate.kind {
+                    ast::RouteAuthGateKind::Unauthenticated => "__viewer === null",
+                    ast::RouteAuthGateKind::Authenticated => "__viewer !== null",
+                };
+                out.push_str(&format!(
+                    "  if (matched.name === {vname:?} && ({cond})) return {target_path:?};\n"
+                ));
+            }
+        }
+        out.push_str("  return null;\n}\n\n");
         out
     }
 
@@ -1529,8 +2109,17 @@ impl<'a> JsEmitter<'a> {
                 out.push_str("      }\n");
             }
 
+            let viewer_stmt = if let Some(u_idx) = self.tir.auth_user {
+                let uname = &self.tir.entities[u_idx].name;
+                format!(
+                    "      const __snapViewer = __viewer && __viewer.user && policy_{uname}(__host, __viewer, \"read\", __viewer.user) ? __TABLE_PROJECTORS[{uname:?}](__viewer.user) : null;\n"
+                )
+            } else {
+                "      const __snapViewer = null;\n".to_string()
+            };
+            out.push_str(&viewer_stmt);
             out.push_str("      __host.sql.exec(\"COMMIT\");\n");
-            out.push_str("      return { status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices };\n");
+            out.push_str("      return { status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices, viewer: __snapViewer };\n");
             out.push_str("    }\n");
         }
         out.push_str("    __host.sql.exec(\"COMMIT\");\n    return { status: \"not_found\" };\n");
@@ -1558,6 +2147,16 @@ impl<'a> JsEmitter<'a> {
     }
 
     pub fn emit_block_returning(&mut self, block: &ast::Block, returns_val: bool) -> String {
+        self.emit_block_returning_indent(block, returns_val, 2)
+    }
+
+    fn emit_block_returning_indent(
+        &mut self,
+        block: &ast::Block,
+        returns_val: bool,
+        indent: usize,
+    ) -> String {
+        let pad = " ".repeat(indent);
         let mut lines = Vec::new();
         let len = block.stmts.len();
         for (i, stmt) in block.stmts.iter().enumerate() {
@@ -1565,12 +2164,193 @@ impl<'a> JsEmitter<'a> {
             if is_last && returns_val {
                 match &stmt.kind {
                     StmtKind::Expr(e) if !self.tir.entity_ops.contains_key(&e.span) => {
-                        lines.push(format!("  return {};", self.emit_expr(e)));
+                        match &e.kind {
+                            ExprKind::If {
+                                cond,
+                                negate,
+                                then_block,
+                                else_block,
+                            } => {
+                                let c = self.emit_expr(cond);
+                                let test = if *negate { format!("!({c})") } else { c };
+                                self.push_vars();
+                                let t =
+                                    self.emit_block_returning_indent(then_block, true, indent + 2);
+                                self.pop_vars();
+                                if let Some(eb) = else_block {
+                                    self.push_vars();
+                                    let e_str =
+                                        self.emit_block_returning_indent(eb, true, indent + 2);
+                                    self.pop_vars();
+                                    lines.push(format!(
+                                    "{pad}if ({test}) {{\n{t}\n{pad}}} else {{\n{e_str}\n{pad}}}"
+                                ));
+                                } else {
+                                    lines.push(format!("{pad}if ({test}) {{\n{t}\n{pad}}}"));
+                                }
+                            }
+                            ExprKind::Case {
+                                subject,
+                                arms,
+                                else_block,
+                            } => {
+                                let subj_ty = self.infer_expr_ty(subject);
+                                let subj = self.emit_expr(subject);
+                                let mut out = format!("{pad}{{\n{pad}  const __subj = {subj};\n");
+                                for (ai, arm) in arms.iter().enumerate() {
+                                    let kw = if ai == 0 { "if" } else { "else if" };
+                                    let conds: Vec<String> = arm
+                                        .patterns
+                                        .iter()
+                                        .map(|pat| self.emit_pattern_cond("__subj", pat))
+                                        .collect();
+                                    out.push_str(&format!(
+                                        "{pad}  {kw} ({}) {{\n",
+                                        conds.join(" || ")
+                                    ));
+                                    self.push_vars();
+                                    if arm.patterns.len() == 1 {
+                                        out.push_str(&self.emit_pattern_bindings(
+                                            "__subj",
+                                            &arm.patterns[0],
+                                            &subj_ty,
+                                        ));
+                                    }
+                                    out.push_str(&self.emit_block_returning_indent(
+                                        &arm.body,
+                                        true,
+                                        indent + 4,
+                                    ));
+                                    self.pop_vars();
+                                    out.push_str(&format!("\n{pad}  }}\n"));
+                                }
+                                if let Some(eb) = else_block {
+                                    out.push_str(&format!("{pad}  else {{\n"));
+                                    self.push_vars();
+                                    out.push_str(&self.emit_block_returning_indent(
+                                        eb,
+                                        true,
+                                        indent + 4,
+                                    ));
+                                    self.pop_vars();
+                                    out.push_str(&format!("\n{pad}  }}\n"));
+                                }
+                                out.push_str(&format!("{pad}}}"));
+                                lines.push(out);
+                            }
+                            _ => lines.push(format!("{pad}return {};", self.emit_expr(e))),
+                        }
                     }
-                    _ => lines.push(self.emit_stmt(stmt, 2)),
+                    _ => lines.push(self.emit_stmt(stmt, indent)),
                 }
             } else {
-                lines.push(self.emit_stmt(stmt, 2));
+                lines.push(self.emit_stmt(stmt, indent));
+            }
+        }
+        lines.join("\n")
+    }
+
+    fn emit_block_assigning(
+        &mut self,
+        block: &ast::Block,
+        target_var: &str,
+        indent: usize,
+    ) -> String {
+        let pad = " ".repeat(indent);
+        let mut lines = Vec::new();
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let is_last = i + 1 == len;
+            if is_last {
+                match &stmt.kind {
+                    StmtKind::Expr(e) if !self.tir.entity_ops.contains_key(&e.span) => {
+                        match &e.kind {
+                            ExprKind::If {
+                                cond,
+                                negate,
+                                then_block,
+                                else_block,
+                            } => {
+                                let c = self.emit_expr(cond);
+                                let test = if *negate { format!("!({c})") } else { c };
+                                self.push_vars();
+                                let t =
+                                    self.emit_block_assigning(then_block, target_var, indent + 2);
+                                self.pop_vars();
+                                if let Some(eb) = else_block {
+                                    self.push_vars();
+                                    let e_str =
+                                        self.emit_block_assigning(eb, target_var, indent + 2);
+                                    self.pop_vars();
+                                    lines.push(format!(
+                                        "{pad}if ({test}) {{\n{t}\n{pad}}} else {{\n{e_str}\n{pad}}}"
+                                    ));
+                                } else {
+                                    lines.push(format!("{pad}if ({test}) {{\n{t}\n{pad}}}"));
+                                }
+                            }
+                            ExprKind::Case {
+                                subject,
+                                arms,
+                                else_block,
+                            } => {
+                                let subj_ty = self.infer_expr_ty(subject);
+                                let subj = self.emit_expr(subject);
+                                let mut out = format!("{pad}{{\n{pad}  const __subj = {subj};\n");
+                                for (ai, arm) in arms.iter().enumerate() {
+                                    let kw = if ai == 0 { "if" } else { "else if" };
+                                    let conds: Vec<String> = arm
+                                        .patterns
+                                        .iter()
+                                        .map(|pat| self.emit_pattern_cond("__subj", pat))
+                                        .collect();
+                                    out.push_str(&format!(
+                                        "{pad}  {kw} ({}) {{\n",
+                                        conds.join(" || ")
+                                    ));
+                                    self.push_vars();
+                                    if arm.patterns.len() == 1 {
+                                        let binds = self.emit_pattern_bindings(
+                                            "__subj",
+                                            &arm.patterns[0],
+                                            &subj_ty,
+                                        );
+                                        if !binds.is_empty() {
+                                            for line in binds.lines() {
+                                                out.push_str(&format!("{pad}  {line}\n"));
+                                            }
+                                        }
+                                    }
+                                    let body_s = self.emit_block_assigning(
+                                        &arm.body,
+                                        target_var,
+                                        indent + 4,
+                                    );
+                                    self.pop_vars();
+                                    out.push_str(&body_s);
+                                    out.push('\n');
+                                    out.push_str(&format!("{pad}  }}\n"));
+                                }
+                                if let Some(eb) = else_block {
+                                    out.push_str(&format!("{pad}  else {{\n"));
+                                    self.push_vars();
+                                    let body_s =
+                                        self.emit_block_assigning(eb, target_var, indent + 4);
+                                    self.pop_vars();
+                                    out.push_str(&body_s);
+                                    out.push('\n');
+                                    out.push_str(&format!("{pad}  }}\n"));
+                                }
+                                out.push_str(&format!("{pad}}}"));
+                                lines.push(out);
+                            }
+                            _ => lines.push(format!("{pad}{target_var} = {};", self.emit_expr(e))),
+                        }
+                    }
+                    _ => lines.push(self.emit_stmt(stmt, indent)),
+                }
+            } else {
+                lines.push(self.emit_stmt(stmt, indent));
             }
         }
         lines.join("\n")
@@ -1583,20 +2363,42 @@ impl<'a> JsEmitter<'a> {
                 target, op, value, ..
             } => match target {
                 AssignTarget::Local(ident) => {
-                    let v_js = self.emit_expr(value);
                     let already_declared = self.lookup_var_ty(&ident.name).is_some();
-                    if !already_declared && *op == AssignOp::Assign {
+                    if *op == AssignOp::Assign
+                        && ident.name != "_"
+                        && matches!(value.kind, ExprKind::If { .. } | ExprKind::Case { .. })
+                    {
                         let ty = self.infer_expr_ty(value);
-                        self.bind_var(&ident.name, ty);
-                        let kw = if *self.tir.local_mutated.get(&ident.span).unwrap_or(&false) {
-                            "let"
-                        } else {
-                            "const"
+                        let synth_block = ast::Block {
+                            stmts: vec![Stmt {
+                                kind: StmtKind::Expr(value.clone()),
+                                span: value.span,
+                            }],
+                            span: value.span,
                         };
-                        format!("{pad}{kw} {} = {v_js};", ident.name)
+                        let assign_js =
+                            self.emit_block_assigning(&synth_block, &ident.name, indent);
+                        if !already_declared {
+                            self.bind_var(&ident.name, ty);
+                            format!("{pad}let {};\n{assign_js}", ident.name)
+                        } else {
+                            assign_js
+                        }
                     } else {
-                        let rhs = self.emit_compound_rhs(&ident.name, *op, &v_js);
-                        format!("{pad}{} = {rhs};", ident.name)
+                        let v_js = self.emit_expr(value);
+                        if !already_declared && *op == AssignOp::Assign {
+                            let ty = self.infer_expr_ty(value);
+                            self.bind_var(&ident.name, ty);
+                            let kw = if *self.tir.local_mutated.get(&ident.span).unwrap_or(&false) {
+                                "let"
+                            } else {
+                                "const"
+                            };
+                            format!("{pad}{kw} {} = {v_js};", ident.name)
+                        } else {
+                            let rhs = self.emit_compound_rhs(&ident.name, *op, &v_js);
+                            format!("{pad}{} = {rhs};", ident.name)
+                        }
                     }
                 }
                 AssignTarget::ResourceField { resource, field } => {
@@ -1703,7 +2505,9 @@ impl<'a> JsEmitter<'a> {
             }
             StmtKind::Navigate { target } => {
                 let t = self.emit_expr(target);
-                format!("{pad}await __ctx.host.navigate({t});")
+                format!(
+                    "{pad}if (__ctx.inv) __ctx.inv.navigated = true;\n{pad}await __ctx.host.navigate({t});"
+                )
             }
             StmtKind::Expr(e) => {
                 if let Some(&op) = self.tir.entity_ops.get(&e.span) {
@@ -1995,11 +2799,18 @@ impl<'a> JsEmitter<'a> {
             col_names.join(", ")
         );
 
-        format!(
-            "{pad}{{\n{pad}  const __newRow = {{ __noon_table: {tname:?}, {} }};\n{pad}  if (!policy_{tname}(__host, __viewer, \"insert\", __newRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({insert_sql:?}, [{}]);\n{pad}}}",
-            obj_fields.join(", "),
-            col_vals.join(", ")
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  __host.sql.run({insert_sql:?}, [{}]);\n{pad}}}",
+                col_vals.join(", ")
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __newRow = {{ __noon_table: {tname:?}, {} }};\n{pad}  if (!policy_{tname}(__host, __viewer, \"insert\", __newRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({insert_sql:?}, [{}]);\n{pad}}}",
+                obj_fields.join(", "),
+                col_vals.join(", ")
+            )
+        }
     }
 
     fn emit_update_stmt(&mut self, target: &Expr, args: &[CallArg], indent: usize) -> String {
@@ -2047,11 +2858,18 @@ impl<'a> JsEmitter<'a> {
             set_clauses.join(", ")
         );
 
-        format!(
-            "{pad}{{\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur || !policy_{tname}(__host, __viewer, \"read\", __cur)) throw new __NoonNotFound();\n{pad}  if (!policy_{tname}(__host, __viewer, \"update\", __cur)) throw new __NoonDenied();\n{pad}  const __next = {{ ...__cur, {} }};\n{pad}  if (!policy_{tname}(__host, __viewer, \"update\", __next)) throw new __NoonDenied();\n{pad}  __host.sql.run({update_sql:?}, [{}, __cur.id]);\n{pad}}}",
-            patch_fields.join(", "),
-            set_vals.join(", ")
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur) throw new __NoonNotFound();\n{pad}  __host.sql.run({update_sql:?}, [{}, __cur.id]);\n{pad}}}",
+                set_vals.join(", ")
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur || !policy_{tname}(__host, __viewer, \"read\", __cur)) throw new __NoonNotFound();\n{pad}  if (!policy_{tname}(__host, __viewer, \"update\", __cur)) throw new __NoonDenied();\n{pad}  const __next = {{ ...__cur, {} }};\n{pad}  if (!policy_{tname}(__host, __viewer, \"update\", __next)) throw new __NoonDenied();\n{pad}  __host.sql.run({update_sql:?}, [{}, __cur.id]);\n{pad}}}",
+                patch_fields.join(", "),
+                set_vals.join(", ")
+            )
+        }
     }
 
     fn emit_despawn_stmt(&mut self, target: &Expr, indent: usize) -> String {
@@ -2068,9 +2886,15 @@ impl<'a> JsEmitter<'a> {
         let target_js = self.emit_expr(target);
         let del_sql = format!("DELETE FROM {sql_tbl} WHERE id = ?");
 
-        format!(
-            "{pad}{{\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur || !policy_{tname}(__host, __viewer, \"read\", __cur)) throw new __NoonNotFound();\n{pad}  if (!policy_{tname}(__host, __viewer, \"delete\", __cur)) throw new __NoonDenied();\n{pad}  __host.sql.run({del_sql:?}, [__cur.id]);\n{pad}}}"
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur) throw new __NoonNotFound();\n{pad}  __host.sql.run({del_sql:?}, [__cur.id]);\n{pad}}}"
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target_js}));\n{pad}  if (!__cur || !policy_{tname}(__host, __viewer, \"read\", __cur)) throw new __NoonNotFound();\n{pad}  if (!policy_{tname}(__host, __viewer, \"delete\", __cur)) throw new __NoonDenied();\n{pad}  __host.sql.run({del_sql:?}, [__cur.id]);\n{pad}}}"
+            )
+        }
     }
 
     fn emit_set_component_stmt(
@@ -2133,11 +2957,18 @@ impl<'a> JsEmitter<'a> {
             )
         };
 
-        format!(
-            "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  const __existing = __srvGetComp(__host, {comp_sql:?}, {comp_name:?}, __tRow.id);\n{pad}  const __cRow = {{ {} }};\n{pad}  const __act = __existing ? \"update\" : \"insert\";\n{pad}  if (!policy_{comp_name}(__host, __viewer, __act, __tRow.id, __cRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({sql:?}, [{}]);\n{pad}}}",
-            obj_fields.join(", "),
-            col_vals.join(", ")
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow) throw new __NoonNotFound();\n{pad}  __host.sql.run({sql:?}, [{}]);\n{pad}}}",
+                col_vals.join(", ")
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  const __existing = __srvGetComp(__host, {comp_sql:?}, {comp_name:?}, __tRow.id);\n{pad}  const __cRow = {{ {} }};\n{pad}  const __act = __existing ? \"update\" : \"insert\";\n{pad}  if (!policy_{comp_name}(__host, __viewer, __act, __tRow.id, __cRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({sql:?}, [{}]);\n{pad}}}",
+                obj_fields.join(", "),
+                col_vals.join(", ")
+            )
+        }
     }
 
     fn emit_remove_component_stmt(&mut self, c_idx: usize, target: &Expr, indent: usize) -> String {
@@ -2149,9 +2980,15 @@ impl<'a> JsEmitter<'a> {
         let target_sql = sql_table_name(&target_name);
         let target_js = self.emit_expr(target);
         let del_sql = format!("DELETE FROM {comp_sql} WHERE entity_id = ?");
-        format!(
-            "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  const __existing = __srvGetComp(__host, {comp_sql:?}, {comp_name:?}, __tRow.id);\n{pad}  if (!__existing) {{\n{pad}    if (!policy_{target_name}(__host, __viewer, \"update\", __tRow)) throw new __NoonDenied();\n{pad}  }} else {{\n{pad}    if (!policy_{comp_name}(__host, __viewer, \"delete\", __tRow.id, __existing)) throw new __NoonDenied();\n{pad}    __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}  }}\n{pad}}}"
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow) throw new __NoonNotFound();\n{pad}  __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}}}"
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  const __existing = __srvGetComp(__host, {comp_sql:?}, {comp_name:?}, __tRow.id);\n{pad}  if (!__existing) {{\n{pad}    if (!policy_{target_name}(__host, __viewer, \"update\", __tRow)) throw new __NoonDenied();\n{pad}  }} else {{\n{pad}    if (!policy_{comp_name}(__host, __viewer, \"delete\", __tRow.id, __existing)) throw new __NoonDenied();\n{pad}    __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}  }}\n{pad}}}"
+            )
+        }
     }
 
     fn emit_remove_tag_stmt(&mut self, t_idx: usize, target: &Expr, indent: usize) -> String {
@@ -2166,9 +3003,15 @@ impl<'a> JsEmitter<'a> {
         let target_name = self.tir.table_name(target_ref).to_string();
         let target_sql = sql_table_name(&target_name);
         let del_sql = format!("DELETE FROM {tag_sql} WHERE entity_id = ?");
-        format!(
-            "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  if (!policy_{tag_name}(__host, __viewer, \"delete\", __tRow.id, __tRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}}}"
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow) throw new __NoonNotFound();\n{pad}  __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}}}"
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  if (!policy_{tag_name}(__host, __viewer, \"delete\", __tRow.id, __tRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({del_sql:?}, [__tRow.id]);\n{pad}}}"
+            )
+        }
     }
 
     fn emit_add_tag_stmt(&mut self, t_idx: usize, target: &Expr, indent: usize) -> String {
@@ -2183,9 +3026,15 @@ impl<'a> JsEmitter<'a> {
         let target_name = self.tir.table_name(target_ref).to_string();
         let target_sql = sql_table_name(&target_name);
         let ins_sql = format!("INSERT OR IGNORE INTO {tag_sql}(entity_id) VALUES (?)");
-        format!(
-            "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  if (!policy_{tag_name}(__host, __viewer, \"insert\", __tRow.id, __tRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({ins_sql:?}, [__tRow.id]);\n{pad}}}"
-        )
+        if self.in_server_action {
+            format!(
+                "{pad}{{\n{pad}  __ensureTx();\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow) throw new __NoonNotFound();\n{pad}  __host.sql.run({ins_sql:?}, [__tRow.id]);\n{pad}}}"
+            )
+        } else {
+            format!(
+                "{pad}{{\n{pad}  const __tRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, idOf({target_js}));\n{pad}  if (!__tRow || !policy_{target_name}(__host, __viewer, \"read\", __tRow)) throw new __NoonNotFound();\n{pad}  if (!policy_{tag_name}(__host, __viewer, \"insert\", __tRow.id, __tRow)) throw new __NoonDenied();\n{pad}  __host.sql.run({ins_sql:?}, [__tRow.id]);\n{pad}}}"
+            )
+        }
     }
 
     fn find_column_default(&self, table_name: &str, col_name: &str) -> Option<Expr> {
@@ -2279,10 +3128,19 @@ impl<'a> JsEmitter<'a> {
             ExprKind::Const(name) => name.clone(),
             ExprKind::TypeRef(name) => {
                 if self.tir.zero_arg_derive_calls.contains_key(&expr.span) {
+                    if self.side == EmitSide::Server && !self.in_view_or_compute {
+                        return format!("srv_derive_{name}(__host, __viewer)");
+                    }
                     return format!("derive_{name}(__store)");
                 }
+                if self.tir.query_by_name.contains_key(name) {
+                    if self.side == EmitSide::Server && !self.in_view_or_compute {
+                        return format!("srv_query_{name}(__host, __viewer)");
+                    }
+                    return format!("query_{name}(__store)");
+                }
                 match name.as_str() {
-                    "None" => "null".to_string(),
+                    "None" | "Unit" => "null".to_string(),
                     _ => name.clone(),
                 }
             }
@@ -2414,11 +3272,36 @@ impl<'a> JsEmitter<'a> {
             ExprKind::Field { target, field } => {
                 if let ExprKind::TypeRef(type_name) = &target.kind {
                     match (type_name.as_str(), field.name.as_str()) {
-                        ("Id", "new") => return "newUuidV7(__ctx.host)".to_string(),
-                        ("Instant", "now") => return "__ctx.host.clock.now()".to_string(),
+                        ("Id", "new") => {
+                            return if self.in_server_action {
+                                "newUuidV7(__host)".to_string()
+                            } else {
+                                "newUuidV7(__ctx.host)".to_string()
+                            };
+                        }
+                        ("Instant", "now") => {
+                            return if self.in_server_action {
+                                "__host.clock.now()".to_string()
+                            } else {
+                                "__ctx.host.clock.now()".to_string()
+                            };
+                        }
                         ("OrderKey", "first") => return "OrderKey.first()".to_string(),
+                        ("Viewer", "current") => {
+                            return if self.side == EmitSide::Server && !self.in_view_or_compute {
+                                "(__viewer ? __viewer.user : null)".to_string()
+                            } else {
+                                "__store.getViewer()".to_string()
+                            };
+                        }
+                        ("Session", "revoke") => return "__sessionRevoke()".to_string(),
                         ("Routes", view_name) => return format!("Routes.{view_name}()"),
                         _ => {}
+                    }
+                    if field.name == "pending?"
+                        && self.tir.server_action_by_name.contains_key(type_name)
+                    {
+                        return format!("__store.isActionPending({type_name:?})");
                     }
                     if self.tir.client_resource_by_name.contains_key(type_name) {
                         return format!("__store.resources.{type_name}.{}", field.name);
@@ -2443,6 +3326,8 @@ impl<'a> JsEmitter<'a> {
                             _ => format!("({t_js}).length"),
                         };
                     }
+                    "trim" => return format!("({t_js}).trim()"),
+                    "to_lower" => return format!("({t_js}).toLowerCase()"),
                     "to_i" => return format!("floatToInt({t_js})"),
                     "to_f" => return format!("floatCanon({t_js})"),
                     "to_s" => return self.emit_to_s_expr(target),
@@ -2452,6 +3337,10 @@ impl<'a> JsEmitter<'a> {
                     "to_ms" => return format!("({t_js})"),
                     "scope" => return format!("({t_js})._scope"),
                     _ => {}
+                }
+
+                if t_ty == Ty::Viewer && field.name != "id" {
+                    return format!("({t_js}).user.{}", field.name);
                 }
 
                 // Check if this field is a `stamped` column in view/compute context -> Stamped<T>!
@@ -2473,6 +3362,15 @@ impl<'a> JsEmitter<'a> {
                 ..
             } => self.emit_method_call(target, method, args),
             ExprKind::Call { callee, args, .. } => self.emit_call(callee, args),
+            ExprKind::CallAction { name, args, .. } => {
+                let a_idx = self.tir.server_action_by_name[&name.name];
+                let params = self.tir.server_actions[a_idx].params.clone();
+                let obj = self.emit_named_arg_object(&params, args);
+                format!(
+                    "(await __ctx.host.dispatchAction({:?}, {obj}, __ctx.inv))",
+                    name.name
+                )
+            }
             ExprKind::Index { target, index } => {
                 format!(
                     "listGet({}, {})",
@@ -2488,6 +3386,10 @@ impl<'a> JsEmitter<'a> {
             } => {
                 let c = self.emit_expr(cond);
                 let test = if *negate { format!("!({c})") } else { c };
+                let needs_async = self.block_contains_await(then_block)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| self.block_contains_await(eb));
                 self.push_vars();
                 let t = self.emit_block_returning(then_block, true);
                 self.pop_vars();
@@ -2499,7 +3401,13 @@ impl<'a> JsEmitter<'a> {
                 } else {
                     "  return undefined;".to_string()
                 };
-                format!("(() => {{\n  if ({test}) {{\n{t}\n  }} else {{\n{e}\n  }}\n}})()")
+                if needs_async {
+                    format!(
+                        "(await (async () => {{\n  if ({test}) {{\n{t}\n  }} else {{\n{e}\n  }}\n}})())"
+                    )
+                } else {
+                    format!("(() => {{\n  if ({test}) {{\n{t}\n  }} else {{\n{e}\n  }}\n}})()")
+                }
             }
             ExprKind::Case {
                 subject,
@@ -2508,7 +3416,15 @@ impl<'a> JsEmitter<'a> {
             } => {
                 let subj_ty = self.infer_expr_ty(subject);
                 let subj = self.emit_expr(subject);
-                let mut out = format!("(() => {{\n  const __subj = {subj};\n");
+                let needs_async = arms.iter().any(|a| self.block_contains_await(&a.body))
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| self.block_contains_await(eb));
+                let mut out = if needs_async {
+                    format!("(await (async () => {{\n  const __subj = {subj};\n")
+                } else {
+                    format!("(() => {{\n  const __subj = {subj};\n")
+                };
                 for (i, arm) in arms.iter().enumerate() {
                     let kw = if i == 0 { "if" } else { "else if" };
                     let conds: Vec<String> = arm
@@ -2536,7 +3452,11 @@ impl<'a> JsEmitter<'a> {
                     self.pop_vars();
                     out.push_str("\n  }\n");
                 }
-                out.push_str("})()");
+                if needs_async {
+                    out.push_str("})())");
+                } else {
+                    out.push_str("})()");
+                }
                 out
             }
             _ => "null".to_string(),
@@ -2557,12 +3477,48 @@ impl<'a> JsEmitter<'a> {
     fn emit_method_call(&mut self, target: &Expr, method: &ast::Ident, args: &[CallArg]) -> String {
         if let ExprKind::TypeRef(type_name) = &target.kind {
             match (type_name.as_str(), method.name.as_str()) {
-                ("Id", "new") => return "newUuidV7(__ctx.host)".to_string(),
-                ("Instant", "now") => return "__ctx.host.clock.now()".to_string(),
+                ("Id", "new") => {
+                    return if self.in_server_action {
+                        "newUuidV7(__host)".to_string()
+                    } else {
+                        "newUuidV7(__ctx.host)".to_string()
+                    };
+                }
+                ("Instant", "now") => {
+                    return if self.in_server_action {
+                        "__host.clock.now()".to_string()
+                    } else {
+                        "__ctx.host.clock.now()".to_string()
+                    };
+                }
                 ("OrderKey", "first") => return "OrderKey.first()".to_string(),
                 ("OrderKey", "after" | "before" | "between") => {
                     let a: Vec<String> = args.iter().map(|x| self.emit_expr(&x.value)).collect();
                     return format!("OrderKey.{}({})", method.name, a.join(", "));
+                }
+                ("Password", "hash") => {
+                    let pw = self.emit_expr(&args[0].value);
+                    return format!("(__markAwait(), await __host.crypto.hashPassword({pw}))");
+                }
+                ("Password", "verify") => {
+                    let params = vec![
+                        ("plaintext".to_string(), Ty::String),
+                        ("hash".to_string(), Ty::Option(Box::new(Ty::String))),
+                    ];
+                    let ordered = self.order_call_args(&params, args);
+                    return format!(
+                        "(__markAwait(), await __host.crypto.verifyPassword({}, {}))",
+                        ordered[0], ordered[1]
+                    );
+                }
+                ("Session", "create") => {
+                    let u = self.emit_expr(&args[0].value);
+                    return format!("__sessionCreate({u})");
+                }
+                ("Session", "revoke") => return "__sessionRevoke()".to_string(),
+                ("Session", "revoke_all") => {
+                    let u = self.emit_expr(&args[0].value);
+                    return format!("__sessionRevokeAll({u})");
                 }
                 ("Routes", view_name) => {
                     let v_idx = self.tir.view_by_name[view_name];
@@ -2579,7 +3535,17 @@ impl<'a> JsEmitter<'a> {
                     let bang = method.name == "get!";
                     if self.side == EmitSide::Server && !self.in_view_or_compute {
                         let sql_tbl = sql_table_name(type_name);
-                        if self.in_mutation {
+                        if self.in_server_action {
+                            if bang {
+                                return format!(
+                                    "(() => {{ const __r = __srvGetRow(__host, {sql_tbl:?}, {type_name:?}, {id_js}); if (!__r) throw new __NoonNotFound(); return __r; }})()"
+                                );
+                            } else {
+                                return format!(
+                                    "__srvGetRow(__host, {sql_tbl:?}, {type_name:?}, {id_js})"
+                                );
+                            }
+                        } else if self.in_mutation {
                             if bang {
                                 return format!(
                                     "(() => {{ const __r = __srvGetRow(__host, {sql_tbl:?}, {type_name:?}, {id_js}); if (!__r || !policy_{type_name}(__host, __viewer, \"read\", __r)) throw new __NoonNotFound(); return __r; }})()"
@@ -2605,6 +3571,8 @@ impl<'a> JsEmitter<'a> {
         let t_ty = self.infer_expr_ty(target);
         let t_js = self.emit_expr(target);
         match method.name.as_str() {
+            "trim" => format!("({t_js}).trim()"),
+            "to_lower" => format!("({t_js}).toLowerCase()"),
             "to_f" | "to_float" => format!("floatCanon({t_js})"),
             "to_i" | "to_int" => format!("floatToInt({t_js})"),
             "floor" => format!("floatFloor({t_js})"),
@@ -2674,9 +3642,25 @@ impl<'a> JsEmitter<'a> {
                 _ => {
                     if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
                         let params = self.tir.derives[d_idx].params.clone();
+                        if self.side == EmitSide::Server && !self.in_view_or_compute {
+                            let mut ordered = vec!["__host".to_string(), "__viewer".to_string()];
+                            ordered.extend(self.order_call_args(&params, args));
+                            return format!("srv_derive_{name}({})", ordered.join(", "));
+                        }
                         let mut ordered = vec!["__store".to_string()];
                         ordered.extend(self.order_call_args(&params, args));
                         return format!("derive_{name}({})", ordered.join(", "));
+                    }
+                    if let Some(&q_idx) = self.tir.query_by_name.get(name) {
+                        let params = self.tir.queries[q_idx].params.clone();
+                        if self.side == EmitSide::Server && !self.in_view_or_compute {
+                            let mut ordered = vec!["__host".to_string(), "__viewer".to_string()];
+                            ordered.extend(self.order_call_args(&params, args));
+                            return format!("srv_query_{name}({})", ordered.join(", "));
+                        }
+                        let mut ordered = vec!["__store".to_string()];
+                        ordered.extend(self.order_call_args(&params, args));
+                        return format!("query_{name}({})", ordered.join(", "));
                     }
                     if self.tir.struct_by_name.contains_key(name) {
                         let fs = self.emit_struct_fields(name, args);
@@ -2890,6 +3874,85 @@ impl<'a> JsEmitter<'a> {
     }
 
     pub fn infer_expr_ty(&self, expr: &Expr) -> Ty {
+        self.infer_expr_ty_with_env(expr, &[])
+    }
+
+    fn push_pattern_tys(&self, pat: &Pattern, subj_ty: &Ty, env: &mut Vec<(String, Ty)>) {
+        match &pat.kind {
+            PatternKind::PreludePayload {
+                variant,
+                binding: PatternBinding::Ident(id),
+            } => {
+                let inner_ty = match (variant.as_str(), subj_ty) {
+                    ("Some", Ty::Option(inner)) => (**inner).clone(),
+                    ("Ok", Ty::Result(ok, _)) => (**ok).clone(),
+                    ("Err", Ty::Result(_, err)) => (**err).clone(),
+                    _ => Ty::Error,
+                };
+                env.push((id.name.clone(), inner_ty));
+            }
+            PatternKind::EnumVariant {
+                enum_name,
+                variant,
+                fields,
+                positional,
+                ..
+            } => {
+                if enum_name.name == "Stamped" && variant.name == "Confirmed" {
+                    if let Some(PatternBinding::Ident(id)) = positional {
+                        let inner_ty = match subj_ty {
+                            Ty::Stamped(inner) => (**inner).clone(),
+                            _ => Ty::Error,
+                        };
+                        env.push((id.name.clone(), inner_ty));
+                    }
+                    return;
+                }
+                if let Some(&idx) = self.tir.enum_by_name.get(&enum_name.name)
+                    && let Some(v) = self.tir.enums[idx]
+                        .variants
+                        .iter()
+                        .find(|v| v.name == variant.name)
+                {
+                    for (fname, bind) in fields {
+                        if let PatternBinding::Ident(id) = bind
+                            && let Some((_, fty, _)) =
+                                v.fields.iter().find(|(n, _, _)| n == &fname.name)
+                        {
+                            env.push((id.name.clone(), fty.clone()));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn infer_block_ty(&self, block: &ast::Block, extra: &[(String, Ty)]) -> Ty {
+        let mut env = extra.to_vec();
+        let len = block.stmts.len();
+        for (i, stmt) in block.stmts.iter().enumerate() {
+            let is_last = i + 1 == len;
+            match &stmt.kind {
+                StmtKind::Assign {
+                    target: AssignTarget::Local(id),
+                    op: AssignOp::Assign,
+                    value,
+                    ..
+                } if !is_last => {
+                    let ty = self.infer_expr_ty_with_env(value, &env);
+                    env.push((id.name.clone(), ty));
+                }
+                StmtKind::Return(_) if is_last => return Ty::Never,
+                StmtKind::Expr(e) if is_last => return self.infer_expr_ty_with_env(e, &env),
+                _ if is_last => return Ty::Unit,
+                _ => {}
+            }
+        }
+        Ty::Unit
+    }
+
+    fn infer_expr_ty_with_env(&self, expr: &Expr, extra: &[(String, Ty)]) -> Ty {
         if let Some(rq) = self.tir.relational_queries.get(&expr.span) {
             if rq.is_any {
                 return Ty::Bool;
@@ -2906,6 +3969,9 @@ impl<'a> JsEmitter<'a> {
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Str(_) => Ty::String,
             ExprKind::Var(name) => {
+                if let Some((_, ty)) = extra.iter().rev().find(|(n, _)| n == name) {
+                    return ty.clone();
+                }
                 if let Some(&d_idx) = self.tir.zero_arg_def_calls.get(&expr.span) {
                     return self.tir.defs[d_idx].ret.clone();
                 }
@@ -2920,9 +3986,15 @@ impl<'a> JsEmitter<'a> {
                 .get(name)
                 .map(|&i| self.tir.consts[i].ty.clone())
                 .unwrap_or(Ty::Error),
-            ExprKind::TypeRef(_) => {
+            ExprKind::TypeRef(name) => {
+                if name == "Unit" {
+                    return Ty::Unit;
+                }
                 if let Some(&d_idx) = self.tir.zero_arg_derive_calls.get(&expr.span) {
                     return self.tir.derives[d_idx].ret.clone();
+                }
+                if let Some(&q_idx) = self.tir.query_by_name.get(name) {
+                    return self.tir.queries[q_idx].ret.clone();
                 }
                 Ty::Error
             }
@@ -2934,7 +4006,9 @@ impl<'a> JsEmitter<'a> {
             } => {
                 if enum_name.name == "Stamped" {
                     if variant.name == "Confirmed" && !args.is_empty() {
-                        return Ty::Stamped(Box::new(self.infer_expr_ty(&args[0].value)));
+                        return Ty::Stamped(Box::new(
+                            self.infer_expr_ty_with_env(&args[0].value, extra),
+                        ));
                     }
                     return Ty::Stamped(Box::new(Ty::Error));
                 }
@@ -2944,14 +4018,27 @@ impl<'a> JsEmitter<'a> {
                     .map(|&i| Ty::Enum(i))
                     .unwrap_or(Ty::Error)
             }
-            ExprKind::Ternary { then_expr, .. } => self.infer_expr_ty(then_expr),
+            ExprKind::Ternary { then_expr, .. } => self.infer_expr_ty_with_env(then_expr, extra),
             ExprKind::Field { target, field } => {
                 if let ExprKind::TypeRef(tname) = &target.kind {
                     match (tname.as_str(), field.name.as_str()) {
                         ("OrderKey", "first") => return Ty::OrderKey,
                         ("Instant", "now") => return Ty::Instant,
+                        ("Viewer", "current") => {
+                            return self
+                                .tir
+                                .auth_user
+                                .map(|i| Ty::Option(Box::new(Ty::Entity(i))))
+                                .unwrap_or(Ty::Error);
+                        }
+                        ("Session", "revoke") => return Ty::Unit,
                         ("Routes", _) => return Ty::RouteTarget,
                         _ => {}
+                    }
+                    if field.name == "pending?"
+                        && self.tir.server_action_by_name.contains_key(tname)
+                    {
+                        return Ty::Bool;
                     }
                     if let Some(&i) = self.tir.enum_by_name.get(tname) {
                         return Ty::Enum(i);
@@ -2965,17 +4052,22 @@ impl<'a> JsEmitter<'a> {
                             .unwrap_or(Ty::Error);
                     }
                 }
-                let t_ty = self.infer_expr_ty(target);
+                let t_ty = self.infer_expr_ty_with_env(target, extra);
                 match field.name.as_str() {
                     "length" | "len" | "to_i" | "floor" | "ceil" | "round" | "to_ms" => {
                         return Ty::Int;
                     }
                     "to_f" => return Ty::Float,
-                    "to_s" => return Ty::String,
+                    "to_s" | "trim" | "to_lower" => return Ty::String,
                     "id" => {
                         return match t_ty {
                             Ty::Scope(i) => Ty::Id(TableRef::Scope(i)),
                             Ty::Entity(i) => Ty::Id(TableRef::Entity(i)),
+                            Ty::Viewer => self
+                                .tir
+                                .auth_user
+                                .map(|i| Ty::Id(TableRef::Entity(i)))
+                                .unwrap_or(Ty::Error),
                             _ => Ty::Error,
                         };
                     }
@@ -2987,6 +4079,15 @@ impl<'a> JsEmitter<'a> {
                         }
                     }
                     _ => {}
+                }
+                if t_ty == Ty::Viewer
+                    && let Some(u_idx) = self.tir.auth_user
+                    && let Some(col) = self.tir.entities[u_idx]
+                        .columns
+                        .iter()
+                        .find(|c| c.name == field.name)
+                {
+                    return col.ty.clone();
                 }
                 if let Some(col) = self.find_col_for_ty(&t_ty, &field.name) {
                     if self.in_view_or_compute && col.modifier == ColumnModifier::Stamped {
@@ -3011,12 +4112,24 @@ impl<'a> JsEmitter<'a> {
                 }
                 Ty::Error
             }
+            ExprKind::CallAction { name, .. } => self
+                .tir
+                .server_action_by_name
+                .get(&name.name)
+                .map(|&i| self.tir.server_actions[i].ret.clone())
+                .unwrap_or(Ty::Error),
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::TypeRef(name) => self
                     .tir
                     .derive_by_name
                     .get(name)
                     .map(|&i| self.tir.derives[i].ret.clone())
+                    .or_else(|| {
+                        self.tir
+                            .query_by_name
+                            .get(name)
+                            .map(|&i| self.tir.queries[i].ret.clone())
+                    })
                     .or_else(|| self.tir.struct_by_name.get(name).map(|&i| Ty::Struct(i)))
                     .unwrap_or(Ty::Error),
                 ExprKind::Var(name) => self
@@ -3033,35 +4146,41 @@ impl<'a> JsEmitter<'a> {
                 args,
                 ..
             } => {
-                if let ExprKind::TypeRef(tname) = &target.kind
-                    && matches!(method.name.as_str(), "get" | "get!")
-                {
-                    let tref = self
-                        .tir
-                        .scope_by_name
-                        .get(tname)
-                        .map(|&i| TableRef::Scope(i))
-                        .or_else(|| {
-                            self.tir
-                                .entity_by_name
-                                .get(tname)
-                                .map(|&i| TableRef::Entity(i))
-                        });
-                    if let Some(t) = tref {
-                        let r = self.tir.table_ty(t);
-                        return if method.name == "get!" {
-                            r
-                        } else {
-                            Ty::Option(Box::new(r))
-                        };
+                if let ExprKind::TypeRef(tname) = &target.kind {
+                    match (tname.as_str(), method.name.as_str()) {
+                        ("Password", "hash") => return Ty::String,
+                        ("Password", "verify") => return Ty::Bool,
+                        ("Session", "create" | "revoke" | "revoke_all") => return Ty::Unit,
+                        _ => {}
+                    }
+                    if matches!(method.name.as_str(), "get" | "get!") {
+                        let tref = self
+                            .tir
+                            .scope_by_name
+                            .get(tname)
+                            .map(|&i| TableRef::Scope(i))
+                            .or_else(|| {
+                                self.tir
+                                    .entity_by_name
+                                    .get(tname)
+                                    .map(|&i| TableRef::Entity(i))
+                            });
+                        if let Some(t) = tref {
+                            let r = self.tir.table_ty(t);
+                            return if method.name == "get!" {
+                                r
+                            } else {
+                                Ty::Option(Box::new(r))
+                            };
+                        }
                     }
                 }
                 match method.name.as_str() {
                     "to_f" | "to_float" => Ty::Float,
                     "to_i" | "to_int" | "floor" | "ceil" | "round" | "to_ms" | "length" => Ty::Int,
-                    "to_s" => Ty::String,
+                    "to_s" | "trim" | "to_lower" => Ty::String,
                     "has?" => Ty::Bool,
-                    "slice" => self.infer_expr_ty(target),
+                    "slice" => self.infer_expr_ty_with_env(target, extra),
                     "get" => {
                         if let Some(a0) = args.first()
                             && let ExprKind::TypeRef(cname) = &a0.value.kind
@@ -3075,7 +4194,154 @@ impl<'a> JsEmitter<'a> {
                     _ => Ty::Error,
                 }
             }
+            ExprKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                let t = self.infer_block_ty(then_block, extra);
+                if !matches!(t, Ty::Never | Ty::Error) {
+                    return t;
+                }
+                if let Some(eb) = else_block {
+                    return self.infer_block_ty(eb, extra);
+                }
+                t
+            }
+            ExprKind::Case {
+                subject,
+                arms,
+                else_block,
+            } => {
+                let subj_ty = self.infer_expr_ty_with_env(subject, extra);
+                for arm in arms {
+                    let mut arm_env = extra.to_vec();
+                    if arm.patterns.len() == 1 {
+                        self.push_pattern_tys(&arm.patterns[0], &subj_ty, &mut arm_env);
+                    }
+                    let arm_ty = self.infer_block_ty(&arm.body, &arm_env);
+                    if !matches!(arm_ty, Ty::Never | Ty::Error) {
+                        return arm_ty;
+                    }
+                }
+                if let Some(eb) = else_block {
+                    return self.infer_block_ty(eb, extra);
+                }
+                Ty::Error
+            }
             _ => Ty::Error,
+        }
+    }
+
+    fn block_contains_await(&self, block: &ast::Block) -> bool {
+        block.stmts.iter().any(|s| self.stmt_contains_await(s))
+    }
+
+    fn stmt_contains_await(&self, stmt: &Stmt) -> bool {
+        match &stmt.kind {
+            StmtKind::Assign { value, .. } => self.expr_contains_await(value),
+            StmtKind::Return(Some(e)) => self.expr_contains_await(e),
+            StmtKind::While { cond, body } => {
+                self.expr_contains_await(cond) || self.block_contains_await(body)
+            }
+            StmtKind::Each {
+                collection, body, ..
+            } => self.expr_contains_await(collection) || self.block_contains_await(body),
+            StmtKind::PostfixIf { stmt, cond, .. } => {
+                self.expr_contains_await(cond) || self.stmt_contains_await(stmt)
+            }
+            StmtKind::RunMutation { .. } | StmtKind::Navigate { .. } => true,
+            StmtKind::Expr(e) => self.expr_contains_await(e),
+            _ => false,
+        }
+    }
+
+    fn expr_contains_await(&self, expr: &Expr) -> bool {
+        match &expr.kind {
+            ExprKind::CallAction { .. } => true,
+            ExprKind::MethodCall {
+                target,
+                method,
+                args,
+                ..
+            } => {
+                if let ExprKind::TypeRef(tn) = &target.kind
+                    && tn == "Password"
+                    && matches!(method.name.as_str(), "hash" | "verify")
+                {
+                    return true;
+                }
+                self.expr_contains_await(target)
+                    || args.iter().any(|a| self.expr_contains_await(&a.value))
+            }
+            ExprKind::Call { callee, args, .. } => {
+                if let ExprKind::Var(name) = &callee.kind
+                    && let Some(&d_idx) = self.tir.def_by_name.get(name)
+                    && self.tir.defs[d_idx].client
+                {
+                    return true;
+                }
+                self.expr_contains_await(callee)
+                    || args.iter().any(|a| self.expr_contains_await(&a.value))
+            }
+            ExprKind::Var(_) => self
+                .tir
+                .zero_arg_def_calls
+                .get(&expr.span)
+                .is_some_and(|&d_idx| self.tir.defs[d_idx].client),
+            ExprKind::Unary { expr: e, .. } | ExprKind::Field { target: e, .. } => {
+                self.expr_contains_await(e)
+            }
+            ExprKind::Binary { left, right, .. } => {
+                self.expr_contains_await(left) || self.expr_contains_await(right)
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr_contains_await(cond)
+                    || self.expr_contains_await(then_expr)
+                    || self.expr_contains_await(else_expr)
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.expr_contains_await(cond)
+                    || self.block_contains_await(then_block)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| self.block_contains_await(eb))
+            }
+            ExprKind::Case {
+                subject,
+                arms,
+                else_block,
+            } => {
+                self.expr_contains_await(subject)
+                    || arms.iter().any(|a| self.block_contains_await(&a.body))
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|eb| self.block_contains_await(eb))
+            }
+            ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+                xs.iter().any(|x| self.expr_contains_await(x))
+            }
+            ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| self.expr_contains_await(x)),
+            ExprKind::EnumVariant { args, .. } => {
+                args.iter().any(|a| self.expr_contains_await(&a.value))
+            }
+            ExprKind::Index { target, index } => {
+                self.expr_contains_await(target) || self.expr_contains_await(index)
+            }
+            ExprKind::Str(parts) => parts.iter().any(|p| match p {
+                ast::StrPart::Expr(e) => self.expr_contains_await(e),
+                ast::StrPart::Lit(_) => false,
+            }),
+            _ => false,
         }
     }
 

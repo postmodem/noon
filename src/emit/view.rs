@@ -37,7 +37,9 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     // Route SSR dispatcher: `renderRouteSSR(matched, snap)`
     out.push_str("export function renderRouteSSR(matched, snap) {\n");
     out.push_str("  const __store = new ClientStore(INITIAL_RESOURCES);\n");
-    out.push_str("  if (snap.status === \"ok\") __store.applySnapshot(snap.slices);\n");
+    out.push_str(
+        "  if (snap.status === \"ok\") __store.applySnapshot(snap.slices, snap.viewer ?? null);\n",
+    );
     for item in &items {
         if let ast::ItemKind::Route(r) = &item.kind {
             let vname = &r.view.name;
@@ -110,12 +112,50 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     }
 
     // Route client mounter & browser bootstrap
+    out.push_str("export const __NOON_CANCEL = Symbol(\"noon_cancel\");\n\n");
+    out.push_str(
+        r#"async function __runHandler(__ctx, fn) {
+  const inv = {
+    calledAction: false,
+    sessionChanged: false,
+    navigated: false,
+    routeGen: __ctx.host.routeGeneration ?? 0,
+  };
+  const hCtx = { ...__ctx, inv };
+  try {
+    await fn(hCtx);
+  } catch (err) {
+    if (err !== __NOON_CANCEL) throw err;
+  } finally {
+    if (
+      (inv.calledAction || inv.sessionChanged) &&
+      !inv.navigated &&
+      inv.routeGen === (__ctx.host.routeGeneration ?? 0) &&
+      typeof __ctx.host.refreshRoute === "function"
+    ) {
+      await __ctx.host.refreshRoute();
+    }
+  }
+}
+
+"#,
+    );
     out.push_str(
         "export function createStore() {\n  return new ClientStore(INITIAL_RESOURCES);\n}\n\n",
     );
     out.push_str("export function mountRoute(__root, __store, __host, __init) {\n");
     out.push_str("  const __ctx = { store: __store, host: __host, doc: __host.doc };\n");
     out.push_str("  function __render() {\n");
+    out.push_str("    if (__store.awaitingSessionSync) return;\n");
+    out.push_str("    let __focusInfo = null;\n");
+    out.push_str("    const __ae = __ctx.doc && __ctx.doc.activeElement;\n");
+    out.push_str("    if (__ae && (__ae.tagName === \"INPUT\" || __ae.tagName === \"TEXTAREA\") && typeof __root.contains === \"function\" && __root.contains(__ae)) {\n");
+    out.push_str("      const __lbl = __ae.getAttribute(\"aria-label\") || \"\";\n");
+    out.push_str("      const __cands = Array.from(__root.querySelectorAll(__ae.tagName.toLowerCase())).filter((n) => (n.getAttribute(\"aria-label\") || \"\") === __lbl);\n");
+    out.push_str("      let __selStart = null, __selEnd = null, __selDir = null;\n");
+    out.push_str("      try { __selStart = __ae.selectionStart; __selEnd = __ae.selectionEnd; __selDir = __ae.selectionDirection; } catch {}\n");
+    out.push_str("      __focusInfo = { tag: __ae.tagName.toLowerCase(), label: __lbl, index: __cands.indexOf(__ae), selStart: __selStart, selEnd: __selEnd, selDir: __selDir };\n");
+    out.push_str("    }\n");
     out.push_str("    const __frag = __ctx.doc.createDocumentFragment();\n");
     for item in &items {
         if let ast::ItemKind::Route(r) = &item.kind {
@@ -131,18 +171,32 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
             js.pop_vars();
             out.push_str("      } else {\n");
             let mut call_args = vec!["__frag".to_string(), "__ctx".to_string()];
+            let mut guards = Vec::new();
             for (pn, pt) in &params {
                 match pt {
                     Ty::Scope(s_idx) => {
                         let sname = &js.tir.scopes[*s_idx].name;
-                        call_args.push(format!("__store.getRow({sname:?}, __init.params[{pn:?}])"));
+                        let var = format!("__rp_{pn}");
+                        out.push_str(&format!(
+                            "        const {var} = __store.getRow({sname:?}, __init.params[{pn:?}]);\n"
+                        ));
+                        guards.push(format!("!{var}"));
+                        call_args.push(var);
                     }
                     Ty::Entity(e_idx) => {
                         let ename = &js.tir.entities[*e_idx].name;
-                        call_args.push(format!("__store.getRow({ename:?}, __init.params[{pn:?}])"));
+                        let var = format!("__rp_{pn}");
+                        out.push_str(&format!(
+                            "        const {var} = __store.getRow({ename:?}, __init.params[{pn:?}]);\n"
+                        ));
+                        guards.push(format!("!{var}"));
+                        call_args.push(var);
                     }
                     _ => call_args.push(format!("__init.params[{pn:?}]")),
                 }
+            }
+            if !guards.is_empty() {
+                out.push_str(&format!("        if ({}) return;\n", guards.join(" || ")));
             }
             out.push_str(&format!(
                 "        mount_{vname}({});\n      }}\n    }}\n",
@@ -152,6 +206,16 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     }
     out.push_str("    while (__root.firstChild) __root.removeChild(__root.firstChild);\n");
     out.push_str("    __root.appendChild(__frag);\n");
+    out.push_str("    if (__focusInfo && __focusInfo.index >= 0) {\n");
+    out.push_str("      const __nextCands = Array.from(__root.querySelectorAll(__focusInfo.tag)).filter((n) => (n.getAttribute(\"aria-label\") || \"\") === __focusInfo.label);\n");
+    out.push_str("      const __target = __nextCands[__focusInfo.index];\n");
+    out.push_str("      if (__target && typeof __target.focus === \"function\") {\n");
+    out.push_str("        __target.focus({ preventScroll: true });\n");
+    out.push_str("        if (__focusInfo.selStart !== null && __focusInfo.selEnd !== null) {\n");
+    out.push_str("          try { __target.setSelectionRange(__focusInfo.selStart, __focusInfo.selEnd, __focusInfo.selDir || undefined); } catch {}\n");
+    out.push_str("        }\n");
+    out.push_str("      }\n");
+    out.push_str("    }\n");
     out.push_str("  }\n");
     out.push_str("  __render();\n");
     out.push_str("  const __unsub = __store.subscribe(__render);\n");
@@ -164,13 +228,30 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
   if (initEl) {
     const init = JSON.parse(initEl.textContent || "{}");
     const store = createStore();
-    if (init.status === "ok" && init.slices) store.applySnapshot(init.slices);
-    const clientId = "browser_" + Math.random().toString(36).slice(2, 10);
+    if (init.status === "ok" && init.slices) store.applySnapshot(init.slices, init.viewer ?? null);
+    let clientId = "browser_" + Math.random().toString(36).slice(2, 10);
     let nextMutId = 1;
     const host = {
+      routeGeneration: 0,
       clock: { now: () => Date.now() },
       rng: { nextU32: () => (Math.random() * 0xffffffff) >>> 0 },
       doc: document,
+      async refreshRoute() {
+        const snapRes = await fetch(window.location.pathname, {
+          headers: { accept: "application/vnd.noon+json" },
+        });
+        const snap = await snapRes.json();
+        if (snap.status === "redirect" && snap.location) {
+          await host.navigate(snap.location);
+          return;
+        }
+        if (snap.status === "ok") {
+          store.applySnapshot(snap.slices, snap.viewer ?? null);
+        } else {
+          store.awaitingSessionSync = false;
+          window.location.reload();
+        }
+      },
       async dispatchMutation(mutation, args) {
         const res = await fetch("/_noon/mutate", {
           method: "POST",
@@ -184,16 +265,59 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
           }),
         });
         const data = await res.json();
+        if (res.status === 409 && data.status === "schema_mismatch") {
+          window.location.reload();
+          return data;
+        }
         if (data.status === "ok") {
-          const snapRes = await fetch(window.location.pathname, {
-            headers: { accept: "application/vnd.noon+json" },
-          });
-          const snap = await snapRes.json();
-          if (snap.status === "ok") store.applySnapshot(snap.slices);
+          await host.refreshRoute();
         }
         return data;
       },
+      async dispatchAction(action, args, inv) {
+        const startGen = host.routeGeneration;
+        store.beginAction(action);
+        try {
+          const res = await fetch("/_noon/action", {
+            method: "POST",
+            headers: { "content-type": "application/json", "x-noon-request": "1" },
+            body: JSON.stringify({
+              schema_version: init.schema_version,
+              action,
+              args,
+            }),
+          });
+          const data = await res.json();
+          if (res.status === 409 && data.status === "schema_mismatch") {
+            window.location.reload();
+            throw __NOON_CANCEL;
+          }
+          if (data.status !== "ok") {
+            throw __NOON_CANCEL;
+          }
+          if (inv) inv.calledAction = true;
+          if (data.session_changed) {
+            if (inv) inv.sessionChanged = true;
+            store.resetAll();
+            clientId = "browser_" + Math.random().toString(36).slice(2, 10);
+            nextMutId = 1;
+            if (host.routeGeneration !== startGen) {
+              await host.refreshRoute();
+              throw __NOON_CANCEL;
+            }
+          } else if (host.routeGeneration !== startGen) {
+            throw __NOON_CANCEL;
+          }
+          return data.value;
+        } catch (err) {
+          if (err === __NOON_CANCEL) throw err;
+          throw __NOON_CANCEL;
+        } finally {
+          store.endAction(action);
+        }
+      },
       async navigate(path) {
+        host.routeGeneration += 1;
         window.location.assign(path);
       },
     };
@@ -436,6 +560,10 @@ fn emit_ssr_element(
         let btn_type = if is_submit { "submit" } else { "button" };
         out.push_str(&format!("{p}  __attrs += ' type=\"{btn_type}\"';\n"));
     }
+    if el == "Input" {
+        let input_type = input_kind_type(args);
+        out.push_str(&format!("{p}  __attrs += ' type=\"{input_type}\"';\n"));
+    }
     if el == "Link"
         && let Some(to_e) = find_named_arg(args, "to")
     {
@@ -461,6 +589,7 @@ fn emit_ssr_element(
         out.push_str(&format!("{p}  if ({d}) __attrs += \" disabled\";\n"));
     }
     if el == "Input"
+        && input_kind_type(args) != "password"
         && let Some(val) = find_named_arg(args, "value")
     {
         let v = js.emit_expr(val);
@@ -868,6 +997,12 @@ fn emit_dom_element(
             "{p}  {el_var}.setAttribute(\"type\", {btn_type:?});\n"
         ));
     }
+    if el == "Input" {
+        let input_type = input_kind_type(args);
+        out.push_str(&format!(
+            "{p}  {el_var}.setAttribute(\"type\", {input_type:?});\n"
+        ));
+    }
     if el == "Link"
         && let Some(to_e) = find_named_arg(args, "to")
     {
@@ -947,21 +1082,24 @@ fn emit_event_listener(
     if dom_ev == "submit" {
         out.push_str(&format!("{pad}  __ev.preventDefault();\n"));
     }
+    out.push_str(&format!(
+        "{pad}  await __runHandler(__ctx, async (__ctx) => {{\n"
+    ));
     match &handler.kind {
         ExprKind::HandlerBlock { param, body } => {
             js.push_vars();
             if let Some(p) = param {
                 js.bind_var(&p.name, Ty::String);
-                out.push_str(&format!("{pad}  const {} = __ev.target.value;\n", p.name));
+                out.push_str(&format!("{pad}    const {} = __ev.target.value;\n", p.name));
             }
             for stmt in &body.stmts {
-                out.push_str(&js.emit_stmt(stmt, indent + 2));
+                out.push_str(&js.emit_stmt(stmt, indent + 4));
                 out.push('\n');
             }
             js.pop_vars();
         }
         ExprKind::HandlerStmt(stmt) => {
-            out.push_str(&js.emit_stmt(stmt, indent + 2));
+            out.push_str(&js.emit_stmt(stmt, indent + 4));
             out.push('\n');
         }
         _ => {
@@ -970,15 +1108,32 @@ fn emit_event_listener(
                     kind: StmtKind::Expr(handler.clone()),
                     span: handler.span,
                 };
-                out.push_str(&js.emit_stmt(&s, indent + 2));
+                out.push_str(&js.emit_stmt(&s, indent + 4));
                 out.push('\n');
             } else {
                 let e = js.emit_expr(handler);
-                out.push_str(&format!("{pad}  {e};\n"));
+                out.push_str(&format!("{pad}    {e};\n"));
             }
         }
     }
+    out.push_str(&format!("{pad}  }});\n"));
     out.push_str(&format!("{pad}}});\n"));
+}
+
+fn input_kind_type(args: &[CallArg]) -> &'static str {
+    match find_named_arg(args, "kind") {
+        Some(Expr {
+            kind: ExprKind::EnumVariant {
+                enum_name, variant, ..
+            },
+            ..
+        }) if enum_name.name == "InputKind" => match variant.name.as_str() {
+            "Email" => "email",
+            "Password" => "password",
+            _ => "text",
+        },
+        _ => "text",
+    }
 }
 
 fn build_class_expr(

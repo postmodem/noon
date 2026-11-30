@@ -23,6 +23,7 @@ pub(crate) enum ContextKind {
     Def,
     LocalDef,
     Mutation,
+    ServerAction,
     View,
     StaticRouteView,
     Handler,
@@ -30,7 +31,14 @@ pub(crate) enum ContextKind {
 
 impl ContextKind {
     fn allows_server_reads(self) -> bool {
-        matches!(self, ContextKind::Policy | ContextKind::Predicate)
+        matches!(
+            self,
+            ContextKind::Policy | ContextKind::Predicate | ContextKind::ServerAction
+        )
+    }
+
+    fn allows_server_writes(self) -> bool {
+        matches!(self, ContextKind::ServerAction)
     }
 
     fn allows_local_reads(self) -> bool {
@@ -58,16 +66,27 @@ impl ContextKind {
                 | ContextKind::DeriveCompute
                 | ContextKind::Query
                 | ContextKind::Mutation
+                | ContextKind::ServerAction
                 | ContextKind::View
         )
     }
 
     fn allows_db_writes(self) -> bool {
-        matches!(self, ContextKind::Mutation)
+        matches!(self, ContextKind::Mutation | ContextKind::ServerAction)
     }
 
     fn allows_boundary_constructors(self) -> bool {
-        matches!(self, ContextKind::Handler)
+        matches!(self, ContextKind::Handler | ContextKind::ServerAction)
+    }
+
+    fn allows_pending_check(self) -> bool {
+        matches!(
+            self,
+            ContextKind::View
+                | ContextKind::DeriveCompute
+                | ContextKind::LocalDef
+                | ContextKind::Handler
+        )
     }
 
     fn stamped_as_server_field(self) -> bool {
@@ -120,6 +139,10 @@ pub(crate) struct ExprChecker<'a, 'e> {
     pub called_views: HashSet<usize>,
     pub called_derives: HashSet<usize>,
     pub called_queries: HashSet<usize>,
+    pub uses_viewer: bool,
+    pub uses_client: bool,
+    pub uses_password: bool,
+    pub uses_session: bool,
 }
 
 impl<'a, 'e> ExprChecker<'a, 'e> {
@@ -142,6 +165,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             called_views: HashSet::new(),
             called_derives: HashSet::new(),
             called_queries: HashSet::new(),
+            uses_viewer: false,
+            uses_client: false,
+            uses_password: false,
+            uses_session: false,
         }
     }
 
@@ -338,6 +365,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 if let Some(e) = exp
                     && !e.is_error()
                     && !got.is_error()
+                    && got != Ty::Never
                     && got != e
                 {
                     self.error(
@@ -350,7 +378,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         None,
                     );
                 }
-                Ty::Unit
+                Ty::Never
             }
             StmtKind::Break | StmtKind::Continue | StmtKind::Next => {
                 if !self.in_loop {
@@ -560,7 +588,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 if self.try_check_entity_op_stmt(e) {
                     Ty::Unit
                 } else {
-                    self.check_expr(e, expected)
+                    let ty = self.check_expr(e, expected);
+                    if let ExprKind::CallAction { name, .. } = &e.kind
+                        && matches!(ty, Ty::Result(_, _))
+                        && matches!(expected, None | Some(Ty::Unit))
+                    {
+                        self.error(
+                            format!("result of `server action {}` must be handled", name.name),
+                            e.span,
+                            Some("bind the `Result` or match it with `case`"),
+                        );
+                    }
+                    ty
                 }
             }
         }
@@ -758,7 +797,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 )
             } else if let Some(&e_idx) = self.tir.entity_by_name.get(&target.name) {
                 let ent = &self.tir.entities[e_idx];
-                if ent.tier == ast::StorageTier::Server {
+                if ent.tier == ast::StorageTier::Server && !self.kind.allows_server_writes() {
                     self.error(
                         format!(
                             "cannot `spawn` `server entity {}` inside a synced `mutation`",
@@ -859,7 +898,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                     continue;
                 }
-                ast::ColumnModifier::Server => {
+                ast::ColumnModifier::Server if !self.kind.allows_server_writes() => {
                     self.error(
                         format!(
                             "cannot assign `server` column `{}` in a synced `mutation`",
@@ -870,7 +909,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                     continue;
                 }
-                ast::ColumnModifier::None => {}
+                ast::ColumnModifier::Server | ast::ColumnModifier::None => {}
             }
             let got = self.check_expr(&arg.value, Some(&col.ty));
             self.check_fk_compatible(&got, &col.ty, arg.value.span, &col.name);
@@ -898,8 +937,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
         }
         for col in &cols {
-            let required = col.modifier == ast::ColumnModifier::None
-                && !col.has_default
+            let required = match col.modifier {
+                ast::ColumnModifier::None => true,
+                ast::ColumnModifier::Server => self.kind.allows_server_writes(),
+                ast::ColumnModifier::Stamped => false,
+            } && !col.has_default
                 && !matches!(col.ty, Ty::Option(_));
             if required && !provided.contains(&col.name) {
                 self.error(
@@ -1167,7 +1209,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                     continue;
                 }
-                ast::ColumnModifier::Server => {
+                ast::ColumnModifier::Server if !self.kind.allows_server_writes() => {
                     self.error(
                         format!(
                             "cannot modify `server` column `{}` in a synced `mutation`",
@@ -1178,7 +1220,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                     continue;
                 }
-                ast::ColumnModifier::None => {}
+                ast::ColumnModifier::Server | ast::ColumnModifier::None => {}
             }
             let got = self.check_expr(&arg.value, Some(&col.ty));
             self.check_fk_compatible(&got, &col.ty, arg.value.span, &col.name);
@@ -1218,7 +1260,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             return;
         };
-        if self.tir.components[c_idx].tier == ast::StorageTier::Server {
+        if self.tir.components[c_idx].tier == ast::StorageTier::Server
+            && !self.kind.allows_server_writes()
+        {
             self.error(
                 format!(
                     "cannot set `server component {}` inside a synced `mutation`",
@@ -1252,23 +1296,37 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 continue;
             };
-            if col.modifier != ast::ColumnModifier::None {
-                self.error(
-                    format!(
-                        "cannot set server/stamped column `{}` in a synced `mutation`",
-                        col.name
-                    ),
-                    key.span,
-                    None,
-                );
-                continue;
+            match col.modifier {
+                ast::ColumnModifier::Stamped => {
+                    self.error(
+                        format!("cannot set `stamped` column `{}` in `add`", col.name),
+                        key.span,
+                        Some("stamped columns are set automatically by the server"),
+                    );
+                    continue;
+                }
+                ast::ColumnModifier::Server if !self.kind.allows_server_writes() => {
+                    self.error(
+                        format!(
+                            "cannot set server/stamped column `{}` in a synced `mutation`",
+                            col.name
+                        ),
+                        key.span,
+                        None,
+                    );
+                    continue;
+                }
+                ast::ColumnModifier::Server | ast::ColumnModifier::None => {}
             }
             let got = self.check_expr(&arg.value, Some(&col.ty));
             self.check_fk_compatible(&got, &col.ty, arg.value.span, &col.name);
         }
         for col in &cols {
-            let required = col.modifier == ast::ColumnModifier::None
-                && !col.has_default
+            let required = match col.modifier {
+                ast::ColumnModifier::None => true,
+                ast::ColumnModifier::Server => self.kind.allows_server_writes(),
+                ast::ColumnModifier::Stamped => false,
+            } && !col.has_default
                 && !matches!(col.ty, Ty::Option(_));
             if required && !seen.contains(&col.name) {
                 self.error(
@@ -1293,7 +1351,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return;
             }
-            if self.tir.components[c_idx].tier == ast::StorageTier::Server {
+            if self.tir.components[c_idx].tier == ast::StorageTier::Server
+                && !self.kind.allows_server_writes()
+            {
                 self.error(
                     format!(
                         "cannot remove `server component {}` in a synced `mutation`",
@@ -1419,6 +1479,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             return;
         }
         let Some(&m_idx) = self.tir.mutation_by_name.get(&name.name) else {
+            if self.tir.server_action_by_name.contains_key(&name.name) {
+                self.error(
+                    format!("`{}` is a `server action`, not a `mutation`", name.name),
+                    name.span,
+                    Some(&format!("use `call {}(...)` instead", name.name)),
+                );
+                return;
+            }
             let candidates = self.tir.mutation_by_name.keys().map(String::as_str);
             let hint =
                 did_you_mean(&name.name, candidates, 2).map(|s| format!("did you mean `{s}`?"));
@@ -1440,11 +1508,60 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         self.check_call_args_against(&name.name, &params, args, span);
     }
 
+    fn check_call_action(
+        &mut self,
+        name: &ast::Ident,
+        args: &[CallArg],
+        empty_parens: Option<Span>,
+        span: Span,
+    ) -> Ty {
+        if !self.kind.allows_local_writes() {
+            self.error(
+                "`call` is only allowed in event handlers and `client def`",
+                span,
+                Some("move `call` into an event handler or `client def`"),
+            );
+            return Ty::Error;
+        }
+        let Some(&a_idx) = self.tir.server_action_by_name.get(&name.name) else {
+            if self.tir.mutation_by_name.contains_key(&name.name) {
+                self.error(
+                    format!("`{}` is a `mutation`, not a `server action`", name.name),
+                    name.span,
+                    Some(&format!("use `run {}(...)` instead", name.name)),
+                );
+                return Ty::Error;
+            }
+            let candidates = self.tir.server_action_by_name.keys().map(String::as_str);
+            let hint =
+                did_you_mean(&name.name, candidates, 2).map(|s| format!("did you mean `{s}`?"));
+            self.error(
+                format!("unknown server action `{}`", name.name),
+                name.span,
+                hint.as_deref(),
+            );
+            return Ty::Error;
+        };
+        let params = self.tir.server_actions[a_idx].params.clone();
+        let ret = self.tir.server_actions[a_idx].ret.clone();
+        if params.is_empty()
+            && let Some(ep) = empty_parens
+        {
+            self.errors
+                .push(empty_parens_call_diag(&format!("call {}", name.name), ep));
+            return ret;
+        }
+        self.check_call_args_against(&name.name, &params, args, span);
+        ret
+    }
+
     fn extract_synced_table_ref(&mut self, ty: &Ty, span: Span, op: &str) -> Option<TableRef> {
         match ty {
             Ty::Scope(i) => Some(TableRef::Scope(*i)),
             Ty::Entity(i) => {
-                if self.tir.entities[*i].tier == ast::StorageTier::Server {
+                if self.tir.entities[*i].tier == ast::StorageTier::Server
+                    && !self.kind.allows_server_writes()
+                {
                     self.error(
                         format!(
                             "cannot {op} `server entity {}` in a synced `mutation`",
@@ -1459,7 +1576,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
             }
             Ty::Id(t @ (TableRef::Scope(_) | TableRef::Entity(_))) => {
-                if self.tir.table_visibility(*t) == Visibility::ServerOnly {
+                if self.tir.table_visibility(*t) == Visibility::ServerOnly
+                    && !self.kind.allows_server_writes()
+                {
                     self.error(
                         format!(
                             "cannot {op} server-only table `{}` in a synced `mutation`",
@@ -1704,6 +1823,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
             }
             ExprKind::TypeRef(name) => match name.as_str() {
+                "Unit" => Ty::Unit,
                 "None" => match expected {
                     Some(Ty::Option(inner)) => Ty::Option(inner.clone()),
                     _ => {
@@ -1717,10 +1837,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 },
                 _ => {
                     if let Some(&idx) = self.tir.tag_by_name.get(name) {
+                        if self.tir.tags[idx].tier == ast::TagTier::Client {
+                            self.uses_client = true;
+                        }
                         Ty::TagRef(idx)
                     } else if let Some(&idx) = self.tir.component_by_name.get(name) {
                         Ty::ComponentRef(idx)
                     } else if let Some(&idx) = self.tir.client_resource_by_name.get(name) {
+                        self.uses_client = true;
                         if !self.kind.allows_local_reads() {
                             self.error(
                                 format!("cannot access `client resource {name}` in this context"),
@@ -1730,18 +1854,29 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                         Ty::ClientResource(idx)
                     } else if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
+                        let allowed_in_action = self.kind == ContextKind::ServerAction
+                            && self.tir.derives[d_idx].kind == DeriveKind::Relational;
                         if !matches!(
                             self.kind,
                             ContextKind::View
                                 | ContextKind::DeriveCompute
                                 | ContextKind::DeriveRelational
-                        ) {
+                        ) && !allowed_in_action
+                        {
                             self.error(
                                 format!("cannot call `derive {name}` in this context"),
                                 expr.span,
                                 Some(
-                                    "derives can be called from `view` and other `derive` declarations",
+                                    "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s",
                                 ),
+                            );
+                        } else if allowed_in_action && self.tir.derives[d_idx].uses_client {
+                            self.error(
+                                format!(
+                                    "cannot call `derive {name}` in `server action` because it reads client state"
+                                ),
+                                expr.span,
+                                Some("remove `client tag` or `client resource` references from the derive"),
                             );
                         }
                         if self.kind == ContextKind::View
@@ -1777,10 +1912,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             ContextKind::View
                                 | ContextKind::DeriveCompute
                                 | ContextKind::DeriveRelational
+                                | ContextKind::ServerAction
                         ) {
                             self.error(
                                 format!(
-                                    "`query {name}` can only be called from `view` or `derive`"
+                                    "`query {name}` can only be called from `view`, `derive`, or `server action`"
                                 ),
                                 expr.span,
                                 Some("mutations use bounded PK reads (`Table.get`/`Table.get!`)"),
@@ -1895,6 +2031,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 args,
                 empty_parens,
             } => self.check_call(callee, args, *empty_parens, expr.span, expected),
+            ExprKind::CallAction {
+                name,
+                args,
+                empty_parens,
+            } => self.check_call_action(name, args, *empty_parens, expr.span),
             ExprKind::Index { target, index } => {
                 let t_ty = self.check_expr(target, None);
                 let i_ty = self.check_expr(index, Some(&Ty::Int));
@@ -2355,6 +2496,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ("OrderKey", "first") => {
                     return Ty::OrderKey;
                 }
+                ("Viewer", "current") => {
+                    return self.check_viewer_current(span);
+                }
+                ("Session", "revoke") => {
+                    return self.check_session_revoke(span);
+                }
                 ("Routes", view_name) => {
                     let Some(&v_idx) = self.tir.view_by_name.get(view_name) else {
                         self.error(
@@ -2391,6 +2538,19 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 _ => {}
             }
+            if field.name == "pending?" && self.tir.server_action_by_name.contains_key(type_name) {
+                if !self.kind.allows_pending_check() {
+                    self.error(
+                        format!(
+                            "`{type_name}.pending?` is only allowed in `view`, compute `derive`, `client def`, and event handlers"
+                        ),
+                        span,
+                        Some("remove `.pending?` from server or pure declarations"),
+                    );
+                }
+                self.uses_client = true;
+                return Ty::Bool;
+            }
             if field.name == "clear" && self.tir.tag_by_name.contains_key(type_name) {
                 self.error(
                     format!("`{type_name}.clear` cannot be used as a value"),
@@ -2400,6 +2560,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 return Ty::Error;
             }
             if let Some(&r_idx) = self.tir.client_resource_by_name.get(type_name) {
+                self.uses_client = true;
                 if !self.kind.allows_local_reads() {
                     self.error(
                         format!("cannot read `client resource {type_name}` in this context"),
@@ -2430,6 +2591,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
         match (&t_ty, field.name.as_str()) {
             (Ty::String | Ty::List(_), "length") => Ty::Int,
+            (Ty::String, "trim" | "to_lower") => Ty::String,
             (Ty::String | Ty::List(_), "len") => {
                 self.error(
                     "`.len` is not supported",
@@ -2489,6 +2651,33 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 } else {
                     self.error(
                         "`Viewer.id` requires an `auth <UserEntity>` declaration",
+                        span,
+                        None,
+                    );
+                    Ty::Error
+                }
+            }
+            (Ty::Viewer, _) => {
+                if let Some(u_idx) = self.tir.auth_user {
+                    let cols = self.tir.entities[u_idx].columns.clone();
+                    let name = self.tir.entities[u_idx].name.clone();
+                    if let Some(col) = cols.iter().find(|c| c.name == field.name)
+                        && col.modifier == ast::ColumnModifier::Server
+                    {
+                        self.error(
+                            format!(
+                                "cannot read `server` column `{}.{}` on `Viewer`",
+                                name, col.name
+                            ),
+                            field.span,
+                            Some("`server` columns are not exposed on `Viewer` in `policy` or `predicate`"),
+                        );
+                        return Ty::Error;
+                    }
+                    self.check_column_read(&name, &cols, field)
+                } else {
+                    self.error(
+                        "`Viewer` requires an `auth <UserEntity>` declaration",
                         span,
                         None,
                     );
@@ -2702,6 +2891,95 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.check_call_args_against("OrderKey.between", &params, args, span);
                     return Ty::OrderKey;
                 }
+                ("Viewer", "current") => {
+                    if let Some(ep) = empty_parens {
+                        self.errors
+                            .push(empty_parens_call_diag("Viewer.current", ep));
+                    } else if !args.is_empty() {
+                        self.error("`Viewer.current` takes no arguments", span, None);
+                    }
+                    return self.check_viewer_current(span);
+                }
+                ("Password", "hash") => {
+                    if self.kind != ContextKind::ServerAction {
+                        self.error(
+                            "`Password.hash` is only allowed inside `server action`",
+                            span,
+                            Some("move password and session operations into a `server action`"),
+                        );
+                    }
+                    self.uses_password = true;
+                    let params = vec![("plaintext".into(), Ty::String)];
+                    self.check_call_args_against("Password.hash", &params, args, span);
+                    return Ty::String;
+                }
+                ("Password", "verify") => {
+                    if self.kind != ContextKind::ServerAction {
+                        self.error(
+                            "`Password.verify` is only allowed inside `server action`",
+                            span,
+                            Some("move password and session operations into a `server action`"),
+                        );
+                    }
+                    self.uses_password = true;
+                    let params = vec![
+                        ("plaintext".into(), Ty::String),
+                        ("hash".into(), Ty::Option(Box::new(Ty::String))),
+                    ];
+                    self.check_call_args_against("Password.verify", &params, args, span);
+                    return Ty::Bool;
+                }
+                ("Session", "create") => {
+                    if self.kind != ContextKind::ServerAction {
+                        self.error(
+                            "`Session.create` is only allowed inside `server action`",
+                            span,
+                            Some("move password and session operations into a `server action`"),
+                        );
+                    }
+                    self.uses_session = true;
+                    let Some(u_idx) = self.tir.auth_user else {
+                        self.error(
+                            "`Session.create` requires an `auth <UserEntity>` declaration",
+                            span,
+                            Some("declare `auth <UserEntity>` at top level"),
+                        );
+                        return Ty::Unit;
+                    };
+                    let params = vec![("user".into(), Ty::Entity(u_idx))];
+                    self.check_call_args_against("Session.create", &params, args, span);
+                    return Ty::Unit;
+                }
+                ("Session", "revoke") => {
+                    if let Some(ep) = empty_parens {
+                        self.errors
+                            .push(empty_parens_call_diag("Session.revoke", ep));
+                    } else if !args.is_empty() {
+                        self.error("`Session.revoke` takes no arguments", span, None);
+                    }
+                    return self.check_session_revoke(span);
+                }
+                ("Session", "revoke_all") => {
+                    if self.kind != ContextKind::ServerAction {
+                        self.error(
+                            "`Session.revoke_all` is only allowed inside `server action`",
+                            span,
+                            Some("move password and session operations into a `server action`"),
+                        );
+                    }
+                    self.uses_session = true;
+                    let Some(u_idx) = self.tir.auth_user else {
+                        self.error(
+                            "`Session.revoke_all` requires an `auth <UserEntity>` declaration",
+                            span,
+                            Some("declare `auth <UserEntity>` at top level"),
+                        );
+                        return Ty::Unit;
+                    };
+                    let params = vec![("user".into(), Ty::Entity(u_idx))];
+                    self.check_call_args_against("Session.revoke_all", &params, args, span);
+                    return Ty::Unit;
+                }
                 ("Routes", view_name) => {
                     let Some(&v_idx) = self.tir.view_by_name.get(view_name) else {
                         self.error(
@@ -2757,6 +3035,32 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             span: target.span,
                         };
                         return self.check_get(method.name == "get!", &ident, &args[0].value, span);
+                    }
+                    // `ActionName.pending?()` empty-parens check.
+                    if method.name == "pending?"
+                        && self.tir.server_action_by_name.contains_key(type_name)
+                    {
+                        if let Some(ep) = empty_parens {
+                            self.errors
+                                .push(empty_parens_call_diag(&format!("{type_name}.pending?"), ep));
+                        } else if !args.is_empty() {
+                            self.error(
+                                format!("`{type_name}.pending?` takes no arguments"),
+                                span,
+                                None,
+                            );
+                        }
+                        if !self.kind.allows_pending_check() {
+                            self.error(
+                                format!(
+                                    "`{type_name}.pending?` is only allowed in `view`, compute `derive`, `client def`, and event handlers"
+                                ),
+                                span,
+                                Some("remove `.pending?` from server or pure declarations"),
+                            );
+                        }
+                        self.uses_client = true;
+                        return Ty::Bool;
                     }
                     // `ClientTag.clear()` in value expression position.
                     if method.name == "clear" && self.tir.tag_by_name.contains_key(type_name) {
@@ -2881,6 +3185,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 Ty::String
             }
+            (Ty::String, "trim" | "to_lower") => {
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else if !args.is_empty() {
+                    self.error(format!("`.{}` takes no arguments", method.name), span, None);
+                }
+                Ty::String
+            }
             (Ty::String, "slice") => {
                 let params = vec![("start".into(), Ty::Int), ("end".into(), Ty::Int)];
                 self.check_call_args_against("String.slice", &params, args, span);
@@ -2979,12 +3292,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             self.error(msg, args[0].span, None);
         }
-        if tag_tier == ast::TagTier::Client && !self.kind.allows_local_reads() {
-            self.error(
-                format!("cannot read `client tag {tag_name}` in this context"),
-                args[0].span,
-                Some("client tags are client-only"),
-            );
+        if tag_tier == ast::TagTier::Client {
+            self.uses_client = true;
+            if !self.kind.allows_local_reads() {
+                self.error(
+                    format!("cannot read `client tag {tag_name}` in this context"),
+                    args[0].span,
+                    Some("client tags are client-only"),
+                );
+            }
         }
         self.read_tables.insert(TableRef::Tag(t_idx));
         Ty::Bool
@@ -3078,6 +3394,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         let ty = self.check_expr(&args[0].value, ok_exp);
                         return Ty::Result(Box::new(ty), Box::new(err_ty));
                     }
+                    "Unit" => {
+                        if let Some(ep) = empty_parens {
+                            self.errors.push(empty_parens_call_diag("Unit", ep));
+                        } else {
+                            self.error(
+                                "`Unit` takes no arguments",
+                                span,
+                                Some("write `Unit` without `()`"),
+                            );
+                        }
+                        return Ty::Unit;
+                    }
                     "Err" => {
                         if args.len() != 1 || args[0].name.is_some() {
                             self.error("`Err(e)` takes 1 positional argument", span, None);
@@ -3098,18 +3426,29 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
                 // Derive call: `OrderedBlocks(script)`
                 if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
+                    let allowed_in_action = self.kind == ContextKind::ServerAction
+                        && self.tir.derives[d_idx].kind == DeriveKind::Relational;
                     if !matches!(
                         self.kind,
                         ContextKind::View
                             | ContextKind::DeriveCompute
                             | ContextKind::DeriveRelational
-                    ) {
+                    ) && !allowed_in_action
+                    {
                         self.error(
                             format!("cannot call `derive {name}` in this context"),
                             span,
                             Some(
-                                "derives can be called from `view` and other `derive` declarations",
+                                "derives can be called from `view`, other `derive`s, or (for pure-synced relational derives) `server action`s",
                             ),
+                        );
+                    } else if allowed_in_action && self.tir.derives[d_idx].uses_client {
+                        self.error(
+                            format!(
+                                "cannot call `derive {name}` in `server action` because it reads client state"
+                            ),
+                            span,
+                            Some("remove `client tag` or `client resource` references from the derive"),
                         );
                     }
                     if self.kind == ContextKind::View
@@ -3144,9 +3483,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         ContextKind::View
                             | ContextKind::DeriveCompute
                             | ContextKind::DeriveRelational
+                            | ContextKind::ServerAction
                     ) {
                         self.error(
-                            format!("`query {name}` can only be called from `view` or `derive`"),
+                            format!("`query {name}` can only be called from `view`, `derive`, or `server action`"),
                             span,
                             Some("mutations use bounded PK reads (`Table.get`/`Table.get!`)"),
                         );
@@ -3179,6 +3519,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         format!("mutation `{name}` must be dispatched with `run`"),
                         span,
                         Some(&format!("write `run {name}(...)` inside an event handler")),
+                    );
+                    return Ty::Error;
+                }
+
+                // Server action called without `call`
+                if self.tir.server_action_by_name.contains_key(name) {
+                    self.error(
+                        format!("`server action {name}` must be invoked with `call`"),
+                        span,
+                        Some(&format!(
+                            "write `call {name}(...)` inside an event handler or `client def`"
+                        )),
                     );
                     return Ty::Error;
                 }
@@ -3696,9 +4048,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 | ContextKind::DeriveRelational
                 | ContextKind::DeriveCompute
                 | ContextKind::Query
+                | ContextKind::ServerAction
         ) {
             self.error(
-                "relational queries are only valid in `derive`, `query`, `policy`, and `predicate`",
+                "relational queries are only valid in `derive`, `query`, `policy`, `predicate`, and `server action`",
                 expr.span,
                 Some("extract a top-level `derive` or use `every` inside a `view`"),
             );
@@ -3759,6 +4112,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let (rel_source, row_ty, root_tref) = match &cur.kind {
             ExprKind::TypeRef(derive_name) if self.tir.derive_by_name.contains_key(derive_name) => {
                 let d_idx = self.tir.derive_by_name[derive_name];
+                if self.kind == ContextKind::ServerAction && self.tir.derives[d_idx].uses_client {
+                    self.error(
+                        format!(
+                            "cannot call `derive {derive_name}` in `server action` because it reads client state"
+                        ),
+                        cur.span,
+                        Some("remove `client tag` or `client resource` references from the derive"),
+                    );
+                }
                 self.called_derives.insert(d_idx);
                 let params = self.tir.derives[d_idx].params.clone();
                 if !params.is_empty() {
@@ -4017,6 +4379,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 };
                 self.called_derives.insert(d_idx);
                 let params = self.tir.derives[d_idx].params.clone();
+                if self.kind == ContextKind::ServerAction && self.tir.derives[d_idx].uses_client {
+                    self.error(
+                        format!(
+                            "cannot call `derive {derive_name}` in `server action` because it reads client state"
+                        ),
+                        cur.span,
+                        Some("remove `client tag` or `client resource` references from the derive"),
+                    );
+                }
                 if params.is_empty()
                     && let Some(ep) = empty_parens
                 {
@@ -4822,12 +5193,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 } else if let Some(&t_idx) = self.tir.tag_by_name.get(fname) {
                     let (tag_tier, tag_target) =
                         (self.tir.tags[t_idx].tier, self.tir.tags[t_idx].target);
-                    if tag_tier == ast::TagTier::Client && !self.kind.allows_local_reads() {
-                        self.error(
-                            format!("cannot filter by `client tag {fname}` in this context"),
-                            fspan,
-                            None,
-                        );
+                    if tag_tier == ast::TagTier::Client {
+                        self.uses_client = true;
+                        if !self.kind.allows_local_reads() {
+                            self.error(
+                                format!("cannot filter by `client tag {fname}` in this context"),
+                                fspan,
+                                None,
+                            );
+                        }
                     }
                     if tag_target != target_ref {
                         let msg = format!(
@@ -4902,12 +5276,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             self.push_scope();
             let e_ty = self.check_block(
                 eb,
-                expected.or(if t_ty.is_error() { None } else { Some(&t_ty) }),
+                expected.or(if t_ty.is_error() || t_ty == Ty::Never {
+                    None
+                } else {
+                    Some(&t_ty)
+                }),
             );
             self.pop_scope();
-            if t_ty.is_error() {
+            if t_ty.is_error() || t_ty == Ty::Never {
                 e_ty
-            } else if e_ty.is_error() || t_ty == e_ty {
+            } else if e_ty == Ty::Never || e_ty.is_error() || t_ty == e_ty {
                 t_ty
             } else {
                 self.error(
@@ -4951,6 +5329,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let subj_ty = self.check_expr(subject, None);
         let mut tracker = Exhaustiveness::new(&subj_ty, self.tir);
         let mut arm_ty: Option<Ty> = expected.cloned();
+        let mut all_never = !arms.is_empty();
 
         for arm in arms {
             self.push_scope();
@@ -4970,6 +5349,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             let ty = self.check_block(&arm.body, arm_ty.as_ref());
             self.pop_scope();
+            if ty != Ty::Never {
+                all_never = false;
+            }
+            if ty == Ty::Never {
+                continue;
+            }
             if let Some(prev) = &arm_ty {
                 if !prev.is_error() && !ty.is_error() && prev != &ty {
                     self.error(
@@ -4987,33 +5372,135 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
         }
 
-        if let Some(eb) = else_block {
+        let is_exhaustive = if let Some(eb) = else_block {
             if tracker.is_exhaustive() {
                 self.error("unreachable `else` arm in `case`", eb.span, None);
             }
             self.push_scope();
             let ty = self.check_block(eb, arm_ty.as_ref());
             self.pop_scope();
-            if let Some(prev) = &arm_ty {
-                if !prev.is_error() && !ty.is_error() && prev != &ty {
-                    self.error(
-                        format!(
-                            "`else` arm has type `{}`, expected `{}`",
-                            ty.display(self.tir),
-                            prev.display(self.tir)
-                        ),
-                        eb.span,
-                        None,
-                    );
-                }
-            } else {
-                arm_ty = Some(ty);
+            if ty != Ty::Never {
+                all_never = false;
             }
+            if ty != Ty::Never {
+                if let Some(prev) = &arm_ty {
+                    if !prev.is_error() && !ty.is_error() && prev != &ty {
+                        self.error(
+                            format!(
+                                "`else` arm has type `{}`, expected `{}`",
+                                ty.display(self.tir),
+                                prev.display(self.tir)
+                            ),
+                            eb.span,
+                            None,
+                        );
+                    }
+                } else if !ty.is_error() {
+                    arm_ty = Some(ty);
+                }
+            }
+            true
         } else {
+            let ex = tracker.is_exhaustive();
             tracker.report_missing(&subj_ty, self.tir, span, self.errors);
-        }
+            ex
+        };
 
-        arm_ty.unwrap_or(Ty::Unit)
+        if all_never && is_exhaustive {
+            Ty::Never
+        } else {
+            arm_ty.unwrap_or(Ty::Unit)
+        }
+    }
+
+    fn check_viewer_current(&mut self, span: Span) -> Ty {
+        let Some(u_idx) = self.tir.auth_user else {
+            self.error(
+                "`Viewer.current` requires an `auth <UserEntity>` declaration",
+                span,
+                Some("declare `auth <UserEntity>` at top level"),
+            );
+            return Ty::Error;
+        };
+        match self.kind {
+            ContextKind::View
+            | ContextKind::DeriveCompute
+            | ContextKind::DeriveRelational
+            | ContextKind::Query
+            | ContextKind::LocalDef
+            | ContextKind::Handler => {
+                self.uses_viewer = true;
+                if self.tir.uses_client_viewer.is_none() {
+                    self.tir.uses_client_viewer = Some(span);
+                }
+                Ty::Option(Box::new(Ty::Entity(u_idx)))
+            }
+            ContextKind::ServerAction => {
+                self.uses_viewer = true;
+                Ty::Option(Box::new(Ty::Entity(u_idx)))
+            }
+            ContextKind::Mutation => {
+                self.error(
+                    "`Viewer.current` is not allowed in `mutation`",
+                    span,
+                    Some(
+                        "synced mutations must be pure functions of their arguments; pass the user explicitly or use a `server action`",
+                    ),
+                );
+                Ty::Error
+            }
+            ContextKind::Def => {
+                self.error(
+                    "`Viewer.current` is not allowed in `def`",
+                    span,
+                    Some("pass `user: User` or `viewer: Option<User>` as a parameter instead"),
+                );
+                Ty::Error
+            }
+            ContextKind::Policy | ContextKind::Predicate => {
+                self.error(
+                    "`Viewer.current` is not allowed in `policy` or `predicate`",
+                    span,
+                    Some("use the `for: Viewer` binding parameter instead"),
+                );
+                Ty::Error
+            }
+            ContextKind::StaticRouteView => {
+                self.error(
+                    "`Viewer.current` is not allowed in static route views",
+                    span,
+                    Some("read `Viewer.current` inside the route's `view` instead"),
+                );
+                Ty::Error
+            }
+            ContextKind::Const => {
+                self.error(
+                    "`Viewer.current` is not allowed in compile-time constants",
+                    span,
+                    None,
+                );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_session_revoke(&mut self, span: Span) -> Ty {
+        if self.kind != ContextKind::ServerAction {
+            self.error(
+                "`Session.revoke` is only allowed inside `server action`",
+                span,
+                Some("move password and session operations into a `server action`"),
+            );
+        }
+        self.uses_session = true;
+        if self.tir.auth_user.is_none() {
+            self.error(
+                "`Session.revoke` requires an `auth <UserEntity>` declaration",
+                span,
+                Some("declare `auth <UserEntity>` at top level"),
+            );
+        }
+        Ty::Unit
     }
 
     pub fn check_view_case(

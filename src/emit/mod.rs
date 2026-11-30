@@ -57,7 +57,10 @@ fn build_server_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     out.push_str(
         "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, floatCanon, floatFinite, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, listGet, listSlice, checkLimit, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
     );
-    out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
+    out.push_str("import { ClientStore } from \"./client_store.mjs\";\n");
+    out.push_str(
+        "import { SESSION_IDLE_TTL_MS, SESSION_ABSOLUTE_TTL_MS, formatSessionCookie, formatClearSessionCookie } from \"./server_host.mjs\";\n\n",
+    );
     out.push_str(&format!(
         "export const schemaVersion = {:?};\n",
         rir.schema_version
@@ -103,6 +106,7 @@ import { createSqliteHost, startHttpServer } from "./server_host.mjs";
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] ?? "3000");
 const dbPath = process.argv[3] ?? ":memory:";
+const secureCookies = process.argv.includes("--secure-cookies");
 
 const assets = {
   css: fs.readFileSync(path.join(dir, "app.css"), "utf8"),
@@ -115,7 +119,7 @@ const assets = {
 };
 
 const host = createSqliteHost(dbPath, app.ddl);
-startHttpServer(app, host, assets, port);
+startHttpServer(app, host, assets, port, { secureCookies });
 "#
     .to_string()
 }
@@ -188,6 +192,7 @@ pub fn run_server(
     vir: &VirProgram,
     port: u16,
     db: Option<&Path>,
+    secure_cookies: bool,
 ) -> u8 {
     let tmp = temp_bundle_dir("run");
     if let Err(msg) = emit_bundle(tir, rir, vir, &tmp) {
@@ -203,8 +208,11 @@ pub fn run_server(
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg(tmp.join("run.mjs"))
         .arg(port.to_string())
-        .arg(db_arg)
-        .stdin(Stdio::inherit())
+        .arg(db_arg);
+    if secure_cookies {
+        cmd.arg("--secure-cookies");
+    }
+    cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 

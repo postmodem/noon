@@ -1,0 +1,23 @@
+error: `server action BadSig` cannot expose `SecretLog` across the wire
+  --> tests/fail/v04_action_wire_types.12pm:23:25
+   |
+23 | server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int>
+   |                         ^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `server action BadSig` cannot expose `Viewer` across the wire
+  --> tests/fail/v04_action_wire_types.12pm:23:37
+   |
+23 | server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int>
+   |                                     ^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `server action BadSig` cannot expose `FormState` across the wire
+  --> tests/fail/v04_action_wire_types.12pm:23:48
+   |
+23 | server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int>
+   |                                                ^^^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `server action BadSig` cannot expose `Stamped<Int>` across the wire
+  --> tests/fail/v04_action_wire_types.12pm:23:62
+   |
+23 | server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int>
+   |                                                              ^^^^^^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types

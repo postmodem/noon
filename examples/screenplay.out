@@ -1,4 +1,13 @@
-connect anon /scripts/s1 -> not_found
+connect anon /scripts/s1 -> redirect /login -> ok
+assert ssr_parity anon -> ok
+connect anon /signup -> ok
+assert ssr_parity anon -> ok
+assert ssr_parity anon -> ok
+assert ssr_parity anon -> ok
+action anon ChangePassword -> ok (Ok)
+action anon Logout -> ok
+connect anon / -> redirect /login -> ok
+assert ssr_parity anon -> ok
 connect bob /scripts/s1 -> ok
 mutate bob UpdateBlockText -> denied
 mutate bob ArchiveScreenplay -> denied
@@ -12,35 +21,38 @@ tags alice Selected: [b1]
 mutate alice UpdateBlockText -> denied
 refresh bob -> ok
 dom bob:
-  <main class="n21 n68 n43 n4 n16 n26 n75">
-    <header class="n22 n68 n0 n38 n62 n47 n53 n56 n7 n9 n79">
-      <div class="n22 n35 n0">
-        <h1 class="n30 n33">High Noon</h1>
-        <span class="n28 n17">1 scenes, 3 blocks</span>
+  <main class="n24 n76 n49 n5 n18 n29 n85">
+    <header class="n25 n76 n0 n43 n70 n53 n59 n63 n8 n10 n89">
+      <div class="n25 n39 n0">
+        <h1 class="n33 n37">High Noon</h1>
+        <span class="n31 n19">1 scenes, 3 blocks</span>
       </div>
-      <div class="n22 n36 n0">
-        <span class="n28 n32 n10 n61 n46 n54 n57 n8 n19">Archived</span>
-        <span class="n28 n32 n10 n61 n46 n54 n57 n6 n18">Saved</span>
-        <button class="n3 n17 n28 n10 n63 n48 n54 n57 n73 n74 n70 n79" disabled type="button">Archive</button>
+      <div class="n25 n40 n0">
+        <span class="n31 n19">Bob</span>
+        <span class="n31 n36 n12 n69 n52 n61 n65 n9 n22">Archived</span>
+        <span class="n31 n36 n12 n69 n52 n61 n65 n7 n20">Saved</span>
+        <button class="n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" disabled type="button">Archive</button>
+        <button class="n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Sign out</button>
       </div>
     </header>
-    <div class="n22 n68 n23">
-      <aside class="n21 n69 n37 n65 n7 n11 n79">
-        <h2 class="n28 n33 n17">SCENES</h2>
-        <button class="n68 n1 n29 n10 n63 n48 n54 n57 n3 n17 n73 n74" type="button">INT. CAFE - DAY</button>
+    <div class="n25 n76 n26">
+      <aside class="n24 n77 n41 n73 n8 n13 n89">
+        <h2 class="n31 n37 n19">SCENES</h2>
+        <button class="n76 n1 n32 n12 n71 n54 n61 n65 n3 n19 n83 n84" type="button">INT. CAFE - DAY</button>
       </aside>
-      <section class="n21 n23 n64 n0">
-        <div class="n21 n68 n42 n20 n7 n12 n10 n25 n27 n39 n59 n55 n45 n50 n81 n80 n78 n77">
-          <article class="n21 n68 n10 n3 n67 n34 n60 n44 n14 n76">
-            <textarea aria-label="Block b1" class="n24 n31 n3 n15 n13 n72 n71" disabled value="INT. CAFE - DAY" />
+      <section class="n24 n26 n72 n0">
+        <div class="n24 n76 n48 n23 n8 n14 n12 n28 n30 n44 n67 n62 n51 n56 n91 n90 n88 n87">
+          <article class="n24 n76 n12 n3 n75 n38 n68 n50 n16 n86">
+            <textarea aria-label="Block b1" class="n27 n35 n3 n17 n15 n82 n81" disabled value="INT. CAFE - DAY" />
           </article>
-          <article class="n21 n68 n10 n3 n44 n76">
-            <textarea aria-label="Block 018bcfe5-6800-713c-b544-c6b89fe4fbd2" class="n24 n31 n3 n15 n13 n72 n71" disabled value="" />
+          <article class="n24 n76 n12 n3 n50 n86">
+            <textarea aria-label="Block 018bcfe5-6800-713c-b544-c6b89fe4fbd2" class="n27 n35 n3 n17 n15 n82 n81" disabled value="" />
           </article>
-          <article class="n21 n68 n10 n3 n44 n76">
-            <textarea aria-label="Block b2" class="n24 n31 n3 n15 n13 n72 n71" disabled value="Sunlight hits the counter." />
+          <article class="n24 n76 n12 n3 n50 n86">
+            <textarea aria-label="Block b2" class="n27 n35 n3 n17 n15 n82 n81" disabled value="Sunlight hits the counter." />
           </article>
         </div>
       </section>
     </div>
   </main>
+refresh anon -> redirect /login -> ok

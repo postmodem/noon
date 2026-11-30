@@ -208,7 +208,7 @@ fn emit_ddl(tir: &TirProgram) -> String {
     if let Some(u_idx) = tir.auth_user {
         let u_tbl = sql_table_name(&tir.entities[u_idx].name);
         out.push_str(&format!(
-            "\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {u_tbl}(id) ON DELETE CASCADE,\n  expires_at INTEGER NOT NULL\n) STRICT;\n"
+            "\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {u_tbl}(id) ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n"
         ));
     }
 

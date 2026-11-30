@@ -1,5 +1,6 @@
-schema_version: b7fb89cf4cc30e29
+schema_version: 9262d21ee951236f
 tables: 1 scopes, 3 entities, 2 components, 2 tags
+auth: User (noon_sessions)
 
 route /scripts/:script -> ScriptWorkspace
   hoisted guards (1):

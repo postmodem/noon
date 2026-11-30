@@ -32,18 +32,64 @@ the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
 
 - `GET /_noon/app.css` serves the deterministic `@layer reset, base, state,
   media, print;` stylesheet.
-- `GET <route>` runs hoisted route guards and shredded SQL slices inside one
-  read transaction. With `Accept: application/vnd.noon+json`, it returns the
-  snapshot JSON (`200` or `404`). Otherwise it renders SSR HTML with
-  XSS-escaped `<script id="__noon_init" type="application/json">` (`<`, `>`,
-  `&`, `\u2028`, `\u2029` escaped as Unicode sequences) and hydrates with
-  `/_noon/client.mjs`.
+- `GET <route>` evaluates optional route auth gates (`unauthenticated:` /
+  `authenticated:`) before loading data. Gate redirects return HTTP `302`
+  with `Location` for HTML requests, or HTTP `200` `{ status: "redirect",
+  location }` for `Accept: application/vnd.noon+json`. Otherwise `GET <route>`
+  runs hoisted route guards and shredded SQL slices inside one read
+  transaction, emitting either snapshot JSON (including projected `viewer` when
+  signed in) or SSR HTML with XSS-escaped `<script id="__noon_init"
+  type="application/json">` (`<`, `>`, `&`, `\u2028`, `\u2029` escaped as
+  Unicode sequences) and hydrates with `/_noon/client.mjs`.
+- Responses for apps with `auth` carry `Cache-Control: private, no-store` and
+  `Vary: Cookie`.
 - Missing and unauthorized route loads both return `404` (`not_found`) so
   protected routes do not leak row existence.
-- `POST /_noon/mutate` enforces `Content-Type: application/json`,
-  `X-Noon-Request: 1`, and exact `Origin`/`Host` matching when `Origin` is
-  present. Sessions authenticate via `Cookie: noon_session=<token>`, looked up
-  by `SHA-256(token)` in `noon_sessions`.
+- `POST /_noon/mutate` and `POST /_noon/action` share a 4-layer CSRF guard:
+  `Content-Type: application/json`, `X-Noon-Request: 1`, `Sec-Fetch-Site:
+  same-origin` (when present), and exact `Origin`/`Host` matching (when
+  `Origin` is present).
+
+## Authentication, sessions & password hashing
+
+- `noon_sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)` stores opaque
+  32-byte base64url session tokens hashed with SHA-256 (`Cookie:
+  noon_session=<token>; Path=/; HttpOnly; SameSite=Lax`, plus `Secure` when
+  started with `--secure-cookies` or behind `X-Forwarded-Proto: https`).
+- Production sessions use `node:crypto.randomBytes`; deterministic simulations
+  use the seeded host PRNG.
+- Sessions use a 30-day idle TTL with extend-at-half-life sliding renewal
+  capped at 90 days from `created_at`. Expired rows are pruned lazily on lookup.
+- `Password.hash` and `Password.verify` use RFC 7914 `scrypt` (`N=65536, r=8,
+  p=2`, 32-byte key, 16-byte salt, PHC string format, NFKC normalization,
+  256-byte cap, bounded concurrency semaphore of 4, constant-time comparison,
+  and fixed-salt dummy verification on `None`/malformed hashes). Deterministic
+  simulation uses `N=1024` with deterministic host salts.
+
+## Server actions (`POST /_noon/action`)
+
+Every `server action` request carries `(schema_version, action, args)`:
+
+1. Mismatched `schema_version` returns HTTP `409` (`schema_mismatch`); invalid
+   wire arguments return HTTP `400` (`bad_request`).
+2. Synced entity/scope parameters resolve with `Action::Read` (`404`
+   `not_found` on missing or denied) before checking `policy ActionName`
+   (`403` `denied`).
+3. Password crypto executes outside SQLite locks (enforced statically before
+   any write or `Session.*` call). The write transaction (`BEGIN IMMEDIATE`)
+   opens lazily on the first write or `Session.*` call; if the action suspended
+   for crypto while authenticated, the active session row is re-verified inside
+   the transaction before any write commits.
+4. Returning `Ok(...)` or `Err(...)` commits database writes and projects
+   returned values through fail-closed wire projectors (stripping all `server`
+   columns). Traps, policy denials, and unhandled SQLite constraint errors
+   roll back cleanly (`409` on `UNIQUE`/foreign-key constraint conflict).
+5. Session changes emit a consolidated `Set-Cookie` header (plus
+   `Clear-Site-Data: "cookies", "storage"` on revoke over HTTPS /
+   `--secure-cookies`) and set `session_changed: true` so the client wipes
+   cached rows, derives, `client tag`s, and `client resource`s via
+   `ClientStore.resetAll()` and rotates `client_id`.
 
 ## Idempotent mutations & `SAVEPOINT` recovery
 

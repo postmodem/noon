@@ -238,7 +238,7 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => {
                 matches!(
                     s.as_str(),
-                    "synced" | "server" | "client" | "local" | "query" | "page"
+                    "synced" | "server" | "client" | "local" | "query" | "page" | "action"
                 )
             }
             _ => false,
@@ -292,6 +292,14 @@ impl<'a> Parser<'a> {
                 }
                 "query" => ItemKind::Query(self.parse_query()?),
                 "page" => ItemKind::Page(self.parse_page()?),
+                "action" => {
+                    let span = self.peek().span;
+                    return Err(Diagnostic::new(
+                        "`action` must be declared with `server action`",
+                        span,
+                    )
+                    .label("write `server action Name ... end`"));
+                }
                 "fn" | "function" => {
                     let span = self.peek().span;
                     return Err(Diagnostic::new(format!("unexpected `{s}`"), span)
@@ -326,10 +334,21 @@ impl<'a> Parser<'a> {
             Ok(ItemKind::Component(self.parse_component(tier)?))
         } else if tier == StorageTier::Synced && self.eat_contextual("tag") {
             Ok(ItemKind::Tag(self.parse_tag(TagTier::Synced)?))
+        } else if self.at_contextual("action") {
+            if tier == StorageTier::Server {
+                self.advance();
+                Ok(ItemKind::ServerAction(self.parse_server_action()?))
+            } else {
+                let span = self.peek().span;
+                Err(
+                    Diagnostic::new("`action` must be declared with `server action`", span)
+                        .label("write `server action Name ... end`"),
+                )
+            }
         } else {
             let expected = match tier {
                 StorageTier::Synced => "expected `entity`, `component`, or `tag` after `synced`",
-                StorageTier::Server => "expected `entity` or `component` after `server`",
+                StorageTier::Server => "expected `entity`, `component`, or `action` after `server`",
             };
             Err(self.unexpected(expected))
         }
@@ -342,6 +361,12 @@ impl<'a> Parser<'a> {
             Ok(ItemKind::ClientResource(self.parse_client_resource()?))
         } else if self.at_kw(Kw::Def) {
             Ok(ItemKind::Def(self.parse_def(true)?))
+        } else if self.at_contextual("action") {
+            let span = self.peek().span;
+            Err(
+                Diagnostic::new("`action` must be declared with `server action`", span)
+                    .label("write `server action Name ... end`"),
+            )
         } else {
             Err(self.unexpected("expected `tag`, `resource`, or `def` after `client`"))
         }
@@ -821,6 +846,7 @@ impl<'a> Parser<'a> {
                 "insert" => Some("Insert"),
                 "update" => Some("Update"),
                 "delete" => Some("Delete"),
+                "call" => Some("Call"),
                 _ => None,
             }
         {
@@ -832,26 +858,33 @@ impl<'a> Parser<'a> {
         }
 
         let ev = self.parse_enum_variant_ref(
-            "expected `Action::Read`, `Action::Insert`, `Action::Update`, or `Action::Delete`",
+            "expected `Action::Read`, `Action::Insert`, `Action::Update`, `Action::Delete`, or `Action::Call`",
         )?;
         if ev.enum_name.name != "Action" {
             return Err(Diagnostic::new(
                 format!("expected `Action::*`, found `{}::{}`", ev.enum_name.name, ev.variant.name),
                 ev.span,
             )
-            .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, and `Action::Delete`"));
+            .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, `Action::Delete`, and `Action::Call`"));
         }
         let action = match ev.variant.name.as_str() {
             "Read" => PolicyAction::Read,
             "Insert" => PolicyAction::Insert,
             "Update" => PolicyAction::Update,
             "Delete" => PolicyAction::Delete,
+            "Call" => PolicyAction::Call,
+            "Execute" => {
+                return Err(
+                    Diagnostic::new("`Action::Execute` is not supported", ev.span)
+                        .label("use `Action::Call` on a `server action` policy instead"),
+                );
+            }
             other => {
                 return Err(Diagnostic::new(
                     format!("unknown policy action `Action::{other}`"),
                     ev.span,
                 )
-                .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, and `Action::Delete`"));
+                .label("valid policy actions are `Action::Read`, `Action::Insert`, `Action::Update`, `Action::Delete`, and `Action::Call`"));
             }
         };
         Ok((action, ev.span, ev.empty_parens))
@@ -1064,6 +1097,42 @@ impl<'a> Parser<'a> {
         };
         let body = self.parse_block_until_end()?;
         Ok(MutationDecl {
+            name,
+            params,
+            empty_parens,
+            ret,
+            body,
+        })
+    }
+
+    fn parse_server_action(&mut self) -> Parse<ServerActionDecl> {
+        if let TokenKind::Ident(s) = &self.peek().kind {
+            return Err(Diagnostic::new(
+                format!("server action name `{s}` must be `PascalCase`"),
+                self.peek().span,
+            )
+            .label("use `PascalCase` for `server action` declarations"));
+        }
+        let name = self.expect_type_ident("expected `PascalCase` server action name")?;
+        let (params, empty_parens) = self.parse_optional_params()?;
+        let ret = if self.eat(&TokenKind::Arrow) {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        if self.at_kw(Kw::Policy) {
+            return Err(Diagnostic::new(
+                "nested `policy` blocks are not supported",
+                self.peek().span,
+            )
+            .label(format!(
+                "write a top-level `policy {} ... end` declaration instead",
+                name.name
+            )));
+        }
+        let body = self.parse_block_until_end()?;
+        Ok(ServerActionDecl {
             name,
             params,
             empty_parens,
@@ -1367,6 +1436,7 @@ impl<'a> Parser<'a> {
 
         let mut loading = None;
         let mut not_found = None;
+        let mut auth_gates = Vec::new();
         while !self.at_kw(Kw::End) && !self.at(&TokenKind::Eof) {
             if self.eat_contextual("loading") {
                 if loading.is_some() {
@@ -1392,8 +1462,28 @@ impl<'a> Parser<'a> {
                 let block = self.parse_block_until_end();
                 self.in_view = prev;
                 not_found = Some(block?);
+            } else if (self.at_contextual("unauthenticated") || self.at_contextual("authenticated"))
+                && self.peek_at(1).kind == TokenKind::Colon
+            {
+                let g_start = self.peek().span;
+                let kind = if self.eat_contextual("unauthenticated") {
+                    RouteAuthGateKind::Unauthenticated
+                } else {
+                    self.advance();
+                    RouteAuthGateKind::Authenticated
+                };
+                self.expect(&TokenKind::Colon, "expected `:` after route auth gate")?;
+                let target = self.parse_expr()?;
+                self.expect_stmt_end()?;
+                auth_gates.push(RouteAuthGate {
+                    kind,
+                    target,
+                    span: self.span_from(g_start),
+                });
             } else {
-                return Err(self.unexpected("expected `loading` or `not_found` block in `route`"));
+                return Err(self.unexpected(
+                    "expected `loading`, `not_found`, `unauthenticated:`, or `authenticated:` in `route`",
+                ));
             }
             self.skip_newlines();
         }
@@ -1412,6 +1502,7 @@ impl<'a> Parser<'a> {
             view,
             params,
             empty_parens,
+            auth_gates,
             loading,
             not_found,
         })
@@ -2610,6 +2701,25 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) if s == "exists" && self.peek_at(1).kind == TokenKind::LParen => {
                 Err(Diagnostic::new("`exists(...)` is not supported", start)
                     .label("use `Entity.any? do |x| ... end` instead"))
+            }
+            TokenKind::Ident(s)
+                if s == "call" && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) =>
+            {
+                self.advance();
+                let name = self.expect_type_ident("expected `PascalCase` server action name")?;
+                let (args, empty_parens) = if self.at(&TokenKind::LParen) {
+                    self.parse_call_args(false)?
+                } else {
+                    (Vec::new(), None)
+                };
+                Ok(Expr {
+                    kind: ExprKind::CallAction {
+                        name,
+                        args,
+                        empty_parens,
+                    },
+                    span: self.span_from(start),
+                })
             }
             TokenKind::Ident(s) => {
                 let name = s.clone();

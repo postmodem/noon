@@ -1,0 +1,32 @@
+enum AuthErr
+  Bad
+end
+
+mutation Touch
+  Unit
+end
+
+server action Login -> Result<Unit, AuthErr>
+  Ok(Unit)
+end
+
+policy Login
+  allow Action::Call, for: Public
+end
+
+def bad_pending -> Bool
+  Login.pending?
+end
+
+view Home
+  _x = call Login
+  TextArea(value: "", label: "Bio", kind: InputKind::Password)
+  Button(
+    "Go",
+    on_click: do
+      call Touch
+      run Login
+      call Login
+    end,
+  )
+end

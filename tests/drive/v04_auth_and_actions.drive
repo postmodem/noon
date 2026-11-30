@@ -1,0 +1,89 @@
+seed 7
+clock 1700000000000
+
+# Seed an admin user and a regular user so we can test Viewer.is_admin, 404 vs 403, and cross-user isolation
+sql INSERT INTO user(id, email, display_name, is_admin, password_hash) VALUES ('admin1', 'admin@example.com', 'Admin', 1, 'placeholder');
+sql INSERT INTO user(id, email, display_name, is_admin, password_hash) VALUES ('member1', 'member@example.com', 'Member', 0, 'placeholder');
+sql INSERT INTO board(id, title, owner) VALUES ('b_admin', 'Admin Board', 'admin1');
+sql INSERT INTO card(id, _scope, title, notes) VALUES ('c_admin', 'b_admin', 'Admin Card', 'Secret');
+sql INSERT INTO board(id, title, owner) VALUES ('b_member', 'Member Board', 'member1');
+sql INSERT INTO card(id, _scope, title, notes) VALUES ('c_member', 'b_member', 'Member Card', 'Note');
+
+client a1 as public
+client a2 as public
+client admin as admin1
+client member as member1
+
+# 1. Anonymous hits protected route -> redirects to /login
+connect a1 /
+assert ssr_parity a1
+
+# 2. Failed login (unknown email) returns Err and commits AuditLog
+action a1 Login {"email":"nobody@example.com","password":"wrongpassword"}
+
+# 3. Sign up Alice on client a1 (weak password rejected first, then valid)
+action a1 SignUp {"email":"Alice@Example.com","display_name":"Alice","password":"short"}
+action a1 SignUp {"email":"Alice@Example.com","display_name":"Alice","password":"correct-horse-1"}
+
+# 4. Duplicate signup returns Err(EmailTaken) and commits AuditLog
+action a2 SignUp {"email":"alice@example.com","display_name":"Alice2","password":"correct-horse-1"}
+
+# 5. Wrong password on a2 returns Err(InvalidCredentials) and commits AuditLog
+action a2 Login {"email":"alice@example.com","password":"wrong-password-1"}
+
+# 6. Successful login on a2 -> both a1 and a2 are logged in as Alice
+action a2 Login {"email":"alice@example.com","password":"correct-horse-1"}
+connect a1 /
+assert ssr_parity a1
+connect a2 /
+assert ssr_parity a2
+
+# 7. Create a board as Alice, visit it, star a card, set client resource
+action a1 CreateBoard {"title":"Alice Board"}
+connect a1 /
+dom a1
+click a1 a
+click a1 div button
+tags a1 Starred
+dom a1
+
+# 8. AdminSummary authorization:
+#    - Alice calling AdminSummary on admin's board (cannot read board) -> 404 not_found
+action a1 AdminSummary {"board":"b_admin"}
+#    - Member calling AdminSummary on member's own board (CAN read board, but !is_admin) -> 403 denied
+action member AdminSummary {"board":"b_member"}
+#    - Admin calling AdminSummary on admin's board -> ok with card + audit counts (proves Err returns committed AuditLog!)
+connect admin /boards/b_admin
+click admin button
+dom admin
+
+# 9. ChangePassword on a1 revokes a2's session while rotating a1's session
+action a1 ChangePassword {"current_password":"correct-horse-1","new_password":"better-horse-2"}
+refresh a1
+refresh a2
+
+# 10. Sliding renewal (30d idle / 90d absolute cap):
+#     - Advance 20 days (1728000000 ms) -> past half of 30d -> refresh renews!
+advance 1728000000
+refresh a1
+#     - Advance another 20 days (total 40d > 30d idle) -> still valid thanks to renewal!
+advance 1728000000
+refresh a1
+#     - Advance another 51 days (4406400000 ms, total 91d > 90d absolute cap) -> expires!
+advance 4406400000
+refresh a1
+
+# 11. ClientStore.resetAll() on Logout + Login as another user in the same client:
+#     Log a1 back in as Alice, star card, check draft_note, then SignUp as Bob on same client a1
+action a1 Login {"email":"alice@example.com","password":"better-horse-2"}
+connect a1 /
+click a1 a
+click a1 div button
+tags a1 Starred
+action a1 Logout
+# Now log in as a brand new user Bob on the SAME client a1 -> Starred tags & UiState.draft_note must be wiped!
+action a1 SignUp {"email":"bob@example.com","display_name":"Bob","password":"bob-secret-pw"}
+connect a1 /
+tags a1 Starred
+dom a1
+assert ssr_parity a1

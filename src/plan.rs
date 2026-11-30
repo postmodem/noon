@@ -1,7 +1,8 @@
 //! `noon plan` human- and agent-readable compilation report.
 
+use crate::ast::{PolicyAudience, PolicyEffect, RouteAuthGateKind};
 use crate::rir::RirProgram;
-use crate::tir::TirProgram;
+use crate::tir::{PolicyTarget, TirProgram};
 use crate::vir::VirProgram;
 
 pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
@@ -14,10 +15,63 @@ pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Stri
         tir.components.len(),
         tir.tags.len()
     ));
+    if let Some(u_idx) = tir.auth_user {
+        out.push_str(&format!(
+            "auth: {} (noon_sessions)\n",
+            tir.entities[u_idx].name
+        ));
+    }
 
-    for route in &rir.routes {
+    if !tir.server_actions.is_empty() {
+        out.push('\n');
+        out.push_str(&format!("server actions ({}):\n", tir.server_actions.len()));
+        for (idx, action) in tir.server_actions.iter().enumerate() {
+            let params: Vec<String> = action
+                .params
+                .iter()
+                .map(|(n, ty)| format!("{n}: {}", ty.display(tir)))
+                .collect();
+            let sig = if params.is_empty() {
+                format!("{} -> {}", action.name, action.ret.display(tir))
+            } else {
+                format!(
+                    "{}({}) -> {}",
+                    action.name,
+                    params.join(", "),
+                    action.ret.display(tir)
+                )
+            };
+            let policy_summary = summarize_action_policy(tir, idx);
+            let mut caps = Vec::new();
+            if action.uses_password {
+                caps.push("Password");
+            }
+            if action.uses_session {
+                caps.push("Session");
+            }
+            let cap_suffix = if caps.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", caps.join(", "))
+            };
+            out.push_str(&format!(
+                "  - {sig} (policy: {policy_summary}){cap_suffix}\n"
+            ));
+        }
+    }
+
+    for (r_idx, route) in rir.routes.iter().enumerate() {
         out.push('\n');
         out.push_str(&format!("route {} -> {}\n", route.path, route.view_name));
+
+        if let Some(gate) = tir.routes.get(r_idx).and_then(|r| r.auth_gate) {
+            let kind_str = match gate.kind {
+                RouteAuthGateKind::Unauthenticated => "unauthenticated",
+                RouteAuthGateKind::Authenticated => "authenticated",
+            };
+            let target_path = &tir.routes[gate.target_route_idx].path;
+            out.push_str(&format!("  auth gate: {kind_str} -> {target_path}\n"));
+        }
 
         out.push_str(&format!(
             "  hoisted guards ({}):\n",
@@ -95,4 +149,36 @@ pub fn format_plan(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Stri
         vir.rule_count, vir.byte_count
     ));
     out
+}
+
+fn summarize_action_policy(tir: &TirProgram, action_idx: usize) -> String {
+    let Some(pol) = tir.policy_for(PolicyTarget::ServerAction(action_idx)) else {
+        return "deny".into();
+    };
+    let mut parts = Vec::new();
+    let mut has_public = false;
+    let mut has_viewer = false;
+    let mut has_forbid = false;
+    for r in &pol.rules {
+        match (r.effect, r.audience) {
+            (PolicyEffect::Allow, PolicyAudience::Public) => has_public = true,
+            (PolicyEffect::Allow, PolicyAudience::User) => has_viewer = true,
+            (PolicyEffect::Forbid, _) => has_forbid = true,
+            _ => {}
+        }
+    }
+    if has_public {
+        parts.push("Public");
+    }
+    if has_viewer {
+        parts.push("Viewer");
+    }
+    if has_forbid {
+        parts.push("forbid");
+    }
+    if parts.is_empty() {
+        "deny".into()
+    } else {
+        parts.join(", ")
+    }
 }

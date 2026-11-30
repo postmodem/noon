@@ -46,6 +46,7 @@ pub enum ItemKind {
     Query(QueryDecl),
     Def(DefDecl),
     Mutation(MutationDecl),
+    ServerAction(ServerActionDecl),
     Theme(ThemeDecl),
     Page(PageDecl),
     Style(StyleDecl),
@@ -196,6 +197,7 @@ pub enum PolicyAction {
     Insert,
     Update,
     Delete,
+    Call,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,6 +267,15 @@ pub struct DefDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MutationDecl {
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
+    pub ret: Option<TypeExpr>,
+    pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerActionDecl {
     pub name: Ident,
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
@@ -371,6 +382,19 @@ pub struct StyleProp {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteAuthGateKind {
+    Unauthenticated,
+    Authenticated,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteAuthGate {
+    pub kind: RouteAuthGateKind,
+    pub target: Expr,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteDecl {
     pub path: String,
@@ -378,6 +402,7 @@ pub struct RouteDecl {
     pub view: Ident,
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
+    pub auth_gates: Vec<RouteAuthGate>,
     pub loading: Block,
     pub not_found: Block,
 }
@@ -613,6 +638,11 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        args: Vec<CallArg>,
+        empty_parens: Option<Span>,
+    },
+    CallAction {
+        name: Ident,
         args: Vec<CallArg>,
         empty_parens: Option<Span>,
     },
