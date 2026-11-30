@@ -1,0 +1,59 @@
+error: empty `()` is not allowed on zero-argument call `Spacer`
+  --> tests/fail/bare_view_empty_parens.12pm:18:9
+   |
+18 |   Spacer()
+   |         ^^ write `Spacer` without `()`
+
+error: empty `()` is not allowed on unit variant `Layout::Column`
+  --> tests/fail/bare_view_empty_parens.12pm:31:24
+   |
+31 |   Column(Layout::Column()) do
+   |                        ^^ write `Layout::Column` without `()`
+
+error: empty `()` is not allowed on zero-argument call `SiteFooter`
+  --> tests/fail/bare_view_empty_parens.12pm:32:15
+   |
+32 |     SiteFooter()
+   |               ^^ write `SiteFooter` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Ghost`
+  --> tests/fail/bare_view_empty_parens.12pm:33:25
+   |
+33 |     P("hi", style: Ghost())
+   |                         ^^ write `Ghost` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Routes.SiteFooter`
+  --> tests/fail/bare_view_empty_parens.12pm:34:39
+   |
+34 |     Link("home", to: Routes.SiteFooter())
+   |                                       ^^ write `Routes.SiteFooter` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Input`
+  --> tests/fail/bare_view_empty_parens.12pm:36:12
+   |
+36 |       Input()
+   |            ^^ write `Input` without `()`
+
+error: empty `()` is not allowed on zero-argument call `.each`
+  --> tests/fail/bare_view_empty_parens.12pm:38:20
+   |
+38 |     AllNotes().each() do |n|
+   |                    ^^ write `.each` without `()`
+
+error: empty `()` is not allowed on zero-argument call `AllNotes`
+  --> tests/fail/bare_view_empty_parens.12pm:38:13
+   |
+38 |     AllNotes().each() do |n|
+   |             ^^ write `AllNotes` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Id.new`
+  --> tests/fail/bare_view_empty_parens.12pm:42:29
+   |
+42 |       _id: Id<Note> = Id.new()
+   |                             ^^ write `Id.new` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Instant.now`
+  --> tests/fail/bare_view_empty_parens.12pm:43:24
+   |
+43 |       _ts = Instant.now()
+   |                        ^^ write `Instant.now` without `()`

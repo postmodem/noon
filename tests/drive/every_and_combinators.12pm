@@ -37,7 +37,7 @@ synced entity TagLink, in: Project
   code: String
 end
 
-local tag Starred, on: Note
+client tag Starred, on: Note
 
 derive OrderedNotes(p: Project)
   Note.in(p)
@@ -83,7 +83,7 @@ def fmt_num(n: Int) -> String
   "#{f.to_i.to_s}"
 end
 
-local def clear_stars
+client def clear_stars
   Starred.clear
 end
 
@@ -174,7 +174,7 @@ view ProjectView(project: Project)
         P("id:#{n.id}")
       end
     end
-    # 4. every with local tag filter (absent on SSR, updates on client click)
+    # 4. every with client tag filter (absent on SSR, updates on client click)
     Section(Layout::Column) do
       every Note, in: project, with: Starred do |n|
         P("star:#{n.title}")

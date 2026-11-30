@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
 };
-use crate::diag::{Diagnostic, did_you_mean};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::style;
 use crate::tir::*;
@@ -169,15 +169,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     tir.tag_by_name.insert(t.name.name.clone(), idx);
                 }
             }
-            ast::ItemKind::LocalResource(r) => {
+            ast::ItemKind::ClientResource(r) => {
                 if register_type(&r.name, errors) {
-                    let idx = tir.local_resources.len();
-                    tir.local_resources.push(LocalResourceInfo {
+                    let idx = tir.client_resources.len();
+                    tir.client_resources.push(ClientResourceInfo {
                         name: r.name.name.clone(),
                         fields: Vec::new(),
                         span: item.span,
                     });
-                    tir.local_resource_by_name.insert(r.name.name.clone(), idx);
+                    tir.client_resource_by_name.insert(r.name.name.clone(), idx);
                 }
             }
             ast::ItemKind::Predicate(p) => {
@@ -226,7 +226,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     let idx = tir.defs.len();
                     tir.defs.push(DefInfo {
                         name: d.name.name.clone(),
-                        local: d.local,
+                        client: d.client,
                         params: Vec::new(),
                         ret: Ty::Unit,
                         span: item.span,
@@ -293,6 +293,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     let mut seen_v = HashSet::new();
                     let mut variants = Vec::new();
                     for v in &e.variants {
+                        if let Some(ep) = v.empty_parens {
+                            errors.push(empty_parens_decl_diag(
+                                "unit enum variant",
+                                &v.name.name,
+                                ep,
+                            ));
+                        }
                         if !seen_v.insert(v.name.name.clone()) {
                             errors.push(Diagnostic::new(
                                 format!("duplicate variant `{}` in `{}`", v.name.name, e.name.name),
@@ -441,8 +448,8 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     tir.tags[idx].target = target;
                 }
             }
-            ast::ItemKind::LocalResource(r) => {
-                if let Some(&idx) = tir.local_resource_by_name.get(&r.name.name) {
+            ast::ItemKind::ClientResource(r) => {
+                if let Some(&idx) = tir.client_resource_by_name.get(&r.name.name) {
                     let mut seen = HashSet::new();
                     let mut fields = Vec::new();
                     for f in &r.fields {
@@ -456,7 +463,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                             errors.push(
                                 Diagnostic::new(
                                     format!(
-                                        "local resource field `{}.{}` requires a default value",
+                                        "client resource field `{}.{}` requires a default value",
                                         r.name.name, f.name.name
                                     ),
                                     f.span,
@@ -467,10 +474,17 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         let ty = resolve_type(tir, &f.ty, errors);
                         fields.push((f.name.name.clone(), ty));
                     }
-                    tir.local_resources[idx].fields = fields;
+                    tir.client_resources[idx].fields = fields;
                 }
             }
             ast::ItemKind::Predicate(p) => {
+                if let Some(ep) = p.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `predicate`",
+                        &p.name.name,
+                        ep,
+                    ));
+                }
                 if let Some(&idx) = tir.predicate_by_name.get(&p.name.name) {
                     let params = resolve_params(tir, &p.params, errors);
                     let ret = resolve_type(tir, &p.ret, errors);
@@ -484,6 +498,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Derive(d) => {
+                if let Some(ep) = d.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `derive`",
+                        &d.name.name,
+                        ep,
+                    ));
+                }
                 if let Some(&idx) = tir.derive_by_name.get(&d.name.name) {
                     let params = resolve_params(tir, &d.params, errors);
                     let ret = d
@@ -496,6 +517,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Query(q) => {
+                if let Some(ep) = q.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `query`",
+                        &q.name.name,
+                        ep,
+                    ));
+                }
                 if let Some(&idx) = tir.query_by_name.get(&q.name.name) {
                     let params = resolve_params(tir, &q.params, errors);
                     let ret = q
@@ -508,6 +536,14 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Def(d) => {
+                if let Some(ep) = d.empty_parens {
+                    let kind = if d.client {
+                        "zero-parameter `client def`"
+                    } else {
+                        "zero-parameter `def`"
+                    };
+                    errors.push(empty_parens_decl_diag(kind, &d.name.name, ep));
+                }
                 if let Some(&idx) = tir.def_by_name.get(&d.name.name) {
                     let params = resolve_params(tir, &d.params, errors);
                     let ret = d
@@ -520,6 +556,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Mutation(m) => {
+                if let Some(ep) = m.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `mutation`",
+                        &m.name.name,
+                        ep,
+                    ));
+                }
                 if let Some(&idx) = tir.mutation_by_name.get(&m.name.name) {
                     let params = resolve_params(tir, &m.params, errors);
                     let ret = m
@@ -532,6 +575,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::View(v) => {
+                if let Some(ep) = v.empty_parens {
+                    errors.push(empty_parens_decl_diag(
+                        "zero-parameter `view`",
+                        &v.name.name,
+                        ep,
+                    ));
+                }
                 if let Some(&idx) = tir.view_by_name.get(&v.name.name) {
                     let params = resolve_params(tir, &v.params, errors);
                     tir.views[idx].params = params;
@@ -581,13 +631,13 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     Some(PolicyTarget::Component(idx))
                 }
             } else if let Some(&idx) = tir.tag_by_name.get(tname) {
-                if tir.tags[idx].tier == TagTier::Local {
+                if tir.tags[idx].tier == TagTier::Client {
                     errors.push(
                         Diagnostic::new(
-                            format!("`local tag {tname}` cannot have a `policy` declaration"),
+                            format!("`client tag {tname}` cannot have a `policy` declaration"),
                             pol.target.span,
                         )
-                        .label("local tags exist only on the client"),
+                        .label("client tags exist only on the client"),
                     );
                     None
                 } else {
@@ -697,9 +747,9 @@ fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     check_column_defaults(tir, &c.columns, &cols, errors);
                 }
             }
-            ast::ItemKind::LocalResource(r) => {
-                if let Some(&idx) = tir.local_resource_by_name.get(&r.name.name) {
-                    let fields = tir.local_resources[idx].fields.clone();
+            ast::ItemKind::ClientResource(r) => {
+                if let Some(&idx) = tir.client_resource_by_name.get(&r.name.name) {
+                    let fields = tir.client_resources[idx].fields.clone();
                     for (ast_f, (_, ty)) in r.fields.iter().zip(fields.iter()) {
                         if let Some(def_expr) = &ast_f.default {
                             let mut ctx =
@@ -901,7 +951,7 @@ fn resolve_attachment_target(
             errors.push(
                 Diagnostic::new(
                     format!(
-                        "cannot attach synced or local member to `server entity {}`",
+                        "cannot attach synced or client member to `server entity {}`",
                         ident.name
                     ),
                     ident.span,
@@ -965,8 +1015,8 @@ pub(crate) fn resolve_type(
                     Ty::Enum(i)
                 } else if let Some(&i) = tir.struct_by_name.get(name) {
                     Ty::Struct(i)
-                } else if let Some(&i) = tir.local_resource_by_name.get(name) {
-                    Ty::LocalResource(i)
+                } else if let Some(&i) = tir.client_resource_by_name.get(name) {
+                    Ty::ClientResource(i)
                 } else if is_compile_time_builtin(name) {
                     errors.push(
                         Diagnostic::new(
@@ -976,6 +1026,12 @@ pub(crate) fn resolve_type(
                             ty.span,
                         )
                         .label("compile-time enums, `Color`, and `Public` are only valid in their designated syntax positions"),
+                    );
+                    Ty::Error
+                } else if name == "ServerField" {
+                    errors.push(
+                        Diagnostic::new("`ServerField` is not supported", ty.span)
+                            .label("use `Stamped<T>` instead"),
                     );
                     Ty::Error
                 } else {
@@ -1040,20 +1096,27 @@ pub(crate) fn resolve_type(
                     Box::new(resolve_type(tir, &args[1], errors)),
                 )
             }
-            "ServerField" => {
+            "Stamped" => {
                 if args.len() != 1 {
                     errors.push(Diagnostic::new(
-                        "`ServerField<T>` takes 1 type argument",
+                        "`Stamped<T>` takes 1 type argument",
                         ty.span,
                     ));
                     return Ty::Error;
                 }
-                Ty::ServerField(Box::new(resolve_type(tir, &args[0], errors)))
+                Ty::Stamped(Box::new(resolve_type(tir, &args[0], errors)))
+            }
+            "ServerField" => {
+                errors.push(
+                    Diagnostic::new("`ServerField` is not supported", ty.span)
+                        .label("use `Stamped<T>` instead"),
+                );
+                Ty::Error
             }
             _ => {
                 errors.push(
                     Diagnostic::new(format!("unknown generic type `{name}`"), ty.span)
-                        .label("built-in generics are `Id<T>`, `Option<T>`, `Result<T, E>`, and `ServerField<T>`"),
+                        .label("built-in generics are `Id<T>`, `Option<T>`, `Result<T, E>`, and `Stamped<T>`"),
                 );
                 Ty::Error
             }
@@ -1217,9 +1280,17 @@ fn check_policy_decl(
 ) {
     let is_query = matches!(target, PolicyTarget::Query(_));
     for rule in &policy.rules {
-        // Check duplicate actions within one rule.
+        // Check duplicate actions and empty `()` within one rule.
         let mut seen_actions = HashSet::new();
-        for (&act, &act_span) in rule.actions.iter().zip(rule.action_spans.iter()) {
+        for ((&act, &act_span), &act_ep) in rule
+            .actions
+            .iter()
+            .zip(rule.action_spans.iter())
+            .zip(rule.action_empty_parens.iter())
+        {
+            if let Some(ep) = act_ep {
+                errors.push(empty_parens_variant_diag(&format!("Action::{act:?}"), ep));
+            }
             if !seen_actions.insert(act) {
                 errors.push(
                     Diagnostic::new("duplicate `Action::*` in `policy` rule", act_span)
@@ -1392,7 +1463,7 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         {
             let params = tir.defs[idx].params.clone();
             let ret = tir.defs[idx].ret.clone();
-            let ctx_kind = if d.local {
+            let ctx_kind = if d.client {
                 expr::ContextKind::LocalDef
             } else {
                 expr::ContextKind::Def
@@ -1619,7 +1690,7 @@ fn collect_derive_refs_in_expr(
                 }
             }
         }
-        ast::ExprKind::Call { callee, args } => {
+        ast::ExprKind::Call { callee, args, .. } => {
             collect_derive_refs_in_expr(callee, map, out);
             for a in args {
                 collect_derive_refs_in_expr(&a.value, map, out);
@@ -1822,6 +1893,15 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 .split('/')
                 .filter_map(|seg| seg.strip_prefix(':').map(str::to_string))
                 .collect();
+            if path_params.is_empty()
+                && let Some(ep) = r.empty_parens
+            {
+                errors.push(empty_parens_decl_diag(
+                    "zero-parameter `route`",
+                    &r.view.name,
+                    ep,
+                ));
+            }
             let params = resolve_params(tir, &r.params, errors);
             let declared_names: HashSet<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
             for pp in &path_params {
@@ -1919,9 +1999,7 @@ pub(crate) fn is_server_only_type(tir: &TirProgram, ty: &Ty) -> bool {
         Ty::Entity(i) => tir.entities[*i].tier == StorageTier::Server,
         Ty::Component(i) => tir.components[*i].tier == StorageTier::Server,
         Ty::Id(t) => tir.table_visibility(*t) == Visibility::ServerOnly,
-        Ty::Option(inner) | Ty::List(inner) | Ty::ServerField(inner) => {
-            is_server_only_type(tir, inner)
-        }
+        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => is_server_only_type(tir, inner),
         Ty::Result(a, b) => is_server_only_type(tir, a) || is_server_only_type(tir, b),
         Ty::NamedTuple(fs) => fs.iter().any(|(_, t)| is_server_only_type(tir, t)),
         _ => false,
@@ -2020,9 +2098,9 @@ server component Moderation, on: Block
   reason: String = ""
 end
 
-local tag Selected, on: Block
+client tag Selected, on: Block
 
-local resource EditorState
+client resource EditorState
   show_outline: Bool = true
 end
 
@@ -2099,7 +2177,7 @@ mutation ArchiveScreenplay(script: Screenplay)
   script.add(Archived)
 end
 
-local def select_only(target: Block)
+client def select_only(target: Block)
   Selected.clear
   target.add(Selected)
 end
@@ -2143,7 +2221,7 @@ page ScriptPrint
 end
 
 style Badge(tone: BadgeTone)
-  size: 12px
+  font_size: 12px
   weight: Weight::Medium
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
@@ -2161,7 +2239,7 @@ style Badge(tone: BadgeTone)
 end
 
 style OutlineItem(selected: Bool)
-  bg: selected ? color.border : Color.transparent
+  bg: selected ? color.border : Color::Transparent
 end
 
 style OutlineItem, when: State::Hover
@@ -2186,14 +2264,14 @@ view ScriptWorkspace(script: Screenplay)
   Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
     Header(Layout::Row, width: Size::Fill, align: Align::Center, justify: Justify::Between, pad: (y: space.md, x: space.lg)) do
       Row(gap: space.md, align: Align::Center) do
-        H1(script.title, size: 18px, weight: Weight::Semibold)
+        H1(script.title, font_size: 18px, weight: Weight::Semibold)
         ScriptStats(script)
       end
       Row(gap: space.sm, align: Align::Center) do
         Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
         case script.updated_at
-        when Pending then Span("Saving...", style: Badge(BadgeTone::Pending))
-        when Confirmed(_) then Span("Saved", style: Badge(BadgeTone::Saved))
+        when Stamped::Pending then Span("Saving...", style: Badge(BadgeTone::Pending))
+        when Stamped::Confirmed(_) then Span("Saved", style: Badge(BadgeTone::Saved))
         end
         Button("Archive", align_self: Align::End, on_click: run ArchiveScreenplay(script))
       end
@@ -2207,12 +2285,12 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
 end
 
 view SceneOutline(script: Screenplay)
   Aside(Layout::Column, width: 240px, gap: space.xs) do
-    H2("SCENES", size: 12px, weight: Weight::Semibold)
+    H2("SCENES", font_size: 12px, weight: Weight::Semibold)
     Scenes(script).each do |scene|
       Button(
         scene.text,

@@ -112,7 +112,7 @@ impl<'a> JsEmitter<'a> {
         // Pure `def` functions (shared on server and client).
         for item in &self.tir.ast.items {
             if let ast::ItemKind::Def(d) = &item.kind
-                && !d.local
+                && !d.client
             {
                 out.push_str(&self.emit_def(d));
                 out.push('\n');
@@ -152,7 +152,7 @@ impl<'a> JsEmitter<'a> {
         let mut out = String::new();
         for item in &self.tir.ast.items {
             if let ast::ItemKind::Def(d) = &item.kind
-                && d.local
+                && d.client
             {
                 out.push_str(&self.emit_def(d));
                 out.push('\n');
@@ -164,7 +164,7 @@ impl<'a> JsEmitter<'a> {
     pub fn emit_initial_resources(&mut self) -> String {
         let mut out = String::from("export const INITIAL_RESOURCES = {\n");
         for item in &self.tir.ast.items {
-            if let ast::ItemKind::LocalResource(r) = &item.kind {
+            if let ast::ItemKind::ClientResource(r) = &item.kind {
                 out.push_str(&format!("  {}: {{ ", r.name.name));
                 let parts: Vec<String> = r
                     .fields
@@ -191,7 +191,7 @@ impl<'a> JsEmitter<'a> {
         let info = self.tir.defs[idx].clone();
         self.push_vars();
         let mut params = Vec::new();
-        if d.local {
+        if d.client {
             params.push("__ctx".to_string());
         }
         for (pname, pty) in &info.params {
@@ -200,10 +200,10 @@ impl<'a> JsEmitter<'a> {
         }
         let body = self.emit_block_returning(&d.body, info.ret != Ty::Unit);
         self.pop_vars();
-        let async_kw = if d.local { "async " } else { "" };
+        let async_kw = if d.client { "async " } else { "" };
         format!(
             "{async_kw}function fn_{}({}) {{\n{body}\n}}\n",
-            d.name.name,
+            js_ident(&d.name.name),
             params.join(", ")
         )
     }
@@ -387,7 +387,9 @@ impl<'a> JsEmitter<'a> {
                 for &dep_idx in &info.deps {
                     let dep_name = &self.tir.derives[dep_idx].name;
                     let dep_params = &self.tir.derives[dep_idx].params;
-                    if dep_params.len() == info.params.len() {
+                    if dep_params.is_empty() {
+                        dep_keys.push(format!("[{dep_name:?}].join(\":\")"));
+                    } else if dep_params.len() == info.params.len() {
                         let mut dk = vec![format!("{dep_name:?}")];
                         for (pn, _) in &info.params {
                             dk.push(format!("idOf({pn})"));
@@ -468,7 +470,7 @@ impl<'a> JsEmitter<'a> {
             match wf {
                 TableRef::Tag(t_idx) => {
                     let tname = &self.tir.tags[t_idx].name;
-                    if self.tir.tags[t_idx].tier == TagTier::Local {
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
                         uses_local = true;
                         source_filters.push(format!("__store.hasLocalTag({tname:?}, __row.id)"));
                     } else {
@@ -486,7 +488,7 @@ impl<'a> JsEmitter<'a> {
             match wof {
                 TableRef::Tag(t_idx) => {
                     let tname = &self.tir.tags[t_idx].name;
-                    if self.tir.tags[t_idx].tier == TagTier::Local {
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
                         uses_local = true;
                         source_filters.push(format!("!__store.hasLocalTag({tname:?}, __row.id)"));
                     } else {
@@ -845,7 +847,7 @@ impl<'a> JsEmitter<'a> {
             match wf {
                 TableRef::Tag(t_idx) => {
                     let tname = &self.tir.tags[t_idx].name;
-                    if self.tir.tags[t_idx].tier == TagTier::Local {
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
                         source_filters.push(format!("__store.hasLocalTag({tname:?}, __row.id)"));
                     } else if is_server {
                         let tsql = sql_table_name(tname);
@@ -872,7 +874,7 @@ impl<'a> JsEmitter<'a> {
             match wof {
                 TableRef::Tag(t_idx) => {
                     let tname = &self.tir.tags[t_idx].name;
-                    if self.tir.tags[t_idx].tier == TagTier::Local {
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
                         source_filters.push(format!("!__store.hasLocalTag({tname:?}, __row.id)"));
                     } else if is_server {
                         let tsql = sql_table_name(tname);
@@ -953,7 +955,7 @@ impl<'a> JsEmitter<'a> {
                 self.pop_vars();
                 out.push_str(&format!(
                     "function pred_{}({}) {{\n{body}\n}}\n\n",
-                    p.name.name,
+                    js_ident(&p.name.name),
                     pnames.join(", ")
                 ));
             }
@@ -1690,7 +1692,7 @@ impl<'a> JsEmitter<'a> {
             StmtKind::ClearTag { tag } => {
                 format!("{pad}__ctx.store.clearLocalTag({:?});", tag.name)
             }
-            StmtKind::RunMutation { name, args } => {
+            StmtKind::RunMutation { name, args, .. } => {
                 let m_idx = self.tir.mutation_by_name[&name.name];
                 let params = self.tir.mutations[m_idx].params.clone();
                 let obj = self.emit_named_arg_object(&params, args);
@@ -1864,7 +1866,7 @@ impl<'a> JsEmitter<'a> {
                     format!("{pad}/* remove tag */")
                 }
             }
-            EntityOp::ClearLocalTag { tag_idx } => {
+            EntityOp::ClearClientTag { tag_idx } => {
                 let tname = &self.tir.tags[tag_idx].name;
                 format!("{pad}__ctx.store.clearLocalTag({tname:?});")
             }
@@ -2156,7 +2158,7 @@ impl<'a> JsEmitter<'a> {
         let pad = " ".repeat(indent);
         let tag_name = self.tir.tags[t_idx].name.clone();
         let target_js = self.emit_expr(target);
-        if self.tir.tags[t_idx].tier == TagTier::Local {
+        if self.tir.tags[t_idx].tier == TagTier::Client {
             return format!("{pad}__ctx.store.removeLocalTag({tag_name:?}, idOf({target_js}));");
         }
         let tag_sql = sql_table_name(&tag_name);
@@ -2173,7 +2175,7 @@ impl<'a> JsEmitter<'a> {
         let pad = " ".repeat(indent);
         let tag_name = self.tir.tags[t_idx].name.clone();
         let target_js = self.emit_expr(target);
-        if self.tir.tags[t_idx].tier == TagTier::Local {
+        if self.tir.tags[t_idx].tier == TagTier::Client {
             return format!("{pad}__ctx.store.addLocalTag({tag_name:?}, idOf({target_js}));");
         }
         let tag_sql = sql_table_name(&tag_name);
@@ -2262,43 +2264,53 @@ impl<'a> JsEmitter<'a> {
             }
             ExprKind::Var(name) => {
                 if let Some(&d_idx) = self.tir.zero_arg_def_calls.get(&expr.span) {
-                    if self.tir.defs[d_idx].local {
-                        format!("(await fn_{name}(__ctx))")
+                    let jn = js_ident(name);
+                    if self.tir.defs[d_idx].client {
+                        format!("(await fn_{jn}(__ctx))")
                     } else {
-                        format!("fn_{name}()")
+                        format!("fn_{jn}()")
                     }
+                } else if self.tir.zero_arg_predicate_calls.contains_key(&expr.span) {
+                    format!("pred_{}(__host)", js_ident(name))
                 } else {
                     name.clone()
                 }
             }
             ExprKind::Const(name) => name.clone(),
-            ExprKind::TypeRef(name) => match name.as_str() {
-                "None" => "null".to_string(),
-                "Pending" => "({ __tag: \"Pending\" })".to_string(),
-                _ => name.clone(),
-            },
+            ExprKind::TypeRef(name) => {
+                if self.tir.zero_arg_derive_calls.contains_key(&expr.span) {
+                    return format!("derive_{name}(__store)");
+                }
+                match name.as_str() {
+                    "None" => "null".to_string(),
+                    _ => name.clone(),
+                }
+            }
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
                 args,
                 ..
             } => {
+                if enum_name.name == "Stamped" {
+                    return match variant.name.as_str() {
+                        "Pending" => "({ __tag: \"Pending\" })".to_string(),
+                        "Confirmed" => format!(
+                            "({{ __tag: \"Confirmed\", value: {} }})",
+                            self.emit_expr(&args[0].value)
+                        ),
+                        _ => "null".to_string(),
+                    };
+                }
                 if let Some(m) = self.unit_enum_disc.get(&enum_name.name)
                     && let Some(&disc) = m.get(&variant.name)
                 {
                     return format!("{disc}");
                 }
-                if args.is_empty() {
+                let fs = self.emit_enum_variant_fields(&enum_name.name, &variant.name, args);
+                if fs.is_empty() {
                     format!("({{ __tag: {:?} }})", variant.name)
                 } else {
-                    let fs: Vec<String> = args
-                        .iter()
-                        .filter_map(|a| {
-                            a.name
-                                .as_ref()
-                                .map(|k| format!("{}: {}", k.name, self.emit_expr(&a.value)))
-                        })
-                        .collect();
                     format!("({{ __tag: {:?}, {} }})", variant.name, fs.join(", "))
                 }
             }
@@ -2401,7 +2413,14 @@ impl<'a> JsEmitter<'a> {
             }
             ExprKind::Field { target, field } => {
                 if let ExprKind::TypeRef(type_name) = &target.kind {
-                    if self.tir.local_resource_by_name.contains_key(type_name) {
+                    match (type_name.as_str(), field.name.as_str()) {
+                        ("Id", "new") => return "newUuidV7(__ctx.host)".to_string(),
+                        ("Instant", "now") => return "__ctx.host.clock.now()".to_string(),
+                        ("OrderKey", "first") => return "OrderKey.first()".to_string(),
+                        ("Routes", view_name) => return format!("Routes.{view_name}()"),
+                        _ => {}
+                    }
+                    if self.tir.client_resource_by_name.contains_key(type_name) {
                         return format!("__store.resources.{type_name}.{}", field.name);
                     }
                     if let Some(m) = self.unit_enum_disc.get(type_name)
@@ -2435,7 +2454,7 @@ impl<'a> JsEmitter<'a> {
                     _ => {}
                 }
 
-                // Check if this field is a `stamped` column in view/compute context -> ServerField!
+                // Check if this field is a `stamped` column in view/compute context -> Stamped<T>!
                 if self.in_view_or_compute
                     && let Some(col) = self.find_col_for_ty(&t_ty, &field.name)
                     && col.modifier == ColumnModifier::Stamped
@@ -2451,8 +2470,9 @@ impl<'a> JsEmitter<'a> {
                 target,
                 method,
                 args,
+                ..
             } => self.emit_method_call(target, method, args),
-            ExprKind::Call { callee, args } => self.emit_call(callee, args),
+            ExprKind::Call { callee, args, .. } => self.emit_call(callee, args),
             ExprKind::Index { target, index } => {
                 format!(
                     "listGet({}, {})",
@@ -2612,7 +2632,7 @@ impl<'a> JsEmitter<'a> {
             "has?" => {
                 if let ExprKind::TypeRef(tag_name) = &args[0].value.kind {
                     let t_idx = self.tir.tag_by_name[tag_name];
-                    if self.tir.tags[t_idx].tier == TagTier::Local {
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
                         return format!("__store.hasLocalTag({tag_name:?}, idOf({t_js}))");
                     }
                     if self.side == EmitSide::Server && !self.in_view_or_compute {
@@ -2651,10 +2671,6 @@ impl<'a> JsEmitter<'a> {
                     "({{ __tag: \"Err\", value: {} }})",
                     self.emit_expr(&args[0].value)
                 ),
-                "Confirmed" => format!(
-                    "({{ __tag: \"Confirmed\", value: {} }})",
-                    self.emit_expr(&args[0].value)
-                ),
                 _ => {
                     if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
                         let params = self.tir.derives[d_idx].params.clone();
@@ -2663,14 +2679,7 @@ impl<'a> JsEmitter<'a> {
                         return format!("derive_{name}({})", ordered.join(", "));
                     }
                     if self.tir.struct_by_name.contains_key(name) {
-                        let fs: Vec<String> = args
-                            .iter()
-                            .filter_map(|a| {
-                                a.name
-                                    .as_ref()
-                                    .map(|k| format!("{}: {}", k.name, self.emit_expr(&a.value)))
-                            })
-                            .collect();
+                        let fs = self.emit_struct_fields(name, args);
                         return format!("({{ {} }})", fs.join(", "));
                     }
                     "null".to_string()
@@ -2681,17 +2690,17 @@ impl<'a> JsEmitter<'a> {
                     let params = self.tir.predicates[p_idx].params.clone();
                     let mut ordered = vec!["__host".to_string()];
                     ordered.extend(self.order_call_args(&params, args));
-                    return format!("pred_{name}({})", ordered.join(", "));
+                    return format!("pred_{}({})", js_ident(name), ordered.join(", "));
                 }
                 if let Some(&d_idx) = self.tir.def_by_name.get(name) {
                     let info = self.tir.defs[d_idx].clone();
                     let mut ordered = Vec::new();
-                    if info.local {
+                    if info.client {
                         ordered.push("__ctx".to_string());
                     }
                     ordered.extend(self.order_call_args(&info.params, args));
-                    let call = format!("fn_{name}({})", ordered.join(", "));
-                    return if info.local {
+                    let call = format!("fn_{}({})", js_ident(name), ordered.join(", "));
+                    return if info.client {
                         format!("(await {call})")
                     } else {
                         call
@@ -2721,22 +2730,87 @@ impl<'a> JsEmitter<'a> {
             .collect()
     }
 
+    fn emit_struct_fields(&mut self, struct_name: &str, args: &[CallArg]) -> Vec<String> {
+        let mut provided: BTreeMap<String, String> = BTreeMap::new();
+        for arg in args {
+            if let Some(k) = &arg.name {
+                provided.insert(k.name.clone(), self.emit_expr(&arg.value));
+            }
+        }
+        let decl_fields: Vec<ast::FieldDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ast::ItemKind::Struct(s) if s.name.name == struct_name => Some(s.fields.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for f in &decl_fields {
+            if let Some(v) = provided.get(&f.name.name) {
+                out.push(format!("{}: {v}", f.name.name));
+            } else if let Some(def_e) = &f.default {
+                let dv = self.emit_expr(def_e);
+                out.push(format!("{}: {dv}", f.name.name));
+            }
+        }
+        out
+    }
+
+    fn emit_enum_variant_fields(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        args: &[CallArg],
+    ) -> Vec<String> {
+        let mut provided: BTreeMap<String, String> = BTreeMap::new();
+        for arg in args {
+            if let Some(k) = &arg.name {
+                provided.insert(k.name.clone(), self.emit_expr(&arg.value));
+            }
+        }
+        let decl_fields: Vec<ast::FieldDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                ast::ItemKind::Enum(e) if e.name.name == enum_name => e
+                    .variants
+                    .iter()
+                    .find(|v| v.name.name == variant_name)
+                    .map(|v| v.fields.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for f in &decl_fields {
+            if let Some(v) = provided.get(&f.name.name) {
+                out.push(format!("{}: {v}", f.name.name));
+            } else if let Some(def_e) = &f.default {
+                let dv = self.emit_expr(def_e);
+                out.push(format!("{}: {dv}", f.name.name));
+            }
+        }
+        out
+    }
+
     pub fn emit_pattern_cond(&mut self, subj: &str, pat: &Pattern) -> String {
         match &pat.kind {
             PatternKind::Wildcard => "true".into(),
             PatternKind::Bool(b) => format!("{subj} === {b}"),
             PatternKind::Int(n) => format!("{subj} === {n}"),
             PatternKind::Str(s) => format!("{subj} === {s:?}"),
-            PatternKind::PreludeUnit(name) => match name.as_str() {
+            PatternKind::PreludeUnit { name, .. } => match name.as_str() {
                 "None" => format!("{subj} === null"),
-                "Pending" => format!("{subj} && {subj}.__tag === \"Pending\""),
                 _ => "false".into(),
             },
             PatternKind::PreludePayload { variant, .. } => match variant.as_str() {
                 "Some" => format!("{subj} !== null"),
                 "Ok" => format!("{subj} && {subj}.__tag === \"Ok\""),
                 "Err" => format!("{subj} && {subj}.__tag === \"Err\""),
-                "Confirmed" => format!("{subj} && {subj}.__tag === \"Confirmed\""),
                 _ => "false".into(),
             },
             PatternKind::EnumVariant {
@@ -2763,9 +2837,6 @@ impl<'a> JsEmitter<'a> {
                     ("Some", Ty::Option(inner)) => (subj.to_string(), (**inner).clone()),
                     ("Ok", Ty::Result(ok, _)) => (format!("{subj}.value"), (**ok).clone()),
                     ("Err", Ty::Result(_, err)) => (format!("{subj}.value"), (**err).clone()),
-                    ("Confirmed", Ty::ServerField(inner)) => {
-                        (format!("{subj}.value"), (**inner).clone())
-                    }
                     _ => (format!("{subj}.value"), Ty::Error),
                 };
                 self.bind_var(&id.name, inner_ty);
@@ -2775,7 +2846,20 @@ impl<'a> JsEmitter<'a> {
                 enum_name,
                 variant,
                 fields,
+                positional,
+                ..
             } => {
+                if enum_name.name == "Stamped" && variant.name == "Confirmed" {
+                    if let Some(PatternBinding::Ident(id)) = positional {
+                        let inner_ty = match subj_ty {
+                            Ty::Stamped(inner) => (**inner).clone(),
+                            _ => Ty::Error,
+                        };
+                        self.bind_var(&id.name, inner_ty);
+                        out.push_str(&format!("    const {} = {subj}.value;\n", id.name));
+                    }
+                    return out;
+                }
                 let vfields = self
                     .tir
                     .enum_by_name
@@ -2825,6 +2909,9 @@ impl<'a> JsEmitter<'a> {
                 if let Some(&d_idx) = self.tir.zero_arg_def_calls.get(&expr.span) {
                     return self.tir.defs[d_idx].ret.clone();
                 }
+                if self.tir.zero_arg_predicate_calls.contains_key(&expr.span) {
+                    return Ty::Bool;
+                }
                 self.lookup_var_ty(name).cloned().unwrap_or(Ty::Error)
             }
             ExprKind::Const(name) => self
@@ -2833,20 +2920,44 @@ impl<'a> JsEmitter<'a> {
                 .get(name)
                 .map(|&i| self.tir.consts[i].ty.clone())
                 .unwrap_or(Ty::Error),
-            ExprKind::EnumVariant { enum_name, .. } => self
-                .tir
-                .enum_by_name
-                .get(&enum_name.name)
-                .map(|&i| Ty::Enum(i))
-                .unwrap_or(Ty::Error),
+            ExprKind::TypeRef(_) => {
+                if let Some(&d_idx) = self.tir.zero_arg_derive_calls.get(&expr.span) {
+                    return self.tir.derives[d_idx].ret.clone();
+                }
+                Ty::Error
+            }
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+                ..
+            } => {
+                if enum_name.name == "Stamped" {
+                    if variant.name == "Confirmed" && !args.is_empty() {
+                        return Ty::Stamped(Box::new(self.infer_expr_ty(&args[0].value)));
+                    }
+                    return Ty::Stamped(Box::new(Ty::Error));
+                }
+                self.tir
+                    .enum_by_name
+                    .get(&enum_name.name)
+                    .map(|&i| Ty::Enum(i))
+                    .unwrap_or(Ty::Error)
+            }
             ExprKind::Ternary { then_expr, .. } => self.infer_expr_ty(then_expr),
             ExprKind::Field { target, field } => {
                 if let ExprKind::TypeRef(tname) = &target.kind {
+                    match (tname.as_str(), field.name.as_str()) {
+                        ("OrderKey", "first") => return Ty::OrderKey,
+                        ("Instant", "now") => return Ty::Instant,
+                        ("Routes", _) => return Ty::RouteTarget,
+                        _ => {}
+                    }
                     if let Some(&i) = self.tir.enum_by_name.get(tname) {
                         return Ty::Enum(i);
                     }
-                    if let Some(&i) = self.tir.local_resource_by_name.get(tname) {
-                        return self.tir.local_resources[i]
+                    if let Some(&i) = self.tir.client_resource_by_name.get(tname) {
+                        return self.tir.client_resources[i]
                             .fields
                             .iter()
                             .find(|(n, _)| n == &field.name)
@@ -2879,7 +2990,7 @@ impl<'a> JsEmitter<'a> {
                 }
                 if let Some(col) = self.find_col_for_ty(&t_ty, &field.name) {
                     if self.in_view_or_compute && col.modifier == ColumnModifier::Stamped {
-                        return Ty::ServerField(Box::new(col.ty.clone()));
+                        return Ty::Stamped(Box::new(col.ty.clone()));
                     }
                     return col.ty.clone();
                 }
@@ -2920,6 +3031,7 @@ impl<'a> JsEmitter<'a> {
                 target,
                 method,
                 args,
+                ..
             } => {
                 if let ExprKind::TypeRef(tname) = &target.kind
                     && matches!(method.name.as_str(), "get" | "get!")
@@ -2976,6 +3088,10 @@ impl<'a> JsEmitter<'a> {
         };
         cols.iter().find(|c| c.name == col_name)
     }
+}
+
+fn js_ident(name: &str) -> String {
+    name.replace('?', "$q")
 }
 
 fn bool_col_names(cols: &[ColumnInfo]) -> Vec<String> {

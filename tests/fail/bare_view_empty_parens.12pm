@@ -1,0 +1,46 @@
+synced entity Note
+  body: String
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+derive AllNotes
+  Note.all
+end
+
+style Ghost
+  bg: Color::Transparent
+end
+
+view SiteFooter
+  Spacer()
+end
+
+route "/" -> SiteFooter
+  loading
+    P("...")
+  end
+  not_found
+    P("404")
+  end
+end
+
+view Page
+  Column(Layout::Column()) do
+    SiteFooter()
+    P("hi", style: Ghost())
+    Link("home", to: Routes.SiteFooter())
+    Label do
+      Input()
+    end
+    AllNotes().each() do |n|
+      P(n.body)
+    end
+    Button("go", on_click: do
+      _id: Id<Note> = Id.new()
+      _ts = Instant.now()
+    end)
+  end
+end

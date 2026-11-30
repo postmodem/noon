@@ -1,7 +1,7 @@
-derive Alpha() -> Int
-  Beta()
+derive Alpha -> Int
+  Beta
 end
 
-derive Beta() -> Int
-  Alpha()
+derive Beta -> Int
+  Alpha
 end

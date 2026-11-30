@@ -56,7 +56,7 @@ end
 
 view ScriptWorkspace(script: Screenplay)
   Main(Layout::Column, width: Size::Fill) do
-    H1(script.title, size: 18px, weight: Weight::Semibold)
+    H1(script.title, font_size: 18px, weight: Weight::Semibold)
     OrderedBlocks(script).each do |block|
       P(block.text)
     end
@@ -105,10 +105,11 @@ once. That is what lets it do the rest of this page.
 ### Explicit trust boundaries
 
 Every table and column sits in an explicit tier: `synced`, `server`, or
-`local`. Server-only tables, components, and columns (`server password_hash:
+`client`. Server-only tables, components, and columns (`server password_hash:
 String`) cannot cross into client views, derives, or synced mutations. Server-assigned
 `stamped` columns (`stamped updated_at: Instant`) cannot be written by
-mutations and arrive in views as `ServerField<T>` (`Pending | Confirmed(T)`).
+mutations and arrive in views as `Stamped<T>` (`Stamped::Pending |
+Stamped::Confirmed(T)`).
 
 ### Default-deny policies, hoisted once
 
@@ -164,7 +165,7 @@ end
 
 style OutlineItem(selected: Bool)
   pad: (y: space.xs, x: space.sm)
-  bg: selected ? color.border : Color.transparent
+  bg: selected ? color.border : Color::Transparent
   ink: selected ? color.ink : color.muted
 end
 
@@ -249,7 +250,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 | Read this | For |
 | --- | --- |
-| [`docs/language.md`](docs/language.md) | The `0.2` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.3` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
@@ -259,7 +260,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 ## Status
 
-Noon is at `0.2` and young. Until `1.0`, a cleaner syntax is worth a breaking
+Noon is at `0.3` and young. Until `1.0`, a cleaner syntax is worth a breaking
 change, and every spec that changes the language raises the minor version.
 
 It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,

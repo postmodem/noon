@@ -7,12 +7,12 @@ policy Task
   allow Action::Read, for: Public
 end
 
-derive TasksByPriority()
+derive TasksByPriority
   Task.all
     .order(desc: true) do |t| t.priority end
 end
 
-route "/tasks" -> TaskList()
+route "/tasks" -> TaskList
   loading
     P("Loading...")
   end
@@ -21,9 +21,9 @@ route "/tasks" -> TaskList()
   end
 end
 
-view TaskList()
+view TaskList
   Main(Layout::Column) do
-    TasksByPriority().each do |t|
+    TasksByPriority.each do |t|
       P(t.title)
     end
   end

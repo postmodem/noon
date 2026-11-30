@@ -1,6 +1,6 @@
 # 0003 — `client` tier, `Stamped<T>`, style naming, and bare zero-arg calls
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0002-syntax-alignment.md`
 
 ## Goal
@@ -717,3 +717,36 @@ Every zero-argument invocation takes no parentheses:
    (`0.3.0`), `README.md`, `docs/language.md` (`0.3`), `docs/testing.md`,
    `tests/COVERAGE.md`, and all `nix flake check -L` checks pass with zero
    warnings.
+
+## Outcome
+
+Implemented in `0.3.0`.
+
+- Replaced the `local` tier keyword with contextual `client` (`client tag`,
+  `client resource`, `client def`) across the parser, AST, TIR, checker,
+  lowering, runtime driver, examples, tests, and docs, with migration hints for
+  `0.2`'s `local` forms.
+- Replaced `ServerField<T>` with `Stamped<T>` (`Stamped::Pending` and
+  `Stamped::Confirmed(v)`), removed `ServerField`, `Pending`, and `Confirmed`
+  from reserved `PascalCase` names, and added migration hints for undeclared
+  `ServerField`/`Pending`/`Confirmed` forms.
+- Replaced `Color.transparent`/`Color.inherit` with
+  `Color::Transparent`/`Color::Inherit`, `align_text:` with `text_align:`, and
+  `size:`/`Size::Inherit` with `font_size:`/`FontSize::Inherit` (`FontSize`
+  added as the 16th reserved compile-time built-in; `Size` restricted to
+  `Size::Fill` and `Size::Hug`).
+- Enforced single-spelling bare zero-argument declarations and calls across all
+  10 declaration kinds and all call/member/element/route/`do`-block/unit-variant
+  categories in a single checker pass using recorded `empty_parens` spans,
+  preserving arity/missing-prop errors, zero-argument `struct`/`component`/payload
+  `enum` default constructors (`Name()`, `Enum::Variant()`), and
+  `BindingKind`-based shadowing diagnostics.
+- Fixed JS function name mangling in `src/emit/js.rs` for `?`-suffixed `def`
+  and `predicate` names, and materialized declared field default expressions
+  for omitted `struct` and payload `enum` fields during JS codegen.
+- Verified with 16 unit tests, 37 `tests/fail/` diagnostics, 3 `tests/plan/`
+  goldens, 6 `tests/drive/` deterministic simulations (including `v03_cleanup`
+  and `examples/screenplay.12pm`), `v02_color_and_overlay_determinism`,
+  `v03_query_and_css_checks`, `build_determinism`, `primitive_exactness`,
+  `live_http_server_smoke`, and `nix flake check -L` (`package`, `clippy`,
+  `rustfmt`, `nixfmt`, `sim`) with zero warnings.

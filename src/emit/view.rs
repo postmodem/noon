@@ -232,7 +232,9 @@ fn emit_ssr_stmt(
             out.push_str(&js.emit_stmt(stmt, indent));
             out.push('\n');
         }
-        StmtKind::Element { name, args, body } => {
+        StmtKind::Element {
+            name, args, body, ..
+        } => {
             emit_ssr_element(js, &name.name, args, body.as_ref(), in_chrome, out, indent);
         }
         StmtKind::Each {
@@ -356,7 +358,10 @@ fn emit_ssr_stmt(
                 }
                 out.push_str(&format!("{pad}}}\n"));
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::TypeRef(vname) if js.tir.zero_arg_view_calls.contains_key(&expr.span) => {
+                out.push_str(&format!("{pad}__out += ssr_{vname}(__store);\n"));
+            }
+            ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::TypeRef(vname) = &callee.kind
                     && let Some(&v_idx) = js.tir.view_by_name.get(vname)
                 {
@@ -521,7 +526,9 @@ fn emit_dom_stmt(
             out.push_str(&js.emit_stmt(stmt, indent));
             out.push('\n');
         }
-        StmtKind::Element { name, args, body } => {
+        StmtKind::Element {
+            name, args, body, ..
+        } => {
             emit_dom_element(
                 js,
                 &name.name,
@@ -671,7 +678,10 @@ fn emit_dom_stmt(
                 }
                 out.push_str(&format!("{pad}}}\n"));
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::TypeRef(vname) if js.tir.zero_arg_view_calls.contains_key(&expr.span) => {
+                out.push_str(&format!("{pad}mount_{vname}({parent_var}, __ctx);\n"));
+            }
+            ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::TypeRef(vname) = &callee.kind
                     && let Some(&v_idx) = js.tir.view_by_name.get(vname)
                 {
@@ -738,7 +748,7 @@ fn emit_every_header(
     }
     for wf in with_filters {
         if let Some(&t_idx) = js.tir.tag_by_name.get(&wf.name) {
-            if js.tir.tags[t_idx].tier == TagTier::Local {
+            if js.tir.tags[t_idx].tier == TagTier::Client {
                 conds.push(format!("__store.hasLocalTag({:?}, __row.id)", wf.name));
             } else {
                 conds.push(format!("Boolean(__row.has_{})", wf.name));
@@ -749,7 +759,7 @@ fn emit_every_header(
     }
     for wof in without_filters {
         if let Some(&t_idx) = js.tir.tag_by_name.get(&wof.name) {
-            if js.tir.tags[t_idx].tier == TagTier::Local {
+            if js.tir.tags[t_idx].tier == TagTier::Client {
                 conds.push(format!("!__store.hasLocalTag({:?}, __row.id)", wof.name));
             } else {
                 conds.push(format!("!__row.has_{}", wof.name));
@@ -1012,6 +1022,7 @@ fn build_class_expr(
             ExprKind::Call {
                 callee,
                 args: sargs,
+                ..
             } => {
                 if let ExprKind::TypeRef(name) = &callee.kind {
                     let idx = js.tir.styles.style_by_name[name];

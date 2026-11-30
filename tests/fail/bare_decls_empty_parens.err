@@ -1,0 +1,89 @@
+error: empty `()` is not allowed on unit enum variant `Owner`
+ --> tests/fail/bare_decls_empty_parens.12pm:2:8
+  |
+2 |   Owner()
+  |        ^^ write `Owner` without `()`
+
+error: empty `()` is not allowed on zero-parameter `predicate` `has_notes`
+  --> tests/fail/bare_decls_empty_parens.12pm:13:20
+   |
+13 | predicate has_notes() -> Bool
+   |                    ^^ write `has_notes` without `()`
+
+error: empty `()` is not allowed on zero-parameter `derive` `AllNotes`
+  --> tests/fail/bare_decls_empty_parens.12pm:17:16
+   |
+17 | derive AllNotes()
+   |                ^^ write `AllNotes` without `()`
+
+error: empty `()` is not allowed on zero-parameter `query` `PublicNotes`
+  --> tests/fail/bare_decls_empty_parens.12pm:21:18
+   |
+21 | query PublicNotes()
+   |                  ^^ write `PublicNotes` without `()`
+
+error: empty `()` is not allowed on zero-parameter `mutation` `ClearNotes`
+  --> tests/fail/bare_decls_empty_parens.12pm:25:20
+   |
+25 | mutation ClearNotes()
+   |                    ^^ write `ClearNotes` without `()`
+
+error: empty `()` is not allowed on zero-parameter `def` `helper`
+  --> tests/fail/bare_decls_empty_parens.12pm:29:11
+   |
+29 | def helper() -> Int
+   |           ^^ write `helper` without `()`
+
+error: empty `()` is not allowed on zero-parameter `client def` `reset`
+  --> tests/fail/bare_decls_empty_parens.12pm:33:17
+   |
+33 | client def reset()
+   |                 ^^ write `reset` without `()`
+
+error: empty `()` is not allowed on zero-parameter `view` `SiteFooter`
+  --> tests/fail/bare_decls_empty_parens.12pm:45:16
+   |
+45 | view SiteFooter()
+   |                ^^ write `SiteFooter` without `()`
+
+error: empty `()` is not allowed on zero-parameter `style` `Ghost`
+  --> tests/fail/bare_decls_empty_parens.12pm:37:12
+   |
+37 | style Ghost()
+   |            ^^ write `Ghost` without `()`
+
+error: empty `()` is not allowed on `style` overlay `Ghost`
+  --> tests/fail/bare_decls_empty_parens.12pm:41:12
+   |
+41 | style Ghost(), when: State::Hover()
+   |            ^^ write `Ghost` without `()`
+
+error: empty `()` is not allowed on unit variant `State::Hover`
+  --> tests/fail/bare_decls_empty_parens.12pm:41:34
+   |
+41 | style Ghost(), when: State::Hover()
+   |                                  ^^ write `State::Hover` without `()`
+
+error: empty `()` is not allowed on zero-argument call `Note.all`
+  --> tests/fail/bare_decls_empty_parens.12pm:14:11
+   |
+14 |   Note.all().any?() do |n| n.body != "" end
+   |           ^^ write `Note.all` without `()`
+
+error: empty `()` is not allowed on zero-argument call `.any?`
+  --> tests/fail/bare_decls_empty_parens.12pm:14:18
+   |
+14 |   Note.all().any?() do |n| n.body != "" end
+   |                  ^^ write `.any?` without `()`
+
+error: empty `()` is not allowed on unit variant `Action::Read`
+  --> tests/fail/bare_decls_empty_parens.12pm:10:21
+   |
+10 |   allow Action::Read(), for: Public
+   |                     ^^ write `Action::Read` without `()`
+
+error: empty `()` is not allowed on zero-parameter `route` `SiteFooter`
+  --> tests/fail/bare_decls_empty_parens.12pm:49:24
+   |
+49 | route "/" -> SiteFooter()
+   |                        ^^ write `SiteFooter` without `()`

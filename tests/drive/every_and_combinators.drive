@@ -26,7 +26,7 @@ mutate alice RenameIfFound {"id":"n3","title":"Delta"}
 mutate alice ForceTitle {"id":"n3","title":""}
 mutate alice ForceTitle {"id":"n3","title":"Epsilon"}
 
-# Local tag click updates every(..., with: Starred); Clear button clears via zero-arg local def.
+# Client tag click updates every(..., with: Starred); Clear button clears via zero-arg client def.
 click alice button:nth-of-type(2)
 tags alice Starred
 dom alice

@@ -24,10 +24,10 @@ pub enum Ty {
     Component(usize),
     Enum(usize),
     Struct(usize),
-    LocalResource(usize),
+    ClientResource(usize),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
-    ServerField(Box<Ty>),
+    Stamped(Box<Ty>),
     List(Box<Ty>),
     NamedTuple(Vec<(String, Ty)>),
     RouteTarget,
@@ -86,10 +86,10 @@ impl Ty {
             Ty::Component(i) => tir.components[*i].name.clone(),
             Ty::Enum(i) => tir.enums[*i].name.clone(),
             Ty::Struct(i) => tir.structs[*i].name.clone(),
-            Ty::LocalResource(i) => tir.local_resources[*i].name.clone(),
+            Ty::ClientResource(i) => tir.client_resources[*i].name.clone(),
             Ty::Option(inner) => format!("Option<{}>", inner.display(tir)),
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(tir), err.display(tir)),
-            Ty::ServerField(inner) => format!("ServerField<{}>", inner.display(tir)),
+            Ty::Stamped(inner) => format!("Stamped<{}>", inner.display(tir)),
             Ty::List(inner) => format!("[{}]", inner.display(tir)),
             Ty::NamedTuple(fields) => {
                 let parts: Vec<String> = fields
@@ -120,7 +120,7 @@ pub enum TableRef {
 pub enum Visibility {
     Synced,
     ServerOnly,
-    ClientLocal,
+    ClientOnly,
 }
 
 #[derive(Clone, Debug)]
@@ -210,7 +210,7 @@ pub struct TagInfo {
 }
 
 #[derive(Clone, Debug)]
-pub struct LocalResourceInfo {
+pub struct ClientResourceInfo {
     pub name: String,
     pub fields: Vec<(String, Ty)>,
     pub span: Span,
@@ -254,7 +254,7 @@ pub struct QueryInfo {
 #[derive(Clone, Debug)]
 pub struct DefInfo {
     pub name: String,
-    pub local: bool,
+    pub client: bool,
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub span: Span,
@@ -404,7 +404,7 @@ pub enum EntityOp {
     RemoveComponent { comp_idx: usize },
     RemoveTag { tag_idx: usize },
     Despawn { target_table: TableRef },
-    ClearLocalTag { tag_idx: usize },
+    ClearClientTag { tag_idx: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -434,7 +434,7 @@ pub struct TirProgram {
     pub entities: Vec<EntityInfo>,
     pub components: Vec<ComponentInfo>,
     pub tags: Vec<TagInfo>,
-    pub local_resources: Vec<LocalResourceInfo>,
+    pub client_resources: Vec<ClientResourceInfo>,
     pub predicates: Vec<PredicateInfo>,
     pub derives: Vec<DeriveInfo>,
     pub derive_order: Vec<usize>,
@@ -450,8 +450,16 @@ pub struct TirProgram {
     pub relational_queries: HashMap<Span, RelationalQuery>,
     /// Statement-position receiver entity mutation ops indexed by expression span.
     pub entity_ops: HashMap<Span, EntityOp>,
-    /// Bare zero-arg `def`/`local def` calls indexed by identifier span.
+    /// Bare zero-arg `def`/`client def` calls indexed by identifier span.
     pub zero_arg_def_calls: HashMap<Span, usize>,
+    /// Bare zero-arg `derive` calls indexed by identifier span.
+    pub zero_arg_derive_calls: HashMap<Span, usize>,
+    /// Bare zero-arg `predicate` calls indexed by identifier span.
+    pub zero_arg_predicate_calls: HashMap<Span, usize>,
+    /// Bare zero-arg `view` calls indexed by identifier span.
+    pub zero_arg_view_calls: HashMap<Span, usize>,
+    /// Bare zero-arg `Routes.<View>` references indexed by expression span.
+    pub zero_arg_route_calls: HashMap<Span, usize>,
     /// Maps the declaring span of every local variable to `true` if reassigned (`let`), `false` if single-assignment (`const`).
     pub local_mutated: HashMap<Span, bool>,
 
@@ -463,7 +471,7 @@ pub struct TirProgram {
     pub entity_by_name: HashMap<String, usize>,
     pub component_by_name: HashMap<String, usize>,
     pub tag_by_name: HashMap<String, usize>,
-    pub local_resource_by_name: HashMap<String, usize>,
+    pub client_resource_by_name: HashMap<String, usize>,
     pub predicate_by_name: HashMap<String, usize>,
     pub derive_by_name: HashMap<String, usize>,
     pub query_by_name: HashMap<String, usize>,
@@ -485,7 +493,7 @@ impl TirProgram {
             entities: Vec::new(),
             components: Vec::new(),
             tags: Vec::new(),
-            local_resources: Vec::new(),
+            client_resources: Vec::new(),
             predicates: Vec::new(),
             derives: Vec::new(),
             derive_order: Vec::new(),
@@ -499,6 +507,10 @@ impl TirProgram {
             relational_queries: HashMap::new(),
             entity_ops: HashMap::new(),
             zero_arg_def_calls: HashMap::new(),
+            zero_arg_derive_calls: HashMap::new(),
+            zero_arg_predicate_calls: HashMap::new(),
+            zero_arg_view_calls: HashMap::new(),
+            zero_arg_route_calls: HashMap::new(),
             local_mutated: HashMap::new(),
             const_by_name: HashMap::new(),
             enum_by_name: HashMap::new(),
@@ -507,7 +519,7 @@ impl TirProgram {
             entity_by_name: HashMap::new(),
             component_by_name: HashMap::new(),
             tag_by_name: HashMap::new(),
-            local_resource_by_name: HashMap::new(),
+            client_resource_by_name: HashMap::new(),
             predicate_by_name: HashMap::new(),
             derive_by_name: HashMap::new(),
             query_by_name: HashMap::new(),
@@ -544,7 +556,7 @@ impl TirProgram {
             },
             TableRef::Tag(i) => match self.tags[i].tier {
                 TagTier::Synced => Visibility::Synced,
-                TagTier::Local => Visibility::ClientLocal,
+                TagTier::Client => Visibility::ClientOnly,
             },
         }
     }
@@ -568,7 +580,7 @@ impl TirProgram {
     }
 }
 
-/// Returns true for the 15 compile-time-only built-in names (`Color`, `Public`, and 13 enums).
+/// Returns true for the 16 compile-time-only built-in names (`Color`, `Public`, and 14 enums).
 pub fn is_compile_time_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -584,6 +596,7 @@ pub fn is_compile_time_builtin(name: &str) -> bool {
             | "TextAlign"
             | "Weight"
             | "Size"
+            | "FontSize"
             | "Line"
             | "Paper"
             | "Font"
@@ -605,14 +618,12 @@ pub fn is_reserved_pascal_name(name: &str) -> bool {
             | "Id"
             | "Option"
             | "Result"
-            | "ServerField"
+            | "Stamped"
             | "Routes"
             | "Some"
             | "None"
             | "Ok"
             | "Err"
-            | "Pending"
-            | "Confirmed"
     ) || is_compile_time_builtin(name)
         || crate::parser::is_view_element_name(name)
 }

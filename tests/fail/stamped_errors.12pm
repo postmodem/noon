@@ -1,0 +1,48 @@
+synced entity Note
+  body: String
+  stamped updated_at: Instant
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+def old_types(a: ServerField<Instant>, b: ServerField) -> Int
+  0
+end
+
+def bad_stamped_exprs(t: Instant) -> Stamped<Instant>
+  _a = Stamped::Pending
+  _b: Stamped<Instant> = Stamped::Pending()
+  _c = Stamped::Confirmed
+  _d = Stamped::Confirmed()
+  _e = Stamped::Confirmed(value: t)
+  _f = Stamped::Other
+  _g = Stamped.Pending
+  _h = Stamped.Confirmed(t)
+  _i = Pending
+  _j = Confirmed(t)
+  Stamped::Confirmed(t)
+end
+
+def bad_stamped_patterns(ts: Stamped<Instant>) -> Int
+  _x = case ts
+  when Pending then 1
+  when Confirmed(_) then 2
+  end
+  _y = case ts
+  when Pending(_) then 1
+  when Confirmed then 2
+  end
+  _z = case ts
+  when Stamped::Pending() then 1
+  when Stamped::Confirmed() then 2
+  end
+  _w = case ts
+  when Stamped::Pending then 1
+  when Stamped::Confirmed(value: v) then v.to_ms
+  end
+  case ts
+  when Stamped::Pending then 0
+  end
+end

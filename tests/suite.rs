@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.2.0"));
+    assert!(stdout.starts_with("noon 0.3.0"));
 }
 
 #[test]
@@ -438,7 +438,7 @@ style BoxB
   bg: Color.hex("#1c191780")
 end
 
-route "/" -> Home()
+route "/" -> Home
   loading
     P("...")
   end
@@ -447,7 +447,7 @@ route "/" -> Home()
   end
 end
 
-view Home()
+view Home
   Main(style: BoxA) do
     P("hi", style: BoxB)
   end
@@ -485,7 +485,7 @@ style BoxB
   bg: Color(28, 25, 23, 128)
 end
 
-route "/" -> Home()
+route "/" -> Home
   loading
     P("...")
   end
@@ -494,7 +494,7 @@ route "/" -> Home()
   end
 end
 
-view Home()
+view Home
   Main(style: BoxA) do
     P("hi", style: BoxB)
   end
@@ -540,6 +540,80 @@ end
         2,
         "expected exactly 1 deduped base rule + 1 print rule:\n{sa}"
     );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v03_query_and_css_checks() {
+    let base = std::env::temp_dir().join(format!("noon_v03_check_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Zero-parameter `query` declaration and bare call check cleanly under `noon check`.
+    let query_prog = r#"
+synced entity Post
+  title: String
+  published: Bool
+end
+
+policy Post
+  allow Action::Read, for: Public
+end
+
+query PublicPosts
+  Post.all.where do |p| p.published end
+end
+
+view Feed
+  posts = PublicPosts
+  Main do
+    posts.each(key: |p| p.id) do |p|
+      P(p.title)
+    end
+  end
+end
+"#;
+    let qpath = base.join("zero_arg_query.12pm");
+    std::fs::write(&qpath, query_prog).unwrap();
+    let check_out = Command::new(noon_bin())
+        .args(["check", qpath.to_str().unwrap()])
+        .output()
+        .expect("noon check zero_arg_query");
+    assert!(
+        check_out.status.success(),
+        "expected zero-arg query to pass `noon check`, got:\n{}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+
+    // Spec 0003 style properties emit canonical CSS.
+    let css_out = Command::new(noon_bin())
+        .args(["emit-css", "tests/drive/v03_cleanup.12pm"])
+        .output()
+        .expect("emit-css v03_cleanup");
+    assert!(
+        css_out.status.success(),
+        "emit-css v03_cleanup failed: {}",
+        String::from_utf8_lossy(&css_out.stderr)
+    );
+    let css = String::from_utf8_lossy(&css_out.stdout);
+    for expected in [
+        "background-color:transparent",
+        "color:inherit",
+        "font-size:inherit",
+        "font-size:14px",
+        "text-align:center",
+        "text-align:right",
+        "width:100%",
+        "width:fit-content",
+        "height:fit-content",
+        "@page{size:letter;",
+    ] {
+        assert!(
+            css.contains(expected),
+            "expected `{expected}` in emitted CSS:\n{css}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

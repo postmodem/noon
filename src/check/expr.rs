@@ -6,7 +6,7 @@ use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, Expr, ExprKind, Pattern, PatternBinding,
     PatternKind, QueryExpr, Stmt, StmtKind, UnaryOp,
 };
-use crate::diag::{Diagnostic, did_you_mean};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::tir::*;
 
@@ -78,12 +78,30 @@ impl ContextKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Local,
+    Param,
+    LoopVar,
+}
+
+impl BindingKind {
+    fn label(self) -> &'static str {
+        match self {
+            BindingKind::Local => "local variable",
+            BindingKind::Param => "parameter",
+            BindingKind::LoopVar => "loop variable",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct LocalBinding {
     ty: Ty,
     span: Span,
     read_only: bool,
-    is_param: bool,
+    kind: BindingKind,
+    check_unused: bool,
     used: bool,
     mutated: bool,
 }
@@ -148,7 +166,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 .chain(scope.iter().filter(|(_, b)| b.used).map(|(k, _)| k.clone()))
                 .collect();
             for (name, binding) in &scope {
-                if !binding.is_param {
+                if binding.check_unused {
                     self.tir.local_mutated.insert(binding.span, binding.mutated);
                     if !binding.used && !name.starts_with('_') {
                         let hint = did_you_mean(name, live.iter().map(String::as_str), 2)
@@ -180,7 +198,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ty,
                 span,
                 read_only: true,
-                is_param: true,
+                kind: BindingKind::Param,
+                check_unused: false,
                 used: true,
                 mutated: false,
             },
@@ -194,7 +213,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ty,
                 span,
                 read_only: true,
-                is_param: false,
+                kind: BindingKind::Param,
+                check_unused: true,
                 used: false,
                 mutated: false,
             },
@@ -220,7 +240,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ty,
                 span,
                 read_only: true,
-                is_param: true,
+                kind: BindingKind::LoopVar,
+                check_unused: false,
                 used: true,
                 mutated: false,
             },
@@ -242,7 +263,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ty,
                 span,
                 read_only: true,
-                is_param: false,
+                kind: BindingKind::Local,
+                check_unused: true,
                 used: false,
                 mutated: false,
             },
@@ -366,9 +388,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             StmtKind::Each {
                 collection,
                 key,
+                empty_parens,
                 binding,
                 body,
             } => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".each", *ep));
+                }
                 if let Some(k) = key {
                     self.error(
                         "`key:` on `each` is only valid inside a `view`",
@@ -437,14 +463,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.check_clear_tag(tag, stmt.span);
                 Ty::Unit
             }
-            StmtKind::RunMutation { name, args } => {
-                self.check_run_mutation(name, args, stmt.span);
+            StmtKind::RunMutation {
+                name,
+                args,
+                empty_parens,
+            } => {
+                self.check_run_mutation(name, args, *empty_parens, stmt.span);
                 Ty::Unit
             }
             StmtKind::Navigate { target } => {
                 if !self.kind.allows_local_writes() {
                     self.error(
-                        "`navigate` is only allowed in event handlers and `local def`",
+                        "`navigate` is only allowed in event handlers and `client def`",
                         stmt.span,
                         None,
                     );
@@ -629,7 +659,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             ty: final_ty,
                             span: ident.span,
                             read_only: false,
-                            is_param: false,
+                            kind: BindingKind::Local,
+                            check_unused: true,
                             used: false,
                             mutated: false,
                         },
@@ -640,23 +671,23 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 if !self.kind.allows_local_writes() {
                     self.error(
                         format!(
-                            "cannot mutate `local resource {}` outside an event handler or `local def`",
+                            "cannot mutate `client resource {}` outside an event handler or `client def`",
                             resource.name
                         ),
                         span,
-                        Some("local resources are client-only and read-only during rendering"),
+                        Some("client resources are client-only and read-only during rendering"),
                     );
                 }
-                let Some(&idx) = self.tir.local_resource_by_name.get(&resource.name) else {
+                let Some(&idx) = self.tir.client_resource_by_name.get(&resource.name) else {
                     self.error(
-                        format!("unknown `local resource` `{}`", resource.name),
+                        format!("unknown `client resource` `{}`", resource.name),
                         resource.span,
                         None,
                     );
                     let _ = self.check_expr(value, None);
                     return;
                 };
-                let fty = self.tir.local_resources[idx]
+                let fty = self.tir.client_resources[idx]
                     .fields
                     .iter()
                     .find(|(n, _)| n == &field.name)
@@ -889,6 +920,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 target,
                 method,
                 args,
+                empty_parens,
             } => match method.name.as_str() {
                 "update" => {
                     if let Some(tref) = self.check_update_ret(target, args, expr.span) {
@@ -935,6 +967,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         ExprKind::Call {
                             callee,
                             args: comp_args,
+                            ..
                         } => {
                             if let ExprKind::TypeRef(comp_name) = &callee.kind
                                 && let Some(&c_idx) = self.tir.component_by_name.get(comp_name)
@@ -999,7 +1032,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     true
                 }
                 "despawn" => {
-                    if !args.is_empty() {
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_call_diag(".despawn", *ep));
+                    } else if !args.is_empty() {
                         self.error("`.despawn` takes no arguments", expr.span, None);
                     }
                     if let Some(tref) = self.check_despawn_ret(target, expr.span) {
@@ -1013,7 +1048,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     if let ExprKind::TypeRef(tag_name) = &target.kind
                         && let Some(&t_idx) = self.tir.tag_by_name.get(tag_name)
                     {
-                        if !args.is_empty() {
+                        if let Some(ep) = empty_parens {
+                            self.errors
+                                .push(empty_parens_call_diag(&format!("{tag_name}.clear"), *ep));
+                        } else if !args.is_empty() {
                             self.error("`.clear` takes no arguments", expr.span, None);
                         }
                         let ident = ast::Ident {
@@ -1023,7 +1061,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.check_clear_tag(&ident, expr.span);
                         self.tir
                             .entity_ops
-                            .insert(expr.span, EntityOp::ClearLocalTag { tag_idx: t_idx });
+                            .insert(expr.span, EntityOp::ClearClientTag { tag_idx: t_idx });
                         return true;
                     }
                     false
@@ -1050,7 +1088,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.check_clear_tag(&ident, expr.span);
                         self.tir
                             .entity_ops
-                            .insert(expr.span, EntityOp::ClearLocalTag { tag_idx: t_idx });
+                            .insert(expr.span, EntityOp::ClearClientTag { tag_idx: t_idx });
                         return true;
                     }
                     false
@@ -1282,11 +1320,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         None,
                     );
                 }
-                ast::TagTier::Local if !self.kind.allows_local_writes() => {
+                ast::TagTier::Client if !self.kind.allows_local_writes() => {
                     self.error(
-                        format!("removing `local tag {}` is only allowed in event handlers and `local def`", item.name),
+                        format!("removing `client tag {}` is only allowed in event handlers and `client def`", item.name),
                         span,
-                        Some("local tags cannot be touched inside a synced `mutation`"),
+                        Some("client tags cannot be touched inside a synced `mutation`"),
                     );
                 }
                 _ => {}
@@ -1320,14 +1358,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     None,
                 );
             }
-            ast::TagTier::Local if !self.kind.allows_local_writes() => {
+            ast::TagTier::Client if !self.kind.allows_local_writes() => {
                 self.error(
                     format!(
-                        "adding `local tag {}` is only allowed in event handlers and `local def`",
+                        "adding `client tag {}` is only allowed in event handlers and `client def`",
                         tag.name
                     ),
                     span,
-                    Some("local tags cannot be touched inside a synced `mutation`"),
+                    Some("client tags cannot be touched inside a synced `mutation`"),
                 );
             }
             _ => {}
@@ -1342,10 +1380,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             self.error(format!("unknown tag `{}`", tag.name), tag.span, None);
             return;
         };
-        if self.tir.tags[t_idx].tier != ast::TagTier::Local {
+        if self.tir.tags[t_idx].tier != ast::TagTier::Client {
             self.error(
                 format!(
-                    "`.clear` is only valid on `local tag` (`{}` is synced)",
+                    "`.clear` is only valid on `client tag` (`{}` is synced)",
                     tag.name
                 ),
                 tag.span,
@@ -1356,19 +1394,25 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         if !self.kind.allows_local_writes() {
             self.error(
                 format!(
-                    "`{}.clear` is only allowed in event handlers and `local def`",
+                    "`{}.clear` is only allowed in event handlers and `client def`",
                     tag.name
                 ),
                 span,
-                Some("local tags cannot be touched inside a synced `mutation`"),
+                Some("client tags cannot be touched inside a synced `mutation`"),
             );
         }
     }
 
-    fn check_run_mutation(&mut self, name: &ast::Ident, args: &[CallArg], span: Span) {
+    fn check_run_mutation(
+        &mut self,
+        name: &ast::Ident,
+        args: &[CallArg],
+        empty_parens: Option<Span>,
+        span: Span,
+    ) {
         if !self.kind.allows_local_writes() {
             self.error(
-                "`run` is only allowed in event handlers and `local def`",
+                "`run` is only allowed in event handlers and `client def`",
                 span,
                 None,
             );
@@ -1386,6 +1430,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             return;
         };
         let params = self.tir.mutations[m_idx].params.clone();
+        if params.is_empty()
+            && let Some(ep) = empty_parens
+        {
+            self.errors
+                .push(empty_parens_call_diag(&format!("run {}", name.name), ep));
+            return;
+        }
         self.check_call_args_against(&name.name, &params, args, span);
     }
 
@@ -1586,7 +1637,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     b.used = true;
                     b.ty.clone()
                 } else if let Some(&d_idx) = self.tir.def_by_name.get(name) {
-                    let is_local = self.tir.defs[d_idx].local;
+                    let is_client = self.tir.defs[d_idx].client;
                     let params = self.tir.defs[d_idx].params.clone();
                     let ret = self.tir.defs[d_idx].ret.clone();
                     if !params.is_empty() {
@@ -1597,17 +1648,41 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         return Ty::Error;
                     }
-                    if is_local && !self.kind.allows_local_writes() {
+                    if is_client && !self.kind.allows_local_writes() {
                         self.error(
                             format!(
-                                "`local def {name}` can only be called from event handlers or another `local def`"
+                                "`client def {name}` can only be called from event handlers or another `client def`"
                             ),
                             expr.span,
-                            Some("views, derives, policies, and synced mutations cannot call `local def`"),
+                            Some("views, derives, policies, and synced mutations cannot call `client def`"),
                         );
                     }
                     self.tir.zero_arg_def_calls.insert(expr.span, d_idx);
                     ret
+                } else if let Some(&p_idx) = self.tir.predicate_by_name.get(name) {
+                    let params = self.tir.predicates[p_idx].params.clone();
+                    if !params.is_empty() {
+                        self.error(
+                            format!("predicate `{name}` requires {} argument(s)", params.len()),
+                            expr.span,
+                            Some(&format!("call `{name}(...)` with its arguments")),
+                        );
+                        return Ty::Error;
+                    }
+                    if !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate) {
+                        self.error(
+                            format!(
+                                "`predicate {name}` can only be called from `policy` or `predicate`"
+                            ),
+                            expr.span,
+                            None,
+                        );
+                    }
+                    self.called_predicates.push((p_idx, expr.span));
+                    let reads = self.tir.predicates[p_idx].read_tables.clone();
+                    self.read_tables.extend(reads);
+                    self.tir.zero_arg_predicate_calls.insert(expr.span, p_idx);
+                    Ty::Bool
                 } else {
                     let live = self.all_visible_names();
                     let hint = did_you_mean(name, live.iter().map(String::as_str), 2)
@@ -1640,33 +1715,132 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         Ty::Error
                     }
                 },
-                "Pending" => match expected {
-                    Some(Ty::ServerField(inner)) => Ty::ServerField(inner.clone()),
-                    _ => {
-                        self.error("cannot infer type of `Pending`", expr.span, None);
-                        Ty::Error
-                    }
-                },
                 _ => {
                     if let Some(&idx) = self.tir.tag_by_name.get(name) {
                         Ty::TagRef(idx)
                     } else if let Some(&idx) = self.tir.component_by_name.get(name) {
                         Ty::ComponentRef(idx)
-                    } else if let Some(&idx) = self.tir.local_resource_by_name.get(name) {
+                    } else if let Some(&idx) = self.tir.client_resource_by_name.get(name) {
                         if !self.kind.allows_local_reads() {
                             self.error(
-                                format!("cannot access `local resource {name}` in this context"),
+                                format!("cannot access `client resource {name}` in this context"),
                                 expr.span,
-                                Some("local resources are client-only"),
+                                Some("client resources are client-only"),
                             );
                         }
-                        Ty::LocalResource(idx)
-                    } else {
+                        Ty::ClientResource(idx)
+                    } else if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
+                        if !matches!(
+                            self.kind,
+                            ContextKind::View
+                                | ContextKind::DeriveCompute
+                                | ContextKind::DeriveRelational
+                        ) {
+                            self.error(
+                                format!("cannot call `derive {name}` in this context"),
+                                expr.span,
+                                Some(
+                                    "derives can be called from `view` and other `derive` declarations",
+                                ),
+                            );
+                        }
+                        if self.kind == ContextKind::View
+                            && self.in_view_each_depth > 0
+                            && self.tir.derives[d_idx].kind == DeriveKind::Relational
+                        {
+                            self.error(
+                                format!(
+                                    "relational `derive {name}` cannot be called inside `each` in a `view`"
+                                ),
+                                expr.span,
+                                Some("hoist the derive outside `each` to prevent N+1 queries"),
+                            );
+                        }
+                        let params = self.tir.derives[d_idx].params.clone();
+                        let ret = self.tir.derives[d_idx].ret.clone();
+                        if !params.is_empty() {
+                            self.error(
+                                format!("derive `{name}` requires {} argument(s)", params.len()),
+                                expr.span,
+                                Some(&format!("call `{name}(...)` with its arguments")),
+                            );
+                            return Ty::Error;
+                        }
+                        self.called_derives.insert(d_idx);
+                        let tables = self.tir.derives[d_idx].reads_tables.clone();
+                        self.read_tables.extend(tables);
+                        self.tir.zero_arg_derive_calls.insert(expr.span, d_idx);
+                        ret
+                    } else if let Some(&q_idx) = self.tir.query_by_name.get(name) {
+                        if !matches!(
+                            self.kind,
+                            ContextKind::View
+                                | ContextKind::DeriveCompute
+                                | ContextKind::DeriveRelational
+                        ) {
+                            self.error(
+                                format!(
+                                    "`query {name}` can only be called from `view` or `derive`"
+                                ),
+                                expr.span,
+                                Some("mutations use bounded PK reads (`Table.get`/`Table.get!`)"),
+                            );
+                        }
+                        if self.kind == ContextKind::View && self.in_view_each_depth > 0 {
+                            self.error(
+                                format!(
+                                    "`query {name}` cannot be called inside `.each` or `every` in a `view`"
+                                ),
+                                expr.span,
+                                Some("hoist the query outside the loop to prevent N+1 queries"),
+                            );
+                        }
+                        let params = self.tir.queries[q_idx].params.clone();
+                        let ret = self.tir.queries[q_idx].ret.clone();
+                        if !params.is_empty() {
+                            self.error(
+                                format!("query `{name}` requires {} argument(s)", params.len()),
+                                expr.span,
+                                Some(&format!("call `{name}(...)` with its arguments")),
+                            );
+                            return Ty::Error;
+                        }
+                        self.called_queries.insert(q_idx);
+                        let reads = self.tir.queries[q_idx].reads_tables.clone();
+                        self.read_tables.extend(reads);
+                        ret
+                    } else if self.tir.mutation_by_name.contains_key(name) {
                         self.error(
-                            format!("unexpected type name `{name}` used as a value"),
+                            format!("mutation `{name}` must be dispatched with `run`"),
                             expr.span,
-                            Some("qualify enum variants as `Enum::Variant`, or construct structs as `Name(...)`"),
+                            Some(&format!("write `run {name}` inside an event handler")),
                         );
+                        Ty::Error
+                    } else {
+                        let is_user_type = self.tir.enum_by_name.contains_key(name)
+                            || self.tir.struct_by_name.contains_key(name)
+                            || self.tir.scope_by_name.contains_key(name)
+                            || self.tir.entity_by_name.contains_key(name)
+                            || self.tir.view_by_name.contains_key(name);
+                        if !is_user_type && name == "Pending" {
+                            self.error(
+                                "bare `Pending` is not supported",
+                                expr.span,
+                                Some("use `Stamped::Pending` instead"),
+                            );
+                        } else if !is_user_type && name == "Confirmed" {
+                            self.error(
+                                "bare `Confirmed` is not supported",
+                                expr.span,
+                                Some("use `Stamped::Confirmed(value)` instead"),
+                            );
+                        } else {
+                            self.error(
+                                format!("unexpected type name `{name}` used as a value"),
+                                expr.span,
+                                Some("qualify enum variants as `Enum::Variant`, or construct structs as `Name(...)`"),
+                            );
+                        }
                         Ty::Error
                     }
                 }
@@ -1707,13 +1881,20 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
             }
             ExprKind::Binary { op, left, right } => self.check_binary(*op, left, right, expr.span),
-            ExprKind::Field { target, field } => self.check_field(target, field, expr.span),
+            ExprKind::Field { target, field } => {
+                self.check_field(target, field, expr.span, expected)
+            }
             ExprKind::MethodCall {
                 target,
                 method,
                 args,
-            } => self.check_method_call(target, method, args, expr.span, expected),
-            ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span, expected),
+                empty_parens,
+            } => self.check_method_call(target, method, args, *empty_parens, expr.span, expected),
+            ExprKind::Call {
+                callee,
+                args,
+                empty_parens,
+            } => self.check_call(callee, args, *empty_parens, expr.span, expected),
             ExprKind::Index { target, index } => {
                 let t_ty = self.check_expr(target, None);
                 let i_ty = self.check_expr(index, Some(&Ty::Int));
@@ -1782,8 +1963,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 enum_name,
                 variant,
                 args,
-                has_parens,
-            } => self.check_enum_variant(enum_name, variant, args, *has_parens, expr.span),
+                empty_parens,
+            } => self.check_enum_variant(
+                enum_name,
+                variant,
+                args,
+                *empty_parens,
+                expr.span,
+                expected,
+            ),
             ExprKind::Ternary {
                 cond,
                 then_expr,
@@ -1816,9 +2004,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         enum_name: &ast::Ident,
         variant: &ast::Ident,
         args: &[CallArg],
-        has_parens: bool,
+        empty_parens: Option<Span>,
         span: Span,
+        expected: Option<&Ty>,
     ) -> Ty {
+        if enum_name.name == "Color" {
+            self.error(
+                "`Color` values are only valid in `theme`, `style`, and view color props",
+                span,
+                None,
+            );
+            return Ty::Error;
+        }
         if is_compile_time_builtin(&enum_name.name) {
             self.error(
                 format!(
@@ -1829,6 +2026,63 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 None,
             );
             return Ty::Error;
+        }
+        if enum_name.name == "Stamped" {
+            match variant.name.as_str() {
+                "Pending" => {
+                    if let Some(ep) = empty_parens {
+                        self.errors
+                            .push(empty_parens_variant_diag("Stamped::Pending", ep));
+                    } else if !args.is_empty() {
+                        self.error("`Stamped::Pending` takes no arguments", span, None);
+                    }
+                    return match expected {
+                        Some(Ty::Stamped(inner)) => Ty::Stamped(inner.clone()),
+                        _ => {
+                            self.error(
+                                "cannot infer type of `Stamped::Pending`",
+                                span,
+                                Some("add a type annotation such as `x: Stamped<Instant> = Stamped::Pending`"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                }
+                "Confirmed" => {
+                    if args.is_empty() && empty_parens.is_none() {
+                        self.error(
+                            "`Stamped::Confirmed` requires a payload argument",
+                            span,
+                            Some("write `Stamped::Confirmed(value)`"),
+                        );
+                        return Ty::Error;
+                    }
+                    if args.len() != 1 || args[0].name.is_some() {
+                        self.error(
+                            "`Stamped::Confirmed(v)` takes 1 positional argument",
+                            span,
+                            Some("write `Stamped::Confirmed(value)`"),
+                        );
+                        return Ty::Error;
+                    }
+                    let inner_exp = match expected {
+                        Some(Ty::Stamped(inner)) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    let ty = self.check_expr(&args[0].value, inner_exp);
+                    return Ty::Stamped(Box::new(ty));
+                }
+                other => {
+                    self.error(
+                        format!("unknown `Stamped` variant `Stamped::{other}`"),
+                        variant.span,
+                        Some(
+                            "valid variants are `Stamped::Pending` and `Stamped::Confirmed(value)`",
+                        ),
+                    );
+                    return Ty::Error;
+                }
+            }
         }
         let Some(&e_idx) = self.tir.enum_by_name.get(&enum_name.name) else {
             self.error(
@@ -1851,8 +2105,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             return Ty::Error;
         };
+        let has_parens = !args.is_empty() || empty_parens.is_some();
         if fields.is_empty() {
-            if has_parens {
+            if let Some(ep) = empty_parens {
+                self.errors.push(empty_parens_variant_diag(
+                    &format!("{}::{}", enum_name.name, variant.name),
+                    ep,
+                ));
+            } else if !args.is_empty() {
                 self.error(
                     format!(
                         "unit variant `{}::{}` does not take arguments",
@@ -2036,10 +2296,17 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
     }
 
-    fn check_field(&mut self, target: &Expr, field: &ast::Ident, span: Span) -> Ty {
+    fn check_field(
+        &mut self,
+        target: &Expr,
+        field: &ast::Ident,
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
         if let ExprKind::TypeRef(type_name) = &target.kind {
-            // Teaching hint for `0.1` `EnumName.Variant` dot syntax.
-            if self.tir.enum_by_name.contains_key(type_name)
+            // Teaching hint for `0.1` `EnumName.Variant` dot syntax (and `Stamped.Pending`).
+            if type_name == "Stamped"
+                || self.tir.enum_by_name.contains_key(type_name)
                 || (is_compile_time_builtin(type_name)
                     && type_name != "Color"
                     && type_name != "Public")
@@ -2054,6 +2321,76 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             }
+            match (type_name.as_str(), field.name.as_str()) {
+                ("Id", "new") => {
+                    if !self.kind.allows_boundary_constructors() {
+                        self.error(
+                            "`Id.new` is only allowed inside client view event handlers",
+                            span,
+                            Some("pass an explicit `Id<T>` argument into the mutation or function"),
+                        );
+                    }
+                    return match expected {
+                        Some(Ty::Id(t)) => Ty::Id(*t),
+                        _ => {
+                            self.error(
+                                "cannot infer entity type for `Id.new`",
+                                span,
+                                Some("add a type annotation such as `new_id: Id<Block> = Id.new`"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                }
+                ("Instant", "now") => {
+                    if !self.kind.allows_boundary_constructors() {
+                        self.error(
+                            "`Instant.now` is only allowed inside client view event handlers",
+                            span,
+                            Some("pass an explicit `Instant` argument or use a `stamped` column"),
+                        );
+                    }
+                    return Ty::Instant;
+                }
+                ("OrderKey", "first") => {
+                    return Ty::OrderKey;
+                }
+                ("Routes", view_name) => {
+                    let Some(&v_idx) = self.tir.view_by_name.get(view_name) else {
+                        self.error(
+                            format!("unknown route view `Routes.{view_name}`"),
+                            field.span,
+                            None,
+                        );
+                        return Ty::Error;
+                    };
+                    let Some(&r_idx) = self.tir.route_by_view.get(&v_idx) else {
+                        self.error(
+                            format!("view `{view_name}` has no `route` declaration"),
+                            field.span,
+                            None,
+                        );
+                        return Ty::Error;
+                    };
+                    let params = self.tir.routes[r_idx].params.clone();
+                    if !params.is_empty() {
+                        self.error(
+                            format!(
+                                "route `Routes.{view_name}` requires {} argument(s)",
+                                params.len()
+                            ),
+                            span,
+                            Some(&format!(
+                                "call `Routes.{view_name}(...)` with its arguments"
+                            )),
+                        );
+                        return Ty::Error;
+                    }
+                    self.tir.zero_arg_route_calls.insert(span, r_idx);
+                    return Ty::RouteTarget;
+                }
+                _ => {}
+            }
             if field.name == "clear" && self.tir.tag_by_name.contains_key(type_name) {
                 self.error(
                     format!("`{type_name}.clear` cannot be used as a value"),
@@ -2062,16 +2399,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             }
-            if let Some(&r_idx) = self.tir.local_resource_by_name.get(type_name) {
+            if let Some(&r_idx) = self.tir.client_resource_by_name.get(type_name) {
                 if !self.kind.allows_local_reads() {
                     self.error(
-                        format!("cannot read `local resource {type_name}` in this context"),
+                        format!("cannot read `client resource {type_name}` in this context"),
                         span,
-                        Some("local resources are client-only"),
+                        Some("client resources are client-only"),
                     );
                     return Ty::Error;
                 }
-                if let Some((_, ty)) = self.tir.local_resources[r_idx]
+                if let Some((_, ty)) = self.tir.client_resources[r_idx]
                     .fields
                     .iter()
                     .find(|(n, _)| n == &field.name)
@@ -2278,14 +2615,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         table_name, col.name
                     ),
                     field.span,
-                    Some(
-                        "stamped columns are server-assigned and read as `ServerField<T>` in views",
-                    ),
+                    Some("stamped columns are server-assigned and read as `Stamped<T>` in views"),
                 );
                 Ty::Error
             }
             ast::ColumnModifier::Stamped if self.kind.stamped_as_server_field() => {
-                Ty::ServerField(Box::new(col.ty.clone()))
+                Ty::Stamped(Box::new(col.ty.clone()))
             }
             _ => col.ty.clone(),
         }
@@ -2296,32 +2631,33 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         target: &Expr,
         method: &ast::Ident,
         args: &[CallArg],
+        empty_parens: Option<Span>,
         span: Span,
         expected: Option<&Ty>,
     ) -> Ty {
-        // Static type methods: `Id.new()`, `Instant.now()`, `OrderKey.*`, `Routes.*`, `Enum.Variant(...)`.
+        // Static type methods: `Id.new`, `Instant.now`, `OrderKey.*`, `Routes.*`, `Enum.Variant(...)`.
         if let ExprKind::TypeRef(type_name) = &target.kind {
             match (type_name.as_str(), method.name.as_str()) {
                 ("Id", "new") => {
                     if !self.kind.allows_boundary_constructors() {
                         self.error(
-                            "`Id.new()` is only allowed inside client view event handlers",
+                            "`Id.new` is only allowed inside client view event handlers",
                             span,
                             Some("pass an explicit `Id<T>` argument into the mutation or function"),
                         );
                     }
-                    if !args.is_empty() {
-                        self.error("`Id.new()` takes no arguments", span, None);
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_call_diag("Id.new", ep));
+                    } else if !args.is_empty() {
+                        self.error("`Id.new` takes no arguments", span, None);
                     }
                     match expected {
                         Some(Ty::Id(t)) => return Ty::Id(*t),
                         _ => {
                             self.error(
-                                "cannot infer entity type for `Id.new()`",
+                                "cannot infer entity type for `Id.new`",
                                 span,
-                                Some(
-                                    "add a type annotation such as `new_id: Id<Block> = Id.new()`",
-                                ),
+                                Some("add a type annotation such as `new_id: Id<Block> = Id.new`"),
                             );
                             return Ty::Error;
                         }
@@ -2330,19 +2666,24 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ("Instant", "now") => {
                     if !self.kind.allows_boundary_constructors() {
                         self.error(
-                            "`Instant.now()` is only allowed inside client view event handlers",
+                            "`Instant.now` is only allowed inside client view event handlers",
                             span,
                             Some("pass an explicit `Instant` argument or use a `stamped` column"),
                         );
                     }
-                    if !args.is_empty() {
-                        self.error("`Instant.now()` takes no arguments", span, None);
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_call_diag("Instant.now", ep));
+                    } else if !args.is_empty() {
+                        self.error("`Instant.now` takes no arguments", span, None);
                     }
                     return Ty::Instant;
                 }
                 ("OrderKey", "first") => {
-                    if !args.is_empty() {
-                        self.error("`OrderKey.first()` takes no arguments", span, None);
+                    if let Some(ep) = empty_parens {
+                        self.errors
+                            .push(empty_parens_call_diag("OrderKey.first", ep));
+                    } else if !args.is_empty() {
+                        self.error("`OrderKey.first` takes no arguments", span, None);
                     }
                     return Ty::OrderKey;
                 }
@@ -2379,6 +2720,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         return Ty::Error;
                     };
                     let params = self.tir.routes[r_idx].params.clone();
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors
+                            .push(empty_parens_call_diag(&format!("Routes.{view_name}"), ep));
+                        return Ty::RouteTarget;
+                    }
                     self.check_call_args_against(
                         &format!("Routes.{view_name}"),
                         &params,
@@ -2410,7 +2758,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         };
                         return self.check_get(method.name == "get!", &ident, &args[0].value, span);
                     }
-                    // `LocalTag.clear()` in value expression position.
+                    // `ClientTag.clear()` in value expression position.
                     if method.name == "clear" && self.tir.tag_by_name.contains_key(type_name) {
                         self.error(
                             format!("`{type_name}.clear` cannot be used as a value"),
@@ -2419,8 +2767,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         return Ty::Error;
                     }
-                    // Teaching hint for `0.1` `Enum.Variant(...)` dot syntax.
-                    if self.tir.enum_by_name.contains_key(type_name) {
+                    // Teaching hint for `0.1` `Enum.Variant(...)` dot syntax (and `Stamped.Confirmed(...)`).
+                    if type_name == "Stamped" || self.tir.enum_by_name.contains_key(type_name) {
                         self.error(
                             format!("use `::` for enum variant `{type_name}::{}`", method.name),
                             span,
@@ -2433,7 +2781,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                     if type_name == "Color" {
                         self.error(
-                            "`Color` constructors are only valid in `theme`, `style`, and view color props",
+                            "`Color` values are only valid in `theme`, `style`, and view color props",
                             span,
                             None,
                         );
@@ -2450,11 +2798,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
         match (&t_ty, method.name.as_str()) {
             (Ty::String | Ty::List(_), "length") => {
-                self.error(
-                    "`.length` is a property, not a method",
-                    method.span,
-                    Some("write `.length` without `()`"),
-                );
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".length", ep));
+                } else {
+                    self.error(
+                        "`.length` is a property, not a method",
+                        method.span,
+                        Some("write `.length` without `()`"),
+                    );
+                }
                 Ty::Int
             }
             (Ty::String | Ty::List(_), "len") => {
@@ -2474,7 +2826,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Error
             }
             (Ty::Int, "to_f") => {
-                if !args.is_empty() {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".to_f", ep));
+                } else if !args.is_empty() {
                     self.error("`.to_f` takes no arguments", span, None);
                 }
                 Ty::Float
@@ -2488,7 +2842,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Float
             }
             (Ty::Float, "to_i" | "floor" | "ceil" | "round") => {
-                if !args.is_empty() {
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else if !args.is_empty() {
                     self.error(format!("`.{}` takes no arguments", method.name), span, None);
                 }
                 Ty::Int
@@ -2502,13 +2859,17 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Int
             }
             (Ty::Instant, "to_ms") => {
-                if !args.is_empty() {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".to_ms", ep));
+                } else if !args.is_empty() {
                     self.error("`.to_ms` takes no arguments", span, None);
                 }
                 Ty::Int
             }
             (_, "to_s") => {
-                if !args.is_empty() {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".to_s", ep));
+                } else if !args.is_empty() {
                     self.error("`.to_s` takes no arguments", span, None);
                 }
                 if !supports_to_s(self.tir, &t_ty) {
@@ -2618,11 +2979,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             self.error(msg, args[0].span, None);
         }
-        if tag_tier == ast::TagTier::Local && !self.kind.allows_local_reads() {
+        if tag_tier == ast::TagTier::Client && !self.kind.allows_local_reads() {
             self.error(
-                format!("cannot read `local tag {tag_name}` in this context"),
+                format!("cannot read `client tag {tag_name}` in this context"),
                 args[0].span,
-                Some("local tags are client-only"),
+                Some("client tags are client-only"),
             );
         }
         self.read_tables.insert(TableRef::Tag(t_idx));
@@ -2682,12 +3043,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         &mut self,
         callee: &Expr,
         args: &[CallArg],
+        empty_parens: Option<Span>,
         span: Span,
         expected: Option<&Ty>,
     ) -> Ty {
         match &callee.kind {
             ExprKind::TypeRef(name) => {
-                // Built-in prelude constructors: `Some(v)`, `Ok(v)`, `Err(e)`, `Confirmed(v)`.
+                // Built-in prelude constructors: `Some(v)`, `Ok(v)`, `Err(e)`.
                 match name.as_str() {
                     "Some" => {
                         if args.len() != 1 || args[0].name.is_some() {
@@ -2731,18 +3093,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         let ty = self.check_expr(&args[0].value, err_exp);
                         return Ty::Result(Box::new(ok_ty), Box::new(ty));
                     }
-                    "Confirmed" => {
-                        if args.len() != 1 || args[0].name.is_some() {
-                            self.error("`Confirmed(v)` takes 1 positional argument", span, None);
-                            return Ty::Error;
-                        }
-                        let inner_exp = match expected {
-                            Some(Ty::ServerField(inner)) => Some(inner.as_ref()),
-                            _ => None,
-                        };
-                        let ty = self.check_expr(&args[0].value, inner_exp);
-                        return Ty::ServerField(Box::new(ty));
-                    }
                     _ => {}
                 }
 
@@ -2777,11 +3127,17 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     let ret = self.tir.derives[d_idx].ret.clone();
                     let tables = self.tir.derives[d_idx].reads_tables.clone();
                     self.read_tables.extend(tables);
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors.push(empty_parens_call_diag(name, ep));
+                        return ret;
+                    }
                     self.check_call_args_against(name, &params, args, span);
                     return ret;
                 }
 
-                // Query call: `QueryName(args...)` (PascalCase in 0.2)
+                // Query call: `QueryName(args...)` (PascalCase)
                 if let Some(&q_idx) = self.tir.query_by_name.get(name) {
                     if !matches!(
                         self.kind,
@@ -2807,6 +3163,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     let ret = self.tir.queries[q_idx].ret.clone();
                     let reads = self.tir.queries[q_idx].reads_tables.clone();
                     self.read_tables.extend(reads);
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors.push(empty_parens_call_diag(name, ep));
+                        return ret;
+                    }
                     self.check_call_args_against(name, &params, args, span);
                     return ret;
                 }
@@ -2845,11 +3207,29 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return Ty::Error;
                 }
 
-                // Struct constructor: `Name(field: val, ...)`
+                // Struct constructor: `Name(field: val, ...)` (keeps `()` when all fields have defaults)
                 if let Some(&s_idx) = self.tir.struct_by_name.get(name) {
                     let fields = self.tir.structs[s_idx].fields.clone();
                     self.check_named_record_args(name, &fields, args, span);
                     return Ty::Struct(s_idx);
+                }
+
+                // Migration hints for undeclared bare `Confirmed(...)` / `Pending(...)`
+                if name == "Confirmed" {
+                    self.error(
+                        "bare `Confirmed` is not supported",
+                        span,
+                        Some("use `Stamped::Confirmed(value)` instead"),
+                    );
+                    return Ty::Error;
+                }
+                if name == "Pending" {
+                    self.error(
+                        "bare `Pending` is not supported",
+                        span,
+                        Some("use `Stamped::Pending` instead"),
+                    );
+                    return Ty::Error;
                 }
 
                 self.error(format!("unknown callable `{name}`"), callee.span, None);
@@ -2861,7 +3241,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.error(
                         "ambient `now()` is not supported",
                         callee.span,
-                        Some("use `Instant.now()` inside an event handler or a `stamped` column"),
+                        Some("use `Instant.now` inside an event handler or a `stamped` column"),
                     );
                     return Ty::Error;
                 }
@@ -2869,9 +3249,52 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.error(
                         "ambient `random()` is not supported",
                         callee.span,
-                        Some("Noon mutations and views are deterministic; generate IDs with `Id.new()` in event handlers"),
+                        Some("Noon mutations and views are deterministic; generate IDs with `Id.new` in event handlers"),
                     );
                     return Ty::Error;
+                }
+
+                // Local variable / parameter / loop variable shadowing check (§5.5).
+                if let Some((_, binding)) = self.lookup_any(name) {
+                    let kind_label = binding.kind.label();
+                    let shadows_zero_param = self
+                        .tir
+                        .def_by_name
+                        .get(name)
+                        .is_some_and(|&i| self.tir.defs[i].params.is_empty())
+                        || self
+                            .tir
+                            .predicate_by_name
+                            .get(name)
+                            .is_some_and(|&i| self.tir.predicates[i].params.is_empty());
+                    if shadows_zero_param && empty_parens.is_some() {
+                        self.error(
+                            format!(
+                                "cannot call `{name}` because {kind_label} `{name}` shadows it"
+                            ),
+                            span,
+                            Some(&format!("rename the {kind_label} to call `{name}`")),
+                        );
+                        return Ty::Error;
+                    }
+                    let matches_param_fn = self
+                        .tir
+                        .def_by_name
+                        .get(name)
+                        .is_some_and(|&i| !self.tir.defs[i].params.is_empty())
+                        || self
+                            .tir
+                            .predicate_by_name
+                            .get(name)
+                            .is_some_and(|&i| !self.tir.predicates[i].params.is_empty());
+                    if !matches_param_fn {
+                        self.error(
+                            format!("cannot call {kind_label} `{name}`"),
+                            span,
+                            Some(&format!("`{name}` is a value, not a function")),
+                        );
+                        return Ty::Error;
+                    }
                 }
 
                 // Predicate call
@@ -2889,6 +3312,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     let params = self.tir.predicates[p_idx].params.clone();
                     let reads = self.tir.predicates[p_idx].read_tables.clone();
                     self.read_tables.extend(reads);
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors.push(empty_parens_call_diag(name, ep));
+                        return Ty::Bool;
+                    }
                     self.check_call_args_against(name, &params, args, span);
                     return Ty::Bool;
                 }
@@ -2919,22 +3348,34 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     let ret = self.tir.queries[q_idx].ret.clone();
                     let reads = self.tir.queries[q_idx].reads_tables.clone();
                     self.read_tables.extend(reads);
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors.push(empty_parens_call_diag(name, ep));
+                        return ret;
+                    }
                     self.check_call_args_against(name, &params, args, span);
                     return ret;
                 }
 
-                // Def / Local def call
+                // Def / Client def call
                 if let Some(&d_idx) = self.tir.def_by_name.get(name) {
-                    let is_local = self.tir.defs[d_idx].local;
-                    if is_local && !self.kind.allows_local_writes() {
+                    let is_client = self.tir.defs[d_idx].client;
+                    if is_client && !self.kind.allows_local_writes() {
                         self.error(
-                            format!("`local def {name}` can only be called from event handlers or another `local def`"),
+                            format!("`client def {name}` can only be called from event handlers or another `client def`"),
                             span,
-                            Some("views, derives, policies, and synced mutations cannot call `local def`"),
+                            Some("views, derives, policies, and synced mutations cannot call `client def`"),
                         );
                     }
                     let params = self.tir.defs[d_idx].params.clone();
                     let ret = self.tir.defs[d_idx].ret.clone();
+                    if params.is_empty()
+                        && let Some(ep) = empty_parens
+                    {
+                        self.errors.push(empty_parens_call_diag(name, ep));
+                        return ret;
+                    }
                     self.check_call_args_against(name, &params, args, span);
                     return ret;
                 }
@@ -3176,6 +3617,19 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             {
                 matches!(first_step, "in" | "all" | "where" | "any?")
             }
+            ExprKind::TypeRef(name) if self.tir.derive_by_name.contains_key(name) => {
+                matches!(
+                    first_step,
+                    "where"
+                        | "join"
+                        | "order"
+                        | "then_order"
+                        | "limit"
+                        | "select"
+                        | "first"
+                        | "any?"
+                )
+            }
             ExprKind::Call { callee, .. } => {
                 matches!(
                     &callee.kind,
@@ -3205,11 +3659,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             Call {
                 name: &'s ast::Ident,
                 args: &'s [CallArg],
+                empty_parens: Option<Span>,
                 span: Span,
             },
             Block {
                 name: &'s ast::Ident,
                 args: &'s [CallArg],
+                empty_parens: Option<Span>,
                 params: &'s [ast::Ident],
                 body: &'s Expr,
                 span: Span,
@@ -3256,12 +3712,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     target,
                     method,
                     args,
+                    empty_parens,
                     params,
                     body,
                 } if is_relational_method_name(&method.name) => {
                     steps.push(ChainStep::Block {
                         name: method,
                         args,
+                        empty_parens: *empty_parens,
                         params,
                         body,
                         span: cur.span,
@@ -3272,10 +3730,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     target,
                     method,
                     args,
+                    empty_parens,
                 } if is_relational_method_name(&method.name) => {
                     steps.push(ChainStep::Call {
                         name: method,
                         args,
+                        empty_parens: *empty_parens,
                         span: cur.span,
                     });
                     cur = target;
@@ -3297,6 +3757,60 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         // 1. Resolve source.
         let mut stage_start = 0usize;
         let (rel_source, row_ty, root_tref) = match &cur.kind {
+            ExprKind::TypeRef(derive_name) if self.tir.derive_by_name.contains_key(derive_name) => {
+                let d_idx = self.tir.derive_by_name[derive_name];
+                self.called_derives.insert(d_idx);
+                let params = self.tir.derives[d_idx].params.clone();
+                if !params.is_empty() {
+                    self.error(
+                        format!(
+                            "derive `{derive_name}` requires {} argument(s)",
+                            params.len()
+                        ),
+                        cur.span,
+                        Some(&format!("call `{derive_name}(...)` with its arguments")),
+                    );
+                }
+                let tables = self.tir.derives[d_idx].reads_tables.clone();
+                self.read_tables.extend(tables);
+                let ret = self.tir.derives[d_idx].ret.clone();
+                let (inner_ty, tref) = match ret {
+                    Ty::List(inner) => {
+                        let tr = match inner.as_ref() {
+                            Ty::Scope(i) => Some(TableRef::Scope(*i)),
+                            Ty::Entity(i) => Some(TableRef::Entity(*i)),
+                            _ => None,
+                        };
+                        (*inner, tr)
+                    }
+                    Ty::Error => (Ty::Error, None),
+                    other => {
+                        self.error(
+                            format!(
+                                "upstream derive `{derive_name}` returns `{}`, expected a list `[Row]`",
+                                other.display(self.tir)
+                            ),
+                            cur.span,
+                            None,
+                        );
+                        (Ty::Error, None)
+                    }
+                };
+                (
+                    RelSource {
+                        kind: RelSourceKind::Derive {
+                            idx: d_idx,
+                            args: Vec::new(),
+                        },
+                        scope: None,
+                        with_filters: Vec::new(),
+                        without_filters: Vec::new(),
+                        span: cur.span,
+                    },
+                    inner_ty,
+                    tref,
+                )
+            }
             ExprKind::TypeRef(table_name) => {
                 let (source_kind, rty, tref, entity_scope) = if let Some(&s_idx) =
                     self.tir.scope_by_name.get(table_name)
@@ -3342,7 +3856,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 let mut src_span = cur.span;
 
                 match &steps[0] {
-                    ChainStep::Call { name, args, span } if name.name == "in" => {
+                    ChainStep::Call {
+                        name, args, span, ..
+                    } if name.name == "in" => {
                         stage_start = 1;
                         src_span = *span;
                         let Some(sc_idx) = entity_scope else {
@@ -3415,9 +3931,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             );
                         }
                     }
-                    ChainStep::Call { name, args, span } if name.name == "all" => {
+                    ChainStep::Call {
+                        name,
+                        args,
+                        empty_parens,
+                        span,
+                    } if name.name == "all" => {
                         stage_start = 1;
                         src_span = *span;
+                        if let Some(ep) = empty_parens {
+                            self.errors
+                                .push(empty_parens_call_diag(&format!("{table_name}.all"), *ep));
+                        }
                         if entity_scope.is_some()
                             && !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate)
                         {
@@ -3479,7 +4004,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     Some(tref),
                 )
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call {
+                callee,
+                args,
+                empty_parens,
+            } => {
                 let ExprKind::TypeRef(derive_name) = &callee.kind else {
                     return Ty::Error;
                 };
@@ -3488,7 +4017,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 };
                 self.called_derives.insert(d_idx);
                 let params = self.tir.derives[d_idx].params.clone();
-                self.check_call_args_against(derive_name, &params, args, cur.span);
+                if params.is_empty()
+                    && let Some(ep) = empty_parens
+                {
+                    self.errors.push(empty_parens_call_diag(derive_name, *ep));
+                } else {
+                    self.check_call_args_against(derive_name, &params, args, cur.span);
+                }
                 let tables = self.tir.derives[d_idx].reads_tables.clone();
                 self.read_tables.extend(tables);
                 let ret = self.tir.derives[d_idx].ret.clone();
@@ -3568,6 +4103,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     last_was_order = false;
                     let ChainStep::Block {
                         args,
+                        empty_parens,
                         params,
                         body,
                         span,
@@ -3581,7 +4117,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         continue;
                     };
-                    if !args.is_empty() {
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_call_diag(".where", *ep));
+                    } else if !args.is_empty() {
                         self.error("`.where` takes no parenthesized arguments", *span, None);
                     }
                     if self.check_rel_block_params(params, &active_tys, "`.where`", *span) {
@@ -3745,6 +4283,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                     let ChainStep::Block {
                         args,
+                        empty_parens,
                         params,
                         body,
                         span,
@@ -3758,6 +4297,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         continue;
                     };
+                    if let Some(ep) = empty_parens {
+                        self.errors
+                            .push(empty_parens_call_diag(&format!(".{mname}"), *ep));
+                    }
                     let mut desc = false;
                     let mut nulls: Option<ast::NullsOrder> = None;
                     let mut seen_desc = false;
@@ -3797,11 +4340,31 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                     ExprKind::EnumVariant {
                                         enum_name,
                                         variant,
-                                        has_parens: false,
-                                        ..
+                                        args,
+                                        empty_parens,
                                     } if enum_name.name == "Nulls" => match variant.name.as_str() {
-                                        "First" => nulls = Some(ast::NullsOrder::First),
-                                        "Last" => nulls = Some(ast::NullsOrder::Last),
+                                        "First" | "Last" => {
+                                            if let Some(ep) = empty_parens {
+                                                self.errors.push(empty_parens_variant_diag(
+                                                    &format!("Nulls::{}", variant.name),
+                                                    *ep,
+                                                ));
+                                            } else if !args.is_empty() {
+                                                self.error(
+                                                    format!(
+                                                        "`Nulls::{}` takes no arguments",
+                                                        variant.name
+                                                    ),
+                                                    arg.value.span,
+                                                    None,
+                                                );
+                                            }
+                                            nulls = Some(if variant.name == "First" {
+                                                ast::NullsOrder::First
+                                            } else {
+                                                ast::NullsOrder::Last
+                                            });
+                                        }
                                         other => self.error(
                                             format!("unknown `Nulls::{other}`"),
                                             arg.value.span,
@@ -3915,6 +4478,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     last_was_order = false;
                     let ChainStep::Block {
                         args,
+                        empty_parens,
                         params,
                         body,
                         span,
@@ -3928,7 +4492,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         continue;
                     };
-                    if !args.is_empty() {
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_call_diag(".select", *ep));
+                    } else if !args.is_empty() {
                         self.error("`.select` takes no parenthesized arguments", *span, None);
                     }
                     if self.check_rel_block_params(params, &active_tys, "`.select`", *span) {
@@ -3977,10 +4543,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                 }
                 "first" => {
-                    if let ChainStep::Call { args, span, .. } = step
-                        && !args.is_empty()
+                    if let ChainStep::Call {
+                        args,
+                        empty_parens,
+                        span,
+                        ..
+                    } = step
                     {
-                        self.error("`.first` takes no arguments", *span, None);
+                        if let Some(ep) = empty_parens {
+                            self.errors.push(empty_parens_call_diag(".first", *ep));
+                        } else if !args.is_empty() {
+                            self.error("`.first` takes no arguments", *span, None);
+                        }
                     } else if matches!(step, ChainStep::Block { .. }) {
                         self.error(
                             "`.first` does not take a `do ... end` block",
@@ -4014,8 +4588,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 span: *span,
                             });
                         }
-                        ChainStep::Call { args, span, .. } => {
-                            if !args.is_empty() {
+                        ChainStep::Call {
+                            args,
+                            empty_parens,
+                            span,
+                            ..
+                        } => {
+                            if let Some(ep) = empty_parens {
+                                self.errors.push(empty_parens_call_diag(".any?", *ep));
+                            } else if !args.is_empty() {
                                 self.error("`.any?` takes no parenthesized arguments", *span, None);
                             }
                             rel_stages.push(RelStage::Any {
@@ -4026,12 +4607,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                         ChainStep::Block {
                             args,
+                            empty_parens,
                             params,
                             body,
                             span,
                             ..
                         } => {
-                            if !args.is_empty() {
+                            if let Some(ep) = empty_parens {
+                                self.errors.push(empty_parens_call_diag(".any?", *ep));
+                            } else if !args.is_empty() {
                                 self.error("`.any?` takes no parenthesized arguments", *span, None);
                             }
                             if self.check_rel_block_params(params, &active_tys, "`.any?`", *span) {
@@ -4238,9 +4822,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 } else if let Some(&t_idx) = self.tir.tag_by_name.get(fname) {
                     let (tag_tier, tag_target) =
                         (self.tir.tags[t_idx].tier, self.tir.tags[t_idx].target);
-                    if tag_tier == ast::TagTier::Local && !self.kind.allows_local_reads() {
+                    if tag_tier == ast::TagTier::Client && !self.kind.allows_local_reads() {
                         self.error(
-                            format!("cannot filter by `local tag {fname}` in this context"),
+                            format!("cannot filter by `client tag {fname}` in this context"),
                             fspan,
                             None,
                         );
@@ -4484,11 +5068,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 } => {
                     bindings.push((id.name.clone(), Ty::Error, id.span));
                 }
-                PatternKind::EnumVariant { fields, .. } => {
+                PatternKind::EnumVariant {
+                    fields, positional, ..
+                } => {
                     for (_, bind) in fields {
                         if let PatternBinding::Ident(id) = bind {
                             bindings.push((id.name.clone(), Ty::Error, id.span));
                         }
+                    }
+                    if let Some(PatternBinding::Ident(id)) = positional {
+                        bindings.push((id.name.clone(), Ty::Error, id.span));
                     }
                 }
                 _ => {}
@@ -4541,10 +5130,36 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     tracker.mark_key(s, pat.span, self.errors);
                 }
             }
-            PatternKind::PreludeUnit(name) => match (name.as_str(), subj_ty) {
-                ("None", Ty::Option(_)) => tracker.mark_key("None", pat.span, self.errors),
-                ("Pending", Ty::ServerField(_)) => {
-                    tracker.mark_key("Pending", pat.span, self.errors)
+            PatternKind::PreludeUnit { name, empty_parens } => match (name.as_str(), subj_ty) {
+                ("None", Ty::Option(_)) => {
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_variant_diag("None", *ep));
+                    }
+                    tracker.mark_key("None", pat.span, self.errors);
+                }
+                ("Some", Ty::Option(_)) | ("Ok" | "Err", Ty::Result(_, _)) => {
+                    self.error(
+                        format!("pattern `{name}` requires a payload binding"),
+                        pat.span,
+                        Some(&format!("write `{name}(value)` or `{name}(_)`")),
+                    );
+                    tracker.mark_key(name, pat.span, self.errors);
+                }
+                ("Pending", Ty::Stamped(_)) => {
+                    self.error(
+                        "bare `Pending` pattern is not supported",
+                        pat.span,
+                        Some("use `Stamped::Pending` instead"),
+                    );
+                    tracker.mark_key("Stamped::Pending", pat.span, self.errors);
+                }
+                ("Confirmed", Ty::Stamped(_)) => {
+                    self.error(
+                        "bare `Confirmed` pattern is not supported",
+                        pat.span,
+                        Some("use `Stamped::Confirmed(...)` instead"),
+                    );
+                    tracker.mark_key("Stamped::Confirmed", pat.span, self.errors);
                 }
                 _ => {
                     self.error(
@@ -4576,8 +5191,21 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         bindings.push((id.name.clone(), (**err).clone(), id.span));
                     }
                 }
-                ("Confirmed", Ty::ServerField(inner)) => {
-                    tracker.mark_key("Confirmed", pat.span, self.errors);
+                ("Pending", Ty::Stamped(_)) => {
+                    self.error(
+                        "bare `Pending` pattern is not supported",
+                        pat.span,
+                        Some("use `Stamped::Pending` instead"),
+                    );
+                    tracker.mark_key("Stamped::Pending", pat.span, self.errors);
+                }
+                ("Confirmed", Ty::Stamped(inner)) => {
+                    self.error(
+                        "bare `Confirmed` pattern is not supported",
+                        pat.span,
+                        Some("use `Stamped::Confirmed(...)` instead"),
+                    );
+                    tracker.mark_key("Stamped::Confirmed", pat.span, self.errors);
                     if let PatternBinding::Ident(id) = binding {
                         bindings.push((id.name.clone(), (**inner).clone(), id.span));
                     }
@@ -4597,7 +5225,74 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 enum_name,
                 variant,
                 fields,
+                positional,
+                empty_parens,
             } => {
+                if let Ty::Stamped(inner) = subj_ty {
+                    if enum_name.name != "Stamped" {
+                        self.error(
+                            format!("pattern uses enum `{}`, expected `Stamped`", enum_name.name),
+                            enum_name.span,
+                            None,
+                        );
+                        return bindings;
+                    }
+                    match variant.name.as_str() {
+                        "Pending" => {
+                            if let Some(ep) = empty_parens {
+                                self.errors
+                                    .push(empty_parens_variant_diag("Stamped::Pending", *ep));
+                            } else if !fields.is_empty() || positional.is_some() {
+                                self.error(
+                                    "unit variant `Stamped::Pending` does not take payload bindings",
+                                    pat.span,
+                                    Some("write `Stamped::Pending` without `(...)`"),
+                                );
+                            }
+                            tracker.mark_key("Stamped::Pending", pat.span, self.errors);
+                        }
+                        "Confirmed" => {
+                            tracker.mark_key("Stamped::Confirmed", pat.span, self.errors);
+                            if !fields.is_empty() {
+                                let hint_name = fields
+                                    .first()
+                                    .map(|(_, b)| match b {
+                                        PatternBinding::Ident(id) => id.name.as_str(),
+                                        PatternBinding::Wildcard(_) => "_",
+                                    })
+                                    .unwrap_or("x");
+                                self.error(
+                                    "`Stamped::Confirmed` takes a positional payload binding",
+                                    pat.span,
+                                    Some(&format!(
+                                        "write `Stamped::Confirmed({hint_name})` instead"
+                                    )),
+                                );
+                                if let Some((_, PatternBinding::Ident(id))) = fields.first() {
+                                    bindings.push((id.name.clone(), (**inner).clone(), id.span));
+                                }
+                            } else if let Some(bind) = positional {
+                                if let PatternBinding::Ident(id) = bind {
+                                    bindings.push((id.name.clone(), (**inner).clone(), id.span));
+                                }
+                            } else {
+                                self.error(
+                                    "`Stamped::Confirmed` requires a payload binding",
+                                    pat.span,
+                                    Some("write `Stamped::Confirmed(value)` or `Stamped::Confirmed(_)`"),
+                                );
+                            }
+                        }
+                        other => {
+                            self.error(
+                                format!("unknown `Stamped` variant `Stamped::{other}`"),
+                                variant.span,
+                                Some("valid variants are `Stamped::Pending` and `Stamped::Confirmed(value)`"),
+                            );
+                        }
+                    }
+                    return bindings;
+                }
                 let Ty::Enum(e_idx) = subj_ty else {
                     self.error(
                         format!(
@@ -4637,6 +5332,46 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return bindings;
                 };
                 tracker.mark_key(&variant.name, pat.span, self.errors);
+                if vinfo.fields.is_empty() {
+                    if let Some(ep) = empty_parens {
+                        self.errors.push(empty_parens_variant_diag(
+                            &format!("{enum_info_name}::{}", variant.name),
+                            *ep,
+                        ));
+                    } else if !fields.is_empty() || positional.is_some() {
+                        self.error(
+                            format!(
+                                "unit variant `{enum_info_name}::{}` does not take payload fields",
+                                variant.name
+                            ),
+                            pat.span,
+                            None,
+                        );
+                    }
+                    return bindings;
+                }
+                if let Some(ep) = empty_parens {
+                    self.error(
+                        format!(
+                            "payload variant `{enum_info_name}::{}` requires named field bindings",
+                            variant.name
+                        ),
+                        *ep,
+                        Some("name each field such as `field: binding`, or omit `()`"),
+                    );
+                    return bindings;
+                }
+                if positional.is_some() {
+                    self.error(
+                        format!(
+                            "payload variant `{enum_info_name}::{}` requires named field bindings",
+                            variant.name
+                        ),
+                        pat.span,
+                        Some("name each field such as `field: binding`"),
+                    );
+                    return bindings;
+                }
                 let mut seen_f = HashSet::new();
                 for (fname, bind) in fields {
                     if !seen_f.insert(fname.name.clone()) {
@@ -4766,6 +5501,18 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
         {
             matches!(first_step, "in" | "all" | "where")
         }
+        ExprKind::TypeRef(name) => {
+            if let Some(&d_idx) = tir.derive_by_name.get(name)
+                && tir.derives[d_idx].kind == DeriveKind::Relational
+            {
+                matches!(
+                    first_step,
+                    "where" | "join" | "order" | "then_order" | "limit" | "select" | "first"
+                )
+            } else {
+                false
+            }
+        }
         ExprKind::Call { callee, .. } => {
             if let ExprKind::TypeRef(name) = &callee.kind
                 && let Some(&d_idx) = tir.derive_by_name.get(name)
@@ -4827,7 +5574,7 @@ impl Exhaustiveness {
             Ty::Bool => Some(vec!["true".into(), "false".into()]),
             Ty::Option(_) => Some(vec!["Some".into(), "None".into()]),
             Ty::Result(_, _) => Some(vec!["Ok".into(), "Err".into()]),
-            Ty::ServerField(_) => Some(vec!["Pending".into(), "Confirmed".into()]),
+            Ty::Stamped(_) => Some(vec!["Stamped::Pending".into(), "Stamped::Confirmed".into()]),
             Ty::Enum(idx) => Some(
                 tir.enums[*idx]
                     .variants

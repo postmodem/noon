@@ -1,5 +1,5 @@
 // Client reactive store: snapshot-to-delta diffing, incremental derive engine with stats,
-// local tags, local resources, and fine-grained DOM update subscriptions.
+// client tags, client resources, and fine-grained DOM update subscriptions.
 
 import { strCmp } from "./core.mjs";
 

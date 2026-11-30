@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.2`)
+# Noon Language Reference (`0.3`)
 
 Noon (`.12pm`) is a compiled full-stack web language spanning SQLite schemas,
 declarative authorization policies, relational derivations, pure deterministic
@@ -19,11 +19,11 @@ mutations, compiler-owned styling, and compiled reactive views.
 - Identifier casing is a total disjoint partition enforced by the lexer:
   - `UPPER_CASE` (`MAX_PAGES`, `V2`): top-level compile-time constants.
   - `PascalCase` (`Screenplay`, `BlockKind`, `H1`..`H6`, `X`): types, scopes,
-    entities, components, tags, enums, variants, structs, local resources,
+    entities, components, tags, enums, variants, structs, client resources,
     derives, queries, mutations, themes, pages, styles, built-in view elements,
     and views.
   - `snake_case` (`order_key`, `next_block_kind`, `has?`, `any?`): locals,
-    parameters, columns, functions (`def`/`local def`), predicates, style
+    parameters, columns, functions (`def`/`client def`), predicates, style
     properties, and methods. Trailing `?` is allowed only on boolean
     methods/predicates (`has?`, `any?`, user predicates).
   - `get!` is a built-in contextual method name (`Table.get!(id)`); `!` is not
@@ -33,6 +33,8 @@ mutations, compiler-owned styling, and compiled reactive views.
   `enum`, `every`, `false`, `if`, `mutation`, `next`, `policy`, `predicate`,
   `return`, `route`, `scope`, `struct`, `style`, `then`, `theme`, `true`,
   `unless`, `view`, `when`, `while`.
+  Tier words (`synced`, `server`, `client`) are contextual at declaration
+  starts and remain valid as lowercase local, parameter, and column names.
 - Literals:
   - `Int`: decimal (`42`, `1_000`), hex (`0xff`), binary (`0b1010`), checked
     within `[-9_007_199_254_740_991, 9_007_199_254_740_991]`.
@@ -49,7 +51,14 @@ mutations, compiler-owned styling, and compiled reactive views.
 ## 2. Types & values
 
 All values have value semantics. There is no implicit `Int -> Float` coercion.
-Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
+
+Every zero-parameter declaration (`def`, `client def`, `predicate`, `derive`,
+`query`, `mutation`, `style`, `view`, `route`, and unit `enum` variants) and
+every zero-argument call, member, element, `run`, `Routes.<View>`, unit enum
+variant, or `do`-block method has one canonical bare spelling without `()`.
+Empty `()` is a compile error everywhere except zero-argument value
+constructors (`StructName()`, `ComponentName()`, or payload `Enum::Variant()`)
+whose fields all have defaults.
 
 | Type | Semantics |
 |---|---|
@@ -58,15 +67,15 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
 | `Bool` | `true` or `false` |
 | `String` | Valid UTF-8; `.length` and `.slice(start, end)` operate on Unicode scalar values (trapping `OutOfBounds`); `<`/`>` compare by code point (`COLLATE BINARY`) |
 | `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
-| `Id<T>` | Nominal opaque typed ID (`Id.new()` generates deterministic UUIDv7 in event handlers) |
-| `OrderKey` | Pure lexicographic base-62 ASCII key: `OrderKey.first()`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` (traps `InvalidOrderKeyRange` if `a >= b`) |
+| `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers) |
+| `OrderKey` | Pure lexicographic base-62 ASCII key: `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` (traps `InvalidOrderKeyRange` if `a >= b`) |
 | `Option<T>` | `Some(T) \| None` |
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
-| `ServerField<T>` | `Pending \| Confirmed(T)` for `stamped` columns in views and compute derives |
+| `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
 | `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only) |
 | `(a: T, b: U)` | Named tuple (at least 2 fields) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
-| `struct Name` | Named record constructed via `Name(field: val, ...)` |
+| `struct Name` | Named record constructed via `Name(field: val, ...)` (or `Name()` when every field has a default) |
 
 - `+` is numeric-only (`Int + Int` or `Float + Float`); use `"#{a}#{b}"` for
   string composition.
@@ -75,11 +84,15 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
 - Local variables are declared by bare assignment `x = expr` (or `x: [Int] = []`
   when uninferrable). No shadowing within a declaration; unused locals not
   starting with `_` are compile errors. Parameters and loop bindings are
-  read-only.
-- Compile-time built-in names (`Color`, `Action`, `State`, `Media`, `Nulls`,
-  `Layout`, `Align`, `Justify`, `TextAlign`, `Weight`, `Size`, `Line`, `Paper`,
-  `Font`) are reserved across all `PascalCase` declarations and cannot be used
-  as runtime types.
+  read-only. If a local variable, parameter, or loop variable shares a name with
+  a zero-parameter `def`, `client def`, or `predicate`, the binding takes
+  precedence and calling `name()` is a shadowing error until the binding is
+  renamed.
+- Compile-time built-in names (16: `Color`, `Action`, `State`, `Media`,
+  `Nulls`, `Layout`, `Align`, `Justify`, `TextAlign`, `Weight`, `Size`,
+  `FontSize`, `Line`, `Paper`, `Font`, `Public`) are reserved across all
+  `PascalCase` declarations and cannot be used as runtime types. `Pending`,
+  `Confirmed`, and `ServerField` are not reserved and may be declared freely.
 
 ## 3. Scoped Web-ECS & policies
 
@@ -93,17 +106,18 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
 - `synced component Name, on: Target ... end` / `server component Name, on:
   Target ... end`: Optional 0-or-1 attached table
   (`entity.get(Component) -> Option<Component>`).
-- `synced tag Name, on: Target` / `local tag Name, on: Target`: Zero-column
-  presence markers (`entity.has?(Tag) -> Bool`). `local tag`s exist only on the
+- `synced tag Name, on: Target` / `client tag Name, on: Target`: Zero-column
+  presence markers (`entity.has?(Tag) -> Bool`). `client tag`s exist only on the
   client.
-- `local resource Name ... end`: Client-only UI state with typed defaulted fields.
+- `client resource Name ... end`: Client-only UI state with typed defaulted fields.
 - `auth <UserEntity>`: Declares the global `synced entity` backing `Viewer`
   sessions (`noon_sessions`).
 - Column modifiers on synced tables:
   - `server col: Type`: Server-only column; reading it in views, client derives,
     or synced mutations is a compile error.
   - `stamped col: Type`: Assigned by the server on insert/update; forbidden in
-    mutations; exposed as `ServerField<T>` in views and compute derives.
+    mutations; exposed as `Stamped<T>` (`Stamped::Pending |
+    Stamped::Confirmed(T)`) in views and compute derives.
 - Indexes: `[unique] index name(col1, col2)`. Scoped entities automatically
   prepend `_scope` to declared indexes.
 - Top-level `policy Target ... end`: Default-deny rules (`allow` / `forbid`,
@@ -114,24 +128,24 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
   - Actions use `Action::Read`, `Action::Insert`, `Action::Update`,
     `Action::Delete` (duplicates in one rule are rejected). Block parameters
     are explicit and unused non-`_` names are compile errors.
-- `predicate name(params...) -> Bool ... end`: Non-recursive boolean helpers
+- `predicate name[(params...)] -> Bool ... end`: Non-recursive boolean helpers
   using relational `.any?` chains for reuse in `policy` blocks.
 
 ## 4. Derives, queries, functions & mutations
 
-- `derive Name(params...) [-> Type] ... end`:
+- `derive Name[(params...)] [-> Type] ... end`:
   - **Relational derive:** Rooted in `Table.in(scope[, with: ..., without: ...])`,
     `Table.all[(with: ..., without: ...)]`, `Table.where do |x| ... end`, or an
-    upstream relational `DeriveName(args...)`, chained with `.where`, `.join`,
-    `.order[(desc: Bool, nulls: Nulls::First | Nulls::Last)]`,
+    upstream relational `DeriveName` / `DeriveName(args...)`, chained with
+    `.where`, `.join`, `.order[(desc: Bool, nulls: Nulls::First | Nulls::Last)]`,
     `.then_order[...]`, `.limit(n)`, `.select do |...| (k: v, ...) end`, and
     `.first` (plus `.any?` in `policy`, `predicate`, and relational `.where`).
     Unordered table-backed queries sort deterministically by `id COLLATE BINARY
     ASC`.
-  - **Compute derive:** Pure expressions over other derives, `local tag`s, and
-    `local resource`s.
+  - **Compute derive:** Pure expressions over other derives, `client tag`s, and
+    `client resource`s.
   - The derive graph must be a DAG (cycles are compile errors).
-- `query Name(params...) ... end`: Named `PascalCase` relational query
+- `query Name[(params...)] ... end`: Named `PascalCase` relational query
   (optional top-level `policy Name` with `Action::Read` only). Callable from
   `view` and `derive`, not `mutation`.
 - `def name[(params...)] [-> Type] ... end`: Shared pure helper. Supports
@@ -141,28 +155,30 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
   `collection.each do |item| ... end`, `while`, `break`, `next`, `return`, and
   postfix `if` / `unless` on single non-block statements (cannot declare new
   locals).
-- `local def name[(params...)] ... end`: Client-only helper for event handlers
-  that may mutate `local tag`s, `local resource`s, and dispatch `run` /
+- `client def name[(params...)] ... end`: Client-only helper for event handlers
+  that may mutate `client tag`s, `client resource`s, and dispatch `run` /
   `navigate`.
-- `mutation Name(params...) [-> Type] ... end`: `PascalCase` pure deterministic
-  synced write operation.
+- `mutation Name[(params...)] [-> Type] ... end`: `PascalCase` pure
+  deterministic synced write operation (dispatched with `run Name` or
+  `run Name(args...)`).
   - Operations: `Table.get(id)`, `Table.get!(id)`,
     `spawn T(id: ..., ..., scope: sc)`, `target.update(...)`,
     `target.add(Tag)`, `target.add(Comp(...))`, `target.remove(CompOrTag)`,
-    `target.despawn` (plus `LocalTag.clear` in client handlers / `local def`).
+    `target.despawn` (plus `ClientTag.clear` in client handlers / `client def`).
     Entity mutation methods are statement-only and accept either handles or
     `Id<T>`.
   - Entity/scope parameters resolve with `Action::Read` policy (`NotFound` on
     missing or denied); write failures abort with `Denied`.
-  - Cannot touch `server` tables/columns, `local` tags/resources, `stamped`
-    columns, `while`, `Id.new()`, or `Instant.now()`.
+  - Cannot touch `server` tables/columns, `client` tags/resources, `stamped`
+    columns, `while`, `Id.new`, or `Instant.now`.
 
 ## 5. Styling, routes & views
 
-- `Color`: Typed compile-time color constructors (`Color(r, g, b)`,
+- `Color`: Typed compile-time color constructors and keywords (`Color(r, g, b)`,
   `Color(r, g, b, a)`, `Color.hex("#rgb" | "#rrggbb" | "#rrggbbaa")`,
-  `Color.transparent`, `Color.inherit`). `a == 255` emits `#rrggbb`; `a < 255`
-  emits `rgb(r g b / a)`.
+  `Color::Transparent`, `Color::Inherit`). `a == 255` emits `#rrggbb`; `a < 255`
+  emits `rgb(r g b / a)`. `Color::Transparent` and `Color::Inherit` are valid in
+  `style` and view properties (not in `theme` `color` tokens).
 - `theme Name ... end` + optional `theme Name, when: Media::Dark ... end`: At
   most one base theme per program. Sections: `color`, `space`, `radius`, `font`
   (`Font::SystemSans`, `Font::SansSerif`, `Font::Serif`, `Font::Monospace`).
@@ -175,25 +191,31 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
   `style Name, when: State::Hover | State::Focus | State::Active |
   State::Disabled | Media::Print ... end`: Parameterized over `Bool` and unit
   `enum`s. Supports closed typed visual properties using built-in enums
-  (`Weight::*`, `TextAlign::*`, `Size::*`, `Line::*`, `Font::Inherit`), ternary
-  `cond ? a : b`, inline `if`/`unless`, and exhaustive `case`. `margin` and
-  `z_index` are banned. Overlay order is declaration-order independent.
-- `route "/path/:param" -> ViewName(param: Type, ...) ... end`: Declares
+  (`Weight::*`, `TextAlign::*` on `text_align:`, `FontSize::Inherit` or
+  dimension on `font_size:`, `Size::Fill | Size::Hug` or dimension on
+  `width:`/`height:`, `Line::*`, `Font::Inherit`), ternary `cond ? a : b`,
+  inline `if`/`unless`, and exhaustive `case`. `margin` and `z_index` are
+  banned. Overlay order is declaration-order independent.
+- `route "/path" -> ViewName ... end` /
+  `route "/path/:param" -> ViewName(param: Type, ...) ... end`: Declares
   required static `loading ... end` and `not_found ... end` blocks. Typed URLs
-  are constructed via `Routes.ViewName(...)`.
-- `view Name(params...) ... end`: Transitively read-only UI component.
+  are constructed via `Routes.ViewName` (zero parameters) or
+  `Routes.ViewName(...)` (parameterized).
+- `view Name[(params...)] ... end`: Transitively read-only UI component.
   - All 27 built-in elements are `PascalCase`: containers (`Main`, `Header`,
     `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`,
     `Link`, `Ul`, `Ol`, `Li`, `Column`, `Row`, `Wrap`, `Grid`, `Box`), text
     (`H1`..`H6`, `P`, `Span`), void (`Input`, `TextArea`, `Spacer`). Lowercase
     names like `row`, `column`, `label`, `link`, `section`, `submit`, and `p`
-    are free for local variables.
+    are free for local variables. Elements with no arguments are written bare
+    (`Spacer`, `Column do ... end`).
   - Layout props (`Layout::Row | Column | Wrap | Grid`, `columns:`, `gap:`,
     `align: Align::*`, `justify: Justify::*`) are valid on containers only;
-    `align_self: Align::*`, `grow:`, sizing (`Size::Fill | Hug` or dim),
-    `pad:`, `style:`, and `when: <Bool>` work on all elements. `Button` takes
-    optional static `submit: true | false` (`submit: true` requires an
-    enclosing `Form`).
+    `align_self: Align::*`, `grow:`, sizing (`width:`/`height:` with
+    `Size::Fill | Size::Hug` or dim), `font_size:` (`FontSize::Inherit` or dim),
+    `text_align: TextAlign::*`, `pad:`, `style:`, and `when: <Bool>` work on all
+    elements. `Button` takes optional static `submit: true | false` (`submit:
+    true` requires an enclosing `Form`).
   - `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either a direct
     `String` text argument or a `do ... end` body, never both.
   - `Input` and `TextArea` require `label: String` or an enclosing `Label`.
@@ -207,8 +229,8 @@ Zero-argument methods and zero-argument `def`/`local def` calls may omit `()`.
     - Zero-N+1: `Table.get`, `Table.get!`, `query`, relational `derive` calls,
       and nested `every` cannot appear inside `.each` or `every` in a `view`.
   - Event handlers (`on_click`, `on_focus`, `on_submit` on `Form`, `on_input:
-    do |val| ... end` on `Input`/`TextArea`) are the only place where `Id.new()`
-    and `Instant.now()` may be called.
+    do |val| ... end` on `Input`/`TextArea`) are the only place where `Id.new`
+    and `Instant.now` may be called.
 
 ## 6. CLI commands
 

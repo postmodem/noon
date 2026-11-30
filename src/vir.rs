@@ -186,7 +186,9 @@ fn collect_view_stmt_css(
     keys: &mut BTreeMap<AtomicRuleKey, ()>,
 ) {
     match &stmt.kind {
-        ast::StmtKind::Element { name, args, body } => {
+        ast::StmtKind::Element {
+            name, args, body, ..
+        } => {
             let el = name.name.as_str();
             for decl in element_args_to_css_decls(el, args) {
                 insert_rule(keys, CssLayer::Base, "", decl);
@@ -303,8 +305,8 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                         decls.push(format!("grid-template-columns:repeat({n},minmax(0,1fr))"));
                     }
                 }
-                "width" | "height" | "min_height" | "max_width" | "pad" | "size" | "weight"
-                | "ink" | "align_text" => {
+                "width" | "height" | "min_height" | "max_width" | "pad" | "font_size"
+                | "weight" | "ink" | "text_align" => {
                     decls.extend(prop_to_css_decls(&key.name, &arg.value));
                 }
                 _ => {}
@@ -350,11 +352,11 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
             }
             _ => {}
         },
-        "size" => match &value.kind {
+        "font_size" => match &value.kind {
             ExprKind::Dim(d) => out.push(format!("font-size:{}", d.raw)),
             ExprKind::EnumVariant {
                 enum_name, variant, ..
-            } if enum_name.name == "Size" && variant.name == "Inherit" => {
+            } if enum_name.name == "FontSize" && variant.name == "Inherit" => {
                 out.push("font-size:inherit".into());
             }
             _ => {}
@@ -389,7 +391,7 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 ));
             }
         }
-        "align_text" => {
+        "text_align" => {
             if let ExprKind::EnumVariant {
                 enum_name, variant, ..
             } = &value.kind

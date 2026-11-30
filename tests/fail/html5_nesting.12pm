@@ -1,4 +1,4 @@
-view BadNesting()
+view BadNesting
   P do
     P("nested")
   end

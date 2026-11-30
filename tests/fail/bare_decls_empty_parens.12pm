@@ -1,0 +1,56 @@
+enum Role
+  Owner()
+end
+
+synced entity Note
+  body: String
+end
+
+policy Note
+  allow Action::Read(), for: Public
+end
+
+predicate has_notes() -> Bool
+  Note.all().any?() do |n| n.body != "" end
+end
+
+derive AllNotes()
+  Note.all
+end
+
+query PublicNotes()
+  Note.all
+end
+
+mutation ClearNotes()
+  _x = 1
+end
+
+def helper() -> Int
+  1
+end
+
+client def reset()
+  _x = 1
+end
+
+style Ghost()
+  bg: Color::Transparent
+end
+
+style Ghost(), when: State::Hover()
+  ink: Color::Inherit
+end
+
+view SiteFooter()
+  P("footer")
+end
+
+route "/" -> SiteFooter()
+  loading
+    P("loading")
+  end
+  not_found
+    P("missing")
+  end
+end

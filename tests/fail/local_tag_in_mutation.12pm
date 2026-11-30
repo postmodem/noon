@@ -6,7 +6,7 @@ policy Note
   allow Action::Read, Action::Update, for: Public
 end
 
-local tag Selected, on: Note
+client tag Selected, on: Note
 
 mutation SelectNote(note: Note)
   note.add(Selected)

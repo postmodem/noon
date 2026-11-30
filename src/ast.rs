@@ -25,6 +25,7 @@ pub struct Item {
 pub struct EnumVariantRef {
     pub enum_name: Ident,
     pub variant: Ident,
+    pub empty_parens: Option<Span>,
     pub span: Span,
 }
 
@@ -39,7 +40,7 @@ pub enum ItemKind {
     Component(ComponentDecl),
     Tag(TagDecl),
     Policy(PolicyDecl),
-    LocalResource(LocalResourceDecl),
+    ClientResource(ClientResourceDecl),
     Predicate(PredicateDecl),
     Derive(DeriveDecl),
     Query(QueryDecl),
@@ -69,6 +70,7 @@ pub struct EnumDecl {
 pub struct EnumVariant {
     pub name: Ident,
     pub fields: Vec<FieldDecl>,
+    pub empty_parens: Option<Span>,
     pub span: Span,
 }
 
@@ -100,7 +102,7 @@ pub enum StorageTier {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TagTier {
     Synced,
-    Local,
+    Client,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +166,7 @@ pub struct TagDecl {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct LocalResourceDecl {
+pub struct ClientResourceDecl {
     pub name: Ident,
     pub fields: Vec<FieldDecl>,
 }
@@ -208,6 +210,7 @@ pub struct PolicyRule {
     pub effect: PolicyEffect,
     pub actions: Vec<PolicyAction>,
     pub action_spans: Vec<Span>,
+    pub action_empty_parens: Vec<Option<Span>>,
     pub audience: PolicyAudience,
     pub has_do: bool,
     pub params: Vec<Ident>,
@@ -226,6 +229,7 @@ pub struct Param {
 pub struct PredicateDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub ret: TypeExpr,
     pub body: Block,
 }
@@ -234,6 +238,7 @@ pub struct PredicateDecl {
 pub struct DeriveDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
 }
@@ -242,6 +247,7 @@ pub struct DeriveDecl {
 pub struct QueryDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub policy: Option<PolicyBlock>,
     pub body: Block,
@@ -249,9 +255,10 @@ pub struct QueryDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefDecl {
-    pub local: bool,
+    pub client: bool,
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
 }
@@ -260,6 +267,7 @@ pub struct DefDecl {
 pub struct MutationDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
 }
@@ -319,6 +327,7 @@ pub struct PageDecl {
 pub struct StyleDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub when: Vec<EnumVariantRef>,
     pub entries: Vec<StyleEntry>,
 }
@@ -368,6 +377,7 @@ pub struct RouteDecl {
     pub path_span: Span,
     pub view: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub loading: Block,
     pub not_found: Block,
 }
@@ -376,6 +386,7 @@ pub struct RouteDecl {
 pub struct ViewDecl {
     pub name: Ident,
     pub params: Vec<Param>,
+    pub empty_parens: Option<Span>,
     pub body: Block,
 }
 
@@ -434,6 +445,7 @@ pub enum StmtKind {
     Each {
         collection: Expr,
         key: Option<EachKey>,
+        empty_parens: Option<Span>,
         binding: Ident,
         body: Block,
     },
@@ -483,6 +495,7 @@ pub enum StmtKind {
     RunMutation {
         name: Ident,
         args: Vec<CallArg>,
+        empty_parens: Option<Span>,
     },
     Navigate {
         target: Expr,
@@ -490,6 +503,7 @@ pub enum StmtKind {
     Element {
         name: Ident,
         args: Vec<CallArg>,
+        empty_parens: Option<Span>,
         body: Option<Block>,
     },
     Expr(Expr),
@@ -569,17 +583,20 @@ pub enum ExprKind {
         target: Box<Expr>,
         method: Ident,
         args: Vec<CallArg>,
+        empty_parens: Option<Span>,
     },
     MethodBlock {
         target: Box<Expr>,
         method: Ident,
         args: Vec<CallArg>,
+        empty_parens: Option<Span>,
         params: Vec<Ident>,
         body: Box<Expr>,
     },
     Each {
         collection: Box<Expr>,
         key: Option<Box<EachKey>>,
+        empty_parens: Option<Span>,
         binding: Ident,
         body: Block,
     },
@@ -587,7 +604,7 @@ pub enum ExprKind {
         enum_name: Ident,
         variant: Ident,
         args: Vec<CallArg>,
-        has_parens: bool,
+        empty_parens: Option<Span>,
     },
     Ternary {
         cond: Box<Expr>,
@@ -597,6 +614,7 @@ pub enum ExprKind {
     Call {
         callee: Box<Expr>,
         args: Vec<CallArg>,
+        empty_parens: Option<Span>,
     },
     Index {
         target: Box<Expr>,
@@ -742,7 +760,10 @@ pub enum PatternKind {
     Bool(bool),
     Int(i64),
     Str(String),
-    PreludeUnit(String),
+    PreludeUnit {
+        name: String,
+        empty_parens: Option<Span>,
+    },
     PreludePayload {
         variant: String,
         binding: PatternBinding,
@@ -751,6 +772,8 @@ pub enum PatternKind {
         enum_name: Ident,
         variant: Ident,
         fields: Vec<(Ident, PatternBinding)>,
+        positional: Option<PatternBinding>,
+        empty_parens: Option<Span>,
     },
 }
 

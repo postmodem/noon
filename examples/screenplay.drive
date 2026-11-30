@@ -35,7 +35,7 @@ assert ssr_parity alice
 click alice section article:nth-of-type(1) button
 assert ssr_parity alice
 
-# Clicking a scene in SceneOutline toggles local tag Selected.
+# Clicking a scene in SceneOutline toggles client tag Selected.
 click alice aside button
 tags alice Selected
 

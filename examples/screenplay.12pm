@@ -91,9 +91,9 @@ server component Moderation, on: Block
   reason: String = ""
 end
 
-local tag Selected, on: Block
+client tag Selected, on: Block
 
-local resource EditorState
+client resource EditorState
   show_outline: Bool = true
 end
 
@@ -184,7 +184,7 @@ mutation ArchiveScreenplay(script: Screenplay)
   script.add(Archived)
 end
 
-local def select_only(target: Block)
+client def select_only(target: Block)
   Selected.clear
   target.add(Selected)
 end
@@ -266,10 +266,10 @@ style Sidebar, when: Media::Print
 end
 
 style OutlineItem(selected: Bool)
-  size: 13px
+  font_size: 13px
   radius: radius.sm
   pad: (y: space.xs, x: space.sm)
-  bg: selected ? color.border : Color.transparent
+  bg: selected ? color.border : Color::Transparent
   ink: selected ? color.ink : color.muted
 end
 
@@ -279,7 +279,7 @@ style OutlineItem, when: State::Hover
 end
 
 style Badge(tone: BadgeTone)
-  size: 12px
+  font_size: 12px
   weight: Weight::Medium
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
@@ -301,7 +301,7 @@ style ScriptPage
   border: (1px, Line::Solid, color.border)
   radius: radius.sm
   font: font.script
-  size: 12pt
+  font_size: 12pt
   line_height: 1.0
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
 end
@@ -315,7 +315,7 @@ end
 
 style ScriptBlock(kind: BlockKind, selected: Bool)
   radius: radius.sm
-  bg: selected ? color.bg : Color.transparent
+  bg: selected ? color.bg : Color::Transparent
   case kind
   when BlockKind::SceneHeading
     uppercase: true
@@ -337,21 +337,21 @@ style ScriptBlock(kind: BlockKind, selected: Bool)
     max_width: 4.5in
   when BlockKind::Transition
     uppercase: true
-    align_text: TextAlign::Right
+    text_align: TextAlign::Right
     pad: (top: 12pt, bottom: 12pt)
     keep_with_next: true
   end
 end
 
 style ScriptBlock, when: Media::Print
-  bg: Color.transparent
+  bg: Color::Transparent
 end
 
 style BlockInput
   font: Font::Inherit
-  size: Size::Inherit
-  bg: Color.transparent
-  ink: Color.inherit
+  font_size: FontSize::Inherit
+  bg: Color::Transparent
+  ink: Color::Inherit
   border: Line::None
 end
 
@@ -361,9 +361,9 @@ style BlockInput, when: State::Focus
 end
 
 style GhostButton
-  bg: Color.transparent
+  bg: Color::Transparent
   ink: color.muted
-  size: 12px
+  font_size: 12px
   radius: radius.sm
   pad: (y: space.xs, x: space.sm)
 end
@@ -401,15 +401,15 @@ view ScriptWorkspace(script: Screenplay)
       style: TopBar,
     ) do
       Row(gap: space.md, align: Align::Center) do
-        H1(script.title, size: 18px, weight: Weight::Semibold)
+        H1(script.title, font_size: 18px, weight: Weight::Semibold)
         ScriptStats(script)
       end
       Row(gap: space.sm, align: Align::Center) do
         Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
         case script.updated_at
-        when Pending
+        when Stamped::Pending
           Span("Saving...", style: Badge(BadgeTone::Pending))
-        when Confirmed(_)
+        when Stamped::Confirmed(_)
           Span("Saved", style: Badge(BadgeTone::Saved))
         end
         Button(
@@ -430,12 +430,12 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
 end
 
 view SceneOutline(script: Screenplay)
   Aside(Layout::Column, width: 240px, gap: space.xs, pad: space.md, style: Sidebar) do
-    H2("SCENES", size: 12px, weight: Weight::Semibold, ink: color.muted)
+    H2("SCENES", font_size: 12px, weight: Weight::Semibold, ink: color.muted)
     Scenes(script).each do |scene|
       Button(
         scene.text,
@@ -481,7 +481,7 @@ view BlockRow(script: Screenplay, block: Block, blocks: [Block])
       style: GhostButton,
       when: !script.has?(Archived),
       on_click: do
-        new_id: Id<Block> = Id.new()
+        new_id: Id<Block> = Id.new
         key = next_order_key(blocks, block)
         run SplitBlock(
           block: block,

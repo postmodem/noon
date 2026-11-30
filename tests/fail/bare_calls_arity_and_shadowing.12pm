@@ -1,0 +1,87 @@
+synced entity Note
+  body: String
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+predicate has_notes -> Bool
+  Note.any? do |n| n.body != "" end
+end
+
+derive NotesFor(needle: String)
+  Note.where do |n| n.body == needle end
+end
+
+mutation RenameNote(note: Note, body: String)
+  note.update(body: body)
+end
+
+mutation ClearNotes
+  _x = 1
+end
+
+def zero_fn -> Int
+  1
+end
+
+def add(a: Int, b: Int) -> Int
+  a + b
+end
+
+def shadowing_and_arity(zero_fn: Int, xs: [Int]) -> Int
+  _a = zero_fn()
+  _b = add()
+  _c = ClearNotes
+  local_x = 10
+  _d = local_x()
+  xs.each do |has_notes|
+    _e = has_notes()
+  end
+  _f = local_x
+  zero_fn
+end
+
+def local_shadows_zero_fn -> Int
+  zero_fn = 42
+  _a = zero_fn()
+  zero_fn
+end
+
+view NoteCard(note: Note)
+  P(note.body)
+end
+
+route "/notes/:note" -> NoteCard(note: Note)
+  loading
+    P("...")
+  end
+  not_found
+    P("404")
+  end
+end
+
+view Page(x: Int)
+  P("#{x}")
+end
+
+route "/a/:x" -> Page()
+  loading
+    P("...")
+  end
+  not_found
+    P("404")
+  end
+end
+
+view BadCalls
+  _q = NotesFor()
+  NoteCard()
+  Link()
+  Input()
+  Button("go", on_click: do
+    _r = Routes.NoteCard()
+    run RenameNote()
+  end)
+end

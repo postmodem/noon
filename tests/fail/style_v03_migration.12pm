@@ -1,0 +1,36 @@
+enum FontSize
+  Small
+end
+
+theme Palette
+  color
+    a: Color.transparent
+    b: Color.inherit
+    c: Color::Inherit
+  end
+end
+
+style BadStyle
+  bg: Color.transparent
+  ink: Color.inherit
+  border_top: (1px, Line::Solid, Color::Foo)
+  border_bottom: (1px, Line::Solid, Color::Transparent())
+  align_text: TextAlign::Center
+  size: 14px
+  font_size: inherit
+end
+
+style BadDual
+  size: Size::Inherit
+  font_size: Size::Inherit
+end
+
+def color_outside -> Int
+  _c = Color::Transparent
+  0
+end
+
+view BadView
+  P("hi", align_text: TextAlign::Right, size: 12px)
+  P("lo", font_size: Size::Fill, width: FontSize::Inherit)
+end

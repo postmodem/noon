@@ -19,7 +19,7 @@ assert ssr_parity alice
 mutate alice SplitBlock {"block":"b1","offset":9,"new_id":"b3","new_order_key":"VV"}
 assert ssr_parity alice
 
-# Clicking a scene in SceneOutline toggles local tag Selected and highlights matching block.
+# Clicking a scene in SceneOutline toggles client tag Selected and highlights matching block.
 click alice aside button
 tags alice Selected
 dom alice

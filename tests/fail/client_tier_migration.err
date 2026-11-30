@@ -1,0 +1,29 @@
+error: `local tag` is not supported
+ --> tests/fail/client_tier_migration.12pm:9:1
+  |
+9 | local tag Selected, on: Note
+  | ^^^^^^^^^ use `client tag` instead
+
+error: `local resource` is not supported
+  --> tests/fail/client_tier_migration.12pm:11:1
+   |
+11 | local resource UiState
+   | ^^^^^^^^^^^^^^ use `client resource` instead
+
+error: `local def` is not supported
+  --> tests/fail/client_tier_migration.12pm:15:1
+   |
+15 | local def reset
+   | ^^^^^^^^^ use `client def` instead
+
+error: unexpected `local`
+  --> tests/fail/client_tier_migration.12pm:19:1
+   |
+19 | local entity BadLocal
+   | ^^^^^ use `client tag`, `client resource`, or `client def`
+
+error: unexpected `entity`
+  --> tests/fail/client_tier_migration.12pm:23:8
+   |
+23 | client entity BadClient
+   |        ^^^^^^ expected `tag`, `resource`, or `def` after `client`

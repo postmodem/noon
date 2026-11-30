@@ -6,13 +6,13 @@ policy Note
   allow Action::Read, for: Public
 end
 
-derive AllNotes()
+derive AllNotes
   Note.all
 end
 
-view Board()
+view Board
   Column do
-    AllNotes().each do |note|
+    AllNotes.each do |note|
       _dup = Note.get!(note.id)
       P(note.body)
     end

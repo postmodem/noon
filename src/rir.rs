@@ -189,7 +189,7 @@ fn emit_ddl(tir: &TirProgram) -> String {
         out.push('\n');
     }
 
-    // 4. Synced tags (local tags are client-only, never in SQL)
+    // 4. Synced tags (client tags are client-only, never in SQL)
     for tag in &tir.tags {
         if tag.tier != TagTier::Synced {
             continue;
@@ -808,7 +808,12 @@ fn collect_policy_expr_refs(
     }
 
     match &expr.kind {
-        ast::ExprKind::Call { callee, args } => {
+        ast::ExprKind::Var(_) => {
+            if let Some(&p_idx) = tir.zero_arg_predicate_calls.get(&expr.span) {
+                preds.insert(p_idx);
+            }
+        }
+        ast::ExprKind::Call { callee, args, .. } => {
             if let ast::ExprKind::Var(name) = &callee.kind
                 && let Some(&p_idx) = tir.predicate_by_name.get(name)
             {
@@ -822,6 +827,7 @@ fn collect_policy_expr_refs(
             target,
             method,
             args,
+            ..
         } => {
             collect_policy_expr_refs(tir, target, preds, deps);
             if matches!(method.name.as_str(), "get" | "get!")
@@ -1150,7 +1156,7 @@ fn collect_expr_field_names(
             }
             collect_expr_field_names(tir, body, out, order_by_entity, scope_exprs);
         }
-        ast::ExprKind::Call { callee, args } => {
+        ast::ExprKind::Call { callee, args, .. } => {
             collect_expr_field_names(tir, callee, out, order_by_entity, scope_exprs);
             for a in args {
                 collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 
 use crate::ast::{self, CallArg, Expr, ExprKind, Stmt, StmtKind};
-use crate::diag::{Diagnostic, did_you_mean};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::style;
 use crate::tir::{TableRef, TirProgram, Ty};
@@ -101,15 +101,32 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
         StmtKind::Assign { .. } => {
             checker.check_stmt(stmt);
         }
-        StmtKind::Element { name, args, body } => {
-            check_element(checker, name, args, body.as_ref(), stmt.span, ancestors);
+        StmtKind::Element {
+            name,
+            args,
+            empty_parens,
+            body,
+        } => {
+            check_element(
+                checker,
+                name,
+                args,
+                *empty_parens,
+                body.as_ref(),
+                stmt.span,
+                ancestors,
+            );
         }
         StmtKind::Each {
             collection,
             key,
+            empty_parens,
             binding,
             body,
         } => {
+            if let Some(ep) = empty_parens {
+                checker.errors.push(empty_parens_call_diag(".each", *ep));
+            }
             if checker.kind == ContextKind::StaticRouteView {
                 checker.error(
                     "`.each` is not allowed in route `loading` or `not_found` blocks",
@@ -250,11 +267,30 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         ancestors,
                     );
                 }
-                ExprKind::Call { callee, args } => {
+                ExprKind::TypeRef(view_name) => {
+                    if let Some(&target_idx) = checker.tir.view_by_name.get(view_name) {
+                        check_child_view_call(checker, target_idx, &[], None, expr.span);
+                        if checker.tir.views[target_idx].params.is_empty()
+                            && checker.kind != ContextKind::StaticRouteView
+                        {
+                            checker
+                                .tir
+                                .zero_arg_view_calls
+                                .insert(expr.span, target_idx);
+                        }
+                        return;
+                    }
+                    let _ = checker.check_expr(expr, None);
+                }
+                ExprKind::Call {
+                    callee,
+                    args,
+                    empty_parens,
+                } => {
                     if let ExprKind::TypeRef(view_name) = &callee.kind
                         && let Some(&target_idx) = checker.tir.view_by_name.get(view_name)
                     {
-                        check_child_view_call(checker, target_idx, args, expr.span);
+                        check_child_view_call(checker, target_idx, args, *empty_parens, expr.span);
                         return;
                     }
                     let _ = checker.check_expr(expr, None);
@@ -592,6 +628,7 @@ fn check_child_view_call(
     checker: &mut ExprChecker<'_, '_>,
     target_idx: usize,
     args: &[CallArg],
+    empty_parens: Option<Span>,
     span: Span,
 ) {
     if checker.kind == ContextKind::StaticRouteView {
@@ -625,6 +662,12 @@ fn check_child_view_call(
     }
     let expected = checker.tir.views[target_idx].params.clone();
     let vname = checker.tir.views[target_idx].name.clone();
+    if expected.is_empty()
+        && let Some(ep) = empty_parens
+    {
+        checker.errors.push(empty_parens_call_diag(&vname, ep));
+        return;
+    }
     checker.check_call_args_against(&vname, &expected, &regular_args, span);
 }
 
@@ -632,6 +675,7 @@ fn check_element(
     checker: &mut ExprChecker<'_, '_>,
     name: &ast::Ident,
     args: &[CallArg],
+    empty_parens: Option<Span>,
     body: Option<&ast::Block>,
     span: Span,
     ancestors: &ViewAncestors,
@@ -772,8 +816,8 @@ fn check_element(
                         None,
                     ),
                 },
-                "width" | "height" | "min_height" | "max_width" | "pad" | "size" | "weight"
-                | "ink" | "align_text" => {
+                "width" | "height" | "min_height" | "max_width" | "pad" | "font_size" | "size"
+                | "weight" | "ink" | "text_align" | "align_text" => {
                     style::validate_prop_value(
                         checker.tir,
                         &key.name,
@@ -917,8 +961,8 @@ fn check_element(
             if let ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens: false,
-                ..
+                args: v_args,
+                empty_parens: v_ep,
             } = &arg.value.kind
                 && enum_name.name == "Layout"
             {
@@ -928,14 +972,28 @@ fn check_element(
                         arg.value.span,
                         Some("use `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
                     );
-                } else if kind != ElemKind::Container {
-                    checker.error(
-                        format!("layout mode `Layout::{}` is not valid on `{el}`", variant.name),
-                        arg.value.span,
-                        Some("only container elements support `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
-                    );
-                } else if variant.name == "Grid" {
-                    has_grid = true;
+                } else {
+                    if let Some(ep) = v_ep {
+                        checker.errors.push(empty_parens_variant_diag(
+                            &format!("Layout::{}", variant.name),
+                            *ep,
+                        ));
+                    } else if !v_args.is_empty() {
+                        checker.error(
+                            format!("`Layout::{}` takes no arguments", variant.name),
+                            arg.value.span,
+                            None,
+                        );
+                    }
+                    if kind != ElemKind::Container {
+                        checker.error(
+                            format!("layout mode `Layout::{}` is not valid on `{el}`", variant.name),
+                            arg.value.span,
+                            Some("only container elements support `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                        );
+                    } else if variant.name == "Grid" {
+                        has_grid = true;
+                    }
                 }
                 continue;
             }
@@ -1015,19 +1073,28 @@ fn check_element(
             Some("keep either the direct text argument or the `do ... end` body"),
         );
     }
-    if matches!(el, "Input" | "TextArea") && !has_label_prop && !ancestors.in_label {
+    let missing_label =
+        matches!(el, "Input" | "TextArea") && !has_label_prop && !ancestors.in_label;
+    let missing_to = el == "Link" && !has_to_prop;
+    if missing_label {
         checker.error(
             format!("`{el}` requires a `label:` prop or an enclosing `Label` element"),
             name.span,
             Some("add `label: \"...\"` for accessibility"),
         );
     }
-    if el == "Link" && !has_to_prop {
+    if missing_to {
         checker.error(
             "`Link` requires a `to: Routes.<View>(...)` argument",
             name.span,
             None,
         );
+    }
+    if let Some(ep) = empty_parens
+        && !missing_label
+        && !missing_to
+    {
+        checker.errors.push(empty_parens_call_diag(el, ep));
     }
 
     // 4. Recurse into element body with updated ancestor flags.
@@ -1059,13 +1126,27 @@ fn validate_align_value(checker: &mut ExprChecker<'_, '_>, prop: &str, value: &E
         ExprKind::EnumVariant {
             enum_name,
             variant,
-            has_parens: false,
-            ..
+            args,
+            empty_parens,
         } if enum_name.name == "Align"
             && matches!(
                 variant.name.as_str(),
                 "Start" | "Center" | "End" | "Stretch"
-            ) => {}
+            ) =>
+        {
+            if let Some(ep) = empty_parens {
+                checker.errors.push(empty_parens_variant_diag(
+                    &format!("Align::{}", variant.name),
+                    *ep,
+                ));
+            } else if !args.is_empty() {
+                checker.error(
+                    format!("`Align::{}` takes no arguments", variant.name),
+                    value.span,
+                    None,
+                );
+            }
+        }
         ExprKind::Var(v) => {
             let hint = match v.as_str() {
                 "start" => "use `Align::Start` instead",
@@ -1091,13 +1172,27 @@ fn validate_justify_value(checker: &mut ExprChecker<'_, '_>, value: &Expr) {
         ExprKind::EnumVariant {
             enum_name,
             variant,
-            has_parens: false,
-            ..
+            args,
+            empty_parens,
         } if enum_name.name == "Justify"
             && matches!(
                 variant.name.as_str(),
                 "Start" | "Center" | "End" | "Between"
-            ) => {}
+            ) =>
+        {
+            if let Some(ep) = empty_parens {
+                checker.errors.push(empty_parens_variant_diag(
+                    &format!("Justify::{}", variant.name),
+                    *ep,
+                ));
+            } else if !args.is_empty() {
+                checker.error(
+                    format!("`Justify::{}` takes no arguments", variant.name),
+                    value.span,
+                    None,
+                );
+            }
+        }
         ExprKind::Var(v) => {
             let hint = match v.as_str() {
                 "start" => "use `Justify::Start` instead",
@@ -1143,13 +1238,23 @@ fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
                 );
             }
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            args,
+            empty_parens,
+        } => {
             if let ExprKind::TypeRef(name) = &callee.kind {
                 let Some(&idx) = checker.tir.styles.style_by_name.get(name) else {
                     checker.error(format!("unknown style `{name}`"), callee.span, None);
                     return;
                 };
                 let params = checker.tir.styles.styles[idx].params.clone();
+                if params.is_empty()
+                    && let Some(ep) = empty_parens
+                {
+                    checker.errors.push(empty_parens_call_diag(name, *ep));
+                    return;
+                }
                 checker.check_call_args_against(name, &params, args, expr.span);
             } else {
                 checker.error(

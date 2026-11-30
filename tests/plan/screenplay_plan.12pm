@@ -90,7 +90,7 @@ server component Moderation, on: Block
   flag: Bool = false
 end
 
-local tag Selected, on: Block
+client tag Selected, on: Block
 
 predicate is_member(user: Viewer, script: Screenplay) -> Bool
   Membership.all
@@ -165,7 +165,7 @@ page ScriptPrint
 end
 
 style Badge(tone: BadgeTone)
-  size: 12px
+  font_size: 12px
   radius: radius.sm
   pad: (y: 2px, x: space.sm)
   case tone
@@ -199,13 +199,13 @@ view ScriptWorkspace(script: Screenplay)
       justify: Justify::Between,
       pad: (y: space.md, x: space.lg),
     ) do
-      H1(script.title, size: 18px, weight: Weight::Semibold)
+      H1(script.title, font_size: 18px, weight: Weight::Semibold)
       ScriptStats(script)
       Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
       case script.updated_at
-      when Pending
+      when Stamped::Pending
         Span("Saving...", style: Badge(BadgeTone::Pending))
-      when Confirmed(_)
+      when Stamped::Confirmed(_)
         Span("Saved", style: Badge(BadgeTone::Saved))
       end
     end
@@ -219,5 +219,5 @@ end
 
 view ScriptStats(script: Screenplay)
   stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", size: 12px, ink: color.muted)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
 end

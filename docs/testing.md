@@ -24,6 +24,10 @@ suites run via `cargo test` and `nix flake check`.
 - **`v02_color_and_overlay_determinism`:** Verifies canonical `Color(...)` /
   `Color.hex(...)` deduplication and declaration-order independence of `theme`
   and `style` overlays.
+- **`v03_query_and_css_checks`:** Verifies zero-parameter `query` checking and
+  canonical CSS emission for `Color::Transparent`, `Color::Inherit`,
+  `text_align:`, `font_size:`, `FontSize::Inherit`, `Size::Fill`/`Hug`, and
+  `Paper::Letter`.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, and `client.mjs`.
 - **`live_http_server_smoke`:** Launches `noon run examples/screenplay.12pm
@@ -53,7 +57,7 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 | `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Call `/_noon/mutate` directly |
 | `refresh <name>` | Fetch fresh route snapshot and apply delta diff |
 | `dom <name>` | Print canonical `SimDOM` snapshot |
-| `tags <name> <LocalTag>` | Print sorted entity IDs holding `<LocalTag>` |
+| `tags <name> <ClientTag>` | Print sorted entity IDs holding `<ClientTag>` |
 | `derive_stats <name> <Derive>` | Print `recomputations=<N> deltas=<M>` from last step |
 | `assert ssr_parity <name>` | Verify fresh SSR HTML matches live `SimDOM` |
 | `quit` | End simulation |

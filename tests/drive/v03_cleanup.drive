@@ -1,0 +1,29 @@
+seed 7
+clock 1700000000000
+
+sql INSERT INTO client(id, client, order_key, draft, updated_at) VALUES ('c1', 'alpha', 'W', 0, 1700000000000)
+sql INSERT INTO flag(entity_id, active) VALUES ('c1', 1)
+
+client alice as public
+connect alice /
+assert ssr_parity alice
+dom alice
+
+# Add a draft client via Id.new / Instant.now / OrderKey.first / Flag() default constructor.
+click alice button:nth-of-type(1)
+assert ssr_parity alice
+dom alice
+
+# Run bare zero-arg mutation `run PingServer` and despawn draft via `c.despawn`.
+click alice button:nth-of-type(2)
+click alice button:nth-of-type(5)
+assert ssr_parity alice
+dom alice
+
+# Toggle client tag `Confirmed` (freed prelude name) then clear via bare `client def clear_confirmed`.
+click alice button:nth-of-type(4)
+tags alice Confirmed
+click alice button:nth-of-type(3)
+tags alice Confirmed
+dom alice
+quit

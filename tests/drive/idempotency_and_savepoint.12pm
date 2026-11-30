@@ -10,7 +10,7 @@ policy Item
   end
 end
 
-derive AllItems()
+derive AllItems
   Item.all
     .order do |i| i.id end
 end
@@ -23,7 +23,7 @@ mutation RenameItem(item: Item, title: String)
   item.update(title: title)
 end
 
-route "/items" -> ItemsView()
+route "/items" -> ItemsView
   loading
     P("Loading...")
   end
@@ -32,9 +32,9 @@ route "/items" -> ItemsView()
   end
 end
 
-view ItemsView()
+view ItemsView
   Main(Layout::Column) do
-    AllItems().each do |item|
+    AllItems.each do |item|
       P(item.title)
     end
   end

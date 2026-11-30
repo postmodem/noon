@@ -22,11 +22,11 @@ error: color channel must be an integer literal in `0..=255`
 8 |     bad_ch: Color(300, 0, 0)
   |                   ^^^ valid channel values are integers `0` through `255`
 
-error: `Color.transparent` is not valid in a `theme` `color` section
+error: `Color::Transparent` is not valid in a `theme` `color` section
  --> tests/fail/color_and_enum_errors.12pm:9:13
   |
-9 |     bad_kw: Color.transparent
-  |             ^^^^^^^^^^^^^^^^^ use `Color(r, g, b)` or `Color.hex("#rrggbb")` in `theme`
+9 |     bad_kw: Color::Transparent
+  |             ^^^^^^^^^^^^^^^^^^ use `Color(r, g, b)` or `Color.hex("#rrggbb")` in `theme`
 
 error: bare generic font `system_sans` is not supported
   --> tests/fail/color_and_enum_errors.12pm:13:18
@@ -43,14 +43,14 @@ error: bare `letter` is not supported
 error: invalid `width` value
   --> tests/fail/color_and_enum_errors.12pm:22:10
    |
-22 |   width: Size::Inherit
-   |          ^^^^^^^^^^^^^ use `Size::Fill`, `Size::Hug`, or a dimension literal
+22 |   width: FontSize::Inherit
+   |          ^^^^^^^^^^^^^^^^^ use `Size::Fill`, `Size::Hug`, or a dimension literal
 
-error: invalid `size` value
-  --> tests/fail/color_and_enum_errors.12pm:23:9
+error: invalid `font_size` value
+  --> tests/fail/color_and_enum_errors.12pm:23:14
    |
-23 |   size: Size::Fill
-   |         ^^^^^^^^^^ use a dimension literal such as `14px` or `Size::Inherit`
+23 |   font_size: Size::Fill
+   |              ^^^^^^^^^^ use a dimension literal such as `14px` or `FontSize::Inherit`
 
 error: invalid `font` value
   --> tests/fail/color_and_enum_errors.12pm:24:9
@@ -74,7 +74,7 @@ error: bare `transparent` is not supported
   --> tests/fail/color_and_enum_errors.12pm:27:7
    |
 27 |   bg: transparent
-   |       ^^^^^^^^^^^ use `Color.transparent` instead
+   |       ^^^^^^^^^^^ use `Color::Transparent` instead
 
 error: use `::` for enum variant `Role::Owner`
   --> tests/fail/color_and_enum_errors.12pm:31:3

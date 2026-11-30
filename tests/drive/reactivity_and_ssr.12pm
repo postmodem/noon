@@ -31,7 +31,7 @@ synced entity Block, in: Screenplay
   index by_script_order(order_key, id)
 end
 
-local tag Selected, on: Block
+client tag Selected, on: Block
 
 derive OrderedBlocks(script: Screenplay)
   Block.in(script)
@@ -81,7 +81,7 @@ mutation SplitBlock(
   )
 end
 
-local def select_only(target: Block)
+client def select_only(target: Block)
   Selected.clear
   target.add(Selected)
 end
@@ -105,7 +105,7 @@ theme Parchment
 end
 
 style OutlineItem(selected: Bool)
-  bg: selected ? color.border : Color.transparent
+  bg: selected ? color.border : Color::Transparent
   ink: selected ? color.ink : color.muted
 end
 

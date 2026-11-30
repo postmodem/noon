@@ -6,7 +6,7 @@ theme Palette
   color
     bad_hex: Color.hex("#12345")
     bad_ch: Color(300, 0, 0)
-    bad_kw: Color.transparent
+    bad_kw: Color::Transparent
     border: Color(0, 0, 0)
   end
   font
@@ -19,8 +19,8 @@ page PrintOut
 end
 
 style BadStyle
-  width: Size::Inherit
-  size: Size::Fill
+  width: FontSize::Inherit
+  font_size: Size::Fill
   font: Font::Monospace
   border: (1px, Line::None, color.border)
   weight: semibold

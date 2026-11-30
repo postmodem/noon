@@ -230,7 +230,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       process.stdout.write(`dom ${rest}:\n${serializeSimDOM(client.doc.body, 1)}\n`);
     } else if (cmd === "tags") {
       const m = /^(\S+)\s+(\S+)$/.exec(rest);
-      if (!m) throw new Error(`line ${lineNo + 1}: expected \`tags <name> <LocalTag>\``);
+      if (!m) throw new Error(`line ${lineNo + 1}: expected \`tags <name> <ClientTag>\``);
       const client = getClient(m[1]);
       const ids = client.store.getLocalTagIds(m[2]);
       process.stdout.write(`tags ${m[1]} ${m[2]}: [${ids.join(", ")}]\n`);

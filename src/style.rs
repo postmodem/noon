@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::ast::{
     self, Expr, ExprKind, FontItem, PatternKind, StyleEntry, StyleProp, StyleStateKind, ThemeValue,
 };
-use crate::diag::{Diagnostic, did_you_mean};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::tir::{
     CheckedPage, CheckedStyle, CheckedStyleOverlay, CheckedTheme, TirProgram, Ty,
@@ -64,16 +64,23 @@ pub fn parse_hex_color(raw: &str) -> Result<String, &'static str> {
 pub fn resolve_color_css(expr: &Expr) -> Option<String> {
     match &expr.kind {
         ExprKind::Color(c) => Some(c.clone()),
-        ExprKind::Field { target, field } => match &target.kind {
-            ExprKind::TypeRef(ns) if ns == "Color" => match field.name.as_str() {
-                "transparent" => Some("transparent".into()),
-                "inherit" => Some("inherit".into()),
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            empty_parens,
+        } if args.is_empty() && empty_parens.is_none() && enum_name.name == "Color" => {
+            match variant.name.as_str() {
+                "Transparent" => Some("transparent".into()),
+                "Inherit" => Some("inherit".into()),
                 _ => None,
-            },
+            }
+        }
+        ExprKind::Field { target, field } => match &target.kind {
             ExprKind::Var(ns) if ns == "color" => Some(format!("var(--c-{})", field.name)),
             _ => None,
         },
-        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
+        ExprKind::Call { callee, args, .. } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
         {
             if (args.len() == 3 || args.len() == 4) && args.iter().all(|a| a.name.is_none()) {
                 let mut ch = [255u8; 4];
@@ -94,6 +101,7 @@ pub fn resolve_color_css(expr: &Expr) -> Option<String> {
             target,
             method,
             args,
+            ..
         } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color")
             && method.name == "hex" =>
         {
@@ -236,6 +244,13 @@ pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         if let ast::ItemKind::Style(style) = &item.kind
             && style.when.is_empty()
         {
+            if let Some(ep) = style.empty_parens {
+                errors.push(empty_parens_decl_diag(
+                    "zero-parameter `style`",
+                    &style.name.name,
+                    ep,
+                ));
+            }
             if is_reserved_pascal_name(&style.name.name) {
                 errors.push(
                     Diagnostic::new(
@@ -294,6 +309,13 @@ pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         if let ast::ItemKind::Style(style) = &item.kind
             && !style.when.is_empty()
         {
+            if let Some(ep) = style.empty_parens {
+                errors.push(empty_parens_decl_diag(
+                    "`style` overlay",
+                    &style.name.name,
+                    ep,
+                ));
+            }
             if !style.params.is_empty() {
                 errors.push(
                     Diagnostic::new(
@@ -381,6 +403,9 @@ fn validate_theme_overlay_conds(
     }
     let c = &conds[0];
     if c.enum_name.name == "Media" && c.variant.name == "Dark" {
+        if let Some(ep) = c.empty_parens {
+            errors.push(empty_parens_variant_diag("Media::Dark", ep));
+        }
         true
     } else {
         errors.push(
@@ -401,7 +426,7 @@ fn resolve_style_overlay_cond(
     cond: &ast::EnumVariantRef,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<StyleStateKind> {
-    match (cond.enum_name.name.as_str(), cond.variant.name.as_str()) {
+    let kind = match (cond.enum_name.name.as_str(), cond.variant.name.as_str()) {
         ("State", "Hover") => Some(StyleStateKind::Hover),
         ("State", "Focus") => Some(StyleStateKind::Focus),
         ("State", "Active") => Some(StyleStateKind::Active),
@@ -426,7 +451,16 @@ fn resolve_style_overlay_cond(
             );
             None
         }
+    };
+    if kind.is_some()
+        && let Some(ep) = cond.empty_parens
+    {
+        errors.push(empty_parens_variant_diag(
+            &format!("{}::{}", cond.enum_name.name, cond.variant.name),
+            ep,
+        ));
     }
+    kind
 }
 
 fn check_base_theme(
@@ -521,6 +555,11 @@ fn check_base_theme(
                                                 "use `Font::SystemSans`, `Font::SansSerif`, `Font::Serif`, or `Font::Monospace`",
                                             ),
                                         );
+                                    } else if let Some(ep) = ev.empty_parens {
+                                        errors.push(empty_parens_variant_diag(
+                                            &format!("Font::{}", ev.variant.name),
+                                            ep,
+                                        ));
                                     }
                                 }
                                 FontItem::Generic(ident) => {
@@ -645,11 +684,27 @@ fn check_page(page: &ast::PageDecl, span: Span, errors: &mut Vec<Diagnostic>) ->
                 ExprKind::EnumVariant {
                     enum_name,
                     variant,
-                    has_parens,
-                    ..
-                } if !has_parens && enum_name.name == "Paper" => match variant.name.as_str() {
-                    "Letter" => size = "letter".into(),
-                    "A4" => size = "A4".into(),
+                    args,
+                    empty_parens,
+                } if enum_name.name == "Paper" => match variant.name.as_str() {
+                    "Letter" | "A4" => {
+                        if let Some(ep) = empty_parens {
+                            errors.push(empty_parens_variant_diag(
+                                &format!("Paper::{}", variant.name),
+                                *ep,
+                            ));
+                        } else if !args.is_empty() {
+                            errors.push(Diagnostic::new(
+                                format!("`Paper::{}` takes no arguments", variant.name),
+                                prop.value.span,
+                            ));
+                        }
+                        size = if variant.name == "Letter" {
+                            "letter".into()
+                        } else {
+                            "A4".into()
+                        };
+                    }
                     other => {
                         errors.push(
                             Diagnostic::new(
@@ -872,6 +927,8 @@ fn check_style_case(
                     enum_name,
                     variant,
                     fields,
+                    positional,
+                    empty_parens,
                 } => {
                     if enum_name.name != info.name {
                         errors.push(Diagnostic::new(
@@ -883,13 +940,22 @@ fn check_style_case(
                         ));
                         continue;
                     }
-                    if !fields.is_empty() {
+                    let known = info.variants.iter().any(|v| v.name == variant.name);
+                    if let Some(ep) = empty_parens
+                        && known
+                    {
+                        errors.push(empty_parens_variant_diag(
+                            &format!("{}::{}", info.name, variant.name),
+                            *ep,
+                        ));
+                    }
+                    if !fields.is_empty() || positional.is_some() {
                         errors.push(Diagnostic::new(
                             "unit enum variant does not take payload fields",
                             pat.span,
                         ));
                     }
-                    if !info.variants.iter().any(|v| v.name == variant.name) {
+                    if !known {
                         errors.push(Diagnostic::new(
                             format!("unknown variant `{}::{}`", info.name, variant.name),
                             variant.span,
@@ -1087,40 +1153,96 @@ pub fn validate_prop_value(
     value: &Expr,
     errors: &mut Vec<Diagnostic>,
 ) {
+    let is_size_inherit = matches!(
+        &value.kind,
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            ..
+        } if enum_name.name == "Size" && variant.name == "Inherit"
+    );
+    if name == "size" {
+        errors.push(
+            Diagnostic::new("`size` is not supported", name_span).label("use `font_size` instead"),
+        );
+        if is_size_inherit {
+            errors.push(
+                Diagnostic::new("`Size::Inherit` is not supported", value.span)
+                    .label("use `FontSize::Inherit` on `font_size:` instead"),
+            );
+        }
+        return;
+    }
+    if name == "align_text" {
+        errors.push(
+            Diagnostic::new("`align_text` is not supported", name_span)
+                .label("use `text_align` instead"),
+        );
+        return;
+    }
+    if is_size_inherit {
+        errors.push(
+            Diagnostic::new("`Size::Inherit` is not supported", value.span)
+                .label("use `FontSize::Inherit` on `font_size:` instead"),
+        );
+        return;
+    }
+
     match name {
         "bg" | "ink" => {
             let _ = eval_color_expr(tir, value, true, true, errors);
         }
         "font" => validate_font_value(tir, value, errors),
-        "size" => match &value.kind {
+        "font_size" => match &value.kind {
             ExprKind::Dim(_) => {}
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens,
-                ..
-            } if !has_parens && enum_name.name == "Size" && variant.name == "Inherit" => {}
+                args,
+                empty_parens,
+            } if enum_name.name == "FontSize" && variant.name == "Inherit" => {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag("FontSize::Inherit", *ep));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        "`FontSize::Inherit` takes no arguments",
+                        value.span,
+                    ));
+                }
+            }
             ExprKind::Var(v) if v == "inherit" => errors.push(
                 Diagnostic::new("bare `inherit` is not supported", value.span)
-                    .label("use `Size::Inherit` instead"),
+                    .label("use `FontSize::Inherit` instead"),
             ),
             _ => errors.push(
-                Diagnostic::new("invalid `size` value", value.span)
-                    .label("use a dimension literal such as `14px` or `Size::Inherit`"),
+                Diagnostic::new("invalid `font_size` value", value.span)
+                    .label("use a dimension literal such as `14px` or `FontSize::Inherit`"),
             ),
         },
         "weight" => match &value.kind {
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens,
-                ..
-            } if !has_parens
-                && enum_name.name == "Weight"
+                args,
+                empty_parens,
+            } if enum_name.name == "Weight"
                 && matches!(
                     variant.name.as_str(),
                     "Normal" | "Medium" | "Semibold" | "Bold" | "Inherit"
-                ) => {}
+                ) =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("Weight::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`Weight::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
             ExprKind::Var(v) => {
                 let hint = match v.as_str() {
                     "normal" => "use `Weight::Normal` instead",
@@ -1154,15 +1276,27 @@ pub fn validate_prop_value(
                 );
             }
         }
-        "align_text" => match &value.kind {
+        "text_align" => match &value.kind {
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens,
-                ..
-            } if !has_parens
-                && enum_name.name == "TextAlign"
-                && matches!(variant.name.as_str(), "Left" | "Center" | "Right") => {}
+                args,
+                empty_parens,
+            } if enum_name.name == "TextAlign"
+                && matches!(variant.name.as_str(), "Left" | "Center" | "Right") =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("TextAlign::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`TextAlign::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
             ExprKind::Var(v) => {
                 let hint = match v.as_str() {
                     "left" => "use `TextAlign::Left` instead",
@@ -1170,10 +1304,10 @@ pub fn validate_prop_value(
                     "right" => "use `TextAlign::Right` instead",
                     _ => "use `TextAlign::Left`, `TextAlign::Center`, or `TextAlign::Right`",
                 };
-                errors.push(Diagnostic::new("invalid `align_text` value", value.span).label(hint));
+                errors.push(Diagnostic::new("invalid `text_align` value", value.span).label(hint));
             }
             _ => errors.push(
-                Diagnostic::new("invalid `align_text` value", value.span)
+                Diagnostic::new("invalid `text_align` value", value.span)
                     .label("use `TextAlign::Left`, `TextAlign::Center`, or `TextAlign::Right`"),
             ),
         },
@@ -1187,11 +1321,21 @@ pub fn validate_prop_value(
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens,
-                ..
-            } if !has_parens
-                && enum_name.name == "Size"
-                && matches!(variant.name.as_str(), "Fill" | "Hug") => {}
+                args,
+                empty_parens,
+            } if enum_name.name == "Size" && matches!(variant.name.as_str(), "Fill" | "Hug") => {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("Size::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`Size::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
             ExprKind::Var(v) if v == "fill" => errors.push(
                 Diagnostic::new(format!("bare `fill` is not supported on `{name}`"), value.span)
                     .label("use `Size::Fill` instead"),
@@ -1238,7 +1382,7 @@ pub fn eval_color_expr(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<String> {
     match &value.kind {
-        ExprKind::Call { callee, args } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
+        ExprKind::Call { callee, args, .. } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
         {
             if args.len() != 3 && args.len() != 4 {
                 errors.push(
@@ -1286,15 +1430,83 @@ pub fn eval_color_expr(
                 None
             }
         }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            empty_parens,
+        } if enum_name.name == "Color" => match variant.name.as_str() {
+            "Transparent" | "Inherit" => {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("Color::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`Color::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+                if allow_keywords {
+                    Some(variant.name.to_ascii_lowercase())
+                } else {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`Color::{}` is not valid in a `theme` `color` section",
+                                variant.name
+                            ),
+                            value.span,
+                        )
+                        .label("use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")` in `theme`"),
+                    );
+                    None
+                }
+            }
+            other => {
+                errors.push(
+                    Diagnostic::new(
+                        format!("unknown `Color` variant `Color::{other}`"),
+                        value.span,
+                    )
+                    .label("use `Color::Transparent` or `Color::Inherit`"),
+                );
+                None
+            }
+        },
         ExprKind::MethodCall {
             target,
             method,
             args,
+            ..
         } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color") => {
+            if matches!(method.name.as_str(), "transparent" | "inherit") {
+                let replacement = if method.name == "transparent" {
+                    "Color::Transparent"
+                } else {
+                    "Color::Inherit"
+                };
+                let label = if allow_keywords {
+                    format!("use `{replacement}` instead")
+                } else {
+                    format!(
+                        "`{replacement}` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")`"
+                    )
+                };
+                errors.push(
+                    Diagnostic::new(
+                        format!("`Color.{}` is not supported", method.name),
+                        value.span,
+                    )
+                    .label(label),
+                );
+                return None;
+            }
             if method.name != "hex" {
                 errors.push(
                     Diagnostic::new(format!("unknown `Color` method `{}`", method.name), method.span)
-                        .label("use `Color(r, g, b[, a])`, `Color.hex(\"...\")`, `Color.transparent`, or `Color.inherit`"),
+                        .label("use `Color(r, g, b[, a])`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
                 );
                 return None;
             }
@@ -1348,26 +1560,31 @@ pub fn eval_color_expr(
         ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color") => {
             match field.name.as_str() {
                 "transparent" | "inherit" => {
-                    if allow_keywords {
-                        Some(field.name.clone())
+                    let replacement = if field.name == "transparent" {
+                        "Color::Transparent"
                     } else {
-                        errors.push(
-                            Diagnostic::new(
-                                format!(
-                                    "`Color.{}` is not valid in a `theme` `color` section",
-                                    field.name
-                                ),
-                                value.span,
-                            )
-                            .label("use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")` in `theme`"),
-                        );
-                        None
-                    }
+                        "Color::Inherit"
+                    };
+                    let label = if allow_keywords {
+                        format!("use `{replacement}` instead")
+                    } else {
+                        format!(
+                            "`{replacement}` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")`"
+                        )
+                    };
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Color.{}` is not supported", field.name),
+                            value.span,
+                        )
+                        .label(label),
+                    );
+                    None
                 }
                 other => {
                     errors.push(
                         Diagnostic::new(format!("unknown `Color` member `{other}`"), field.span)
-                            .label("use `Color(r, g, b)`, `Color.hex(\"...\")`, `Color.transparent`, or `Color.inherit`"),
+                            .label("use `Color(r, g, b)`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
                     );
                     None
                 }
@@ -1382,20 +1599,20 @@ pub fn eval_color_expr(
         ExprKind::Var(v) if v == "transparent" => {
             errors.push(
                 Diagnostic::new("bare `transparent` is not supported", value.span)
-                    .label("use `Color.transparent` instead"),
+                    .label("use `Color::Transparent` instead"),
             );
             None
         }
         ExprKind::Var(v) if v == "inherit" => {
             errors.push(
                 Diagnostic::new("bare `inherit` is not supported", value.span)
-                    .label("use `Color.inherit` instead"),
+                    .label("use `Color::Inherit` instead"),
             );
             None
         }
         _ => {
             let label = if allow_tokens {
-                "use `Color(r, g, b)`, `Color.hex(\"...\")`, `color.<token>`, `Color.transparent`, or `Color.inherit`"
+                "use `Color(r, g, b)`, `Color.hex(\"...\")`, `color.<token>`, `Color::Transparent`, or `Color::Inherit`"
             } else {
                 "use `Color(r, g, b[, a])` or `Color.hex(\"#rrggbb\")`"
             };
@@ -1410,9 +1627,18 @@ fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnost
         ExprKind::EnumVariant {
             enum_name,
             variant,
-            has_parens,
-            ..
-        } if !has_parens && enum_name.name == "Font" && variant.name == "Inherit" => {}
+            args,
+            empty_parens,
+        } if enum_name.name == "Font" && variant.name == "Inherit" => {
+            if let Some(ep) = empty_parens {
+                errors.push(empty_parens_variant_diag("Font::Inherit", *ep));
+            } else if !args.is_empty() {
+                errors.push(Diagnostic::new(
+                    "`Font::Inherit` takes no arguments",
+                    value.span,
+                ));
+            }
+        }
         ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::Var(ns) if ns == "font") =>
         {
             check_theme_token(tir, "font", &field.name, field.span, errors);
@@ -1431,15 +1657,23 @@ fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnost
 }
 
 fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mut Vec<Diagnostic>) {
-    if matches!(
-        &value.kind,
-        ExprKind::EnumVariant {
-            enum_name,
-            variant,
-            has_parens: false,
-            ..
-        } if enum_name.name == "Line" && variant.name == "None"
-    ) {
+    if let ExprKind::EnumVariant {
+        enum_name,
+        variant,
+        args,
+        empty_parens,
+    } = &value.kind
+        && enum_name.name == "Line"
+        && variant.name == "None"
+    {
+        if let Some(ep) = empty_parens {
+            errors.push(empty_parens_variant_diag("Line::None", *ep));
+        } else if !args.is_empty() {
+            errors.push(Diagnostic::new(
+                "`Line::None` takes no arguments",
+                value.span,
+            ));
+        }
         return;
     }
     if matches!(&value.kind, ExprKind::Var(v) if v == "none") {
@@ -1462,10 +1696,23 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
-                has_parens: false,
-                ..
+                args,
+                empty_parens,
             } if enum_name.name == "Line"
-                && matches!(variant.name.as_str(), "Solid" | "Dashed" | "Dotted") => {}
+                && matches!(variant.name.as_str(), "Solid" | "Dashed" | "Dotted") =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("Line::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`Line::{}` takes no arguments", variant.name),
+                        items[1].span,
+                    ));
+                }
+            }
             ExprKind::Var(s) if matches!(s.as_str(), "solid" | "dashed" | "dotted") => {
                 let v = match s.as_str() {
                     "solid" => "Line::Solid",

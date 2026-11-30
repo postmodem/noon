@@ -46,6 +46,30 @@ impl Diagnostic {
     }
 }
 
+pub fn empty_parens_decl_diag(kind: &str, bare: &str, ep_span: Span) -> Diagnostic {
+    Diagnostic::new(
+        format!("empty `()` is not allowed on {kind} `{bare}`"),
+        ep_span,
+    )
+    .label(format!("write `{bare}` without `()`"))
+}
+
+pub fn empty_parens_call_diag(bare: &str, ep_span: Span) -> Diagnostic {
+    Diagnostic::new(
+        format!("empty `()` is not allowed on zero-argument call `{bare}`"),
+        ep_span,
+    )
+    .label(format!("write `{bare}` without `()`"))
+}
+
+pub fn empty_parens_variant_diag(bare: &str, ep_span: Span) -> Diagnostic {
+    Diagnostic::new(
+        format!("empty `()` is not allowed on unit variant `{bare}`"),
+        ep_span,
+    )
+    .label(format!("write `{bare}` without `()`"))
+}
+
 const RED: &str = "\x1b[1;31m";
 const BLUE: &str = "\x1b[1;34m";
 const BOLD: &str = "\x1b[1m";

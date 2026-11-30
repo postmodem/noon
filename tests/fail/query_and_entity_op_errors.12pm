@@ -14,7 +14,7 @@ synced component Note, on: Task
   body: String
 end
 
-derive BadScopedAll()
+derive BadScopedAll
   Task.all
 end
 

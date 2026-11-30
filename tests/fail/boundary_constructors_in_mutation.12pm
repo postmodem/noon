@@ -8,6 +8,6 @@ policy Note
 end
 
 mutation CreateNote(body: String)
-  new_id: Id<Note> = Id.new()
-  spawn Note(id: new_id, body: body, created_at: Instant.now())
+  new_id: Id<Note> = Id.new
+  spawn Note(id: new_id, body: body, created_at: Instant.now)
 end

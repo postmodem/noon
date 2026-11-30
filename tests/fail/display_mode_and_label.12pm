@@ -1,4 +1,4 @@
-view BadLayout()
+view BadLayout
   P("text", gap: 8px)
   Input(value: "hi")
 end
