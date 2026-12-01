@@ -29,6 +29,7 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     Stamped(Box<Ty>),
     List(Box<Ty>),
+    Map(Box<Ty>, Box<Ty>),
     NamedTuple(Vec<(String, Ty)>),
     RouteTarget,
     StyleRef,
@@ -50,6 +51,22 @@ impl Ty {
             Ty::Int | Ty::String | Ty::Id(_) | Ty::OrderKey => true,
             Ty::Enum(idx) => tir.enums[*idx].is_unit,
             _ => false,
+        }
+    }
+
+    pub fn is_valid_map_key_type(&self, tir: &TirProgram) -> bool {
+        match self {
+            Ty::Int | Ty::Bool | Ty::String | Ty::Instant | Ty::Id(_) | Ty::OrderKey => true,
+            Ty::Enum(idx) => tir.enums[*idx].is_unit,
+            _ => false,
+        }
+    }
+
+    pub fn map_key_kind(&self) -> &'static str {
+        match self {
+            Ty::Int | Ty::Instant => "num",
+            Ty::Bool => "bool",
+            _ => "str",
         }
     }
 
@@ -93,6 +110,7 @@ impl Ty {
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(tir), err.display(tir)),
             Ty::Stamped(inner) => format!("Stamped<{}>", inner.display(tir)),
             Ty::List(inner) => format!("[{}]", inner.display(tir)),
+            Ty::Map(k, v) => format!("Map<{}, {}>", k.display(tir), v.display(tir)),
             Ty::NamedTuple(fields) => {
                 let parts: Vec<String> = fields
                     .iter()
@@ -490,6 +508,12 @@ pub enum EntityOp {
     ClearClientTag { tag_idx: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapMutOp {
+    Set,
+    Remove,
+}
+
 #[derive(Clone, Debug)]
 pub struct CheckedStyleOverlay {
     pub cond: ast::StyleStateKind,
@@ -537,6 +561,12 @@ pub struct TirProgram {
     pub relational_queries: HashMap<Span, RelationalQuery>,
     /// Statement-position receiver entity mutation ops indexed by expression span.
     pub entity_ops: HashMap<Span, EntityOp>,
+    /// Statement-position mutable local `Map` mutations (`.set`/`.remove`) indexed by expression span.
+    pub map_mut_ops: HashMap<Span, MapMutOp>,
+    /// Canonical JS comparator kind (`"num" | "bool" | "str"`) for `Map.empty` and `.group_by` spans.
+    pub map_key_kinds: HashMap<Span, &'static str>,
+    /// Inferred `Ty::Map(K, V)` for `Map.empty` spans so `JsEmitter::infer_expr_ty` resolves exact types.
+    pub map_empty_tys: HashMap<Span, Ty>,
     /// Resolved `ensure Table(by: ...)` operations indexed by expression span.
     pub ensure_ops: HashMap<Span, EnsureOp>,
     /// Resolved target tables for `Id.named(...)` calls indexed by expression span.
@@ -605,6 +635,9 @@ impl TirProgram {
             policies: HashMap::new(),
             relational_queries: HashMap::new(),
             entity_ops: HashMap::new(),
+            map_mut_ops: HashMap::new(),
+            map_key_kinds: HashMap::new(),
+            map_empty_tys: HashMap::new(),
             ensure_ops: HashMap::new(),
             named_id_targets: HashMap::new(),
             zero_arg_def_calls: HashMap::new(),
@@ -721,6 +754,7 @@ pub fn is_reserved_pascal_name(name: &str) -> bool {
             | "Unit"
             | "Viewer"
             | "Id"
+            | "Map"
             | "Option"
             | "Result"
             | "Stamped"

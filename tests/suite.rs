@@ -3571,3 +3571,354 @@ host.db.close();
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v06_slice3_map_group_by_sort_by_and_fk_id() {
+    let base = std::env::temp_dir().join(format!("noon_v06_slice3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let app_path = base.join("app.12pm");
+    std::fs::write(
+        &app_path,
+        r##"
+enum Priority
+  Low
+  High
+end
+
+synced entity User
+  name: String
+  server secret_hash: String
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+synced entity Parent
+  title: String
+end
+
+policy Parent
+  allow Action::Read, for: Public
+end
+
+synced entity Child
+  parent: Parent
+  label: String
+  rank: Option<Int> = None
+end
+
+policy Child
+  allow Action::Read, Action::Update, for: Public
+end
+
+client resource UiState
+  desc: Bool = false
+  action_summary: String = ""
+end
+
+EMPTY_COUNTS: Map<String, Int> = Map.empty
+
+def test_cow_and_eq -> String
+  m1: Map<String, Int> = Map.empty
+  m1.set("b", 2)
+  m1.set("a", 1)
+  m2 = m1
+  m2.set("c", 3)
+  m1.set("d", 4)
+  m3 = EMPTY_COUNTS
+  m3.set("z", 9)
+
+  # Order-independent equality
+  ma: Map<Int, Bool> = Map.empty
+  ma.set(10, true)
+  ma.set(2, false)
+  mb: Map<Int, Bool> = Map.empty
+  mb.set(2, false)
+  mb.set(10, true)
+  eq_ok = ma == mb
+  int_keys = ma.keys
+  ma.remove(10)
+  has10 = ma.has?(10)
+
+  # Bool key sorting (false < true)
+  bm: Map<Bool, String> = Map.empty
+  bm.set(true, "T")
+  bm.set(false, "F")
+  bvals = bm.values
+
+  # Enum key sorting
+  em: Map<Priority, Int> = Map.empty
+  em.set(Priority::Low, 1)
+  em.set(Priority::High, 2)
+  ekeys = em.keys
+
+  "m1=#{m1.length}|m2=#{m2.length}|m3=#{m3.length}|const=#{EMPTY_COUNTS.length}|eq=#{eq_ok}|ik=#{int_keys[0]},#{int_keys[1]}|has10=#{has10}|bv=#{bvals[0]},#{bvals[1]}|ek=#{ekeys[0]},#{ekeys[1]}"
+end
+
+derive AllParents
+  Parent.all.order do |p| p.title end
+end
+
+derive AllChildren
+  Child.all.order do |c| c.label end
+end
+
+derive ChildrenByParent -> Map<Id<Parent>, [Child]>
+  AllChildren.group_by do |c| c.parent.id end
+end
+
+derive SortedChildren -> [Child]
+  AllChildren.sort_by(desc: UiState.desc, nulls: Nulls::Last) do |c| c.rank end
+end
+
+server action InspectAndReturnMap(counts: Map<String, Int>) -> (users: Map<String, User>, total: Int)
+  total = 0
+  counts.entries.each do |e|
+    total += e.value
+  end
+  users_map: Map<String, User> = Map.empty
+  User.all.each do |u|
+    users_map.set(u.name, u)
+  end
+  (users: users_map, total: total)
+end
+
+policy InspectAndReturnMap
+  allow Action::Call, for: Public
+end
+
+mutation ApplyMapArg(m: Map<String, Int>) -> Int
+  m.length
+end
+
+seed Demo -> (p1: Parent, p2: Parent, counts: Map<String, Int>)
+  _u = ensure User(by: id, id: Id.named("u1"), name: "Alice", secret_hash: "TOP_SECRET_HASH")
+  p1 = ensure Parent(by: id, id: Id.named("p1"), title: "BoardA")
+  p2 = ensure Parent(by: id, id: Id.named("p2"), title: "BoardB")
+  _c1 = ensure Child(by: id, id: Id.named("c1"), parent: p1, label: "A-first", rank: Some(2))
+  _c2 = ensure Child(by: id, id: Id.named("c2"), parent: p1, label: "B-tie", rank: Some(1))
+  _c3 = ensure Child(by: id, id: Id.named("c3"), parent: p1, label: "C-tie", rank: Some(1))
+  _c4 = ensure Child(by: id, id: Id.named("c4"), parent: p2, label: "D-null", rank: None)
+  cm: Map<String, Int> = Map.empty
+  cm.set("x", 1)
+  (p1: p1, p2: p2, counts: cm)
+end
+
+route "/" -> Home
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+view Home
+  parents = AllParents
+  grouped = ChildrenByParent
+  sorted = SortedChildren
+  Main(Layout::Column) do
+    P("cow=#{test_cow_and_eq}")
+    parents.each do |p|
+      kids = case grouped.get(p.id)
+      when Some(ks) then ks
+      when None then []
+      end
+      P("grp:#{p.title}=#{kids.length}")
+    end
+    sorted.each do |c|
+      P("sort:#{c.label}")
+    end
+    Button("ToggleDesc", on_click: do
+      UiState.desc = !UiState.desc
+    end)
+    Button("CallMapAction", on_click: do
+      req: Map<String, Int> = Map.empty
+      req.set("b", 10)
+      req.set("a", 5)
+      res = call InspectAndReturnMap(counts: req)
+      alice_name = case res.users.get("Alice")
+      when Some(u) then u.name
+      when None then "missing"
+      end
+      UiState.action_summary = "total=#{res.total}|alice=#{alice_name}|keys=#{res.users.length}"
+    end)
+    P("act=#{UiState.action_summary}")
+  end
+end
+"##,
+    )
+    .unwrap();
+
+    // 1. Drive UI: verify COW, equality, key ordering, FK `.id` + `group_by`, dynamic `sort_by` stability & nulls,
+    //    and client <-> server Map round-trip hydration.
+    let drive_path = base.join("slice3.drive");
+    std::fs::write(
+        &drive_path,
+        r#"
+seed 7
+clock 1764500000000
+run_seed Demo as d
+client c as public
+connect c /
+dom c
+assert ssr_parity c
+click c button:nth-of-type(1)
+dom c
+click c button:nth-of-type(2)
+dom c
+quit
+"#,
+    )
+    .unwrap();
+
+    let drv = Command::new(noon_bin())
+        .args([
+            "drive",
+            app_path.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        drv.status.success(),
+        "drive failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&drv.stdout),
+        String::from_utf8_lossy(&drv.stderr)
+    );
+    let out = String::from_utf8_lossy(&drv.stdout);
+    assert!(
+        out.contains("cow=m1=3|m2=3|m3=1|const=0|eq=true|ik=2,10|has10=false|bv=F,T|ek=High,Low"),
+        "COW / equality / canonical key ordering failed:\n{out}"
+    );
+    assert!(
+        out.contains("grp:BoardA=3") && out.contains("grp:BoardB=1"),
+        "group_by with child.parent.id failed:\n{out}"
+    );
+    // Initial ascending sort_by(desc: false, nulls: Nulls::Last):
+    // rank 1 (stable tie: B-tie before C-tie), rank 2 (A-first), None (D-null last!)
+    let doms: Vec<&str> = out.split("dom c:\n").skip(1).collect();
+    assert_eq!(doms.len(), 3, "expected 3 dom snapshots:\n{out}");
+    let dom1 = doms[0];
+    let p_b = dom1.find("sort:B-tie").unwrap();
+    let p_c = dom1.find("sort:C-tie").unwrap();
+    let p_a = dom1.find("sort:A-first").unwrap();
+    let p_d = dom1.find("sort:D-null").unwrap();
+    assert!(
+        p_b < p_c && p_c < p_a && p_a < p_d,
+        "expected stable ASC NULLS LAST [B-tie, C-tie, A-first, D-null]:\n{dom1}"
+    );
+    // After ToggleDesc (desc: true, nulls: Nulls::Last):
+    // rank 2 (A-first), rank 1 (stable tie: B-tie before C-tie), None (D-null STILL last!)
+    let dom2 = doms[1];
+    let p2_a = dom2.find("sort:A-first").unwrap();
+    let p2_b = dom2.find("sort:B-tie").unwrap();
+    let p2_c = dom2.find("sort:C-tie").unwrap();
+    let p2_d = dom2.find("sort:D-null").unwrap();
+    assert!(
+        p2_a < p2_b && p2_b < p2_c && p2_c < p2_d,
+        "expected stable DESC NULLS LAST [A-first, B-tie, C-tie, D-null]:\n{dom2}"
+    );
+    // Client <-> server Map action round-trip + hydration!
+    assert!(
+        doms[2].contains("act=total=15|alice=Alice|keys=1"),
+        "expected hydrated Map return from server action:\n{}",
+        doms[2]
+    );
+
+    // 2. Direct Node verification of server wire projection (stripping `secret_hash` inside Map<String, User>),
+    //    wire validation rejecting duplicate keys, and mutation Map argument hydration.
+    let dist_dir = base.join("dist");
+    let build_out = Command::new(noon_bin())
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            dist_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(build_out.status.success());
+
+    let node_check = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ readFileSync }} from "node:fs";
+import {{ createSqliteHost }} from {host_url:?};
+import * as app from {srv_url:?};
+
+const schemaSql = readFileSync({sql_path:?}, "utf8");
+const host = createSqliteHost(":memory:", schemaSql, {{ seed: 7, startTimeMs: 1764500000000 }});
+const seedRes = await app.executeSeed(host, "Demo", {{}});
+assert.deepEqual(seedRes.result.counts, [["x", 1]]);
+
+// Valid wire Map argument -> returns projected Map<String, User> with server column stripped!
+const okRes = await app.executeServerAction(host, null, {{
+  action: "InspectAndReturnMap",
+  args: {{ counts: [["z", 3], ["a", 4]] }},
+  schema_version: app.schemaVersion,
+}});
+assert.equal(okRes.httpStatus, 200);
+assert.equal(okRes.body.value.total, 7);
+assert.equal(okRes.body.value.users.length, 1);
+assert.equal(okRes.body.value.users[0][0], "Alice");
+assert.equal(okRes.body.value.users[0][1].name, "Alice");
+assert.equal(okRes.body.value.users[0][1].secret_hash, undefined, "server column MUST be stripped inside Map values!");
+assert.ok(!JSON.stringify(okRes).includes("TOP_SECRET_HASH"));
+
+// Duplicate keys on wire MUST be rejected (HTTP 400)!
+const dupRes = await app.executeServerAction(host, null, {{
+  action: "InspectAndReturnMap",
+  args: {{ counts: [["a", 1], ["a", 2]] }},
+  schema_version: app.schemaVersion,
+}});
+assert.equal(dupRes.httpStatus, 400);
+
+// Mutation accepting Map<String, Int> hydrates wire pairs!
+const mutRes = app.executeMutation(host, null, {{
+  client_id: "c1",
+  mutation_id: 1,
+  schema_version: app.schemaVersion,
+  mutation: "ApplyMapArg",
+  args: {{ m: [["k1", 10], ["k2", 20]] }},
+}});
+assert.equal(mutRes.httpStatus, 200);
+assert.equal(mutRes.body.result, 2);
+
+// Mutation rejects duplicate wire Map keys!
+const mutBad = app.executeMutation(host, null, {{
+  client_id: "c1",
+  mutation_id: 2,
+  schema_version: app.schemaVersion,
+  mutation: "ApplyMapArg",
+  args: {{ m: [["k1", 10], ["k1", 20]] }},
+}});
+assert.equal(mutBad.httpStatus, 400);
+
+host.db.close();
+"#,
+        host_url = format!("file://{}", dist_dir.join("server_host.mjs").display()),
+        srv_url = format!("file://{}", dist_dir.join("server.mjs").display()),
+        sql_path = dist_dir.join("schema.sql").to_str().unwrap(),
+    );
+    let node_out = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &node_check,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "node map wire check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

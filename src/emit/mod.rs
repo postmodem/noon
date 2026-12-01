@@ -78,7 +78,7 @@ fn build_server_mjs(
     let mut js = JsEmitter::new(tir, rir, vir, EmitSide::Server);
     let mut out = String::new();
     out.push_str(
-        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, floatCanon, floatFinite, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, listGet, listSlice, checkLimit, checkOffset, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
+        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, floatCanon, floatFinite, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, listGet, listSlice, checkLimit, checkOffset, NoonMap, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
     );
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n");
     out.push_str(
@@ -266,7 +266,7 @@ fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     let mut js = JsEmitter::new(tir, rir, vir, EmitSide::Client);
     let mut out = String::new();
     out.push_str(
-        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, floatCanon, floatFinite, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, listGet, listSlice, checkLimit, checkOffset, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
+        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, floatCanon, floatFinite, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, listGet, listSlice, checkLimit, checkOffset, NoonMap, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
     );
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
 

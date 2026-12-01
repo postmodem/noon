@@ -1,0 +1,95 @@
+error: type `Map<String, Int>` cannot be stored as a table column
+ --> tests/fail/v06_map_and_option_errors.12pm:7:12
+  |
+7 |   bad_col: Map<String, Int>
+  |            ^^^^^^^^^^^^^^^^ store relational key-value data in an `entity` table
+
+error: nested `Option<Option<Int>>` is not allowed
+  --> tests/fail/v06_map_and_option_errors.12pm:27:7
+   |
+27 |   _a: Option<Option<Int>>,
+   |       ^^^^^^^^^^^^^^^^^^^ use an explicit `enum` instead of nested `Option<Option<T>>`
+
+error: `Option<Unit>` is not allowed
+  --> tests/fail/v06_map_and_option_errors.12pm:28:7
+   |
+28 |   _b: Option<Unit>,
+   |       ^^^^^^^^^^^^ use a `Bool` or `enum` instead of `Option<Unit>`
+
+error: type `Float` cannot be used as a `Map` key
+  --> tests/fail/v06_map_and_option_errors.12pm:29:11
+   |
+29 |   _c: Map<Float, Int>,
+   |           ^^^^^ map keys must be `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, or a unit `enum`
+
+error: type `Task` cannot be used as a `Map` key
+  --> tests/fail/v06_map_and_option_errors.12pm:30:11
+   |
+30 |   _d: Map<Task, Int>,
+   |           ^^^^ use `Id<Task>` via `.id` as the `Map` key
+
+error: `Map` value type cannot be `Option<Int>`
+  --> tests/fail/v06_map_and_option_errors.12pm:31:19
+   |
+31 |   _e: Map<String, Option<Int>>,
+   |                   ^^^^^^^^^^^ use an explicit `enum` instead of nested `Option<Option<T>>`
+
+error: `Map` value type cannot be `Unit`
+  --> tests/fail/v06_map_and_option_errors.12pm:32:19
+   |
+32 |   _f: Map<String, Unit>
+   |                   ^^^^ use a `Bool` or `enum` instead of `Option<Unit>`
+
+error: client resource field `BadRes.leaked` cannot use server-only type `Map<Id<Secret>, Int>`
+  --> tests/fail/v06_map_and_option_errors.12pm:15:11
+   |
+15 |   leaked: Map<Id<Secret>, Int> = Map.empty
+   |           ^^^^^^^^^^^^^^^^^^^^ client resources cannot store server-only types
+
+error: cannot infer key and value types for `Map.empty`
+  --> tests/fail/v06_map_and_option_errors.12pm:38:8
+   |
+38 |   _u = Map.empty
+   |        ^^^^^^^^^ add a type annotation such as `m: Map<String, Int> = Map.empty`
+
+error: empty `()` is not allowed on zero-argument call `Map.empty`
+  --> tests/fail/v06_map_and_option_errors.12pm:39:17
+   |
+39 |   _p = Map.empty()
+   |                 ^^ write `Map.empty` without `()`
+
+error: nested `Option<Option<Int>>` is not allowed
+  --> tests/fail/v06_map_and_option_errors.12pm:40:13
+   |
+40 |   _nested = Some(opt)
+   |             ^^^^^^^^^ use an explicit `enum` instead of nested `Option<Option<T>>`
+
+error: cannot call `.set` on read-only parameter `param_map`
+  --> tests/fail/v06_map_and_option_errors.12pm:41:3
+   |
+41 |   param_map.set("k", 1)
+   |   ^^^^^^^^^^^^^^^^^^^^^ assign to a mutable local variable first, e.g. `next = param`
+
+error: map mutation `.set` cannot be used as a value
+  --> tests/fail/v06_map_and_option_errors.12pm:43:15
+   |
+43 |   _expr_val = local_m.set("a", 1)
+   |               ^^^^^^^^^^^^^^^^^^^ call it as a standalone statement on a mutable local `Map` variable
+
+error: `.group_by` key has type `Task`, which cannot be used as a `Map` key
+  --> tests/fail/v06_map_and_option_errors.12pm:44:35
+   |
+44 |   _bad_gb = tasks.group_by do |t| t end
+   |                                   ^ use `Id<Task>` via `.id` as the `Map` key
+
+error: `server action BadWireAction` cannot expose `Id<Secret>` across the wire
+  --> tests/fail/v06_map_and_option_errors.12pm:18:32
+   |
+18 | server action BadWireAction(m: Map<Id<Secret>, Int>) -> Int
+   |                                ^^^^^^^^^^^^^^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
+  --> tests/fail/v06_map_and_option_errors.12pm:55:10
+   |
+55 |     case Task.get(t.id)
+   |          ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries

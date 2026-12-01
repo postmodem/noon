@@ -1122,7 +1122,29 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                     true
                 }
+                "set" => {
+                    self.check_map_mut_op(MapMutOp::Set, target, args, expr.span);
+                    true
+                }
                 "remove" => {
+                    // Distinguish `map.remove(k)` from `entity.remove(Tag|Component)`.
+                    let is_map_target = match &target.kind {
+                        ExprKind::Var(vname) => self
+                            .lookup_any(vname)
+                            .is_some_and(|(_, b)| matches!(b.ty, Ty::Map(_, _))),
+                        ExprKind::Const(cname) => self
+                            .tir
+                            .const_by_name
+                            .get(cname)
+                            .is_some_and(|&i| matches!(self.tir.consts[i].ty, Ty::Map(_, _))),
+                        _ => args
+                            .first()
+                            .is_some_and(|a| !matches!(a.value.kind, ExprKind::TypeRef(_))),
+                    };
+                    if is_map_target {
+                        self.check_map_mut_op(MapMutOp::Remove, target, args, expr.span);
+                        return true;
+                    }
                     if args.len() != 1 || args[0].name.is_some() {
                         self.error(
                             "`.remove(...)` expects 1 positional `Component` or `Tag` argument",
@@ -1220,6 +1242,309 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 _ => false,
             },
             _ => false,
+        }
+    }
+
+    fn check_map_mut_op(&mut self, op: MapMutOp, target: &Expr, args: &[CallArg], span: Span) {
+        let op_name = match op {
+            MapMutOp::Set => ".set",
+            MapMutOp::Remove => ".remove",
+        };
+        if matches!(
+            self.kind,
+            ContextKind::View
+                | ContextKind::StaticRouteView
+                | ContextKind::Policy
+                | ContextKind::Predicate
+                | ContextKind::Const
+        ) {
+            self.error(
+                format!("map mutation `{op_name}` is not allowed in this context"),
+                span,
+                Some("mutate local `Map` variables inside `def`, `client def`, `derive`, `query`, `mutation`, `server action`, `seed`, `backfill`, or event handlers"),
+            );
+            return;
+        }
+        let (k_ty, v_ty) = match &target.kind {
+            ExprKind::Var(vname) => {
+                if let Some(b) = self.lookup_mut(vname) {
+                    b.used = true;
+                    if b.read_only {
+                        let kind_label = b.kind.label();
+                        self.error(
+                            format!("cannot call `{op_name}` on read-only {kind_label} `{vname}`"),
+                            span,
+                            Some("assign to a mutable local variable first, e.g. `next = param`"),
+                        );
+                        return;
+                    }
+                    b.mutated = true;
+                    let b_ty = b.ty.clone();
+                    match b_ty {
+                        Ty::Map(k, v) => (*k, *v),
+                        Ty::Error => return,
+                        other => {
+                            let disp = other.display(self.tir);
+                            self.error(
+                                format!("`{op_name}` requires a `Map<K, V>`, found `{disp}`"),
+                                target.span,
+                                None,
+                            );
+                            return;
+                        }
+                    }
+                } else {
+                    self.error(format!("unknown variable `{vname}`"), target.span, None);
+                    return;
+                }
+            }
+            _ => {
+                let _ = self.check_expr(target, None);
+                self.error(
+                    format!("`{op_name}` requires a mutable local `Map` variable"),
+                    target.span,
+                    Some("bind the map to a local variable first"),
+                );
+                return;
+            }
+        };
+
+        match op {
+            MapMutOp::Set => {
+                let params = vec![("key".into(), k_ty), ("value".into(), v_ty)];
+                self.check_call_args_against("Map.set", &params, args, span);
+            }
+            MapMutOp::Remove => {
+                let params = vec![("key".into(), k_ty)];
+                self.check_call_args_against("Map.remove", &params, args, span);
+            }
+        }
+        self.tir.map_mut_ops.insert(span, op);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_list_method_block(
+        &mut self,
+        target: &Expr,
+        method: &ast::Ident,
+        args: &[CallArg],
+        empty_parens: Option<Span>,
+        params: &[ast::Ident],
+        body: &Expr,
+        span: Span,
+    ) -> Ty {
+        match method.name.as_str() {
+            "group_by" => {
+                let t_ty = self.check_expr(target, None);
+                let elem_ty = match t_ty {
+                    Ty::List(inner) => *inner,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error(
+                            format!(
+                                "`.group_by` requires a list `[T]`, found `{}`",
+                                other.display(self.tir)
+                            ),
+                            target.span,
+                            None,
+                        );
+                        Ty::Error
+                    }
+                };
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".group_by", ep));
+                } else if !args.is_empty() {
+                    self.error("`.group_by` takes no parenthesized arguments", span, None);
+                }
+                if params.len() != 1 {
+                    self.error(
+                        format!(
+                            "`.group_by` block expects 1 parameter, found {}",
+                            params.len()
+                        ),
+                        span,
+                        None,
+                    );
+                    return Ty::Error;
+                }
+                self.push_scope();
+                let in_view = self.kind == ContextKind::View;
+                if in_view {
+                    self.in_view_each_depth += 1;
+                }
+                self.bind_loop_var(params[0].name.clone(), elem_ty.clone(), params[0].span);
+                let key_ty = self.check_expr(body, None);
+                if in_view {
+                    self.in_view_each_depth -= 1;
+                }
+                self.pop_scope();
+                if key_ty.is_error() || elem_ty.is_error() {
+                    return Ty::Error;
+                }
+                if !key_ty.is_valid_map_key_type(self.tir) {
+                    let hint = match &key_ty {
+                        Ty::Entity(i) => format!(
+                            "use `Id<{}>` via `.id` as the `Map` key",
+                            self.tir.entities[*i].name
+                        ),
+                        Ty::Scope(i) => format!(
+                            "use `Id<{}>` via `.id` as the `Map` key",
+                            self.tir.scopes[*i].name
+                        ),
+                        _ => "map keys must be `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, or a unit `enum`".to_string(),
+                    };
+                    self.error(
+                        format!(
+                            "`.group_by` key has type `{}`, which cannot be used as a `Map` key",
+                            key_ty.display(self.tir)
+                        ),
+                        body.span,
+                        Some(&hint),
+                    );
+                    return Ty::Error;
+                }
+                self.tir.map_key_kinds.insert(span, key_ty.map_key_kind());
+                Ty::Map(Box::new(key_ty), Box::new(Ty::List(Box::new(elem_ty))))
+            }
+            "sort_by" => {
+                let t_ty = self.check_expr(target, None);
+                let elem_ty = match t_ty {
+                    Ty::List(inner) => *inner,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error(
+                            format!(
+                                "`.sort_by` requires a list `[T]`, found `{}`",
+                                other.display(self.tir)
+                            ),
+                            target.span,
+                            None,
+                        );
+                        Ty::Error
+                    }
+                };
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".sort_by", ep));
+                }
+                let mut seen_desc = false;
+                let mut seen_nulls = false;
+                for arg in args {
+                    let Some(k) = &arg.name else {
+                        self.error(
+                            "`.sort_by` only accepts named `desc:` and `nulls:` options",
+                            arg.span,
+                            None,
+                        );
+                        continue;
+                    };
+                    match k.name.as_str() {
+                        "desc" => {
+                            if seen_desc {
+                                self.error("duplicate `desc:` option", k.span, None);
+                            }
+                            seen_desc = true;
+                            let dty = self.check_expr(&arg.value, Some(&Ty::Bool));
+                            if !dty.is_error() && dty != Ty::Bool {
+                                self.error(
+                                    format!(
+                                        "`desc:` has type `{}`, expected `Bool`",
+                                        dty.display(self.tir)
+                                    ),
+                                    arg.value.span,
+                                    None,
+                                );
+                            }
+                        }
+                        "nulls" => {
+                            if seen_nulls {
+                                self.error("duplicate `nulls:` option", k.span, None);
+                            }
+                            seen_nulls = true;
+                            match &arg.value.kind {
+                                ExprKind::EnumVariant {
+                                    enum_name,
+                                    variant,
+                                    args: vargs,
+                                    empty_parens: vep,
+                                } if enum_name.name == "Nulls"
+                                    && matches!(variant.name.as_str(), "First" | "Last") =>
+                                {
+                                    if let Some(ep) = vep {
+                                        self.errors.push(empty_parens_variant_diag(
+                                            &format!("Nulls::{}", variant.name),
+                                            *ep,
+                                        ));
+                                    } else if !vargs.is_empty() {
+                                        self.error(
+                                            format!("`Nulls::{}` takes no arguments", variant.name),
+                                            arg.value.span,
+                                            None,
+                                        );
+                                    }
+                                }
+                                _ => self.error(
+                                    "`nulls:` requires `Nulls::First` or `Nulls::Last`",
+                                    arg.value.span,
+                                    None,
+                                ),
+                            }
+                        }
+                        other => self.error(
+                            format!("unknown `.sort_by` option `{other}`"),
+                            k.span,
+                            Some("valid options are `desc:` and `nulls:`"),
+                        ),
+                    }
+                }
+                if params.len() != 1 {
+                    self.error(
+                        format!(
+                            "`.sort_by` block expects 1 parameter, found {}",
+                            params.len()
+                        ),
+                        span,
+                        None,
+                    );
+                    return Ty::Error;
+                }
+                self.push_scope();
+                let in_view = self.kind == ContextKind::View;
+                if in_view {
+                    self.in_view_each_depth += 1;
+                }
+                self.bind_loop_var(params[0].name.clone(), elem_ty.clone(), params[0].span);
+                let key_ty = self.check_expr(body, None);
+                if in_view {
+                    self.in_view_each_depth -= 1;
+                }
+                self.pop_scope();
+                if !key_ty.is_sortable_type(self.tir) {
+                    self.error(
+                        format!(
+                            "cannot sort by expression of type `{}`",
+                            key_ty.display(self.tir)
+                        ),
+                        body.span,
+                        None,
+                    );
+                }
+                if elem_ty.is_error() {
+                    Ty::Error
+                } else {
+                    Ty::List(Box::new(elem_ty))
+                }
+            }
+            _ => {
+                self.error(
+                    format!(
+                        "relational combinator `.{}` requires a table or `derive` source",
+                        method.name
+                    ),
+                    span,
+                    Some("start a query chain from `Table.in(scope)`, `Table.all`, or a relational `derive`"),
+                );
+                Ty::Error
+            }
         }
     }
 
@@ -2742,17 +3067,22 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Error
             }
-            ExprKind::MethodBlock { method, .. } => {
-                self.error(
-                    format!(
-                        "relational combinator `.{}` requires a table or `derive` source",
-                        method.name
-                    ),
-                    expr.span,
-                    Some("start a query chain from `Table.in(scope)`, `Table.all`, or a relational `derive`"),
-                );
-                Ty::Error
-            }
+            ExprKind::MethodBlock {
+                target,
+                method,
+                args,
+                empty_parens,
+                params,
+                body,
+            } => self.check_list_method_block(
+                target,
+                method,
+                args,
+                *empty_parens,
+                params,
+                body,
+                expr.span,
+            ),
         }
     }
 
@@ -3112,6 +3442,24 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ("OrderKey", "first") => {
                     return Ty::OrderKey;
                 }
+                ("Map", "empty") => {
+                    return match expected {
+                        Some(Ty::Map(k, v)) => {
+                            let mty = Ty::Map(k.clone(), v.clone());
+                            self.tir.map_key_kinds.insert(span, k.map_key_kind());
+                            self.tir.map_empty_tys.insert(span, mty.clone());
+                            mty
+                        }
+                        _ => {
+                            self.error(
+                                "cannot infer key and value types for `Map.empty`",
+                                span,
+                                Some("add a type annotation such as `m: Map<String, Int> = Map.empty`"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                }
                 ("Viewer", "current") => {
                     return self.check_viewer_current(span);
                 }
@@ -3206,7 +3554,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             return Ty::Error;
         }
         match (&t_ty, field.name.as_str()) {
-            (Ty::String | Ty::List(_), "length") => Ty::Int,
+            (Ty::String | Ty::List(_) | Ty::Map(_, _), "length") => Ty::Int,
+            (Ty::Map(k, _), "keys") => Ty::List(k.clone()),
+            (Ty::Map(_, v), "values") => Ty::List(v.clone()),
+            (Ty::Map(k, v), "entries") => Ty::List(Box::new(Ty::NamedTuple(vec![
+                ("key".to_string(), (**k).clone()),
+                ("value".to_string(), (**v).clone()),
+            ]))),
             (Ty::String, "trim" | "to_lower") => Ty::String,
             (Ty::String | Ty::List(_), "len") => {
                 self.error(
@@ -3730,6 +4084,21 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.uses_client = true;
                         return Ty::Bool;
                     }
+                    // `Map.empty()` empty-parens check.
+                    if type_name == "Map" && method.name == "empty" {
+                        if let Some(ep) = empty_parens {
+                            self.errors.push(empty_parens_call_diag("Map.empty", ep));
+                        } else if !args.is_empty() {
+                            self.error("`Map.empty` takes no arguments", span, None);
+                        }
+                        return match expected {
+                            Some(Ty::Map(k, v)) => {
+                                self.tir.map_key_kinds.insert(span, k.map_key_kind());
+                                Ty::Map(k.clone(), v.clone())
+                            }
+                            _ => Ty::Error,
+                        };
+                    }
                     // `ClientTag.clear()` in value expression position.
                     if method.name == "clear" && self.tir.tag_by_name.contains_key(type_name) {
                         self.error(
@@ -3896,6 +4265,33 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.check_call_args_against("List.push", &params, args, span);
                 Ty::Unit
             }
+            (Ty::Map(k, v), "get") => {
+                let params = vec![("key".into(), (**k).clone())];
+                self.check_call_args_against("Map.get", &params, args, span);
+                Ty::Option(v.clone())
+            }
+            (Ty::Map(k, _), "has?") => {
+                let params = vec![("key".into(), (**k).clone())];
+                self.check_call_args_against("Map.has?", &params, args, span);
+                Ty::Bool
+            }
+            (Ty::Map(_, _), "keys" | "values" | "entries" | "length") => {
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else {
+                    self.error(format!("`.{}` takes no arguments", method.name), span, None);
+                }
+                Ty::Error
+            }
+            (Ty::Map(_, _), "set" | "remove") => {
+                self.error(
+                    format!("map mutation `.{}` cannot be used as a value", method.name),
+                    span,
+                    Some("call it as a standalone statement on a mutable local `Map` variable"),
+                );
+                Ty::Error
+            }
             (Ty::Scope(s_idx), "has?") => self.check_has_tag(TableRef::Scope(*s_idx), args, span),
             (Ty::Entity(e_idx), "has?") => self.check_has_tag(TableRef::Entity(*e_idx), args, span),
             (Ty::Scope(s_idx), "get") => self.check_get_comp(TableRef::Scope(*s_idx), args, span),
@@ -4045,6 +4441,28 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             _ => None,
                         };
                         let ty = self.check_expr(&args[0].value, inner_exp);
+                        match &ty {
+                            Ty::Option(_) => {
+                                self.error(
+                                    format!(
+                                        "nested `Option<{}>` is not allowed",
+                                        ty.display(self.tir)
+                                    ),
+                                    span,
+                                    Some("use an explicit `enum` instead of nested `Option<Option<T>>`"),
+                                );
+                                return Ty::Error;
+                            }
+                            Ty::Unit => {
+                                self.error(
+                                    "`Option<Unit>` is not allowed",
+                                    span,
+                                    Some("use a `Bool` or `enum` instead of `Option<Unit>`"),
+                                );
+                                return Ty::Error;
+                            }
+                            _ => {}
+                        }
                         return Ty::Option(Box::new(ty));
                     }
                     "Ok" => {

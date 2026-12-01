@@ -14,8 +14,8 @@ use crate::sql_pred::{
     simplify_pred,
 };
 use crate::tir::{
-    CheckedStyle, ColumnInfo, DeriveKind, EnsureLookup, EntityOp, PolicyTarget, RelOrderKey,
-    RelSourceKind, RelStage, RelationalQuery, TableRef, TirProgram, Ty,
+    CheckedStyle, ColumnInfo, DeriveKind, EnsureLookup, EntityOp, MapMutOp, PolicyTarget,
+    RelOrderKey, RelSourceKind, RelStage, RelationalQuery, TableRef, TirProgram, Ty,
 };
 use crate::vir::{CssLayer, VirProgram, class_for, prop_to_css_decls, style_state_layer_pseudo};
 
@@ -1921,7 +1921,14 @@ impl<'a> JsEmitter<'a> {
                             ));
                     }
                     _ => {
-                        out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+                        if self.ty_contains_map(pty) {
+                            let spec = self.emit_ty_spec(pty);
+                            out.push_str(&format!(
+                                "  if (!__validateVal(__args[{pname:?}], {spec})) throw new Error(\"InvalidMapArg\");\n  const {pname} = hydrateWireVal(__args[{pname:?}], {spec});\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+                        }
                     }
                 }
             }
@@ -1988,6 +1995,8 @@ impl<'a> JsEmitter<'a> {
         result = { httpStatus: 404, body: { status: "not_found" } };
       } else if (err instanceof __NoonDenied) {
         result = { httpStatus: 403, body: { status: "denied" } };
+      } else if (err && err.message === "InvalidMapArg") {
+        result = { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
       } else if (err && (err.errcode === 2067 || err.errcode === 1555)) {
         result = { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
       } else if (err && err.errcode === 787) {
@@ -2156,6 +2165,17 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    case \"option\": return v === null || __validateVal(v, spec.inner);\n");
         out.push_str("    case \"result\": return v !== null && typeof v === \"object\" && ((v.__tag === \"Ok\" && __validateVal(v.value, spec.ok)) || (v.__tag === \"Err\" && __validateVal(v.value, spec.err)));\n");
         out.push_str("    case \"list\": return Array.isArray(v) && v.every((x) => __validateVal(x, spec.inner));\n");
+        out.push_str("    case \"map\": {\n");
+        out.push_str("      if (!Array.isArray(v)) return false;\n");
+        out.push_str("      const __seen = new Set();\n");
+        out.push_str("      for (const pair of v) {\n");
+        out.push_str("        if (!Array.isArray(pair) || pair.length !== 2) return false;\n");
+        out.push_str("        if (!__validateVal(pair[0], spec.key) || !__validateVal(pair[1], spec.val)) return false;\n");
+        out.push_str("        if (__seen.has(pair[0])) return false;\n");
+        out.push_str("        __seen.add(pair[0]);\n");
+        out.push_str("      }\n");
+        out.push_str("      return true;\n");
+        out.push_str("    }\n");
         out.push_str("    case \"record\": return v !== null && typeof v === \"object\" && !Array.isArray(v) && spec.fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
         out.push_str(
             "    case \"unit_enum\": return typeof v === \"string\" && spec.variants.includes(v);\n",
@@ -2178,6 +2198,14 @@ impl<'a> JsEmitter<'a> {
         );
         out.push_str("    case \"result\": return v.__tag === \"Ok\" ? { __tag: \"Ok\", value: __projectVal(v.value, spec.ok) } : { __tag: \"Err\", value: __projectVal(v.value, spec.err) };\n");
         out.push_str("    case \"list\": return v.map((x) => __projectVal(x, spec.inner));\n");
+        out.push_str("    case \"map\": {\n");
+        out.push_str("      if (v instanceof NoonMap) {\n");
+        out.push_str(
+            "        return v.keys().map((k) => [k, __projectVal(v._map.get(k), spec.val)]);\n",
+        );
+        out.push_str("      }\n");
+        out.push_str("      return Array.isArray(v) ? v.map(([k, val]) => [k, __projectVal(val, spec.val)]) : [];\n");
+        out.push_str("    }\n");
         out.push_str("    case \"record\": {\n");
         out.push_str("      const o = {};\n");
         out.push_str("      for (const [n, s] of spec.fields) o[n] = __projectVal(v[n], s);\n");
@@ -2202,6 +2230,12 @@ impl<'a> JsEmitter<'a> {
         out.push_str(
             "    case \"list\": return v.map((x) => __serializeSeedResult(x, spec.inner));\n",
         );
+        out.push_str("    case \"map\": {\n");
+        out.push_str("      if (v instanceof NoonMap) {\n");
+        out.push_str("        return v.keys().map((k) => [k, __serializeSeedResult(v._map.get(k), spec.val)]);\n");
+        out.push_str("      }\n");
+        out.push_str("      return Array.isArray(v) ? v.map(([k, val]) => [k, __serializeSeedResult(val, spec.val)]) : [];\n");
+        out.push_str("    }\n");
         out.push_str("    case \"record\": {\n");
         out.push_str("      const o = {};\n");
         out.push_str(
@@ -2245,6 +2279,11 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    }\n");
         out.push_str("    case \"option\": return v === null ? null : __resolveSeedVal(__host, v, spec.inner, seedName, pname);\n");
         out.push_str("    case \"list\": return v.map((x) => __resolveSeedVal(__host, x, spec.inner, seedName, pname));\n");
+        out.push_str("    case \"map\": {\n");
+        out.push_str("      if (v instanceof NoonMap) { v._shared = true; return v; }\n");
+        out.push_str("      const entries = v.map(([k, val]) => [k, __resolveSeedVal(__host, val, spec.val, seedName, pname)]);\n");
+        out.push_str("      return NoonMap.fromEntries(spec.key_kind, entries, true);\n");
+        out.push_str("    }\n");
         out.push_str("    case \"record\": {\n");
         out.push_str("      const o = {};\n");
         out.push_str("      for (const [n, s] of spec.fields) o[n] = __resolveSeedVal(__host, v[n], s, seedName, pname);\n");
@@ -2259,6 +2298,63 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    default: return v;\n");
         out.push_str("  }\n}\n\n");
         out
+    }
+
+    fn ty_contains_map(&self, ty: &Ty) -> bool {
+        let mut visited_s = HashSet::new();
+        let mut visited_e = HashSet::new();
+        self.ty_contains_map_rec(ty, &mut visited_s, &mut visited_e)
+    }
+
+    fn ty_contains_map_rec(
+        &self,
+        ty: &Ty,
+        visited_s: &mut HashSet<usize>,
+        visited_e: &mut HashSet<usize>,
+    ) -> bool {
+        match ty {
+            Ty::Map(_, _) => true,
+            Ty::Option(i) | Ty::List(i) | Ty::Stamped(i) => {
+                self.ty_contains_map_rec(i, visited_s, visited_e)
+            }
+            Ty::Result(a, b) => {
+                self.ty_contains_map_rec(a, visited_s, visited_e)
+                    || self.ty_contains_map_rec(b, visited_s, visited_e)
+            }
+            Ty::NamedTuple(fs) => fs
+                .iter()
+                .any(|(_, t)| self.ty_contains_map_rec(t, visited_s, visited_e)),
+            Ty::Struct(i) => {
+                if !visited_s.insert(*i) {
+                    return false;
+                }
+                self.tir.structs[*i]
+                    .fields
+                    .iter()
+                    .any(|(_, t, _)| self.ty_contains_map_rec(t, visited_s, visited_e))
+            }
+            Ty::Enum(i) => {
+                if !visited_e.insert(*i) {
+                    return false;
+                }
+                self.tir.enums[*i].variants.iter().any(|v| {
+                    v.fields
+                        .iter()
+                        .any(|(_, t, _)| self.ty_contains_map_rec(t, visited_s, visited_e))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_map_receiver(&mut self, target: &Expr) -> String {
+        if let ExprKind::Var(name) = &target.kind
+            && !self.tir.zero_arg_def_calls.contains_key(&target.span)
+            && !self.tir.zero_arg_predicate_calls.contains_key(&target.span)
+        {
+            return name.clone();
+        }
+        self.emit_expr(target)
     }
 
     fn emit_ty_spec(&self, ty: &Ty) -> String {
@@ -2282,6 +2378,12 @@ impl<'a> JsEmitter<'a> {
                 self.emit_ty_spec(err)
             ),
             Ty::List(inner) => format!("{{ k: \"list\", inner: {} }}", self.emit_ty_spec(inner)),
+            Ty::Map(k, v) => format!(
+                "{{ k: \"map\", key_kind: {:?}, key: {}, val: {} }}",
+                k.map_key_kind(),
+                self.emit_ty_spec(k),
+                self.emit_ty_spec(v)
+            ),
             Ty::NamedTuple(fs) => {
                 let parts: Vec<String> = fs
                     .iter()
@@ -2479,8 +2581,11 @@ impl<'a> JsEmitter<'a> {
     }
   }
 
-  // Resolve synced entity/scope parameters with Action::Read BEFORE evaluating policy ActionName.
-  const resolvedArgs = { ...rawArgs };
+  // Hydrate validated wire arguments (e.g. NoonMap) and resolve synced entity/scope parameters BEFORE policy ActionName.
+  const resolvedArgs = {};
+  for (const [pname, pspec] of desc.params) {
+    resolvedArgs[pname] = hydrateWireVal(rawArgs[pname], pspec);
+  }
   for (const r of desc.resolvers) {
     const row = __srvGetRow(__host, r.sql, r.table, rawArgs[r.name]);
     if (!row || !r.policy(__host, __viewer, "read", row)) {
@@ -3838,6 +3943,22 @@ impl<'a> JsEmitter<'a> {
                 if let Some(&op) = self.tir.entity_ops.get(&e.span) {
                     return self.emit_entity_op_stmt(op, e, indent);
                 }
+                if let Some(&map_op) = self.tir.map_mut_ops.get(&e.span)
+                    && let ExprKind::MethodCall { target, args, .. } = &e.kind
+                    && let ExprKind::Var(vname) = &target.kind
+                {
+                    return match map_op {
+                        MapMutOp::Set => {
+                            let k_js = self.emit_expr(&args[0].value);
+                            let v_js = self.emit_expr(&args[1].value);
+                            format!("{pad}{vname} = {vname}.set({k_js}, {v_js});")
+                        }
+                        MapMutOp::Remove => {
+                            let k_js = self.emit_expr(&args[0].value);
+                            format!("{pad}{vname} = {vname}.remove({k_js});")
+                        }
+                    };
+                }
                 match &e.kind {
                     ExprKind::If {
                         cond,
@@ -4446,11 +4567,21 @@ impl<'a> JsEmitter<'a> {
                     }
                 } else if self.tir.zero_arg_predicate_calls.contains_key(&expr.span) {
                     format!("pred_{}(__host)", js_ident(name))
+                } else if matches!(self.lookup_var_ty(name), Some(Ty::Map(_, _))) {
+                    format!("shareMap({name})")
                 } else {
                     name.clone()
                 }
             }
-            ExprKind::Const(name) => name.clone(),
+            ExprKind::Const(name) => {
+                if let Some(&c_idx) = self.tir.const_by_name.get(name)
+                    && matches!(self.tir.consts[c_idx].ty, Ty::Map(_, _))
+                {
+                    format!("shareMap({name})")
+                } else {
+                    name.clone()
+                }
+            }
             ExprKind::TypeRef(name) => {
                 if self.tir.zero_arg_derive_calls.contains_key(&expr.span) {
                     if self.side == EmitSide::Server && !self.in_view_or_compute {
@@ -4610,6 +4741,15 @@ impl<'a> JsEmitter<'a> {
                             };
                         }
                         ("OrderKey", "first") => return "OrderKey.first()".to_string(),
+                        ("Map", "empty") => {
+                            let kk = self
+                                .tir
+                                .map_key_kinds
+                                .get(&expr.span)
+                                .copied()
+                                .unwrap_or("str");
+                            return format!("NoonMap.empty({kk:?})");
+                        }
                         ("Viewer", "current") => {
                             return if self.side == EmitSide::Server && !self.in_view_or_compute {
                                 "(__viewer ? __viewer.user : null)".to_string()
@@ -4638,7 +4778,23 @@ impl<'a> JsEmitter<'a> {
                 }
 
                 let t_ty = self.infer_expr_ty(target);
+                if matches!(t_ty, Ty::Map(_, _)) {
+                    let recv = self.emit_map_receiver(target);
+                    match field.name.as_str() {
+                        "length" => return format!("({recv}).length"),
+                        "keys" => return format!("({recv}).keys()"),
+                        "values" => return format!("({recv}).values()"),
+                        "entries" => return format!("({recv}).entries()"),
+                        _ => {}
+                    }
+                }
                 let t_js = self.emit_expr(target);
+
+                // FK `.id` fix: always emit `idOf(<target>)` for `Entity` or `Scope` targets
+                // so both hydrated rows and raw UUID FK strings yield `Id<T>`.
+                if field.name == "id" && matches!(t_ty, Ty::Entity(_) | Ty::Scope(_)) {
+                    return format!("idOf({t_js})");
+                }
 
                 match field.name.as_str() {
                     "length" | "len" => {
@@ -4674,7 +4830,12 @@ impl<'a> JsEmitter<'a> {
                         field.name
                     );
                 }
-                format!("({t_js}).{}", field.name)
+                let field_access = format!("({t_js}).{}", field.name);
+                if matches!(self.infer_expr_ty(expr), Ty::Map(_, _)) {
+                    format!("shareMap({field_access})")
+                } else {
+                    field_access
+                }
             }
             ExprKind::MethodCall {
                 target,
@@ -4686,20 +4847,32 @@ impl<'a> JsEmitter<'a> {
             ExprKind::CallAction { name, args, .. } => {
                 let a_idx = self.tir.server_action_by_name[&name.name];
                 let params = self.tir.server_actions[a_idx].params.clone();
+                let ret_ty = self.tir.server_actions[a_idx].ret.clone();
                 let obj = self.emit_named_arg_object(&params, args);
-                format!(
+                let call = format!(
                     "(await __ctx.host.dispatchAction({:?}, {obj}, __ctx.inv))",
                     name.name
-                )
+                );
+                if self.ty_contains_map(&ret_ty) {
+                    let spec = self.emit_ty_spec(&ret_ty);
+                    format!("hydrateWireVal({call}, {spec})")
+                } else {
+                    call
+                }
             }
             ExprKind::Ensure { target, args } => self.emit_ensure_expr(target, args, expr.span),
             ExprKind::Apply { name, args, .. } => self.emit_apply_expr(name, args),
             ExprKind::Index { target, index } => {
-                format!(
+                let idx_js = format!(
                     "listGet({}, {})",
                     self.emit_expr(target),
                     self.emit_expr(index)
-                )
+                );
+                if matches!(self.infer_expr_ty(expr), Ty::Map(_, _)) {
+                    format!("shareMap({idx_js})")
+                } else {
+                    idx_js
+                }
             }
             ExprKind::If {
                 cond,
@@ -4781,6 +4954,67 @@ impl<'a> JsEmitter<'a> {
                     out.push_str("})()");
                 }
                 out
+            }
+            ExprKind::MethodBlock {
+                target,
+                method,
+                args,
+                params,
+                body,
+                ..
+            } => self.emit_list_method_block(target, method, args, params, body, expr.span),
+            _ => "null".to_string(),
+        }
+    }
+
+    fn emit_list_method_block(
+        &mut self,
+        target: &Expr,
+        method: &ast::Ident,
+        args: &[CallArg],
+        params: &[ast::Ident],
+        body: &Expr,
+        span: crate::source::Span,
+    ) -> String {
+        let t_ty = self.infer_expr_ty(target);
+        let elem_ty = match t_ty {
+            Ty::List(inner) => *inner,
+            _ => Ty::Error,
+        };
+        let t_js = self.emit_expr(target);
+        let p = params.first().map(|id| id.name.as_str()).unwrap_or("__x");
+        match method.name.as_str() {
+            "group_by" => {
+                let kk = self.tir.map_key_kinds.get(&span).copied().unwrap_or("str");
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("groupBy({t_js}, {kk:?}, ({p}) => ({body_js}))")
+            }
+            "sort_by" => {
+                let mut desc_js = "false".to_string();
+                let mut nulls_first = false;
+                for arg in args {
+                    if let Some(k) = &arg.name {
+                        match k.name.as_str() {
+                            "desc" => desc_js = self.emit_expr(&arg.value),
+                            "nulls" => {
+                                if let ExprKind::EnumVariant { variant, .. } = &arg.value.kind
+                                    && variant.name == "First"
+                                {
+                                    nulls_first = true;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("sortBy({t_js}, ({p}) => ({body_js}), {desc_js}, {nulls_first})")
             }
             _ => "null".to_string(),
         }
@@ -4931,6 +5165,11 @@ impl<'a> JsEmitter<'a> {
                 format!("({t_js}).push({v})")
             }
             "has?" => {
+                if matches!(t_ty, Ty::Map(_, _)) {
+                    let recv = self.emit_map_receiver(target);
+                    let k_js = self.emit_expr(&args[0].value);
+                    return format!("({recv}).has({k_js})");
+                }
                 if let ExprKind::TypeRef(tag_name) = &args[0].value.kind {
                     let t_idx = self.tir.tag_by_name[tag_name];
                     if self.tir.tags[t_idx].tier == TagTier::Client {
@@ -4945,6 +5184,11 @@ impl<'a> JsEmitter<'a> {
                 "false".to_string()
             }
             "get" => {
+                if matches!(t_ty, Ty::Map(_, _)) {
+                    let recv = self.emit_map_receiver(target);
+                    let k_js = self.emit_expr(&args[0].value);
+                    return format!("({recv}).get({k_js})");
+                }
                 if let ExprKind::TypeRef(comp_name) = &args[0].value.kind {
                     if self.side == EmitSide::Server && !self.in_view_or_compute {
                         let csql = sql_table_name(comp_name);
@@ -5354,6 +5598,14 @@ impl<'a> JsEmitter<'a> {
                 if let ExprKind::TypeRef(tname) = &target.kind {
                     match (tname.as_str(), field.name.as_str()) {
                         ("OrderKey", "first") => return Ty::OrderKey,
+                        ("Map", "empty") => {
+                            return self
+                                .tir
+                                .map_empty_tys
+                                .get(&expr.span)
+                                .cloned()
+                                .unwrap_or(Ty::Error);
+                        }
                         ("Instant", "now") => return Ty::Instant,
                         ("Viewer", "current") => {
                             return self
@@ -5384,6 +5636,20 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
                 let t_ty = self.infer_expr_ty_with_env(target, extra);
+                if let Ty::Map(k, v) = &t_ty {
+                    match field.name.as_str() {
+                        "keys" => return Ty::List(k.clone()),
+                        "values" => return Ty::List(v.clone()),
+                        "entries" => {
+                            return Ty::List(Box::new(Ty::NamedTuple(vec![
+                                ("key".to_string(), (**k).clone()),
+                                ("value".to_string(), (**v).clone()),
+                            ])));
+                        }
+                        "length" => return Ty::Int,
+                        _ => {}
+                    }
+                }
                 match field.name.as_str() {
                     "length" | "len" | "to_i" | "floor" | "ceil" | "round" | "to_ms" => {
                         return Ty::Int;
@@ -5531,6 +5797,10 @@ impl<'a> JsEmitter<'a> {
                     "has?" => Ty::Bool,
                     "slice" => self.infer_expr_ty_with_env(target, extra),
                     "get" => {
+                        let recv_ty = self.infer_expr_ty_with_env(target, extra);
+                        if let Ty::Map(_, v) = recv_ty {
+                            return Ty::Option(v);
+                        }
                         if let Some(a0) = args.first()
                             && let ExprKind::TypeRef(cname) = &a0.value.kind
                             && let Some(&c_idx) = self.tir.component_by_name.get(cname)
@@ -5540,6 +5810,31 @@ impl<'a> JsEmitter<'a> {
                             Ty::Error
                         }
                     }
+                    _ => Ty::Error,
+                }
+            }
+            ExprKind::MethodBlock {
+                target,
+                method,
+                params,
+                body,
+                ..
+            } => {
+                let recv_ty = self.infer_expr_ty_with_env(target, extra);
+                match method.name.as_str() {
+                    "group_by" => {
+                        if let Ty::List(elem_ty) = recv_ty {
+                            let mut sub_env = extra.to_vec();
+                            if let Some(p) = params.first() {
+                                sub_env.push((p.name.clone(), (*elem_ty).clone()));
+                            }
+                            let k_ty = self.infer_expr_ty_with_env(body, &sub_env);
+                            Ty::Map(Box::new(k_ty), Box::new(Ty::List(elem_ty)))
+                        } else {
+                            Ty::Error
+                        }
+                    }
+                    "sort_by" => recv_ty,
                     _ => Ty::Error,
                 }
             }

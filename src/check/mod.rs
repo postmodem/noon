@@ -920,7 +920,20 @@ fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             ast::ItemKind::ClientResource(r) => {
                 if let Some(&idx) = tir.client_resource_by_name.get(&r.name.name) {
                     let fields = tir.client_resources[idx].fields.clone();
-                    for (ast_f, (_, ty)) in r.fields.iter().zip(fields.iter()) {
+                    for (ast_f, (fname, ty)) in r.fields.iter().zip(fields.iter()) {
+                        if !ty.is_error() && is_server_only_type(tir, ty) {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "client resource field `{}.{fname}` cannot use server-only type `{}`",
+                                        r.name.name,
+                                        ty.display(tir)
+                                    ),
+                                    ast_f.ty.span,
+                                )
+                                .label("client resources cannot store server-only types"),
+                            );
+                        }
                         if let Some(def_expr) = &ast_f.default {
                             let mut ctx =
                                 expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
@@ -1009,12 +1022,20 @@ fn resolve_columns(
         }
         let ty = resolve_type(tir, &c.ty, errors);
         if !ty.is_error() && !is_valid_column_type(tir, &ty, false) {
+            let hint = if matches!(ty, Ty::Map(_, _)) {
+                "store relational key-value data in an `entity` table"
+            } else {
+                "use primitives, `Instant`, `OrderKey`, `Id<T>`, entity links, unit `enum`, or `Option<T>`"
+            };
             errors.push(
                 Diagnostic::new(
-                    format!("type `{}` cannot be stored as a table column", ty.display(tir)),
+                    format!(
+                        "type `{}` cannot be stored as a table column",
+                        ty.display(tir)
+                    ),
                     c.ty.span,
                 )
-                .label("use primitives, `Instant`, `OrderKey`, `Id<T>`, entity links, unit `enum`, or `Option<T>`"),
+                .label(hint),
             );
         }
         if c.modifier == ColumnModifier::Stamped && c.default.is_some() {
@@ -1198,6 +1219,12 @@ pub(crate) fn resolve_type(
                         .label("compile-time enums, `Color`, and `Public` are only valid in their designated syntax positions"),
                     );
                     Ty::Error
+                } else if name == "Map" {
+                    errors.push(
+                        Diagnostic::new("`Map` requires 2 type arguments `Map<K, V>`", ty.span)
+                            .label("write `Map<K, V>` with key and value types"),
+                    );
+                    Ty::Error
                 } else if name == "ServerField" {
                     errors.push(
                         Diagnostic::new("`ServerField` is not supported", ty.span)
@@ -1251,7 +1278,92 @@ pub(crate) fn resolve_type(
                     ));
                     return Ty::Error;
                 }
-                Ty::Option(Box::new(resolve_type(tir, &args[0], errors)))
+                let inner = resolve_type(tir, &args[0], errors);
+                match inner {
+                    Ty::Option(_) => {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "nested `{}` is not allowed",
+                                    Ty::Option(Box::new(inner)).display(tir)
+                                ),
+                                ty.span,
+                            )
+                            .label("use an explicit `enum` instead of nested `Option<Option<T>>`"),
+                        );
+                        Ty::Error
+                    }
+                    Ty::Unit => {
+                        errors.push(
+                            Diagnostic::new("`Option<Unit>` is not allowed", ty.span)
+                                .label("use a `Bool` or `enum` instead of `Option<Unit>`"),
+                        );
+                        Ty::Error
+                    }
+                    other => Ty::Option(Box::new(other)),
+                }
+            }
+            "Map" => {
+                if args.len() != 2 {
+                    errors.push(Diagnostic::new(
+                        "`Map<K, V>` takes 2 type arguments",
+                        ty.span,
+                    ));
+                    return Ty::Error;
+                }
+                let k_ty = resolve_type(tir, &args[0], errors);
+                let v_ty = resolve_type(tir, &args[1], errors);
+                let mut ok = true;
+                if !k_ty.is_error() && !k_ty.is_valid_map_key_type(tir) {
+                    let hint = match &k_ty {
+                        Ty::Entity(i) => format!(
+                            "use `Id<{}>` via `.id` as the `Map` key",
+                            tir.entities[*i].name
+                        ),
+                        Ty::Scope(i) => format!(
+                            "use `Id<{}>` via `.id` as the `Map` key",
+                            tir.scopes[*i].name
+                        ),
+                        _ => "map keys must be `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, or a unit `enum`".to_string(),
+                    };
+                    errors.push(
+                        Diagnostic::new(
+                            format!("type `{}` cannot be used as a `Map` key", k_ty.display(tir)),
+                            args[0].span,
+                        )
+                        .label(hint),
+                    );
+                    ok = false;
+                }
+                if !v_ty.is_error() {
+                    match &v_ty {
+                        Ty::Option(_) => {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!("`Map` value type cannot be `{}`", v_ty.display(tir)),
+                                    args[1].span,
+                                )
+                                .label(
+                                    "use an explicit `enum` instead of nested `Option<Option<T>>`",
+                                ),
+                            );
+                            ok = false;
+                        }
+                        Ty::Unit => {
+                            errors.push(
+                                Diagnostic::new("`Map` value type cannot be `Unit`", args[1].span)
+                                    .label("use a `Bool` or `enum` instead of `Option<Unit>`"),
+                            );
+                            ok = false;
+                        }
+                        _ => {}
+                    }
+                }
+                if ok {
+                    Ty::Map(Box::new(k_ty), Box::new(v_ty))
+                } else {
+                    Ty::Error
+                }
             }
             "Result" => {
                 if args.len() != 2 {
@@ -1286,7 +1398,7 @@ pub(crate) fn resolve_type(
             _ => {
                 errors.push(
                     Diagnostic::new(format!("unknown generic type `{name}`"), ty.span)
-                        .label("built-in generics are `Id<T>`, `Option<T>`, `Result<T, E>`, and `Stamped<T>`"),
+                        .label("built-in generics are `Id<T>`, `Map<K, V>`, `Option<T>`, `Result<T, E>`, and `Stamped<T>`"),
                 );
                 Ty::Error
             }
@@ -2783,6 +2895,8 @@ fn forbidden_seed_type_rec(
         Ty::Option(inner) | Ty::List(inner) => {
             forbidden_seed_type_rec(tir, inner, false, visited_structs, visited_enums)
         }
+        Ty::Map(k, v) => forbidden_seed_type_rec(tir, k, false, visited_structs, visited_enums)
+            .or_else(|| forbidden_seed_type_rec(tir, v, false, visited_structs, visited_enums)),
         Ty::NamedTuple(fs) => fs.iter().find_map(|(_, t)| {
             forbidden_seed_type_rec(tir, t, false, visited_structs, visited_enums)
         }),
@@ -3618,7 +3732,7 @@ fn is_server_only_type_rec(
         Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
             is_server_only_type_rec(tir, inner, visited_structs, visited_enums)
         }
-        Ty::Result(a, b) => {
+        Ty::Result(a, b) | Ty::Map(a, b) => {
             is_server_only_type_rec(tir, a, visited_structs, visited_enums)
                 || is_server_only_type_rec(tir, b, visited_structs, visited_enums)
         }
@@ -3665,7 +3779,7 @@ fn contains_viewer_type_rec(
         Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
             contains_viewer_type_rec(tir, inner, visited_structs, visited_enums)
         }
-        Ty::Result(a, b) => {
+        Ty::Result(a, b) | Ty::Map(a, b) => {
             contains_viewer_type_rec(tir, a, visited_structs, visited_enums)
                 || contains_viewer_type_rec(tir, b, visited_structs, visited_enums)
         }
@@ -3717,8 +3831,10 @@ fn forbidden_wire_type_rec(
         Ty::Option(inner) | Ty::List(inner) => {
             forbidden_wire_type_rec(tir, inner, visited_structs, visited_enums)
         }
-        Ty::Result(a, b) => forbidden_wire_type_rec(tir, a, visited_structs, visited_enums)
-            .or_else(|| forbidden_wire_type_rec(tir, b, visited_structs, visited_enums)),
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            forbidden_wire_type_rec(tir, a, visited_structs, visited_enums)
+                .or_else(|| forbidden_wire_type_rec(tir, b, visited_structs, visited_enums))
+        }
         Ty::NamedTuple(fs) => fs
             .iter()
             .find_map(|(_, t)| forbidden_wire_type_rec(tir, t, visited_structs, visited_enums)),

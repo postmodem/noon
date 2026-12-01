@@ -1,0 +1,63 @@
+server entity Secret
+  token: String
+end
+
+synced entity Task
+  title: String
+  bad_col: Map<String, Int>
+end
+
+policy Task
+  allow Action::Read, for: Public
+end
+
+client resource BadRes
+  leaked: Map<Id<Secret>, Int> = Map.empty
+end
+
+server action BadWireAction(m: Map<Id<Secret>, Int>) -> Int
+  m.length
+end
+
+policy BadWireAction
+  allow Action::Call, for: Public
+end
+
+def bad_types(
+  _a: Option<Option<Int>>,
+  _b: Option<Unit>,
+  _c: Map<Float, Int>,
+  _d: Map<Task, Int>,
+  _e: Map<String, Option<Int>>,
+  _f: Map<String, Unit>
+) -> Int
+  0
+end
+
+def bad_ops(param_map: Map<String, Int>, opt: Option<Int>, tasks: [Task]) -> Int
+  _u = Map.empty
+  _p = Map.empty()
+  _nested = Some(opt)
+  param_map.set("k", 1)
+  local_m: Map<String, Int> = Map.empty
+  _expr_val = local_m.set("a", 1)
+  _bad_gb = tasks.group_by do |t| t end
+  local_m.length
+end
+
+derive AllTasks
+  Task.all
+end
+
+view BadView
+  tasks = AllTasks
+  _m = tasks.group_by do |t|
+    case Task.get(t.id)
+    when Some(x) then x.title
+    when None then ""
+    end
+  end
+  Main(Layout::Column) do
+    P("ok")
+  end
+end

@@ -150,6 +150,186 @@ export function checkOffset(n) {
   return n;
 }
 
+function mapKeyCmp(keyKind) {
+  if (keyKind === "num") {
+    return (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  }
+  if (keyKind === "bool") {
+    return (a, b) => (a === b ? 0 : a ? 1 : -1);
+  }
+  return strCmp;
+}
+
+export class NoonMap {
+  constructor(keyKind, entriesMap = null, shared = false) {
+    this._keyKind = keyKind;
+    this._cmp = mapKeyCmp(keyKind);
+    this._map = entriesMap ? entriesMap : new Map();
+    this._shared = shared;
+  }
+
+  static empty(keyKind) {
+    return new NoonMap(keyKind);
+  }
+
+  static fromEntries(keyKind, entries, shared = false) {
+    const m = new Map();
+    for (const [k, v] of entries) {
+      m.set(k, v);
+    }
+    return new NoonMap(keyKind, m, shared);
+  }
+
+  set(k, v) {
+    if (this._shared) {
+      const next = new Map(this._map);
+      next.set(k, v);
+      return new NoonMap(this._keyKind, next, false);
+    }
+    this._map.set(k, v);
+    return this;
+  }
+
+  remove(k) {
+    if (this._shared) {
+      if (!this._map.has(k)) return this;
+      const next = new Map(this._map);
+      next.delete(k);
+      return new NoonMap(this._keyKind, next, false);
+    }
+    this._map.delete(k);
+    return this;
+  }
+
+  get(k) {
+    if (!this._map.has(k)) return null;
+    const v = this._map.get(k);
+    if (v instanceof NoonMap) v._shared = true;
+    return v;
+  }
+
+  has(k) {
+    return this._map.has(k);
+  }
+
+  get length() {
+    return this._map.size;
+  }
+
+  keys() {
+    return Array.from(this._map.keys()).sort(this._cmp);
+  }
+
+  values() {
+    return this.keys().map((k) => {
+      const v = this._map.get(k);
+      if (v instanceof NoonMap) v._shared = true;
+      return v;
+    });
+  }
+
+  entries() {
+    return this.keys().map((k) => {
+      const v = this._map.get(k);
+      if (v instanceof NoonMap) v._shared = true;
+      return { key: k, value: v };
+    });
+  }
+
+  toJSON() {
+    return this.keys().map((k) => [k, this._map.get(k)]);
+  }
+}
+
+export function shareMap(v) {
+  if (v instanceof NoonMap) v._shared = true;
+  return v;
+}
+
+export function groupBy(xs, keyKind, keyFn) {
+  const m = new Map();
+  for (let i = 0; i < xs.length; i++) {
+    const item = xs[i];
+    const k = keyFn(item);
+    let bucket = m.get(k);
+    if (!bucket) {
+      bucket = [];
+      m.set(k, bucket);
+    }
+    bucket.push(item);
+  }
+  return new NoonMap(keyKind, m, false);
+}
+
+export function sortBy(xs, keyFn, desc = false, nullsFirst = false) {
+  const decorated = new Array(xs.length);
+  for (let i = 0; i < xs.length; i++) {
+    decorated[i] = [xs[i], keyFn(xs[i]), i];
+  }
+  decorated.sort((a, b) => {
+    const ka = a[1];
+    const kb = b[1];
+    if (ka == null && kb == null) return a[2] - b[2];
+    if (ka == null) return nullsFirst ? -1 : 1;
+    if (kb == null) return nullsFirst ? 1 : -1;
+    let c;
+    if (typeof ka === "string") {
+      c = strCmp(ka, kb);
+    } else if (ka < kb) {
+      c = -1;
+    } else if (ka > kb) {
+      c = 1;
+    } else {
+      c = 0;
+    }
+    if (c !== 0) return desc ? -c : c;
+    return a[2] - b[2];
+  });
+  return decorated.map((d) => d[0]);
+}
+
+export function hydrateWireVal(v, spec) {
+  if (v === null || v === undefined || !spec) return v ?? null;
+  switch (spec.k) {
+    case "map": {
+      if (v instanceof NoonMap) {
+        v._shared = true;
+        return v;
+      }
+      const entries = [];
+      for (const [k, val] of v) {
+        entries.push([k, hydrateWireVal(val, spec.val)]);
+      }
+      return NoonMap.fromEntries(spec.key_kind, entries, true);
+    }
+    case "option":
+      return v === null ? null : hydrateWireVal(v, spec.inner);
+    case "result":
+      return v.__tag === "Ok"
+        ? { __tag: "Ok", value: hydrateWireVal(v.value, spec.ok) }
+        : { __tag: "Err", value: hydrateWireVal(v.value, spec.err) };
+    case "list":
+      return v.map((x) => hydrateWireVal(x, spec.inner));
+    case "record": {
+      const o = {};
+      for (const [n, s] of spec.fields) {
+        o[n] = hydrateWireVal(v[n], s);
+      }
+      return o;
+    }
+    case "payload_enum": {
+      const fields = spec.variants[v.__tag] || [];
+      const o = { __tag: v.__tag };
+      for (const [n, s] of fields) {
+        o[n] = hydrateWireVal(v[n], s);
+      }
+      return o;
+    }
+    default:
+      return v;
+  }
+}
+
 // Base-62 printable ASCII in strict code-point order: '0'..'9' < 'A'..'Z' < 'a'..'z'.
 const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const B62_LEN = B62.length;
@@ -277,6 +457,14 @@ export function deepEq(a, b) {
   }
   if (typeof a === "object" && typeof a.id === "string" && typeof b === "object" && typeof b.id === "string" && a.__noon_table === b.__noon_table && a.__noon_table !== undefined) {
     return a.id === b.id;
+  }
+  if (a instanceof NoonMap || b instanceof NoonMap) {
+    if (!(a instanceof NoonMap && b instanceof NoonMap)) return false;
+    if (a._map.size !== b._map.size) return false;
+    for (const [k, v] of a._map) {
+      if (!b._map.has(k) || !deepEq(v, b._map.get(k))) return false;
+    }
+    return true;
   }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;

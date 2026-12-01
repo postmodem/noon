@@ -3533,7 +3533,17 @@ fn is_heading_name(name: &str) -> bool {
 fn is_combinator_block_method(name: &str) -> bool {
     matches!(
         name,
-        "where" | "any?" | "join" | "order" | "then_order" | "select"
+        "where"
+            | "any?"
+            | "all?"
+            | "filter"
+            | "map"
+            | "group_by"
+            | "sort_by"
+            | "join"
+            | "order"
+            | "then_order"
+            | "select"
     )
 }
 
