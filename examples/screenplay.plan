@@ -61,4 +61,13 @@ derives (4):
   - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
+seeds:
+  seed DemoUsers [dev/test] -> (alice: User, bob: User)
+    writes: user
+    uses: Password.hash
+  seed DemoScreenplay [dev/test] -> (alice: User, bob: User, script: Screenplay, b1: Block, b2: Block)
+    applies: DemoUsers
+    writes: beat_note, block, membership, screenplay, user
+    uses: Password.hash (via DemoUsers)
+
 css: 92 atomic rules, 3339 bytes

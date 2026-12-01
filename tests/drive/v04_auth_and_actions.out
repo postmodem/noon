@@ -1,3 +1,4 @@
+run_seed DemoWorkspace ok as demo
 connect a1 / -> redirect /login -> ok
 assert ssr_parity a1 -> ok
 action a1 Login -> ok (Err)
@@ -18,10 +19,10 @@ dom a1:
     <span>Viewer: Alice</span>
     <span>Draft: </span>
     <div class="n1 n0">
-      <a href="/boards/018bcfe5-6800-794b-9c40-dd7f4aecb9e7">Alice Board</a>
+      <a href="/boards/018bcfe5-6800-74f4-880e-7217c6a729fc">Alice Board</a>
     </div>
   </main>
-tags a1 Starred: [018bcfe5-6800-7622-80f6-5da9a60f86ae]
+tags a1 Starred: [018bcfe5-6800-729a-b542-c100fde65127]
 dom a1:
   <main class="n1">
     <h1>Alice Board</h1>
@@ -37,7 +38,7 @@ dom a1:
   </main>
 action a1 AdminSummary -> not_found
 action member AdminSummary -> denied
-connect admin /boards/b_admin -> ok
+connect admin /boards/82aef786-f438-5346-9910-baf724d3bd6d -> ok
 dom admin:
   <main class="n1">
     <h1>Admin Board</h1>
@@ -58,7 +59,7 @@ refresh a1 -> ok
 refresh a1 -> redirect /login -> ok
 action a1 Login -> ok (Ok)
 connect a1 / -> ok
-tags a1 Starred: [018bcfe5-6800-7622-80f6-5da9a60f86ae]
+tags a1 Starred: [018bcfe5-6800-729a-b542-c100fde65127]
 action a1 Logout -> ok
 action a1 SignUp -> ok (Ok)
 connect a1 / -> ok

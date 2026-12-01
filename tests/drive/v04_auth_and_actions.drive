@@ -2,17 +2,12 @@ seed 7
 clock 1700000000000
 
 # Seed an admin user and a regular user so we can test Viewer.is_admin, 404 vs 403, and cross-user isolation
-sql INSERT INTO user(id, email, display_name, is_admin, password_hash) VALUES ('admin1', 'admin@example.com', 'Admin', 1, 'placeholder');
-sql INSERT INTO user(id, email, display_name, is_admin, password_hash) VALUES ('member1', 'member@example.com', 'Member', 0, 'placeholder');
-sql INSERT INTO board(id, title, owner) VALUES ('b_admin', 'Admin Board', 'admin1');
-sql INSERT INTO card(id, _scope, title, notes) VALUES ('c_admin', 'b_admin', 'Admin Card', 'Secret');
-sql INSERT INTO board(id, title, owner) VALUES ('b_member', 'Member Board', 'member1');
-sql INSERT INTO card(id, _scope, title, notes) VALUES ('c_member', 'b_member', 'Member Card', 'Note');
+run_seed DemoWorkspace as demo
 
 client a1 as public
 client a2 as public
-client admin as admin1
-client member as member1
+client admin as $demo.admin
+client member as $demo.member
 
 # 1. Anonymous hits protected route -> redirects to /login
 connect a1 /
@@ -49,11 +44,11 @@ dom a1
 
 # 8. AdminSummary authorization:
 #    - Alice calling AdminSummary on admin's board (cannot read board) -> 404 not_found
-action a1 AdminSummary {"board":"b_admin"}
+action a1 AdminSummary {"board":"$demo.admin_board"}
 #    - Member calling AdminSummary on member's own board (CAN read board, but !is_admin) -> 403 denied
-action member AdminSummary {"board":"b_member"}
+action member AdminSummary {"board":"$demo.member_board"}
 #    - Admin calling AdminSummary on admin's board -> ok with card + audit counts (proves Err returns committed AuditLog!)
-connect admin /boards/b_admin
+connect admin /boards/$demo.admin_board
 click admin button
 dom admin
 

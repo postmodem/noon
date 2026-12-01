@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.4.0"));
+    assert!(stdout.starts_with("noon 0.5.0"));
 }
 
 #[test]
@@ -313,7 +313,26 @@ fn live_http_server_smoke() {
         .trim()
         .to_string();
 
-    // Start `noon run --port 0 --db <tmp>` first so DDL initializes, or seed right after server prints listening.
+    // Seed the database using first-class `noon seed --json` (zero raw SQLite inserts).
+    let seed_out = Command::new(noon_bin())
+        .args([
+            "seed",
+            prog,
+            "DemoScreenplay",
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("noon seed");
+    assert!(
+        seed_out.status.success(),
+        "noon seed failed:\n{}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+    let seed_json_str = String::from_utf8_lossy(&seed_out.stdout).trim().to_string();
+
+    // Start `noon run --port 0 --db <tmp>` against the seeded database.
     let mut child = Command::new(noon_bin())
         .args([
             "run",
@@ -338,37 +357,47 @@ fn live_http_server_smoke() {
         .unwrap_or_else(|| panic!("expected `listening http://...`, got `{line}`"))
         .to_string();
 
-    // Run Node HTTP + SQLite verification script against the live server.
+    // Run Node HTTP verification script against the live server (zero raw SQLite inserts).
     let verify_js = format!(
         r#"
 import assert from "node:assert/strict";
-import {{ DatabaseSync }} from "node:sqlite";
-import {{ createHash }} from "node:crypto";
 
-const db = new DatabaseSync({db:?});
-const token = "smoke_session_token";
-const hash = createHash("sha256").update(token).digest("hex");
-db.exec(`
-  INSERT INTO user(id, email, display_name, password_hash) VALUES ('u1', 'a@example.com', 'Alice', 'super_secret');
-  INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'Pilot', 1700000000000);
-  INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u1', 'Owner');
-  INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 'SceneHeading', 'INT. LAB </script> - DAY', 1700000000000);
-`);
-db.prepare("INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)").run(hash, "u1", Date.now(), Date.now() + 3600_000);
-db.close();
-
+const seeded = JSON.parse({seed_json:?}).result;
+const scriptId = seeded.script;
+const b1Id = seeded.b1;
 const base = {base_url:?};
-const cookie = `noon_session=${{token}}`;
+
+// 0. Authenticate seeded Alice via real POST /_noon/action Login (real OWASP scrypt verify).
+const rLogin = await fetch(`${{base}}/_noon/action`, {{
+  method: "POST",
+  headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "alice@example.com", password: "alice-dev-pass" }} }}),
+}});
+assert.equal(rLogin.status, 200);
+const loginCookie = (rLogin.headers.get("set-cookie") ?? "").split(";")[0];
+assert.ok(loginCookie.startsWith("noon_session="), `expected noon_session cookie, got ${{loginCookie}}`);
+const jLogin = await rLogin.json();
+assert.equal(jLogin.status, "ok");
+assert.equal(jLogin.value.__tag, "Ok");
+const cookie = loginCookie;
+
+// Mutate b1 to include a `</script>` payload so we verify XSS escaping in __noon_init.
+const rXss = await fetch(`${{base}}/_noon/mutate`, {{
+  method: "POST",
+  headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
+  body: JSON.stringify({{ client_id: "c_xss", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "INT. LAB </script> - DAY" }} }}),
+}});
+assert.equal(rXss.status, 200);
 
 // 1. SSR HTML 200 + XSS-safe __noon_init escaping + no raw password_hash
-const r1 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie }} }});
+const r1 = await fetch(`${{base}}/scripts/${{scriptId}}`, {{ headers: {{ cookie }} }});
 assert.equal(r1.status, 200);
 const html1 = await r1.text();
 assert.ok(html1.includes("\\u003c/script\\u003e"), "expected escaped </script> in __noon_init");
-assert.ok(!html1.includes("super_secret"), "server column must never appear in HTML");
+assert.ok(!html1.includes("$scrypt$"), "server column must never appear in HTML");
 
 // 2. JSON snapshot 200
-const r2 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie, accept: "application/vnd.noon+json" }} }});
+const r2 = await fetch(`${{base}}/scripts/${{scriptId}}`, {{ headers: {{ cookie, accept: "application/vnd.noon+json" }} }});
 assert.equal(r2.status, 200);
 const j2 = await r2.json();
 assert.equal(j2.status, "ok");
@@ -382,7 +411,7 @@ assert.ok((await r3.text()).includes("@layer reset"));
 const r4 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: "b1", text: "nope" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "nope" }} }}),
 }});
 assert.equal(r4.status, 403);
 
@@ -390,14 +419,14 @@ assert.equal(r4.status, 403);
 const r5 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: "b1", text: "EXT. ROOFTOP - NIGHT" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "EXT. ROOFTOP - NIGHT" }} }}),
 }});
 assert.equal(r5.status, 200);
 const j5 = await r5.json();
 assert.equal(j5.status, "ok");
 
 // 6. Subsequent SSR reflects updated text + auth cache headers
-const r6 = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ cookie }} }});
+const r6 = await fetch(`${{base}}/scripts/${{scriptId}}`, {{ headers: {{ cookie }} }});
 assert.equal(r6.status, 200);
 assert.equal(r6.headers.get("cache-control"), "private, no-store");
 assert.ok((r6.headers.get("vary") ?? "").toLowerCase().includes("cookie"));
@@ -405,13 +434,13 @@ const html6 = await r6.text();
 assert.ok(html6.includes("EXT. ROOFTOP - NIGHT"));
 
 // 7. Anonymous GET on protected route returns 302 -> /login (HTML) and JSON redirect
-const r7a = await fetch(`${{base}}/scripts/s1`, {{ redirect: "manual" }});
+const r7a = await fetch(`${{base}}/scripts/${{scriptId}}`, {{ redirect: "manual" }});
 assert.equal(r7a.status, 302);
 assert.equal(r7a.headers.get("location"), "/login");
 assert.equal(r7a.headers.get("cache-control"), "private, no-store");
 assert.ok((r7a.headers.get("vary") ?? "").toLowerCase().includes("cookie"));
 
-const r7b = await fetch(`${{base}}/scripts/s1`, {{ headers: {{ accept: "application/vnd.noon+json" }} }});
+const r7b = await fetch(`${{base}}/scripts/${{scriptId}}`, {{ headers: {{ accept: "application/vnd.noon+json" }} }});
 assert.equal(r7b.status, 200);
 const j7b = await r7b.json();
 assert.equal(j7b.status, "redirect");
@@ -512,7 +541,7 @@ const j11e = await r11e.json();
 assert.equal(j11e.value.__tag, "Ok");
 assert.ok((r11e.headers.get("set-cookie") ?? "").startsWith("noon_session="));
 "#,
-        db = db_path.to_str().unwrap(),
+        seed_json = seed_json_str,
         base_url = base_url,
         schema_ver = schema_ver,
     );
@@ -1881,8 +1910,13 @@ db.close();
 "#,
         db = db_path.to_str().unwrap()
     );
-    let init_st = Command::new("node")
-        .args(["--input-type=module", "-e", &init_0001_js])
+    let init_st = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &init_0001_js,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2025,8 +2059,13 @@ db.close();
         up_json = up_json_str,
         db = db_path.to_str().unwrap()
     );
-    let chk_bak = Command::new("node")
-        .args(["--input-type=module", "-e", &check_backup_js])
+    let chk_bak = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &check_backup_js,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2107,8 +2146,13 @@ db.close();
 "#,
         db = fresh_db.to_str().unwrap()
     );
-    let chk_fresh = Command::new("node")
-        .args(["--input-type=module", "-e", &check_fresh_js])
+    let chk_fresh = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &check_fresh_js,
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2274,8 +2318,13 @@ db.close();
 "#,
         db = db_clean.to_str().unwrap()
     );
-    let dr = Command::new("node")
-        .args(["--input-type=module", "-e", &drift_js])
+    let dr = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &drift_js,
+        ])
         .output()
         .unwrap();
     assert!(dr.status.success());
@@ -2473,8 +2522,13 @@ db.close();
         db = mismatch_db.to_str().unwrap()
     );
     assert!(
-        Command::new("node")
-            .args(["--input-type=module", "-e", &mm_js])
+        Command::new(node_bin())
+            .args([
+                "--disable-warning=ExperimentalWarning",
+                "--input-type=module",
+                "-e",
+                &mm_js
+            ])
             .status()
             .unwrap()
             .success()
@@ -2510,8 +2564,13 @@ db.close();
         db = legacy_db.to_str().unwrap()
     );
     assert!(
-        Command::new("node")
-            .args(["--input-type=module", "-e", &leg_js])
+        Command::new(node_bin())
+            .args([
+                "--disable-warning=ExperimentalWarning",
+                "--input-type=module",
+                "-e",
+                &leg_js
+            ])
             .status()
             .unwrap()
             .success()

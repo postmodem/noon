@@ -1,20 +1,18 @@
 seed 12
 clock 1700000000000
 
-sql INSERT INTO user(id, email, display_name, password_hash) VALUES ('u_alice', 'alice@example.com', 'Alice', 'secret_hash_alice')
-sql INSERT INTO user(id, email, display_name, password_hash) VALUES ('u_bob', 'bob@example.com', 'Bob', 'secret_hash_bob')
-sql INSERT INTO screenplay(id, title, updated_at) VALUES ('s1', 'High Noon', 1700000000000)
-sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m1', 's1', 'u_alice', 'Owner')
-sql INSERT INTO membership(id, screenplay, user, role) VALUES ('m2', 's1', 'u_bob', 'Reader')
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b1', 's1', 'V', 'SceneHeading', 'INT. CAFE - DAY', 1700000000000)
-sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('b2', 's1', 'W', 'Action', 'Rain taps the window.', 1700000000000)
+run_seed DemoScreenplay as demo
 
-client alice as u_alice
-client bob as u_bob
+client alice as $demo.alice
+client bob as $demo.bob
 client anon as public
 
+# Seeded Alice authenticates through the real Login server action, then logs out.
+action anon Login {"email":"alice@example.com","password":"alice-dev-pass"}
+action anon Logout
+
 # Unauthenticated client redirects to /login with zero existence leak and SSR parity.
-connect anon /scripts/s1
+connect anon /scripts/$demo.script
 assert ssr_parity anon
 
 # Real SignUp -> CreateScreenplay -> ChangePassword -> Logout -> Login flow for a new writer.
@@ -39,16 +37,16 @@ click anon button[type="submit"]
 assert ssr_parity anon
 
 # Reader can read, cannot edit or archive.
-connect bob /scripts/s1
-mutate bob UpdateBlockText {"block":"b2","text":"blocked"}
-mutate bob ArchiveScreenplay {"script":"s1"}
+connect bob /scripts/$demo.script
+mutate bob UpdateBlockText {"block":"$demo.b2","text":"blocked"}
+mutate bob ArchiveScreenplay {"script":"$demo.script"}
 
 # Owner connects and verifies zero-mismatch SSR parity.
-connect alice /scripts/s1
+connect alice /scripts/$demo.script
 assert ssr_parity alice
 
 # Editing an Action block updates OrderedBlocks with 0 work on Scenes.
-input alice textarea[aria-label="Block b2"] "Sunlight hits the counter."
+input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
 derive_stats alice OrderedBlocks
 derive_stats alice Scenes
 assert ssr_parity alice
@@ -63,7 +61,7 @@ tags alice Selected
 
 # Archiving forbids subsequent writes and renders Archived badge.
 click alice header button:nth-of-type(1)
-mutate alice UpdateBlockText {"block":"b2","text":"after archive"}
+mutate alice UpdateBlockText {"block":"$demo.b2","text":"after archive"}
 refresh bob
 dom bob
 

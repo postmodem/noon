@@ -1,4 +1,7 @@
-connect anon /scripts/s1 -> redirect /login -> ok
+run_seed DemoScreenplay ok as demo
+action anon Login -> ok (Ok)
+action anon Logout -> ok
+connect anon /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> redirect /login -> ok
 assert ssr_parity anon -> ok
 connect anon /signup -> ok
 assert ssr_parity anon -> ok
@@ -8,16 +11,16 @@ action anon ChangePassword -> ok (Ok)
 action anon Logout -> ok
 connect anon / -> redirect /login -> ok
 assert ssr_parity anon -> ok
-connect bob /scripts/s1 -> ok
+connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 mutate bob UpdateBlockText -> denied
 mutate bob ArchiveScreenplay -> denied
-connect alice /scripts/s1 -> ok
+connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 assert ssr_parity alice -> ok
 derive_stats alice OrderedBlocks: recomputations=1 deltas=1
 derive_stats alice Scenes: recomputations=0 deltas=0
 assert ssr_parity alice -> ok
 assert ssr_parity alice -> ok
-tags alice Selected: [b1]
+tags alice Selected: [92187310-9039-5ece-bf44-eb207d76316d]
 mutate alice UpdateBlockText -> denied
 refresh bob -> ok
 dom bob:
@@ -43,13 +46,13 @@ dom bob:
       <section class="n24 n26 n72 n0">
         <div class="n24 n76 n48 n23 n8 n14 n12 n28 n30 n44 n67 n62 n51 n56 n91 n90 n88 n87">
           <article class="n24 n76 n12 n3 n75 n38 n68 n50 n16 n86">
-            <textarea aria-label="Block b1" class="n27 n35 n3 n17 n15 n82 n81" disabled value="INT. CAFE - DAY" />
+            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n27 n35 n3 n17 n15 n82 n81" disabled value="INT. CAFE - DAY" />
           </article>
           <article class="n24 n76 n12 n3 n50 n86">
             <textarea aria-label="Block 018bcfe5-6800-713c-b544-c6b89fe4fbd2" class="n27 n35 n3 n17 n15 n82 n81" disabled value="" />
           </article>
           <article class="n24 n76 n12 n3 n50 n86">
-            <textarea aria-label="Block b2" class="n27 n35 n3 n17 n15 n82 n81" disabled value="Sunlight hits the counter." />
+            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n27 n35 n3 n17 n15 n82 n81" disabled value="Sunlight hits the counter." />
           </article>
         </div>
       </section>

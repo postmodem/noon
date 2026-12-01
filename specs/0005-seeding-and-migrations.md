@@ -1,6 +1,6 @@
 # 0005 — First-class seeding and safe database migrations
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0004-server-actions-and-auth.md`
 
 ## Goal
@@ -1353,3 +1353,15 @@ Implementation proceeds in five incremental, independently testable slices:
      `cargo test` (including `build_determinism` covering `migrate_entry.mjs`
      and `seed_entry.mjs`), and `nix flake check -L` all pass cleanly with zero
      external Rust crates and zero npm dependencies.
+
+---
+
+## Outcome
+
+Implemented in `0.5.0`:
+
+- **Unit `enum` `TEXT` storage, semantic `schema_version`, reserved namespaces & SQLite PRAGMAs (`src/rir.rs`, `src/emit/js.rs`, `src/check/`, `runtime/server_host.mjs`):** Unit enum columns emit sorted `TEXT CHECK(col IN (...))` with `COLLATE BINARY` ordering; `schema_version` hashes a declaration-order-independent canonical schema descriptor including `synced`/`server` tiers, `stamped`, and sorted enum variants; `Noon*`/`Sqlite*` table names are rejected; `_ = <expr>` is a true discard; SQLite hosts enable `PRAGMA busy_timeout = 5000`, `PRAGMA synchronous = NORMAL` on file DBs, and bootstrap `noon_meta`, `noon_migrations`, and `noon_clients`.
+- **First-class deterministic seeding (`src/ast.rs`, `src/parser.rs`, `src/tir.rs`, `src/check/`, `src/emit/`, `src/plan.rs`, `src/main.rs`, `runtime/driver.mjs`):** Added contextual `seed` and `bootstrap seed`, handle-returning `ensure Table(by: id | unique_index, ...)`, RFC 4122 UUIDv5 `Id.named("...")` (`Host.crypto.uuidV5`), acyclic `apply SubSeed` composition with whole-DAG crypto-before-write checking, `bootstrap seed` CWE-798/non-destructive/profile-monotonicity checks, `noon seed`, `noon run --seed`, `noon plan` `seeds:`, and `.drive` `run_seed ... as alias` + `$alias.field` interpolation.
+- **Static migration folding & scaffolding (`src/migrate/`, `src/parser.rs`, `src/plan.rs`):** Added sibling `migrations/` discovery, strict 4-digit header validation, canonical SHA-256 checksums, all 23 schema operators, SQL-lowerable `fill:`/`using:`, intermediate-$S_i$ `backfill` checking and JS emission (with schema-independent `def`/constant enforcement, no-`.despawn`-in-rebuild, and sole-step `Password.hash` rules), structural divergence proof $S_k \equiv S_{\text{program}}$, `noon plan` `migrations:`, and ambiguity-refusing `noon migrate create`.
+- **Fail-closed runtime migrator & CLI (`runtime/migrator.mjs`, `src/emit/mod.rs`, `src/main.rs`, `runtime/driver.mjs`):** Added `noon_meta`/`noon_migrations` pre-flight verification, `PRAGMA`-based normalized structural drift checks, parameterized `VACUUM INTO ?` WAL-safe backups, SQLite 12-step table rebuilds with mandatory `PRAGMA foreign_key_check`, `--allow-destructive` gating, fail-closed `noon run` startup, `noon migrate {plan, up, status, verify, baseline}`, and lazy DB initialization + `migrate_to`/`migrate_up` in `noon drive`.
+- **Proving ground & verification:** Upgraded `examples/screenplay.12pm`, `examples/screenplay.drive`, `tests/drive/v04_auth_and_actions.{12pm,drive}`, and `live_http_server_smoke` to use first-class seeds (`DemoUsers`, `DemoScreenplay`, `DemoWorkspace`, `noon seed --json`) with zero raw `sql INSERT`s; verified with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (16 unit + 14 integration tests), and `nix flake check -L`.

@@ -265,19 +265,95 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     - Zero-N+1: `Table.get`, `Table.get!`, `query`, relational `derive` calls,
       and nested `every` cannot appear inside `.each` or `every` in a `view`.
   - Event handlers (`on_click`, `on_focus`, `on_submit` on `Form`, `on_input:
-    do |val| ... end` on `Input`/`TextArea`) and `server action`s are the only
-    places where `Id.new` and `Instant.now` may be called.
+    do |val| ... end` on `Input`/`TextArea`), `server action`s, `seed`s, and
+    migration `backfill` blocks are the only places where `Id.new` and
+    `Instant.now` may be called.
+  - `_ = <expr>` is a true discard statement across Noon (evaluating `<expr>`
+    without binding a local variable `_`).
+  - Table names starting with `Noon` (`noon`, `noon_*`) or `Sqlite` (`sqlite`,
+    `sqlite_*`) are reserved by the runtime and rejected at compile time.
 
-## 6. CLI commands
+## 6. First-class seeding (`seed` and `bootstrap seed`)
 
-- `noon check FILE` — parse, type-check, policy-check, and validate `FILE`.
-- `noon plan FILE` — print `schema_version`, auth summary, server actions,
-  route auth gates, hoisted guards, policy dependencies, shredded SQL slices,
-  derive DAG, index warnings, and CSS budget.
+- **Profiles:**
+  - `seed Name[(params...)] [-> RetType] ... end` — dev/test-only by default.
+    Refused at runtime against `--env prod` or any database tagged
+    `noon_meta.env == 'prod'`.
+  - `bootstrap seed Name[(params...)] [-> RetType] ... end` — production-eligible.
+    Statically forbids `Password.hash`, `.despawn`, and `apply` of any dev/test
+    `seed`.
+  - Zero-parameter seeds omit `()` (`seed DemoUsers`, `apply DemoUsers`).
+  - Seeds run with server authority (bypassing table policies), forbid
+    `Viewer.current`, `Session.*`, `Password.verify`, `Viewer`-reading
+    queries/derives, and all `client` constructs, and are never reachable over
+    HTTP.
+- **Idempotent `ensure` and `Id.named`:**
+  - `ensure Table(by: id | unique_index, ...)` inserts a row when absent and
+    returns the existing row handle untouched when present (without overwriting
+    columns or bumping `stamped` timestamps). Valid only on `scope` and
+    `entity` tables; `by: <index>` requires a `unique index` over non-`Option`
+    columns.
+  - `Id.named(label)` computes a deterministic RFC 4122 UUIDv5 scoped by the
+    target table's SQL name (valid in `seed`, `bootstrap seed`, and migration
+    `backfill` blocks; traps with `InvalidNamedId` on `""`).
+- **Composition & crypto-before-write:**
+  - `apply SubSeed[(args...)]` invokes another seed in the same transaction.
+    Seed call graphs must be acyclic, and any `Password.hash` call or hashing
+    `apply` must precede all database writes across the entire DAG.
+
+## 7. Dialect-free migrations (`migrations/`)
+
+- Versioned `.12pm` migration files live in a sibling `migrations/` directory
+  (or `--migrations DIR`) named `NNNN_<snake_name>.12pm` (`0001`..`9999`), each
+  starting with `migration NNNN, name: "<snake_name>" ... end`.
+- `noon check` symbolically folds $S_0 \to S_k$ and verifies $S_k \equiv
+  S_{\text{program}}$ statically without a shadow database. Apps without a
+  `migrations/` directory continue to run in direct mode.
+- Closed schema operator algebra: `create_enum`, `drop_enum`,
+  `add_enum_variant`, `rename_enum_variant`, `drop_enum_variant ... map_to:`,
+  `create_scope`, `create_entity`, `create_component`, `create_tag`,
+  `drop_table`, `rename_table`, `change_tier`, `add_column` (with optional
+  `fill:`), `drop_column`, `rename_column`, `alter_column ... using:`,
+  `change_column_modifier`, `add_index`, `add_unique_index`, `drop_index`,
+  `set_auth`, `clear_auth`, and `backfill ... end`.
+- Inline `fill:` / `using:` expressions lower directly to SQL; server-authority
+  `backfill ... end` blocks are typechecked and emitted against the
+  intermediate schema $S_i$ at that step (forbidding schema-dependent `def`s,
+  forbidding `.despawn` inside rebuild migrations, and requiring `Password.hash`
+  backfills to be the sole step in their migration).
+- Every migration is classified as `safe`, `risky`, or `destructive`.
+
+## 8. CLI commands
+
+- `noon check FILE [--migrations DIR]` — parse, type-check, policy-check, fold
+  migrations (when present), and validate `FILE`.
+- `noon plan FILE [--migrations DIR]` — print `schema_version`, auth summary,
+  server actions, route auth gates, hoisted guards, policy dependencies,
+  shredded SQL slices, derive DAG, index warnings, `migrations:`, `seeds:`, and
+  CSS budget.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
-- `noon build FILE [-o DIR]` — emit self-contained Node 22+ ESM bundle.
-- `noon run FILE [--port N] [--db PATH] [--secure-cookies]` — compile and
-  serve locally (`--secure-cookies` adds `Secure` to `noon_session` cookies and
-  `Clear-Site-Data: "cookies", "storage"` on logout/revoke).
-- `noon drive FILE [SCRIPT | -]` — run deterministic multi-client simulation.
+- `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22+
+  ESM bundle (including `migrator.mjs`, `migrate_entry.mjs`, and
+  `seed_entry.mjs`).
+- `noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]` —
+  compile and serve locally (initializes empty DBs, fails closed on populated
+  DBs with pending migrations/drift/checksum mismatches, runs optional `--seed`).
+- `noon seed FILE <SeedName> --db PATH [--migrations DIR] [--env dev|prod] [--arg JSON] [--json]` —
+  execute a compiled seed deterministically against SQLite.
+- `noon migrate create FILE --name <slug> [--migrations DIR] [--rename T.a=b] [--rename-table A=B] [--rename-variant E::A=B] [--map-variant E::A=B] [--fill T.c=expr] [--accept-drops] [--json]` —
+  scaffold an unambiguous migration from $S_k$ to $S_{\text{program}}$.
+- `noon migrate plan FILE [--db PATH] [--migrations DIR] [--json]` — dry-run
+  full or pending migration SQL and risk summary (zero DB writes).
+- `noon migrate up FILE --db PATH [--migrations DIR] [--env dev|prod] [--allow-destructive] [--no-backup] [--json]` —
+  apply pending migrations with automatic `VACUUM INTO` backups and destructive
+  gating.
+- `noon migrate status FILE --db PATH [--migrations DIR] [--json]` — inspect
+  `env`, `mode`, `schema_version`, applied, and pending migrations.
+- `noon migrate verify FILE --db PATH [--migrations DIR] [--json]` — verify
+  mode, ledger checksums, and live `PRAGMA` structural drift.
+- `noon migrate baseline FILE --db PATH [--migrations DIR] [--env dev|prod] [--json]` —
+  adopt an existing `direct`-mode or pre-0.5 database matching `0001` into
+  `migrated` mode.
+- `noon drive FILE [SCRIPT | -] [--migrations DIR]` — run deterministic
+  multi-client simulation.

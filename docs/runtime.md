@@ -14,19 +14,66 @@ the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
 
 - All tables use `CREATE TABLE IF NOT EXISTS ... STRICT;` with explicit `CHECK`
   constraints for 53-bit `Int`, `Bool` (`0`/`1`), `Instant`, and unit `enum`
-  discriminants.
-- Foreign keys use `PRAGMA foreign_keys = ON;`; file-backed databases enable
-  `PRAGMA journal_mode = WAL;`.
+  columns (`TEXT CHECK(col IN (...))` with lexicographically sorted variant
+  names).
+- Foreign keys use `PRAGMA foreign_keys = ON;`, `PRAGMA busy_timeout = 5000;`,
+  and file-backed databases enable `PRAGMA journal_mode = WAL;` and
+  `PRAGMA synchronous = NORMAL;`.
+- Runtime metadata lives in `noon_meta(key, value)` (`env`, `mode`,
+  `schema_version`), `noon_migrations(version, name, checksum,
+  target_schema_version, applied_at, status)`, `noon_clients`, and
+  `noon_sessions` (when `auth` is declared). `Noon*` / `Sqlite*` table names
+  are reserved.
 - Scoped entities store `_scope TEXT NOT NULL REFERENCES <scope>(id) ON DELETE
   CASCADE` and automatically prepend `_scope` to declared indexes.
-- String sorting uses `COLLATE BINARY` with explicit `NULLS FIRST` or `NULLS
-  LAST` (default `NULLS LAST` for nullable keys) and `id COLLATE BINARY ASC` as
-  a deterministic tie-breaker. Unordered table slices and `every` loops default
-  to `id COLLATE BINARY ASC`.
+- String and unit `enum` sorting uses `COLLATE BINARY` with explicit `NULLS
+  FIRST` or `NULLS LAST` (default `NULLS LAST` for nullable keys) and `id
+  COLLATE BINARY ASC` as a deterministic tie-breaker. Unordered table slices
+  and `every` loops default to `id COLLATE BINARY ASC`.
 - Joined `synced component` slices select `(comp.entity_id IS NOT NULL)` as an
   exact presence flag and normalize SQLite `0`/`1` `Bool` columns on both server
   reads and client snapshots.
-- `schema_version` is the first 16 lowercase hex characters of `SHA-256(ddl)`.
+- `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
+  declaration-order-independent canonical schema descriptor (sorted tables,
+  columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,
+  `auth`, and sorted unit enum variants).
+
+## Migrations, 12-step rebuilds, backups & fail-closed startup (`runtime/migrator.mjs`)
+
+- **Pre-flight verification:** Every `noon run`, `noon seed`, and `noon migrate`
+  command checks empty-DB status, `noon_meta` mode/env consistency (refusing
+  `prod -> dev` downgrades and `direct`/`migrated` mismatches), contiguous
+  `noon_migrations` SHA-256 checksums, and live `PRAGMA`-based structural drift
+  (`sqlite_schema` `STRICT` + enum `CHECK`s, `PRAGMA table_info`, `PRAGMA
+  index_list`/`index_info`, `PRAGMA foreign_key_list`) against the
+  compiler-embedded expected catalog snapshot.
+- **SQLite 12-step table rebuilds:** Migrations requiring table rebuilds
+  disable `PRAGMA foreign_keys = OFF` outside `BEGIN IMMEDIATE` (asserting `0`),
+  execute `CREATE TABLE __noon_new_<tbl> ... STRICT` → `INSERT INTO ... SELECT`
+  → `DROP TABLE <tbl>` → `ALTER TABLE __noon_new_<tbl> RENAME TO <tbl>` →
+  recreate indexes, run mandatory `PRAGMA foreign_key_check` before `COMMIT`,
+  clear `noon_clients`, update `noon_migrations` and `noon_meta`, and restore
+  `PRAGMA foreign_keys = ON` in a `finally` block.
+- **WAL-safe backups & destructive gate:** On populated file-backed databases,
+  `noon migrate up` refuses any `destructive` migration unless
+  `--allow-destructive` is passed and takes a parameterized `VACUUM INTO ?`
+  `.bak.db` snapshot before any rebuild or drop unless `--no-backup` is passed.
+- **Fail-closed startup (`noon run`):** Initializes brand-new empty databases
+  (applying all migrations in `migrated` mode or `app.ddl` in `direct` mode),
+  and refuses to start on populated databases with pending migrations, checksum
+  mismatches, mode mismatches, or live structural drift.
+
+## Deterministic seeding (`seed_entry.mjs`)
+
+- Compiled seeds run through `Host` (`sql`, `clock`, `rng`, `crypto` including
+  RFC 4122 UUIDv5 `Host.crypto.uuidV5(sqlTableName, label)`) inside a lazy
+  `BEGIN IMMEDIATE` transaction (completing all `Password.hash` calls before
+  opening the write lock).
+- `noon seed` uses real OWASP `scrypt` (`N=65536`) and refuses non-`bootstrap`
+  seeds when `--env prod` is passed or `noon_meta.env == 'prod'`. Returned
+  `Scope`/`Entity` handles serialize to string IDs via `__serializeSeedResult`
+  with zero `server` column exposure. `noon migrate up` never runs seeds
+  automatically.
 
 ## HTTP, SSR, CSRF & XSS
 

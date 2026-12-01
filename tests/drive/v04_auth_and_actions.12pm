@@ -279,3 +279,63 @@ view BoardPage(board: Board)
     end
   end
 end
+
+seed DemoWorkspace -> (
+  admin: User,
+  member: User,
+  admin_board: Board,
+  member_board: Board,
+)
+  admin_hash = Password.hash("admin-dev-pass")
+  member_hash = Password.hash("member-dev-pass")
+
+  admin = ensure User(
+    by: by_email,
+    email: "admin@example.com",
+    display_name: "Admin",
+    is_admin: true,
+    password_hash: admin_hash,
+  )
+  member = ensure User(
+    by: by_email,
+    email: "member@example.com",
+    display_name: "Member",
+    is_admin: false,
+    password_hash: member_hash,
+  )
+
+  admin_board = ensure Board(
+    by: id,
+    id: Id.named("b_admin"),
+    title: "Admin Board",
+    owner: admin,
+  )
+  ensure Card(
+    by: id,
+    id: Id.named("c_admin"),
+    scope: admin_board,
+    title: "Admin Card",
+    notes: "Secret",
+  )
+
+  member_board = ensure Board(
+    by: id,
+    id: Id.named("b_member"),
+    title: "Member Board",
+    owner: member,
+  )
+  ensure Card(
+    by: id,
+    id: Id.named("c_member"),
+    scope: member_board,
+    title: "Member Card",
+    notes: "Note",
+  )
+
+  (
+    admin: admin,
+    member: member,
+    admin_board: admin_board,
+    member_board: member_board,
+  )
+end

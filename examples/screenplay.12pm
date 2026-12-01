@@ -903,3 +903,72 @@ view BlockRow(script: Screenplay, block: Block, blocks: [Block])
     )
   end
 end
+
+seed DemoUsers -> (alice: User, bob: User)
+  alice_hash = Password.hash("alice-dev-pass")
+  bob_hash = Password.hash("bob-dev-pass")
+
+  alice = ensure User(
+    by: by_email,
+    email: "alice@example.com",
+    display_name: "Alice",
+    password_hash: alice_hash,
+  )
+  bob = ensure User(
+    by: by_email,
+    email: "bob@example.com",
+    display_name: "Bob",
+    password_hash: bob_hash,
+  )
+  (alice: alice, bob: bob)
+end
+
+seed DemoScreenplay -> (
+  alice: User,
+  bob: User,
+  script: Screenplay,
+  b1: Block,
+  b2: Block,
+)
+  users = apply DemoUsers
+
+  script = ensure Screenplay(
+    by: id,
+    id: Id.named("high-noon"),
+    title: "High Noon",
+  )
+  ensure Membership(
+    by: by_script_user,
+    screenplay: script,
+    user: users.alice,
+    role: Role::Owner,
+  )
+  ensure Membership(
+    by: by_script_user,
+    screenplay: script,
+    user: users.bob,
+    role: Role::Reader,
+  )
+
+  k1 = OrderKey.first
+  k2 = OrderKey.after(k1)
+  b1 = ensure Block(
+    by: id,
+    id: Id.named("b1"),
+    scope: script,
+    order_key: k1,
+    kind: BlockKind::SceneHeading,
+    text: "INT. CAFE - DAY",
+  )
+  b2 = ensure Block(
+    by: id,
+    id: Id.named("b2"),
+    scope: script,
+    order_key: k2,
+    kind: BlockKind::Action,
+    text: "Rain taps the window.",
+  )
+  b1.add(BeatNote(summary: "Opening atmosphere"))
+
+  (alice: users.alice, bob: users.bob, script: script, b1: b1, b2: b2)
+end

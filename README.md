@@ -175,12 +175,34 @@ style OutlineItem, when: State::Hover
 end
 ```
 
+### Safe migrations and deterministic seeding
+
+Schema evolution and database seeding live inside the compiler rather than
+external scripts:
+
+- **Compiler-verified migrations (`migrations/`):** Versioned dialect-free
+  `.12pm` migration files (`0001_initial.12pm`, …) are folded symbolically by
+  `noon check` to prove they construct the declared schema. `noon migrate
+  create` scaffolds unambiguous diffs without guessing destructive renames;
+  `noon migrate up` runs SQLite's exact 12-step table rebuild with mandatory
+  `PRAGMA foreign_key_check`, automatic `VACUUM INTO` backups, destructive
+  gating (`--allow-destructive`), and live `PRAGMA` structural drift
+  verification. `noon run` fails closed if a populated database has pending
+  migrations or drift.
+- **First-class seeding (`seed` and `bootstrap seed`):** Idempotent `ensure
+  Table(by: unique_index | id, ...)` and deterministic table-scoped
+  `Id.named("...")` replace raw SQL setup in dev, `noon seed`, and `noon
+  drive`. Plain `seed` declarations are refused against `prod` databases;
+  `bootstrap seed` declarations are production-eligible and statically forbid
+  `Password.hash` and `.despawn`.
+
 ### Deterministic full-stack simulation
 
 Every Noon program runs headless in a single deterministic process with
-`noon drive`. A command script seeds the virtual clock and PRNG, connects
-authenticated and anonymous browser clients, dispatches DOM clicks and inputs,
-inspects incremental `derive_stats`, verifies zero-mismatch SSR parity
+`noon drive`. A command script seeds the virtual clock and PRNG, runs compiled
+migrations (`migrate_to`, `migrate_up`) and seeds (`run_seed ... as alias`),
+connects authenticated and anonymous browser clients, dispatches DOM clicks and
+inputs, inspects incremental `derive_stats`, verifies zero-mismatch SSR parity
 (`assert ssr_parity`), and prints canonical DOM snapshots — producing
 byte-for-byte identical output on every run.
 
@@ -190,14 +212,17 @@ Everything runs through [Nix](https://nixos.org) with flakes enabled. Nothing
 else needs to be installed.
 
 ```sh
-# Check types, policies, styles, and HTML5 nesting
+# Check types, policies, migrations, styles, and HTML5 nesting
 nix run . -- check examples/screenplay.12pm
 
-# Inspect schema_version, hoisted guards, SQL slices, derives, and CSS budget
+# Inspect schema_version, hoisted guards, SQL slices, derives, seeds, and CSS budget
 nix run . -- plan examples/screenplay.12pm
 
 # Run the deterministic multi-client screenplay simulation
 nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
+
+# Seed a local SQLite database deterministically
+nix run . -- seed examples/screenplay.12pm DemoScreenplay --db screenplay.db --json
 
 # Inspect generated SQLite DDL + route queries, or @layer atomic CSS
 nix run . -- emit-sql examples/screenplay.12pm
@@ -207,7 +232,7 @@ nix run . -- emit-css examples/screenplay.12pm
 nix run . -- build examples/screenplay.12pm -o dist
 
 # Serve locally with SQLite persistence
-nix run . -- run examples/screenplay.12pm --port 3000 --db screenplay.db
+nix run . -- run examples/screenplay.12pm --port 3000 --db screenplay.db --seed DemoScreenplay
 ```
 
 [`examples/screenplay.12pm`](examples/screenplay.12pm) is the full multi-pane
@@ -219,13 +244,15 @@ collaborative screenplay workspace, paired with
 ## The compiler
 
 ```
-noon check FILE                      report errors without generating code
-noon plan FILE                       print guards, policy deps, SQL slices, derives, and CSS budget
-noon emit-sql FILE                   print generated SQLite DDL and route slice SQL
-noon emit-css FILE                   print generated @layer atomic CSS
-noon build FILE [-o DIR]             emit a self-contained Node 22+ ESM bundle
-noon run FILE [--port N] [--db PATH] [--secure-cookies] compile and serve locally
-noon drive FILE [SCRIPT | -]         run a deterministic multi-client simulation
+noon check FILE [--migrations DIR]                  report errors without generating code
+noon plan FILE [--migrations DIR]                   print guards, SQL slices, derives, migrations, seeds, and CSS budget
+noon emit-sql FILE                                  print generated SQLite DDL and route slice SQL
+noon emit-css FILE                                  print generated @layer atomic CSS
+noon build FILE [-o DIR] [--migrations DIR]         emit a self-contained Node 22+ ESM bundle
+noon run FILE [--port N] [--db PATH] [--seed Name]  compile and serve locally (fails closed on pending migrations/drift)
+noon seed FILE <SeedName> --db PATH [--json]        run a compiled seed deterministically
+noon migrate create|plan|up|status|verify|baseline  scaffold, inspect, apply, verify, and adopt safe migrations
+noon drive FILE [SCRIPT | -] [--migrations DIR]     run a deterministic multi-client simulation
 noon --version | --help
 ```
 
