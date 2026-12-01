@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::ast::{ColumnModifier, StorageTier};
-use crate::source::{FileId, SourceMap};
+use crate::source::SourceMap;
 use crate::tir::TirProgram;
 
 use super::fold::{
@@ -30,7 +30,6 @@ pub struct MigrateCreateOpts {
 pub fn run_migrate_create(
     sources: &mut SourceMap,
     app_file: &Path,
-    app_file_id: FileId,
     migrations_dir: &Path,
     app_tir: &TirProgram,
     opts: &MigrateCreateOpts,
@@ -88,8 +87,7 @@ pub fn run_migrate_create(
     let next_ver_num = max_ver + 1;
     let next_ver = format!("{next_ver_num:04}");
 
-    let app_text = sources.file(app_file_id).text.clone();
-    let lines = generate_diff_steps(&cur_state, &target_state, &app_text, opts)?;
+    let lines = generate_diff_steps(&cur_state, &target_state, sources, opts)?;
 
     let mut content = format!("migration {next_ver}, name: {:?}\n", opts.name);
     for line in &lines {
@@ -163,7 +161,7 @@ pub fn run_migrate_create(
 fn generate_diff_steps(
     cur: &SchemaState,
     target: &SchemaState,
-    app_text: &str,
+    sources: &SourceMap,
     opts: &MigrateCreateOpts,
 ) -> Result<Vec<String>, String> {
     let mut steps: Vec<String> = Vec::new();
@@ -353,7 +351,7 @@ fn generate_diff_steps(
     let new_table_names = topo_order_new_tables(&sim, target);
     for tname in &new_table_names {
         let tbl = &target.tables[tname];
-        steps.push(format_create_table_step(tbl, app_text));
+        steps.push(format_create_table_step(tbl, sources));
         sim.tables.insert(tname.clone(), tbl.clone());
     }
 
@@ -502,7 +500,7 @@ fn generate_diff_steps(
                             tcol.name
                         ));
                     }
-                    let def_part = format_default_clause(tcol, app_text);
+                    let def_part = format_default_clause(tcol, sources);
                     steps.push(format!(
                         "alter_column {tname}.{}: {}{def_part}",
                         tcol.name,
@@ -543,16 +541,13 @@ fn generate_diff_steps(
                 ColumnModifier::Server => "server ",
                 ColumnModifier::Stamped => "stamped ",
             };
-            let def_part = format_default_clause(acol, app_text);
+            let def_part = format_default_clause(acol, sources);
             let fill_part = if let Some(expr_src) = fills.get(&(tname.clone(), acol.name.clone())) {
                 format!(", fill: {expr_src}")
             } else if acol.ty.is_option() || acol.modifier == ColumnModifier::Stamped {
                 String::new()
             } else if let Some(def_e) = &acol.default_expr {
-                let slice = app_text
-                    .get(def_e.span.start as usize..def_e.span.end as usize)
-                    .unwrap_or("")
-                    .trim();
+                let slice = sources.slice(def_e.span).trim();
                 format!(", fill: {slice}")
             } else {
                 return Err(format!(
@@ -630,19 +625,16 @@ fn generate_diff_steps(
     Ok(steps)
 }
 
-fn format_default_clause(col: &ColSchema, app_text: &str) -> String {
+fn format_default_clause(col: &ColSchema, sources: &SourceMap) -> String {
     if let Some(def_e) = &col.default_expr {
-        let slice = app_text
-            .get(def_e.span.start as usize..def_e.span.end as usize)
-            .unwrap_or("")
-            .trim();
+        let slice = sources.slice(def_e.span).trim();
         format!(" = {slice}")
     } else {
         String::new()
     }
 }
 
-fn format_create_table_step(tbl: &TableSchema, app_text: &str) -> String {
+fn format_create_table_step(tbl: &TableSchema, sources: &SourceMap) -> String {
     let tier_str = match tbl.tier {
         StorageTier::Synced => "synced",
         StorageTier::Server => "server",
@@ -674,7 +666,7 @@ fn format_create_table_step(tbl: &TableSchema, app_text: &str) -> String {
             ColumnModifier::Server => "server ",
             ColumnModifier::Stamped => "stamped ",
         };
-        let def_part = format_default_clause(col, app_text);
+        let def_part = format_default_clause(col, sources);
         out.push_str(&format!(
             "    {mod_prefix}{}: {}{def_part}\n",
             col.name,

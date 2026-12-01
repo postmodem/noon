@@ -3569,7 +3569,10 @@ fn build_intermediate_tir(
         });
     }
 
-    let mut tir = TirProgram::empty(ast::Program { items: synth_items });
+    let mut tir = TirProgram::empty(ast::Program {
+        requires: Vec::new(),
+        items: synth_items,
+    });
 
     // 1. Enums in S_i
     for (ename, vars) in &state.enums {

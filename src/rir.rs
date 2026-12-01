@@ -389,8 +389,11 @@ pub fn compute_schema_version_from_tir(tir: &TirProgram) -> String {
 fn emit_ddl(tir: &TirProgram) -> String {
     let mut out = String::new();
 
-    // 1. Scopes
-    for scope in &tir.scopes {
+    // 1. Scopes (sorted by SQL table name)
+    let mut scope_idxs: Vec<usize> = (0..tir.scopes.len()).collect();
+    scope_idxs.sort_by_key(|&i| sql_table_name(&tir.scopes[i].name));
+    for s_idx in scope_idxs {
+        let scope = &tir.scopes[s_idx];
         let tbl = sql_table_name(&scope.name);
         out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
         let mut lines = vec!["  id TEXT PRIMARY KEY".to_string()];
@@ -405,12 +408,14 @@ fn emit_ddl(tir: &TirProgram) -> String {
         out.push('\n');
     }
 
-    // 2. Entities (global first, then scoped — preserves FK order cleanly)
+    // 2. Entities (global first, then scoped, each phase sorted by SQL table name)
     for is_scoped in [false, true] {
-        for ent in &tir.entities {
-            if ent.scope.is_some() != is_scoped {
-                continue;
-            }
+        let mut ent_idxs: Vec<usize> = (0..tir.entities.len())
+            .filter(|&i| tir.entities[i].scope.is_some() == is_scoped)
+            .collect();
+        ent_idxs.sort_by_key(|&i| sql_table_name(&tir.entities[i].name));
+        for e_idx in ent_idxs {
+            let ent = &tir.entities[e_idx];
             let tbl = sql_table_name(&ent.name);
             out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
             let mut lines = vec!["  id TEXT PRIMARY KEY".to_string()];
@@ -437,8 +442,11 @@ fn emit_ddl(tir: &TirProgram) -> String {
         }
     }
 
-    // 3. Components (synced & server)
-    for comp in &tir.components {
+    // 3. Components (synced & server, sorted by SQL table name)
+    let mut comp_idxs: Vec<usize> = (0..tir.components.len()).collect();
+    comp_idxs.sort_by_key(|&i| sql_table_name(&tir.components[i].name));
+    for c_idx in comp_idxs {
+        let comp = &tir.components[c_idx];
         let tbl = sql_table_name(&comp.name);
         let target_tbl = sql_table_name(tir.table_name(comp.target));
         out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
@@ -456,11 +464,13 @@ fn emit_ddl(tir: &TirProgram) -> String {
         out.push('\n');
     }
 
-    // 4. Synced tags (client tags are client-only, never in SQL)
-    for tag in &tir.tags {
-        if tag.tier != TagTier::Synced {
-            continue;
-        }
+    // 4. Synced tags (sorted by SQL table name; client tags are client-only, never in SQL)
+    let mut tag_idxs: Vec<usize> = (0..tir.tags.len())
+        .filter(|&i| tir.tags[i].tier == TagTier::Synced)
+        .collect();
+    tag_idxs.sort_by_key(|&i| sql_table_name(&tir.tags[i].name));
+    for t_idx in tag_idxs {
+        let tag = &tir.tags[t_idx];
         let tbl = sql_table_name(&tag.name);
         let target_tbl = sql_table_name(tir.table_name(tag.target));
         out.push_str(&format!(
@@ -671,6 +681,13 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         }
     }
 
+    for tags in read_tags_for.values_mut() {
+        tags.sort_by(|a, b| tir.tags[*a].name.cmp(&tir.tags[*b].name));
+    }
+    for comps in read_comps_for.values_mut() {
+        comps.sort_by(|a, b| tir.components[*a].name.cmp(&tir.components[*b].name));
+    }
+
     for (c_idx, comp) in tir.components.iter().enumerate() {
         if comp.tier == StorageTier::Synced
             && reach_tables.contains(&comp.target)
@@ -679,6 +696,7 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
             pruned_components.push(comp.name.clone());
         }
     }
+    pruned_components.sort();
 
     // 5. Build flat parameterized SQL slices for every reachable scope & synced entity.
     let mut slices = Vec::new();
@@ -699,8 +717,8 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         }
     }
 
-    // Emit scope slices first, then synced entity slices.
-    let ordered_tables: Vec<TableRef> = reach_tables
+    // Emit scope slices first (by name), then synced entity slices (by name).
+    let mut ordered_tables: Vec<TableRef> = reach_tables
         .iter()
         .copied()
         .filter(|t| {
@@ -708,6 +726,13 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
                 || matches!(t, TableRef::Entity(i) if tir.entities[*i].tier == StorageTier::Synced)
         })
         .collect();
+    ordered_tables.sort_by(|a, b| {
+        let rank = |t: &TableRef| match t {
+            TableRef::Scope(_) => 0u8,
+            _ => 1u8,
+        };
+        (rank(a), tir.table_name(*a)).cmp(&(rank(b), tir.table_name(*b)))
+    });
 
     for tref in ordered_tables {
         let slice = build_table_slice(
@@ -725,6 +750,7 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         );
         slices.push(slice);
     }
+    index_warnings.sort();
 
     RoutePlan {
         route_idx,
@@ -1045,6 +1071,7 @@ fn extract_policy_deps(
         }
     }
 
+    read_preds.sort();
     (read_preds, read_deps, write_deps)
 }
 

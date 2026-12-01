@@ -263,7 +263,10 @@ pub fn discover_migrations_dir(
         }
         return Ok(Some(dir.to_path_buf()));
     }
-    let parent = app_file.parent().unwrap_or_else(|| Path::new("."));
+    let parent = match app_file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let sibling = parent.join("migrations");
     if sibling.is_dir() {
         Ok(Some(sibling))
@@ -387,9 +390,19 @@ pub fn load_and_verify_migrations(
     explicit_dir: Option<&Path>,
     tir: &TirProgram,
 ) -> Result<Option<CompiledMigrationSet>, MigrationLoadError> {
-    let Some(dir) =
-        discover_migrations_dir(app_file, explicit_dir).map_err(MigrationLoadError::Message)?
-    else {
+    let dir_opt = if let Some(explicit) = explicit_dir {
+        discover_migrations_dir(app_file, Some(explicit)).map_err(MigrationLoadError::Message)?
+    } else if !sources.program_dir().as_os_str().is_empty() {
+        let sibling = sources.program_dir().join("migrations");
+        if sibling.is_dir() {
+            Some(sibling)
+        } else {
+            None
+        }
+    } else {
+        discover_migrations_dir(app_file, None).map_err(MigrationLoadError::Message)?
+    };
+    let Some(dir) = dir_opt else {
         return Ok(None);
     };
     let entries = load_migration_files(sources, &dir).map_err(MigrationLoadError::Messages)?;

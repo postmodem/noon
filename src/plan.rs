@@ -13,9 +13,13 @@ pub fn format_plan(
     rir: &RirProgram,
     vir: &VirProgram,
     migrations: Option<&CompiledMigrationSet>,
+    loaded_files: &[String],
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("schema_version: {}\n", rir.schema_version));
+    if loaded_files.len() > 1 {
+        out.push_str(&format!("files: {}\n", loaded_files.join(", ")));
+    }
     out.push_str(&format!(
         "tables: {} scopes, {} entities, {} components, {} tags\n",
         tir.scopes.len(),
@@ -33,7 +37,14 @@ pub fn format_plan(
     if !tir.server_actions.is_empty() {
         out.push('\n');
         out.push_str(&format!("server actions ({}):\n", tir.server_actions.len()));
-        for (idx, action) in tir.server_actions.iter().enumerate() {
+        let mut action_idxs: Vec<usize> = (0..tir.server_actions.len()).collect();
+        action_idxs.sort_by(|a, b| {
+            tir.server_actions[*a]
+                .name
+                .cmp(&tir.server_actions[*b].name)
+        });
+        for idx in action_idxs {
+            let action = &tir.server_actions[idx];
             let params: Vec<String> = action
                 .params
                 .iter()
@@ -182,7 +193,10 @@ pub fn format_plan(
     if !tir.seeds.is_empty() {
         out.push('\n');
         out.push_str("seeds:\n");
-        for seed in &tir.seeds {
+        let mut seed_idxs: Vec<usize> = (0..tir.seeds.len()).collect();
+        seed_idxs.sort_by(|a, b| tir.seeds[*a].name.cmp(&tir.seeds[*b].name));
+        for s_idx in seed_idxs {
+            let seed = &tir.seeds[s_idx];
             let kw = if seed.is_bootstrap {
                 "bootstrap seed"
             } else {

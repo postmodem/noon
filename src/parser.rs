@@ -188,9 +188,36 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_program(&mut self) -> Program {
+        let mut requires = Vec::new();
         let mut items = Vec::new();
         self.skip_newlines();
+        while self.at_kw(Kw::Require) {
+            match self.parse_require() {
+                Ok(req) => requires.push(req),
+                Err(diag) => {
+                    self.errors.push(diag);
+                    while !self.at(&TokenKind::Newline) && !self.at(&TokenKind::Eof) {
+                        self.advance();
+                    }
+                }
+            }
+            self.skip_newlines();
+        }
         while !self.at(&TokenKind::Eof) {
+            if self.at_kw(Kw::Require) {
+                let start = self.peek().span;
+                self.errors.push(
+                    Diagnostic::new(
+                        "`require` declarations must appear at the top of the file",
+                        start,
+                    )
+                    .label("move `require` declarations above other declarations"),
+                );
+                // Consume the misplaced `require` line cleanly for recovery.
+                let _ = self.parse_require();
+                self.skip_newlines();
+                continue;
+            }
             match self.parse_item() {
                 Ok(item) => items.push(item),
                 Err(diag) => {
@@ -200,7 +227,53 @@ impl<'a> Parser<'a> {
             }
             self.skip_newlines();
         }
-        Program { items }
+        Program { requires, items }
+    }
+
+    fn parse_require(&mut self) -> Parse<RequireDecl> {
+        let start = self.expect_kw(Kw::Require)?;
+        if self.at(&TokenKind::LParen) {
+            let lp_span = self.peek().span;
+            let sample = if let TokenKind::Str(pieces) = &self.peek_at(1).kind
+                && pieces.len() == 1
+                && let StrPiece::Lit(s) = &pieces[0]
+            {
+                s.clone()
+            } else {
+                "schema".to_string()
+            };
+            return Err(Diagnostic::new("unexpected `(` after `require`", lp_span)
+                .label(format!("write `require \"{sample}\"` without parentheses")));
+        }
+        let tok = self.peek();
+        let path_span = tok.span;
+        let path = match &tok.kind {
+            TokenKind::Str(pieces) => {
+                if pieces.len() == 1
+                    && let StrPiece::Lit(s) = &pieces[0]
+                {
+                    let s = s.clone();
+                    self.advance();
+                    s
+                } else {
+                    return Err(Diagnostic::new(
+                        "`require` path cannot contain string interpolation",
+                        path_span,
+                    )
+                    .label("use a plain string literal like `require \"schema\"`"));
+                }
+            }
+            _ => {
+                return Err(self.unexpected("expected a quoted file path after `require`"));
+            }
+        };
+        let span = self.span_from(start);
+        self.expect_stmt_end()?;
+        Ok(RequireDecl {
+            path,
+            path_span,
+            span,
+        })
     }
 
     fn recover_top_level(&mut self) {
@@ -228,6 +301,7 @@ impl<'a> Parser<'a> {
                 | Kw::Mutation
                 | Kw::Policy
                 | Kw::Predicate
+                | Kw::Require
                 | Kw::Route
                 | Kw::Scope
                 | Kw::Struct
@@ -238,7 +312,18 @@ impl<'a> Parser<'a> {
             TokenKind::Ident(s) => {
                 matches!(
                     s.as_str(),
-                    "synced" | "server" | "client" | "local" | "query" | "page" | "action"
+                    "synced"
+                        | "server"
+                        | "client"
+                        | "local"
+                        | "query"
+                        | "page"
+                        | "action"
+                        | "import"
+                        | "use"
+                        | "include"
+                        | "mod"
+                        | "migration"
                 )
             }
             _ => false,
@@ -329,6 +414,24 @@ impl<'a> Parser<'a> {
                     let span = self.peek().span;
                     return Err(Diagnostic::new(format!("unexpected `{s}`"), span)
                         .label("declare top-level constants as `UPPER_CASE = value`"));
+                }
+                "import" | "use" | "include" | "mod" => {
+                    let span = self.peek().span;
+                    return Err(Diagnostic::new(
+                        format!(
+                            "unknown declaration `{s}`; Noon loads other files with `require \"path\"`"
+                        ),
+                        span,
+                    )
+                    .label("write `require \"path\"` at the top of the file"));
+                }
+                "migration" => {
+                    let span = self.peek().span;
+                    return Err(Diagnostic::new(
+                        "migrations are loaded automatically from `migrations/`; do not `require` them",
+                        span,
+                    )
+                    .label("place migration files in `migrations/NNNN_name.12pm`"));
                 }
                 _ => {
                     return Err(self.unexpected("expected a top-level declaration"));
@@ -3599,6 +3702,12 @@ impl<'a> Parser<'a> {
         use crate::migrate::{MigrationDecl, MigrationStep};
         self.skip_newlines();
         let start = self.peek().span;
+        if self.at_kw(Kw::Require) {
+            return Err(
+                Diagnostic::new("`require` is not allowed inside migration files", start)
+                    .label("migration files must be self-contained"),
+            );
+        }
         if !self.eat_contextual("migration") {
             return Err(self.unexpected("expected `migration NNNN, name: \"...\"` declaration"));
         }

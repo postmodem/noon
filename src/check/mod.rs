@@ -21,9 +21,9 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     let mut errors = Vec::new();
 
     collect_declarations(&mut tir, &mut errors);
+    check_consts(&mut tir, &mut errors);
     validate_schemas(&mut tir, &mut errors);
     style::check_styles(&mut tir, &mut errors);
-    check_consts(&mut tir, &mut errors);
     check_predicates(&mut tir, &mut errors);
     check_policies(&mut tir, &mut errors);
     check_defs(&mut tir, &mut errors);
@@ -351,6 +351,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // Pass 1b: resolve signatures, field types, scopes, component/tag targets, and `auth`.
+    let mut auth_span: Option<Span> = None;
     for item in &items {
         match &item.kind {
             ast::ItemKind::Enum(e) => {
@@ -425,13 +426,15 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 }
             }
             ast::ItemKind::Auth(a) => {
-                if tir.auth_user.is_some() {
+                if let Some(prev) = auth_span {
                     errors.push(
                         Diagnostic::new("duplicate `auth` declaration", item.span)
-                            .label("only one `auth <UserEntity>` declaration is allowed"),
+                            .label("only one `auth <UserEntity>` declaration is allowed")
+                            .note("first declared here", prev),
                     );
                     continue;
                 }
+                auth_span = Some(item.span);
                 match tir.entity_by_name.get(&a.entity.name).copied() {
                     Some(idx) => {
                         let ent = &tir.entities[idx];
@@ -1290,30 +1293,281 @@ pub(crate) fn resolve_type(
 
 fn check_consts(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let items = tir.ast.items.clone();
+    let n = tir.consts.len();
+    let mut ast_by_idx: Vec<Option<ast::ConstDecl>> = vec![None; n];
+    let mut deps: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
+
     for item in &items {
         if let ast::ItemKind::Const(c) = &item.kind
             && let Some(&idx) = tir.const_by_name.get(&c.name.name)
+            && ast_by_idx[idx].is_none()
         {
-            let expected = c.ty.as_ref().map(|t| resolve_type(tir, t, errors));
-            let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
-            let got = checker.check_expr(&c.value, expected.as_ref());
-            if let Some(exp) = &expected
-                && !exp.is_error()
-                && !got.is_error()
-                && &got != exp
-            {
-                checker.error(
-                    format!(
-                        "constant `{}` has type `{}`, expected `{}`",
-                        c.name.name,
-                        got.display(checker.tir),
-                        exp.display(checker.tir)
-                    ),
-                    c.value.span,
-                    None,
+            let mut found = Vec::new();
+            collect_const_refs_in_expr(&c.value, &tir.const_by_name, &mut found);
+            deps[idx] = found;
+            ast_by_idx[idx] = Some(c.clone());
+        }
+    }
+
+    // Cycle detection via DFS, then canonical Kahn topological order by constant name.
+    let mut state = vec![0u8; n];
+    let mut stack = Vec::new();
+    for i in 0..n {
+        if state[i] == 0 {
+            detect_const_cycles(i, &deps, &mut state, &mut stack, tir, errors);
+        }
+    }
+
+    let order = kahn_topo_order(n, &deps, |i| tir.consts[i].name.as_str());
+    tir.const_order = order.clone();
+
+    for idx in order {
+        let Some(c) = ast_by_idx[idx].as_ref() else {
+            continue;
+        };
+        let expected = c.ty.as_ref().map(|t| resolve_type(tir, t, errors));
+        let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
+        let got = checker.check_expr(&c.value, expected.as_ref());
+        if let Some(exp) = &expected
+            && !exp.is_error()
+            && !got.is_error()
+            && &got != exp
+        {
+            checker.error(
+                format!(
+                    "constant `{}` has type `{}`, expected `{}`",
+                    c.name.name,
+                    got.display(checker.tir),
+                    exp.display(checker.tir)
+                ),
+                c.value.span,
+                None,
+            );
+        }
+        tir.consts[idx].ty = expected.unwrap_or(got);
+    }
+}
+
+fn kahn_topo_order<'a, F>(n: usize, deps: &[Vec<(usize, Span)>], name_of: F) -> Vec<usize>
+where
+    F: Fn(usize) -> &'a str,
+{
+    let mut unique_deps: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut rev: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0usize; n];
+    for (u, edges) in deps.iter().enumerate() {
+        for &(v, _) in edges {
+            if v != u && unique_deps[u].insert(v) {
+                rev[v].push(u);
+                in_deg[u] += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<(String, usize)> = BTreeSet::new();
+    for (i, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            ready.insert((name_of(i).to_string(), i));
+        }
+    }
+
+    let mut order = Vec::with_capacity(n);
+    while let Some((_, u)) = ready.pop_first() {
+        order.push(u);
+        for &w in &rev[u] {
+            in_deg[w] -= 1;
+            if in_deg[w] == 0 {
+                ready.insert((name_of(w).to_string(), w));
+            }
+        }
+    }
+
+    // If a cycle was present, append remaining nodes in canonical name order for recovery.
+    if order.len() < n {
+        let mut rem: Vec<(String, usize)> = (0..n)
+            .filter(|i| !order.contains(i))
+            .map(|i| (name_of(i).to_string(), i))
+            .collect();
+        rem.sort();
+        order.extend(rem.into_iter().map(|(_, i)| i));
+    }
+    order
+}
+
+fn detect_const_cycles(
+    u: usize,
+    deps: &[Vec<(usize, Span)>],
+    state: &mut [u8],
+    stack: &mut Vec<(usize, Span)>,
+    tir: &TirProgram,
+    errors: &mut Vec<Diagnostic>,
+) {
+    state[u] = 1;
+    for &(v, span) in &deps[u] {
+        if state[v] == 1 {
+            let mut chain = Vec::new();
+            if let Some(pos) = stack.iter().position(|(id, _)| *id == v) {
+                for (id, _) in &stack[pos..] {
+                    chain.push(tir.consts[*id].name.clone());
+                }
+            } else {
+                chain.push(tir.consts[v].name.clone());
+            }
+            if u != v {
+                chain.push(tir.consts[u].name.clone());
+            }
+            chain.push(tir.consts[v].name.clone());
+            let mut diag = Diagnostic::new(
+                format!("circular constant definition: {}", chain.join(" -> ")),
+                span,
+            )
+            .label("constants cannot form a cycle");
+            if v != u {
+                diag = diag.note(
+                    format!("`{}` declared here", tir.consts[v].name),
+                    tir.consts[v].span,
                 );
             }
-            tir.consts[idx].ty = expected.unwrap_or(got);
+            errors.push(diag);
+        } else if state[v] == 0 {
+            stack.push((u, span));
+            detect_const_cycles(v, deps, state, stack, tir, errors);
+            stack.pop();
+        }
+    }
+    state[u] = 2;
+}
+
+fn collect_const_refs_in_expr(
+    expr: &ast::Expr,
+    map: &HashMap<String, usize>,
+    out: &mut Vec<(usize, Span)>,
+) {
+    match &expr.kind {
+        ast::ExprKind::Const(name) => {
+            if let Some(&idx) = map.get(name) {
+                out.push((idx, expr.span));
+            }
+        }
+        ast::ExprKind::Str(parts) => {
+            for p in parts {
+                if let ast::StrPart::Expr(e) = p {
+                    collect_const_refs_in_expr(e, map, out);
+                }
+            }
+        }
+        ast::ExprKind::Unary { expr: e, .. } => collect_const_refs_in_expr(e, map, out),
+        ast::ExprKind::Binary { left, right, .. } => {
+            collect_const_refs_in_expr(left, map, out);
+            collect_const_refs_in_expr(right, map, out);
+        }
+        ast::ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_const_refs_in_expr(cond, map, out);
+            collect_const_refs_in_expr(then_expr, map, out);
+            collect_const_refs_in_expr(else_expr, map, out);
+        }
+        ast::ExprKind::Call { callee, args, .. } => {
+            collect_const_refs_in_expr(callee, map, out);
+            for a in args {
+                collect_const_refs_in_expr(&a.value, map, out);
+            }
+        }
+        ast::ExprKind::MethodCall { target, args, .. } => {
+            collect_const_refs_in_expr(target, map, out);
+            for a in args {
+                collect_const_refs_in_expr(&a.value, map, out);
+            }
+        }
+        ast::ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            collect_const_refs_in_expr(target, map, out);
+            for a in args {
+                collect_const_refs_in_expr(&a.value, map, out);
+            }
+            collect_const_refs_in_expr(body, map, out);
+        }
+        ast::ExprKind::EnumVariant { args, .. } => {
+            for a in args {
+                collect_const_refs_in_expr(&a.value, map, out);
+            }
+        }
+        ast::ExprKind::Field { target, .. } => collect_const_refs_in_expr(target, map, out),
+        ast::ExprKind::Index { target, index } => {
+            collect_const_refs_in_expr(target, map, out);
+            collect_const_refs_in_expr(index, map, out);
+        }
+        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+            for x in xs {
+                collect_const_refs_in_expr(x, map, out);
+            }
+        }
+        ast::ExprKind::NamedTuple(fields) => {
+            for (_, e) in fields {
+                collect_const_refs_in_expr(e, map, out);
+            }
+        }
+        ast::ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+            ..
+        } => {
+            collect_const_refs_in_expr(cond, map, out);
+            collect_const_refs_in_block(then_block, map, out);
+            if let Some(eb) = else_block {
+                collect_const_refs_in_block(eb, map, out);
+            }
+        }
+        ast::ExprKind::Case {
+            subject,
+            arms,
+            else_block,
+        } => {
+            collect_const_refs_in_expr(subject, map, out);
+            for arm in arms {
+                collect_const_refs_in_block(&arm.body, map, out);
+            }
+            if let Some(eb) = else_block {
+                collect_const_refs_in_block(eb, map, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_const_refs_in_block(
+    block: &ast::Block,
+    map: &HashMap<String, usize>,
+    out: &mut Vec<(usize, Span)>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            ast::StmtKind::Expr(e) => {
+                collect_const_refs_in_expr(e, map, out);
+            }
+            ast::StmtKind::Assign { value, .. } => {
+                collect_const_refs_in_expr(value, map, out);
+            }
+            ast::StmtKind::Return(Some(e)) => collect_const_refs_in_expr(e, map, out),
+            ast::StmtKind::PostfixIf {
+                stmt: inner, cond, ..
+            } => {
+                collect_const_refs_in_expr(cond, map, out);
+                collect_const_refs_in_block(
+                    &ast::Block {
+                        stmts: vec![inner.as_ref().clone()],
+                        span: inner.span,
+                    },
+                    map,
+                    out,
+                );
+            }
+            _ => {}
         }
     }
 }
@@ -1735,14 +1989,15 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         }
     }
 
-    // Topological sort + cycle detection.
+    // Cycle detection via DFS, then canonical Kahn topological order by derive name.
     let mut state = vec![0u8; n];
-    let mut order = Vec::with_capacity(n);
+    let mut dfs_order = Vec::with_capacity(n);
     for i in 0..n {
         if state[i] == 0 {
-            topo_derive(i, &deps, &mut state, &mut order, tir, errors);
+            topo_derive(i, &deps, &mut state, &mut dfs_order, tir, errors);
         }
     }
+    let order = kahn_topo_order(n, &deps, |i| tir.derives[i].name.as_str());
     tir.derive_order = order.clone();
 
     for idx in order {
@@ -1759,7 +2014,16 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         } else {
             DeriveKind::Compute
         };
-        tir.derives[idx].deps = deps[idx].iter().map(|(d_idx, _)| *d_idx).collect();
+        let mut unique_dep_pairs: Vec<(String, usize)> = deps[idx]
+            .iter()
+            .map(|(d_idx, _)| (tir.derives[*d_idx].name.clone(), *d_idx))
+            .collect();
+        unique_dep_pairs.sort();
+        unique_dep_pairs.dedup_by_key(|(_, d_idx)| *d_idx);
+        tir.derives[idx].deps = unique_dep_pairs
+            .into_iter()
+            .map(|(_, d_idx)| d_idx)
+            .collect();
 
         let params = tir.derives[idx].params.clone();
         for (pname, pty) in &params {
@@ -2922,11 +3186,28 @@ fn check_client_viewer_policy(tir: &TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
+pub fn route_specificity_key(path: &str) -> (Vec<(bool, String)>, usize) {
+    let segs: Vec<(bool, String)> = path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            if s.starts_with(':') {
+                (true, String::new())
+            } else {
+                (false, s.to_string())
+            }
+        })
+        .collect();
+    let len = segs.len();
+    (segs, len)
+}
+
 fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let items = tir.ast.items.clone();
 
     // First register all routes so `Routes.ViewName(...)` resolves inside every view.
-    let mut seen_paths = HashSet::new();
+    let mut seen_paths: HashMap<Vec<String>, Span> = HashMap::new();
+    let mut seen_skeletons: HashMap<Vec<Option<String>>, (String, Span)> = HashMap::new();
     for item in &items {
         if let ast::ItemKind::Route(r) = &item.kind {
             if !r.path.starts_with('/') {
@@ -2935,11 +3216,44 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         .label("prefix the path with `/`"),
                 );
             }
-            if !seen_paths.insert(r.path.clone()) {
-                errors.push(Diagnostic::new(
-                    format!("duplicate route path `{}`", r.path),
-                    r.path_span,
-                ));
+            let norm_segs: Vec<String> = r
+                .path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            let skeleton: Vec<Option<String>> = norm_segs
+                .iter()
+                .map(|s| {
+                    if s.starts_with(':') {
+                        None
+                    } else {
+                        Some(s.clone())
+                    }
+                })
+                .collect();
+            if let Some(&prev) = seen_paths.get(&norm_segs) {
+                errors.push(
+                    Diagnostic::new(format!("duplicate route path `{}`", r.path), r.path_span)
+                        .note("first declared here", prev),
+                );
+            } else {
+                seen_paths.insert(norm_segs, r.path_span);
+                if let Some((prev_path, prev_span)) = seen_skeletons.get(&skeleton) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "ambiguous route path `{}`; conflicts with `{prev_path}`",
+                                r.path
+                            ),
+                            r.path_span,
+                        )
+                        .label("routes cannot share the same static and `:param` segment positions")
+                        .note("first declared here", *prev_span),
+                    );
+                } else {
+                    seen_skeletons.insert(skeleton, (r.path.clone(), r.path_span));
+                }
             }
             let path_params: Vec<String> = r
                 .path
@@ -3028,6 +3342,14 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 ));
             }
         }
+    }
+
+    // Sort routes canonically by specificity (static before `:param` segment-by-segment,
+    // then segment count) and rebuild `route_by_view` before resolving auth redirect gates.
+    tir.routes.sort_by_key(|r| route_specificity_key(&r.path));
+    tir.route_by_view.clear();
+    for (r_idx, r) in tir.routes.iter().enumerate() {
+        tir.route_by_view.entry(r.view_idx).or_insert(r_idx);
     }
 
     // Validate `unauthenticated:` / `authenticated:` route auth gates and detect redirect cycles.

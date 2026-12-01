@@ -104,6 +104,7 @@ fn build_server_mjs(
         serialize_catalog_js(&direct_catalog)
     ));
 
+    out.push_str(&js.emit_consts());
     out.push_str(&js.emit_initial_resources());
     out.push('\n');
     out.push_str(&js.emit_shared_header());
@@ -269,6 +270,7 @@ fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     );
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
 
+    out.push_str(&js.emit_consts());
     out.push_str(&js.emit_initial_resources());
     out.push('\n');
     out.push_str(&js.emit_shared_header());

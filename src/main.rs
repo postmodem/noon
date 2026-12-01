@@ -7,6 +7,7 @@ mod check;
 mod diag;
 mod emit;
 mod lexer;
+mod loader;
 mod migrate;
 mod parser;
 mod plan;
@@ -18,7 +19,7 @@ mod tir;
 mod vir;
 
 use std::io::IsTerminal;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
 use source::SourceMap;
@@ -368,23 +369,20 @@ fn parse_fill_flag(raw: &str) -> Result<(String, String, String), String> {
 fn dispatch(args: &Args) -> u8 {
     let _ = (args.allow_destructive, args.no_backup);
     let mut sources = SourceMap::new();
-    let file_id = match load_file(&mut sources, &args.file) {
-        Ok(id) => id,
-        Err(msg) => {
-            eprintln!("noon: {msg}");
-            return FAILURE;
-        }
-    };
-
     let color = std::io::stderr().is_terminal();
-    let text = sources.file(file_id).text.clone();
-    let program = match parser::parse(file_id, &text) {
-        Ok(program) => program,
-        Err(errors) => {
-            eprint!("{}", diag::render(&sources, &errors, color));
-            return FAILURE;
-        }
-    };
+
+    let (program, _file_id) =
+        match loader::load_program(&mut sources, &args.file, args.migrations.as_deref()) {
+            Ok(loaded) => loaded,
+            Err(loader::LoadError::Message(msg)) => {
+                eprintln!("noon: {msg}");
+                return FAILURE;
+            }
+            Err(loader::LoadError::Diagnostics(errors)) => {
+                eprint!("{}", diag::render(&sources, &errors, color));
+                return FAILURE;
+            }
+        };
     let tir = match check::check(program) {
         Ok(tir) => tir,
         Err(errors) => {
@@ -394,16 +392,13 @@ fn dispatch(args: &Args) -> u8 {
     };
 
     if args.command == "migrate" && args.subcommand.as_deref() == Some("create") {
-        let dir = args.migrations.clone().unwrap_or_else(|| {
-            args.file
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("migrations")
-        });
+        let dir = args
+            .migrations
+            .clone()
+            .unwrap_or_else(|| sources.program_dir().join("migrations"));
         return match migrate::create::run_migrate_create(
             &mut sources,
             &args.file,
-            file_id,
             &dir,
             &tir,
             &args.migrate_create,
@@ -453,7 +448,13 @@ fn dispatch(args: &Args) -> u8 {
             let vir = vir::build(&tir);
             print!(
                 "{}",
-                plan::format_plan(&tir, &rir, &vir, migrations.as_ref())
+                plan::format_plan(
+                    &tir,
+                    &rir,
+                    &vir,
+                    migrations.as_ref(),
+                    sources.loaded_rel_paths()
+                )
             );
             0
         }
@@ -583,13 +584,6 @@ fn dispatch(args: &Args) -> u8 {
             FAILURE
         }
     }
-}
-
-fn load_file(sources: &mut SourceMap, path: &Path) -> Result<source::FileId, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("cannot read `{}`: {e}", path.display()))?;
-    let name = path.to_string_lossy().into_owned();
-    Ok(sources.add(name, path.to_path_buf(), text))
 }
 
 /// Builds a child `Command` for Node 22+ with `LD_LIBRARY_PATH` stripped.

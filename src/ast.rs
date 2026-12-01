@@ -11,7 +11,15 @@ pub struct Ident {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RequireDecl {
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Program {
+    pub requires: Vec<RequireDecl>,
     pub items: Vec<Item>,
 }
 

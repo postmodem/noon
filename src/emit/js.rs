@@ -84,31 +84,58 @@ impl<'a> JsEmitter<'a> {
         None
     }
 
-    pub fn emit_shared_header(&mut self) -> String {
+    pub fn emit_consts(&mut self) -> String {
         let mut out = String::new();
-
-        // Top-level constants.
+        let mut const_decls: HashMap<&str, &ast::ConstDecl> = HashMap::new();
         for item in &self.tir.ast.items {
             if let ast::ItemKind::Const(c) = &item.kind {
+                const_decls.entry(c.name.name.as_str()).or_insert(c);
+            }
+        }
+        let order = self.tir.const_order.clone();
+        for idx in order {
+            let name = self.tir.consts[idx].name.as_str();
+            if let Some(c) = const_decls.get(name) {
                 let val = self.emit_expr(&c.value);
                 out.push_str(&format!("export const {} = {val};\n", c.name.name));
             }
         }
-        out.push('\n');
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out
+    }
 
-        // Pure `def` functions (shared on server and client).
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Def(d) = &item.kind
-                && !d.client
-            {
-                out.push_str(&self.emit_def(d));
-                out.push('\n');
-            }
+    pub fn emit_shared_header(&mut self) -> String {
+        let mut out = String::new();
+
+        // Pure `def` functions (shared on server and client), sorted canonically by name.
+        let mut shared_defs: Vec<&ast::DefDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Def(d) if !d.client => Some(d),
+                _ => None,
+            })
+            .collect();
+        shared_defs.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for d in shared_defs {
+            out.push_str(&self.emit_def(d));
+            out.push('\n');
         }
 
-        // Route URL builders (`Routes.<ViewName>(args)`).
+        // Route URL builders (`Routes.<ViewName>(args)`), sorted canonically by view name.
         out.push_str("export const Routes = {\n");
-        for route in &self.tir.routes {
+        let mut route_idxs: Vec<usize> = (0..self.tir.routes.len()).collect();
+        route_idxs.sort_by(|a, b| {
+            let va = &self.tir.views[self.tir.routes[*a].view_idx].name;
+            let vb = &self.tir.views[self.tir.routes[*b].view_idx].name;
+            va.cmp(vb)
+        });
+        for r_idx in route_idxs {
+            let route = &self.tir.routes[r_idx];
             let vname = &self.tir.views[route.view_idx].name;
             let pnames: Vec<String> = route.params.iter().map(|(n, _)| n.clone()).collect();
             let mut expr = format!("{:?}", route.path);
@@ -122,8 +149,9 @@ impl<'a> JsEmitter<'a> {
         }
         out.push_str("};\n\n");
 
-        // Style class resolvers (shared between SSR and client DOM).
-        let styles = self.tir.styles.styles.clone();
+        // Style class resolvers (shared between SSR and client DOM), sorted canonically by name.
+        let mut styles = self.tir.styles.styles.clone();
+        styles.sort_by(|a, b| a.name.cmp(&b.name));
         for st in &styles {
             out.push_str(&self.emit_style_fn(st));
             out.push('\n');
@@ -137,37 +165,53 @@ impl<'a> JsEmitter<'a> {
 
     pub fn emit_local_defs(&mut self) -> String {
         let mut out = String::new();
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Def(d) = &item.kind
-                && d.client
-            {
-                out.push_str(&self.emit_def(d));
-                out.push('\n');
-            }
+        let mut client_defs: Vec<&ast::DefDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Def(d) if d.client => Some(d),
+                _ => None,
+            })
+            .collect();
+        client_defs.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for d in client_defs {
+            out.push_str(&self.emit_def(d));
+            out.push('\n');
         }
         out
     }
 
     pub fn emit_initial_resources(&mut self) -> String {
         let mut out = String::from("export const INITIAL_RESOURCES = {\n");
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::ClientResource(r) = &item.kind {
-                out.push_str(&format!("  {}: {{ ", r.name.name));
-                let parts: Vec<String> = r
-                    .fields
-                    .iter()
-                    .map(|f| {
-                        let v = f
-                            .default
-                            .as_ref()
-                            .map(|e| self.emit_expr(e))
-                            .unwrap_or_else(|| "null".into());
-                        format!("{}: {v}", f.name.name)
-                    })
-                    .collect();
-                out.push_str(&parts.join(", "));
-                out.push_str(" },\n");
-            }
+        let mut resources: Vec<&ast::ClientResourceDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::ClientResource(r) => Some(r),
+                _ => None,
+            })
+            .collect();
+        resources.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for r in resources {
+            out.push_str(&format!("  {}: {{ ", r.name.name));
+            let parts: Vec<String> = r
+                .fields
+                .iter()
+                .map(|f| {
+                    let v = f
+                        .default
+                        .as_ref()
+                        .map(|e| self.emit_expr(e))
+                        .unwrap_or_else(|| "null".into());
+                    format!("{}: {v}", f.name.name)
+                })
+                .collect();
+            out.push_str(&parts.join(", "));
+            out.push_str(" },\n");
         }
         out.push_str("};\n");
         out
@@ -941,23 +985,28 @@ impl<'a> JsEmitter<'a> {
 
         // 0. Bool column metadata so SQLite 0/1 columns become JS booleans on server reads.
         out.push_str("const __BOOL_COLS = {\n");
+        let mut bool_entries: Vec<(u8, String, Vec<String>)> = Vec::new();
         for sc in &self.tir.scopes {
             let bcols = bool_col_names(&sc.columns);
             if !bcols.is_empty() {
-                out.push_str(&format!("  {}: [{}],\n", sc.name, bcols.join(", ")));
+                bool_entries.push((0, sc.name.clone(), bcols));
             }
         }
         for ent in &self.tir.entities {
             let bcols = bool_col_names(&ent.columns);
             if !bcols.is_empty() {
-                out.push_str(&format!("  {}: [{}],\n", ent.name, bcols.join(", ")));
+                bool_entries.push((1, ent.name.clone(), bcols));
             }
         }
         for comp in &self.tir.components {
             let bcols = bool_col_names(&comp.columns);
             if !bcols.is_empty() {
-                out.push_str(&format!("  {}: [{}],\n", comp.name, bcols.join(", ")));
+                bool_entries.push((2, comp.name.clone(), bcols));
             }
+        }
+        bool_entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        for (_, name, bcols) in bool_entries {
+            out.push_str(&format!("  {name}: [{}],\n", bcols.join(", ")));
         }
         out.push_str("};\n");
         out.push_str("function __normBools(tableName, row) {\n");
@@ -967,25 +1016,34 @@ impl<'a> JsEmitter<'a> {
         out.push_str("  return row;\n");
         out.push_str("}\n\n");
 
-        // 1. Predicates
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Predicate(p) = &item.kind {
-                let idx = self.tir.predicate_by_name[&p.name.name];
-                let params = self.tir.predicates[idx].params.clone();
-                self.push_vars();
-                let mut pnames = vec!["__host".to_string()];
-                for (pn, pt) in &params {
-                    self.bind_var(pn, pt.clone());
-                    pnames.push(pn.clone());
-                }
-                let body = self.emit_block_returning(&p.body, true);
-                self.pop_vars();
-                out.push_str(&format!(
-                    "function pred_{}({}) {{\n{body}\n}}\n\n",
-                    js_ident(&p.name.name),
-                    pnames.join(", ")
-                ));
+        // 1. Predicates (sorted canonically by name)
+        let mut preds: Vec<&ast::PredicateDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Predicate(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        preds.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for p in preds {
+            let idx = self.tir.predicate_by_name[&p.name.name];
+            let params = self.tir.predicates[idx].params.clone();
+            self.push_vars();
+            let mut pnames = vec!["__host".to_string()];
+            for (pn, pt) in &params {
+                self.bind_var(pn, pt.clone());
+                pnames.push(pn.clone());
             }
+            let body = self.emit_block_returning(&p.body, true);
+            self.pop_vars();
+            out.push_str(&format!(
+                "function pred_{}({}) {{\n{body}\n}}\n\n",
+                js_ident(&p.name.name),
+                pnames.join(", ")
+            ));
         }
 
         // 2. Server-side tag, component & row lookup helpers
@@ -1034,8 +1092,10 @@ impl<'a> JsEmitter<'a> {
     fn emit_policies(&mut self) -> String {
         let mut out = String::new();
 
-        // Scope policies
-        for s_idx in 0..self.tir.scopes.len() {
+        // Scope policies (sorted canonically by name)
+        let mut scope_idxs: Vec<usize> = (0..self.tir.scopes.len()).collect();
+        scope_idxs.sort_by(|a, b| self.tir.scopes[*a].name.cmp(&self.tir.scopes[*b].name));
+        for s_idx in scope_idxs {
             let sname = self.tir.scopes[s_idx].name.clone();
             let pol = self.tir.policy_for(PolicyTarget::Scope(s_idx)).cloned();
             out.push_str(&self.emit_policy_fn(
@@ -1046,11 +1106,12 @@ impl<'a> JsEmitter<'a> {
             ));
         }
 
-        // Synced entity policies (with scope inheritance!)
-        for e_idx in 0..self.tir.entities.len() {
-            if self.tir.entities[e_idx].tier != StorageTier::Synced {
-                continue;
-            }
+        // Synced entity policies (sorted canonically by name, with scope inheritance)
+        let mut ent_idxs: Vec<usize> = (0..self.tir.entities.len())
+            .filter(|&i| self.tir.entities[i].tier == StorageTier::Synced)
+            .collect();
+        ent_idxs.sort_by(|a, b| self.tir.entities[*a].name.cmp(&self.tir.entities[*b].name));
+        for e_idx in ent_idxs {
             let ename = self.tir.entities[e_idx].name.clone();
             let parent = self.tir.entities[e_idx].scope.map(|sc_idx| {
                 let sc_name = self.tir.scopes[sc_idx].name.clone();
@@ -1066,11 +1127,16 @@ impl<'a> JsEmitter<'a> {
             ));
         }
 
-        // Synced component policies (inheriting target.read / target.update)
-        for c_idx in 0..self.tir.components.len() {
-            if self.tir.components[c_idx].tier != StorageTier::Synced {
-                continue;
-            }
+        // Synced component policies (sorted canonically by name)
+        let mut comp_idxs: Vec<usize> = (0..self.tir.components.len())
+            .filter(|&i| self.tir.components[i].tier == StorageTier::Synced)
+            .collect();
+        comp_idxs.sort_by(|a, b| {
+            self.tir.components[*a]
+                .name
+                .cmp(&self.tir.components[*b].name)
+        });
+        for c_idx in comp_idxs {
             let cname = self.tir.components[c_idx].name.clone();
             let target_ref = self.tir.components[c_idx].target;
             let target_name = self.tir.table_name(target_ref).to_string();
@@ -1085,11 +1151,12 @@ impl<'a> JsEmitter<'a> {
             ));
         }
 
-        // Synced tag policies (inheriting target.read / target.update)
-        for t_idx in 0..self.tir.tags.len() {
-            if self.tir.tags[t_idx].tier != TagTier::Synced {
-                continue;
-            }
+        // Synced tag policies (sorted canonically by name)
+        let mut tag_idxs: Vec<usize> = (0..self.tir.tags.len())
+            .filter(|&i| self.tir.tags[i].tier == TagTier::Synced)
+            .collect();
+        tag_idxs.sort_by(|a, b| self.tir.tags[*a].name.cmp(&self.tir.tags[*b].name));
+        for t_idx in tag_idxs {
             let tname = self.tir.tags[t_idx].name.clone();
             let target_ref = self.tir.tags[t_idx].target;
             let target_name = self.tir.table_name(target_ref).to_string();
@@ -1235,44 +1302,53 @@ impl<'a> JsEmitter<'a> {
         self.in_mutation = true;
 
         let mut mut_names = Vec::new();
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Mutation(m) = &item.kind {
-                let idx = self.tir.mutation_by_name[&m.name.name];
-                let info = self.tir.mutations[idx].clone();
-                mut_names.push(m.name.name.clone());
+        let mut mut_decls: Vec<&ast::MutationDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Mutation(m) => Some(m),
+                _ => None,
+            })
+            .collect();
+        mut_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for m in mut_decls {
+            let idx = self.tir.mutation_by_name[&m.name.name];
+            let info = self.tir.mutations[idx].clone();
+            mut_names.push(m.name.name.clone());
 
-                self.push_vars();
-                out.push_str(&format!(
-                    "function mut_{}(__host, __viewer, __args) {{\n",
-                    m.name.name
-                ));
-                for (pname, pty) in &info.params {
-                    self.bind_var(pname, pty.clone());
-                    match pty {
-                        Ty::Scope(s_idx) => {
-                            let sname = &self.tir.scopes[*s_idx].name;
-                            let ssql = sql_table_name(sname);
-                            out.push_str(&format!(
+            self.push_vars();
+            out.push_str(&format!(
+                "function mut_{}(__host, __viewer, __args) {{\n",
+                m.name.name
+            ));
+            for (pname, pty) in &info.params {
+                self.bind_var(pname, pty.clone());
+                match pty {
+                    Ty::Scope(s_idx) => {
+                        let sname = &self.tir.scopes[*s_idx].name;
+                        let ssql = sql_table_name(sname);
+                        out.push_str(&format!(
                                 "  const {pname} = __srvGetRow(__host, {ssql:?}, {sname:?}, __args[{pname:?}]);\n  if (!{pname} || !policy_{sname}(__host, __viewer, \"read\", {pname})) throw new __NoonNotFound();\n"
                             ));
-                        }
-                        Ty::Entity(e_idx) => {
-                            let ename = &self.tir.entities[*e_idx].name;
-                            let esql = sql_table_name(ename);
-                            out.push_str(&format!(
+                    }
+                    Ty::Entity(e_idx) => {
+                        let ename = &self.tir.entities[*e_idx].name;
+                        let esql = sql_table_name(ename);
+                        out.push_str(&format!(
                                 "  const {pname} = __srvGetRow(__host, {esql:?}, {ename:?}, __args[{pname:?}]);\n  if (!{pname} || !policy_{ename}(__host, __viewer, \"read\", {pname})) throw new __NoonNotFound();\n"
                             ));
-                        }
-                        _ => {
-                            out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
-                        }
+                    }
+                    _ => {
+                        out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
                     }
                 }
-                let body = self.emit_block_returning(&m.body, info.ret != Ty::Unit);
-                out.push_str(&body);
-                out.push_str("\n}\n\n");
-                self.pop_vars();
             }
+            let body = self.emit_block_returning(&m.body, info.ret != Ty::Unit);
+            out.push_str(&body);
+            out.push_str("\n}\n\n");
+            self.pop_vars();
         }
         self.in_mutation = prev_mut;
 
@@ -1393,24 +1469,33 @@ impl<'a> JsEmitter<'a> {
             ));
         }
 
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Query(q) = &item.kind {
-                let q_idx = self.tir.query_by_name[&q.name.name];
-                let info = self.tir.queries[q_idx].clone();
-                self.push_vars();
-                let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
-                for (pn, pt) in &info.params {
-                    self.bind_var(pn, pt.clone());
-                    pnames.push(pn.clone());
-                }
-                let body = self.emit_block_returning(&q.body, true);
-                self.pop_vars();
-                out.push_str(&format!(
-                    "function srv_query_{}({}) {{\n{body}\n}}\n\n",
-                    info.name,
-                    pnames.join(", ")
-                ));
+        let mut query_decls: Vec<&ast::QueryDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Query(q) => Some(q),
+                _ => None,
+            })
+            .collect();
+        query_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for q in query_decls {
+            let q_idx = self.tir.query_by_name[&q.name.name];
+            let info = self.tir.queries[q_idx].clone();
+            self.push_vars();
+            let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
+            for (pn, pt) in &info.params {
+                self.bind_var(pn, pt.clone());
+                pnames.push(pn.clone());
             }
+            let body = self.emit_block_returning(&q.body, true);
+            self.pop_vars();
+            out.push_str(&format!(
+                "function srv_query_{}({}) {{\n{body}\n}}\n\n",
+                info.name,
+                pnames.join(", ")
+            ));
         }
 
         self.in_view_or_compute = prev_vc;
@@ -1431,9 +1516,12 @@ impl<'a> JsEmitter<'a> {
 
     fn emit_wire_helpers(&self) -> String {
         let mut out = String::new();
-        // Fail-closed per-table non-server column allowlist projectors.
+        // Fail-closed per-table non-server column allowlist projectors (sorted canonically).
         out.push_str("const __TABLE_PROJECTORS = {\n");
-        for s in &self.tir.scopes {
+        let mut scope_idxs: Vec<usize> = (0..self.tir.scopes.len()).collect();
+        scope_idxs.sort_by(|a, b| self.tir.scopes[*a].name.cmp(&self.tir.scopes[*b].name));
+        for s_idx in scope_idxs {
+            let s = &self.tir.scopes[s_idx];
             let mut fields = vec!["id: r.id".to_string()];
             for col in &s.columns {
                 if col.modifier != ColumnModifier::Server {
@@ -1446,10 +1534,12 @@ impl<'a> JsEmitter<'a> {
                 fields.join(", ")
             ));
         }
-        for e in &self.tir.entities {
-            if e.tier != StorageTier::Synced {
-                continue;
-            }
+        let mut ent_idxs: Vec<usize> = (0..self.tir.entities.len())
+            .filter(|&i| self.tir.entities[i].tier == StorageTier::Synced)
+            .collect();
+        ent_idxs.sort_by(|a, b| self.tir.entities[*a].name.cmp(&self.tir.entities[*b].name));
+        for e_idx in ent_idxs {
+            let e = &self.tir.entities[e_idx];
             let mut fields = vec!["id: r.id".to_string()];
             if e.scope.is_some() {
                 fields.push("_scope: r._scope".to_string());
@@ -1549,10 +1639,16 @@ impl<'a> JsEmitter<'a> {
         out.push_str("  }\n}\n\n");
 
         out.push_str("const __TABLE_SQL = {\n");
-        for s in &self.tir.scopes {
+        let mut scope_sql_idxs: Vec<usize> = (0..self.tir.scopes.len()).collect();
+        scope_sql_idxs.sort_by(|a, b| self.tir.scopes[*a].name.cmp(&self.tir.scopes[*b].name));
+        for s_idx in scope_sql_idxs {
+            let s = &self.tir.scopes[s_idx];
             out.push_str(&format!("  {}: {:?},\n", s.name, sql_table_name(&s.name)));
         }
-        for e in &self.tir.entities {
+        let mut ent_sql_idxs: Vec<usize> = (0..self.tir.entities.len()).collect();
+        ent_sql_idxs.sort_by(|a, b| self.tir.entities[*a].name.cmp(&self.tir.entities[*b].name));
+        for e_idx in ent_sql_idxs {
+            let e = &self.tir.entities[e_idx];
             out.push_str(&format!("  {}: {:?},\n", e.name, sql_table_name(&e.name)));
         }
         out.push_str("};\n\n");
@@ -1657,113 +1753,122 @@ impl<'a> JsEmitter<'a> {
         let prev_sa = self.in_server_action;
         self.in_server_action = true;
 
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::ServerAction(a) = &item.kind {
-                let a_idx = self.tir.server_action_by_name[&a.name.name];
-                let info = self.tir.server_actions[a_idx].clone();
+        let mut action_decls: Vec<&ast::ServerActionDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::ServerAction(a) => Some(a),
+                _ => None,
+            })
+            .collect();
+        action_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for a in action_decls {
+            let a_idx = self.tir.server_action_by_name[&a.name.name];
+            let info = self.tir.server_actions[a_idx].clone();
 
-                // Emit policy function for this server action.
-                out.push_str(&format!(
-                    "function policy_action_{}(__host, __viewer, action, __args) {{\n",
-                    info.name
-                ));
-                if let Some(pol) = self
-                    .tir
-                    .policy_for(PolicyTarget::ServerAction(a_idx))
-                    .cloned()
-                {
-                    out.push_str("  let __allowed = false;\n  let __forbidden = false;\n");
-                    for rule in &pol.rules {
-                        let act_check = "action === \"call\"";
-                        let aud_check = match rule.audience {
-                            PolicyAudience::User => "__viewer !== null",
-                            PolicyAudience::Public | PolicyAudience::Any => "true",
-                        };
-                        let flag = match rule.effect {
-                            PolicyEffect::Allow => "__allowed = true;",
-                            PolicyEffect::Forbid => "__forbidden = true;",
-                        };
-                        if let Some(cond) = &rule.condition {
-                            self.push_vars();
-                            let mut bindings = Vec::new();
-                            for (pname, pty) in &info.params {
-                                self.bind_var(pname, pty.clone());
-                                bindings.push(format!("const {pname} = __args[{pname:?}];"));
-                            }
-                            if rule.audience == PolicyAudience::User
-                                && let Some(p0) = rule.params.first()
-                                && p0.name != "_"
-                            {
-                                self.bind_var(&p0.name, Ty::Viewer);
-                                bindings.push(format!("const {} = __viewer;", p0.name));
-                            }
-                            let prev_in_sa = self.in_server_action;
-                            self.in_server_action = false;
-                            let cond_js = self.emit_expr(cond);
-                            self.in_server_action = prev_in_sa;
-                            self.pop_vars();
-                            out.push_str(&format!(
+            // Emit policy function for this server action.
+            out.push_str(&format!(
+                "function policy_action_{}(__host, __viewer, action, __args) {{\n",
+                info.name
+            ));
+            if let Some(pol) = self
+                .tir
+                .policy_for(PolicyTarget::ServerAction(a_idx))
+                .cloned()
+            {
+                out.push_str("  let __allowed = false;\n  let __forbidden = false;\n");
+                for rule in &pol.rules {
+                    let act_check = "action === \"call\"";
+                    let aud_check = match rule.audience {
+                        PolicyAudience::User => "__viewer !== null",
+                        PolicyAudience::Public | PolicyAudience::Any => "true",
+                    };
+                    let flag = match rule.effect {
+                        PolicyEffect::Allow => "__allowed = true;",
+                        PolicyEffect::Forbid => "__forbidden = true;",
+                    };
+                    if let Some(cond) = &rule.condition {
+                        self.push_vars();
+                        let mut bindings = Vec::new();
+                        for (pname, pty) in &info.params {
+                            self.bind_var(pname, pty.clone());
+                            bindings.push(format!("const {pname} = __args[{pname:?}];"));
+                        }
+                        if rule.audience == PolicyAudience::User
+                            && let Some(p0) = rule.params.first()
+                            && p0.name != "_"
+                        {
+                            self.bind_var(&p0.name, Ty::Viewer);
+                            bindings.push(format!("const {} = __viewer;", p0.name));
+                        }
+                        let prev_in_sa = self.in_server_action;
+                        self.in_server_action = false;
+                        let cond_js = self.emit_expr(cond);
+                        self.in_server_action = prev_in_sa;
+                        self.pop_vars();
+                        out.push_str(&format!(
                                 "  if ({act_check} && ({aud_check})) {{ {} if ({cond_js}) {{ {flag} }} }}\n",
                                 bindings.join(" ")
                             ));
-                        } else {
-                            out.push_str(&format!(
-                                "  if ({act_check} && ({aud_check})) {{ {flag} }}\n"
-                            ));
-                        }
+                    } else {
+                        out.push_str(&format!(
+                            "  if ({act_check} && ({aud_check})) {{ {flag} }}\n"
+                        ));
                     }
-                    out.push_str("  return __allowed && !__forbidden;\n}\n\n");
-                } else {
-                    out.push_str("  return false;\n}\n\n");
                 }
+                out.push_str("  return __allowed && !__forbidden;\n}\n\n");
+            } else {
+                out.push_str("  return false;\n}\n\n");
+            }
 
-                // Emit async server action body function.
-                self.push_vars();
-                out.push_str(&format!(
-                    "async function act_{}(__host, __viewer, __args, __rt) {{\n",
-                    info.name
-                ));
-                out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
-                for (pname, pty) in &info.params {
-                    self.bind_var(pname, pty.clone());
-                    out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
-                }
-                let body = self.emit_block_returning(&a.body, info.ret != Ty::Unit);
-                out.push_str(&body);
-                out.push_str("\n}\n\n");
-                self.pop_vars();
+            // Emit async server action body function.
+            self.push_vars();
+            out.push_str(&format!(
+                "async function act_{}(__host, __viewer, __args, __rt) {{\n",
+                info.name
+            ));
+            out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
+            for (pname, pty) in &info.params {
+                self.bind_var(pname, pty.clone());
+                out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+            }
+            let body = self.emit_block_returning(&a.body, info.ret != Ty::Unit);
+            out.push_str(&body);
+            out.push_str("\n}\n\n");
+            self.pop_vars();
 
-                // Emit action metadata descriptor (param specs, table resolvers, return spec).
-                let mut param_specs = Vec::new();
-                let mut table_resolvers = Vec::new();
-                for (pname, pty) in &info.params {
-                    param_specs.push(format!("[{pname:?}, {}]", self.emit_ty_spec(pty)));
-                    match pty {
-                        Ty::Scope(s_idx) => {
-                            let sname = &self.tir.scopes[*s_idx].name;
-                            let ssql = sql_table_name(sname);
-                            table_resolvers.push(format!(
+            // Emit action metadata descriptor (param specs, table resolvers, return spec).
+            let mut param_specs = Vec::new();
+            let mut table_resolvers = Vec::new();
+            for (pname, pty) in &info.params {
+                param_specs.push(format!("[{pname:?}, {}]", self.emit_ty_spec(pty)));
+                match pty {
+                    Ty::Scope(s_idx) => {
+                        let sname = &self.tir.scopes[*s_idx].name;
+                        let ssql = sql_table_name(sname);
+                        table_resolvers.push(format!(
                                 "{{ name: {pname:?}, table: {sname:?}, sql: {ssql:?}, policy: policy_{sname} }}"
                             ));
-                        }
-                        Ty::Entity(e_idx) => {
-                            let ename = &self.tir.entities[*e_idx].name;
-                            let esql = sql_table_name(ename);
-                            table_resolvers.push(format!(
+                    }
+                    Ty::Entity(e_idx) => {
+                        let ename = &self.tir.entities[*e_idx].name;
+                        let esql = sql_table_name(ename);
+                        table_resolvers.push(format!(
                                 "{{ name: {pname:?}, table: {ename:?}, sql: {esql:?}, policy: policy_{ename} }}"
                             ));
-                        }
-                        _ => {}
                     }
+                    _ => {}
                 }
-                let ret_spec = self.emit_ty_spec(&info.ret);
-                action_entries.push(format!(
-                    "  {0}: {{ fn: act_{0}, policy: policy_action_{0}, params: [{1}], resolvers: [{2}], ret: {ret_spec} }},",
-                    info.name,
-                    param_specs.join(", "),
-                    table_resolvers.join(", ")
-                ));
             }
+            let ret_spec = self.emit_ty_spec(&info.ret);
+            action_entries.push(format!(
+                "  {0}: {{ fn: act_{0}, policy: policy_action_{0}, params: [{1}], resolvers: [{2}], ret: {ret_spec} }},",
+                info.name,
+                param_specs.join(", "),
+                table_resolvers.join(", ")
+            ));
         }
         self.in_server_action = prev_sa;
 
@@ -1935,51 +2040,60 @@ impl<'a> JsEmitter<'a> {
         let prev_sa = self.in_server_action;
         self.in_server_action = true;
 
-        for item in &self.tir.ast.items {
-            if let ast::ItemKind::Seed(s) = &item.kind {
-                let s_idx = self.tir.seed_by_name[&s.name.name];
-                let info = self.tir.seeds[s_idx].clone();
+        let mut seed_decls: Vec<&ast::SeedDecl> = self
+            .tir
+            .ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ast::ItemKind::Seed(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        seed_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for s in seed_decls {
+            let s_idx = self.tir.seed_by_name[&s.name.name];
+            let info = self.tir.seeds[s_idx].clone();
 
-                self.push_vars();
+            self.push_vars();
+            out.push_str(&format!(
+                "async function seed_{}(__host, __rt, __args) {{\n",
+                info.name
+            ));
+            out.push_str("  const __viewer = null;\n");
+            out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
+            for (pname, pty, _) in &info.params {
+                self.bind_var(pname, pty.clone());
+                let pspec = self.emit_ty_spec(pty);
                 out.push_str(&format!(
-                    "async function seed_{}(__host, __rt, __args) {{\n",
-                    info.name
-                ));
-                out.push_str("  const __viewer = null;\n");
-                out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
-                for (pname, pty, _) in &info.params {
-                    self.bind_var(pname, pty.clone());
-                    let pspec = self.emit_ty_spec(pty);
-                    out.push_str(&format!(
                         "  const {pname} = __resolveSeedVal(__host, __args[{pname:?}], {pspec}, {:?}, {pname:?});\n",
                         info.name
                     ));
-                }
-                let body = self.emit_block_returning(&s.body, info.ret != Ty::Unit);
-                out.push_str(&body);
-                out.push_str("\n}\n\n");
-                self.pop_vars();
+            }
+            let body = self.emit_block_returning(&s.body, info.ret != Ty::Unit);
+            out.push_str(&body);
+            out.push_str("\n}\n\n");
+            self.pop_vars();
 
-                let mut param_descs = Vec::new();
-                for (p_ast, (pname, pty, has_def)) in s.params.iter().zip(info.params.iter()) {
-                    let pspec = self.emit_ty_spec(pty);
-                    let def_fn = if let Some(def_e) = &p_ast.default {
-                        format!("() => ({})", self.emit_expr(def_e))
-                    } else {
-                        "null".to_string()
-                    };
-                    param_descs.push(format!(
+            let mut param_descs = Vec::new();
+            for (p_ast, (pname, pty, has_def)) in s.params.iter().zip(info.params.iter()) {
+                let pspec = self.emit_ty_spec(pty);
+                let def_fn = if let Some(def_e) = &p_ast.default {
+                    format!("() => ({})", self.emit_expr(def_e))
+                } else {
+                    "null".to_string()
+                };
+                param_descs.push(format!(
                         "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
                     ));
-                }
-                let ret_spec = self.emit_ty_spec(&info.ret);
-                seed_entries.push(format!(
-                    "  {0}: {{ name: {0:?}, isBootstrap: {1}, fn: seed_{0}, params: [{2}], ret: {ret_spec} }},",
-                    info.name,
-                    info.is_bootstrap,
-                    param_descs.join(", ")
-                ));
             }
+            let ret_spec = self.emit_ty_spec(&info.ret);
+            seed_entries.push(format!(
+                "  {0}: {{ name: {0:?}, isBootstrap: {1}, fn: seed_{0}, params: [{2}], ret: {ret_spec} }},",
+                info.name,
+                info.is_bootstrap,
+                param_descs.join(", ")
+            ));
         }
         self.in_server_action = prev_sa;
 

@@ -485,6 +485,7 @@ pub struct CheckedStyle {
 pub struct TirProgram {
     pub ast: ast::Program,
     pub consts: Vec<ConstInfo>,
+    pub const_order: Vec<usize>,
     pub enums: Vec<EnumInfo>,
     pub structs: Vec<StructInfo>,
     pub auth_user: Option<usize>,
@@ -555,6 +556,7 @@ impl TirProgram {
         TirProgram {
             ast,
             consts: Vec::new(),
+            const_order: Vec::new(),
             enums: Vec::new(),
             structs: Vec::new(),
             auth_user: None,

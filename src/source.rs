@@ -70,6 +70,9 @@ impl SourceFile {
 #[derive(Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
+    root: Option<FileId>,
+    program_dir: PathBuf,
+    loaded_rel_paths: Vec<String>,
 }
 
 impl SourceMap {
@@ -94,7 +97,36 @@ impl SourceMap {
         id
     }
 
+    pub fn set_root(&mut self, root: FileId, program_dir: PathBuf) {
+        self.root = Some(root);
+        self.program_dir = program_dir;
+    }
+
+    #[allow(dead_code)]
+    pub fn root(&self) -> Option<FileId> {
+        self.root
+    }
+
+    pub fn program_dir(&self) -> &std::path::Path {
+        &self.program_dir
+    }
+
+    pub fn set_loaded_rel_paths(&mut self, mut paths: Vec<String>) {
+        paths.sort();
+        self.loaded_rel_paths = paths;
+    }
+
+    pub fn loaded_rel_paths(&self) -> &[String] {
+        &self.loaded_rel_paths
+    }
+
     pub fn file(&self, id: FileId) -> &SourceFile {
         &self.files[id.0 as usize]
+    }
+
+    pub fn slice(&self, span: Span) -> &str {
+        let text = &self.file(span.file).text;
+        text.get(span.start as usize..span.end as usize)
+            .unwrap_or("")
     }
 }

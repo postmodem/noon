@@ -3,11 +3,11 @@ tables: 1 scopes, 4 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 
 server actions (5):
-  - SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
-  - Login(email: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
-  - Logout -> Unit (policy: Viewer) [Session]
   - ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> (policy: Viewer) [Password, Session]
   - CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError> (policy: Viewer)
+  - Login(email: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
+  - Logout -> Unit (policy: Viewer) [Session]
+  - SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
 
 route / -> WorkspaceHome
   auth gate: unauthenticated -> /login
@@ -22,14 +22,6 @@ route / -> WorkspaceHome
   index warnings: 0
 
 route /login -> LoginPage
-  auth gate: authenticated -> /
-  hoisted guards (0):
-  read-revocation deps: none
-  write-policy deps: none
-  slices (0):
-  index warnings: 0
-
-route /signup -> SignUpPage
   auth gate: authenticated -> /
   hoisted guards (0):
   read-revocation deps: none
@@ -55,6 +47,14 @@ route /scripts/:script -> ScriptWorkspace
        index: idx_block_by_script_order
   index warnings: 0
 
+route /signup -> SignUpPage
+  auth gate: authenticated -> /
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
 derives (4):
   - AllScreenplays: incremental (relational filter/sort)
   - OrderedBlocks: incremental (relational filter/sort)
@@ -62,12 +62,12 @@ derives (4):
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
 seeds:
-  seed DemoUsers [dev/test] -> (alice: User, bob: User)
-    writes: user
-    uses: Password.hash
   seed DemoScreenplay [dev/test] -> (alice: User, bob: User, script: Screenplay, b1: Block, b2: Block)
     applies: DemoUsers
     writes: beat_note, block, membership, screenplay, user
     uses: Password.hash (via DemoUsers)
+  seed DemoUsers [dev/test] -> (alice: User, bob: User)
+    writes: user
+    uses: Password.hash
 
 css: 92 atomic rules, 3339 bytes

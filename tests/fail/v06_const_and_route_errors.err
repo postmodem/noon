@@ -1,0 +1,32 @@
+error: duplicate `auth` declaration
+  --> tests/fail/v06_const_and_route_errors.12pm:10:1
+   |
+10 | auth User
+   | ^^^^^^^^^ only one `auth <UserEntity>` declaration is allowed
+note: first declared here
+ --> tests/fail/v06_const_and_route_errors.12pm:9:1
+  |
+9 | auth User
+  | ---------
+
+error: circular constant definition: CONST_A -> CONST_B -> CONST_A
+  --> tests/fail/v06_const_and_route_errors.12pm:13:11
+   |
+13 | CONST_B = CONST_A + 1
+   |           ^^^^^^^ constants cannot form a cycle
+note: `CONST_A` declared here
+  --> tests/fail/v06_const_and_route_errors.12pm:12:1
+   |
+12 | CONST_A = CONST_B + 1
+   | ---------------------
+
+error: ambiguous route path `/items/:b`; conflicts with `/items/:a`
+  --> tests/fail/v06_const_and_route_errors.12pm:32:7
+   |
+32 | route "/items/:b" -> ItemB(b: User)
+   |       ^^^^^^^^^^^ routes cannot share the same static and `:param` segment positions
+note: first declared here
+  --> tests/fail/v06_const_and_route_errors.12pm:23:7
+   |
+23 | route "/items/:a" -> ItemA(a: User)
+   |       -----------

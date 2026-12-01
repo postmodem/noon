@@ -1,0 +1,39 @@
+synced entity User
+  email: String
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+auth User
+
+CONST_A = CONST_B + 1
+CONST_B = CONST_A + 1
+
+view ItemA(a: User)
+  P(a.email)
+end
+
+view ItemB(b: User)
+  P(b.email)
+end
+
+route "/items/:a" -> ItemA(a: User)
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+route "/items/:b" -> ItemB(b: User)
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end

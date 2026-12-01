@@ -2629,3 +2629,544 @@ db.close();
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v06_slice1_multifile_split_invariance_and_migrate_create() {
+    let base = std::env::temp_dir().join(format!("noon_v06_slice1_split_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    // Build a rich application exercising cross-file const forward references (including in
+    // entity column defaults and client resource defaults), diamond requires, route specificity
+    // (`/items/new` vs `/items/:b`), derives, mutations, server actions, seeds, styles, and views.
+    let consts_part = r#"
+DEFAULT_STATUS = Status::Open
+GREETING_LIMIT = BASE_LIMIT + 5
+BASE_LIMIT = 10
+"#;
+    let schema_part = r#"
+enum Status
+  Open
+  Closed
+end
+
+scope Board
+  title: String
+  stamped updated_at: Instant
+end
+
+synced entity Item, in: Board
+  title: String
+  status: Status = Status::Open
+  index by_title(title)
+end
+
+synced component Details, on: Item
+  note: String = "none"
+end
+
+synced tag Pinned, on: Board
+
+client resource UiState
+  limit: Int = GREETING_LIMIT
+end
+"#;
+    let policies_part = r#"
+predicate always_ok(b: Board) -> Bool
+  b.title != ""
+end
+
+policy Board
+  allow Action::Read, Action::Insert, Action::Update, for: Public do |b|
+    always_ok(b)
+  end
+end
+"#;
+    let domain_part = r##"
+derive AllBoards
+  Board.all.order do |b| b.title end
+end
+
+derive BoardItems(b: Board)
+  Item.in(b).order do |it| it.title end
+end
+
+derive ItemCount(b: Board)
+  BoardItems(b).length
+end
+
+def format_item(it: Item) -> String
+  "#{it.title}"
+end
+
+mutation RenameItem(it: Item, title: String)
+  it.update(title: title)
+end
+
+server action Ping(msg: String) -> String
+  "pong:#{msg}"
+end
+
+policy Ping
+  allow Action::Call, for: Public
+end
+"##;
+    let theme_part = r##"
+theme Studio
+  color
+    bg: Color.hex("#ffffff")
+    ink: Color.hex("#111111")
+  end
+  space
+    sm: 8px
+  end
+end
+
+style Shell
+  bg: color.bg
+  ink: color.ink
+  pad: space.sm
+end
+"##;
+    let views_part = r##"
+view HomePage
+  boards = AllBoards
+  Main(Layout::Column, style: Shell) do
+    H1("Boards (#{UiState.limit})")
+    boards.each do |b|
+      Link(b.title, to: Routes.BoardPage(b))
+    end
+  end
+end
+
+view NewItemPage
+  Main(Layout::Column, style: Shell) do
+    H1("New Item")
+  end
+end
+
+view BoardPage(b: Board)
+  items = BoardItems(b)
+  Main(Layout::Column, style: Shell) do
+    H1("#{b.title} (#{ItemCount(b)})")
+    items.each do |it|
+      P(format_item(it))
+    end
+  end
+end
+"##;
+    let seeds_part = r#"
+seed DemoBoard -> (board: Board, item: Item)
+  b = ensure Board(by: id, id: Id.named("main-board"), title: "Main")
+  it = ensure Item(by: id, id: Id.named("first-item"), scope: b, title: "Alpha", status: DEFAULT_STATUS)
+  (board: b, item: it)
+end
+"#;
+    // Deliberately put `/items/:b` BEFORE `/items/new` to verify canonical specificity ordering
+    // always matches `/items/new` before `/items/:b`.
+    let routes_part = r#"
+route "/items/:b" -> BoardPage(b: Board)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+route "/items/new" -> NewItemPage
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+route "/" -> HomePage
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+"#;
+
+    // 1. Single-file app
+    let single_dir = base.join("single");
+    std::fs::create_dir_all(&single_dir).unwrap();
+    let single_app = single_dir.join("app.12pm");
+    let single_src = format!(
+        "{routes_part}\n{views_part}\n{domain_part}\n{policies_part}\n{schema_part}\n{theme_part}\n{seeds_part}\n{consts_part}\n"
+    );
+    std::fs::write(&single_app, &single_src).unwrap();
+
+    // 2. Multi-file app across subdirectories with diamond `require "views/theme"`
+    let multi_dir = base.join("multi");
+    std::fs::create_dir_all(multi_dir.join("domain")).unwrap();
+    std::fs::create_dir_all(multi_dir.join("views")).unwrap();
+    std::fs::write(multi_dir.join("domain/consts.12pm"), consts_part).unwrap();
+    std::fs::write(
+        multi_dir.join("schema.12pm"),
+        format!("require \"domain/consts\"\n{schema_part}"),
+    )
+    .unwrap();
+    std::fs::write(multi_dir.join("policies.12pm"), policies_part).unwrap();
+    std::fs::write(multi_dir.join("domain/logic.12pm"), domain_part).unwrap();
+    std::fs::write(multi_dir.join("views/theme.12pm"), theme_part).unwrap();
+    std::fs::write(
+        multi_dir.join("views/pages.12pm"),
+        format!("require \"theme\"\n{views_part}"),
+    )
+    .unwrap();
+    std::fs::write(multi_dir.join("seeds.12pm"), seeds_part).unwrap();
+
+    let multi_app = multi_dir.join("app.12pm");
+    std::fs::write(
+        &multi_app,
+        format!(
+            "require \"schema\"\nrequire \"policies\"\nrequire \"domain/logic\"\nrequire \"views/theme\"\nrequire \"views/pages\"\nrequire \"seeds\"\n{routes_part}"
+        ),
+    )
+    .unwrap();
+
+    // 3. Reordered require order in a second entry file
+    let multi_reordered = multi_dir.join("app_reordered.12pm");
+    std::fs::write(
+        &multi_reordered,
+        format!(
+            "require \"seeds\"\nrequire \"views/pages\"\nrequire \"views/theme\"\nrequire \"domain/logic\"\nrequire \"policies\"\nrequire \"schema\"\n{routes_part}"
+        ),
+    )
+    .unwrap();
+
+    let run_cmd = |args: &[&str]| -> String {
+        let out = Command::new(noon_bin()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "noon {:?} failed:\nstdout:\n{}\nstderr:\n{}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    // Assert byte-for-byte emit-sql and emit-css invariance across single, multi, and reordered.
+    let sql_single = run_cmd(&["emit-sql", single_app.to_str().unwrap()]);
+    let sql_multi = run_cmd(&["emit-sql", multi_app.to_str().unwrap()]);
+    let sql_reord = run_cmd(&["emit-sql", multi_reordered.to_str().unwrap()]);
+    assert_eq!(
+        sql_single, sql_multi,
+        "emit-sql must be file-split invariant"
+    );
+    assert_eq!(
+        sql_multi, sql_reord,
+        "emit-sql must be require-order invariant"
+    );
+
+    let css_single = run_cmd(&["emit-css", single_app.to_str().unwrap()]);
+    let css_multi = run_cmd(&["emit-css", multi_app.to_str().unwrap()]);
+    let css_reord = run_cmd(&["emit-css", multi_reordered.to_str().unwrap()]);
+    assert_eq!(
+        css_single, css_multi,
+        "emit-css must be file-split invariant"
+    );
+    assert_eq!(
+        css_multi, css_reord,
+        "emit-css must be require-order invariant"
+    );
+
+    // Assert byte-for-byte noon build invariance (schema.sql, app.css, server.mjs, client.mjs).
+    let d1 = base.join("dist_single");
+    let d2 = base.join("dist_multi");
+    let d3 = base.join("dist_reord");
+    run_cmd(&[
+        "build",
+        single_app.to_str().unwrap(),
+        "-o",
+        d1.to_str().unwrap(),
+    ]);
+    run_cmd(&[
+        "build",
+        multi_app.to_str().unwrap(),
+        "-o",
+        d2.to_str().unwrap(),
+    ]);
+    run_cmd(&[
+        "build",
+        multi_reordered.to_str().unwrap(),
+        "-o",
+        d3.to_str().unwrap(),
+    ]);
+    for fname in ["schema.sql", "app.css", "server.mjs", "client.mjs"] {
+        let a = std::fs::read_to_string(d1.join(fname)).unwrap();
+        let b = std::fs::read_to_string(d2.join(fname)).unwrap();
+        let c = std::fs::read_to_string(d3.join(fname)).unwrap();
+        assert_eq!(
+            a, b,
+            "dist/{fname} differs between single-file and multi-file"
+        );
+        assert_eq!(
+            b, c,
+            "dist/{fname} differs when require lines are reordered"
+        );
+    }
+
+    // Assert noon plan includes sorted `files:` header on multi-file and matches single-file modulo `files:`.
+    let plan_single = run_cmd(&["plan", single_app.to_str().unwrap()]);
+    let plan_multi = run_cmd(&["plan", multi_app.to_str().unwrap()]);
+    assert!(
+        !plan_single.contains("files:"),
+        "single-file plan must omit files: header"
+    );
+    assert!(
+        plan_multi.contains(
+            "files: app.12pm, domain/consts.12pm, domain/logic.12pm, policies.12pm, schema.12pm, seeds.12pm, views/pages.12pm, views/theme.12pm\n"
+        ),
+        "expected canonical sorted files: header:\n{plan_multi}"
+    );
+    let plan_multi_stripped: String = plan_multi
+        .lines()
+        .filter(|l| !l.starts_with("files: "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert_eq!(
+        plan_single, plan_multi_stripped,
+        "noon plan must be split-invariant modulo files: header"
+    );
+
+    // Assert noon drive output is byte-identical and `/items/new` matches before `/items/:b`.
+    let drive_script = base.join("test.drive");
+    std::fs::write(
+        &drive_script,
+        r#"seed 7
+clock 1764500000000
+run_seed DemoBoard as d
+client c as public
+connect c /
+dom c
+assert ssr_parity c
+connect c /items/new
+dom c
+assert ssr_parity c
+connect c /items/$d.board
+dom c
+assert ssr_parity c
+quit
+"#,
+    )
+    .unwrap();
+    let drv_single = run_cmd(&[
+        "drive",
+        single_app.to_str().unwrap(),
+        drive_script.to_str().unwrap(),
+    ]);
+    let drv_multi = run_cmd(&[
+        "drive",
+        multi_app.to_str().unwrap(),
+        drive_script.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        drv_single, drv_multi,
+        "noon drive output must be split-invariant"
+    );
+    assert!(
+        drv_multi.contains("Boards (15)"),
+        "expected forward-referenced const in INITIAL_RESOURCES (10 + 5 = 15):\n{drv_multi}"
+    );
+    assert!(
+        drv_multi.contains("New Item"),
+        "expected /items/new to match before /items/:b:\n{drv_multi}"
+    );
+
+    // 4. Verify `noon migrate create` slices column defaults from non-root `require`d files cleanly.
+    let mig_create_out = run_cmd(&[
+        "migrate",
+        "create",
+        multi_app.to_str().unwrap(),
+        "--name",
+        "initial",
+    ]);
+    assert!(mig_create_out.contains("0001_initial.12pm"));
+    let mig_0001 = std::fs::read_to_string(multi_dir.join("migrations/0001_initial.12pm")).unwrap();
+    assert!(
+        mig_0001.contains("status: Status = Status::Open"),
+        "expected default sliced from schema.12pm, got:\n{mig_0001}"
+    );
+    assert!(
+        mig_0001.contains("note: String = \"none\""),
+        "expected component default sliced from schema.12pm, got:\n{mig_0001}"
+    );
+    run_cmd(&["check", multi_app.to_str().unwrap()]);
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v06_slice1_require_diagnostics() {
+    let base = std::env::temp_dir().join(format!("noon_v06_slice1_errs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let check_err = |path: &Path| -> String {
+        let out = Command::new(noon_bin())
+            .args(["check", path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for {}, got stdout:\n{}",
+            path.display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // 1. Cycle detection with multi-hop notes
+    let cyc = base.join("cycle");
+    std::fs::create_dir_all(&cyc).unwrap();
+    std::fs::write(cyc.join("a.12pm"), "require \"b\"\nVAL_A = 1\n").unwrap();
+    std::fs::write(cyc.join("b.12pm"), "require \"a\"\nVAL_B = 2\n").unwrap();
+    let cyc_err = check_err(&cyc.join("a.12pm"));
+    assert!(
+        cyc_err.contains("circular `require`") && cyc_err.contains("requires"),
+        "expected cycle diagnostic with notes:\n{cyc_err}"
+    );
+
+    // 2. Self-require
+    let self_f = cyc.join("self.12pm");
+    std::fs::write(&self_f, "require \"self\"\nVAL_X = 1\n").unwrap();
+    let self_err = check_err(&self_f);
+    assert!(
+        self_err.contains("circular `require`"),
+        "expected self-require error:\n{self_err}"
+    );
+
+    // 3. Duplicate require in same file
+    let dup_dir = base.join("dup");
+    std::fs::create_dir_all(&dup_dir).unwrap();
+    std::fs::write(dup_dir.join("common.12pm"), "VAL_C = 1\n").unwrap();
+    std::fs::write(
+        dup_dir.join("app.12pm"),
+        "require \"common\"\nrequire \"common\"\nVAL_D = 2\n",
+    )
+    .unwrap();
+    let dup_err = check_err(&dup_dir.join("app.12pm"));
+    assert!(
+        dup_err.contains("duplicate `require \"common\"`")
+            && dup_err.contains("first required here"),
+        "expected duplicate require error:\n{dup_err}"
+    );
+
+    // 4. Path validation errors (.12pm suffix, .., ., absolute, backslash, Windows reserved name)
+    let path_dir = base.join("paths");
+    std::fs::create_dir_all(&path_dir).unwrap();
+    for (name, req_lit, expected) in [
+        ("ext.12pm", "schema.12pm", "omit `.12pm`"),
+        ("parent.12pm", "../escape", "cannot contain `..`"),
+        ("dot.12pm", "./schema", "cannot contain `.`"),
+        ("abs.12pm", "/etc/passwd", "must be relative"),
+        ("bs.12pm", "a\\\\b", "must use `/`"),
+        ("win.12pm", "CON", "reserved device name"),
+    ] {
+        let f = path_dir.join(name);
+        std::fs::write(&f, format!("require \"{req_lit}\"\nVAL_X = 1\n")).unwrap();
+        let err = check_err(&f);
+        assert!(
+            err.contains(expected),
+            "expected `{expected}` for {name}, got:\n{err}"
+        );
+    }
+
+    // 5. Case mismatch on disk
+    let case_dir = base.join("case_check");
+    std::fs::create_dir_all(&case_dir).unwrap();
+    std::fs::write(case_dir.join("Schema.12pm"), "VAL_X = 1\n").unwrap();
+    std::fs::write(case_dir.join("app.12pm"), "require \"schema\"\nVAL_Y = 2\n").unwrap();
+    let case_err = check_err(&case_dir.join("app.12pm"));
+    assert!(
+        case_err.contains("does not match on-disk casing") && case_err.contains("Schema.12pm"),
+        "expected disk-case error:\n{case_err}"
+    );
+
+    // 6. Symlink escaping program_dir
+    #[cfg(unix)]
+    {
+        let outer = base.join("outer.12pm");
+        std::fs::write(&outer, "SECRET = 1\n").unwrap();
+        let sym_dir = base.join("sym_app");
+        std::fs::create_dir_all(&sym_dir).unwrap();
+        std::os::unix::fs::symlink(&outer, sym_dir.join("link.12pm")).unwrap();
+        std::fs::write(sym_dir.join("app.12pm"), "require \"link\"\nVAL_Y = 2\n").unwrap();
+        let sym_err = check_err(&sym_dir.join("app.12pm"));
+        assert!(
+            sym_err.contains("escapes the application directory"),
+            "expected symlink escape error:\n{sym_err}"
+        );
+    }
+
+    // 7. Requiring a file inside migrations/
+    let mig_dir = base.join("mig_req");
+    std::fs::create_dir_all(mig_dir.join("migrations")).unwrap();
+    std::fs::write(
+        mig_dir.join("migrations/0001_init.12pm"),
+        "migration 0001, name: \"init\"\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_dir.join("app.12pm"),
+        "require \"migrations/0001_init\"\nVAL_X = 1\n",
+    )
+    .unwrap();
+    let mig_err = check_err(&mig_dir.join("app.12pm"));
+    assert!(
+        mig_err.contains("migrations are loaded automatically"),
+        "expected migration require rejection:\n{mig_err}"
+    );
+
+    // 7b. `require` inside a migration file is rejected
+    let mig_req_in = base.join("mig_req_in");
+    std::fs::create_dir_all(mig_req_in.join("migrations")).unwrap();
+    std::fs::write(
+        mig_req_in.join("app.12pm"),
+        "synced entity Item\n  title: String\nend\npolicy Item\n  allow Action::Read, for: Public\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mig_req_in.join("migrations/0001_init.12pm"),
+        "require \"../app\"\nmigration 0001, name: \"init\"\n  create_entity synced Item\n    title: String\n  end\nend\n",
+    )
+    .unwrap();
+    let mig_in_err = check_err(&mig_req_in.join("app.12pm"));
+    assert!(
+        mig_in_err.contains("`require` is not allowed inside migration files"),
+        "expected migration-file require error:\n{mig_in_err}"
+    );
+
+    // 7c. Misplaced `migration 0001` in a required file is rejected
+    let bad_mig = base.join("bad_mig");
+    std::fs::create_dir_all(&bad_mig).unwrap();
+    std::fs::write(
+        bad_mig.join("extra.12pm"),
+        "migration 0001, name: \"bad\"\nend\n",
+    )
+    .unwrap();
+    std::fs::write(bad_mig.join("app.12pm"), "require \"extra\"\nVAL_X = 1\n").unwrap();
+    let bad_mig_err = check_err(&bad_mig.join("app.12pm"));
+    assert!(
+        bad_mig_err.contains("migrations are loaded automatically"),
+        "expected misplaced migration error:\n{bad_mig_err}"
+    );
+
+    // 8. Directory argument hint
+    let dir_err = check_err(&dup_dir);
+    assert!(
+        dir_err.contains("is a directory") && dir_err.contains("app.12pm"),
+        "expected directory hint suggesting app.12pm:\n{dir_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

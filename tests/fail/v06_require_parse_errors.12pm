@@ -1,0 +1,14 @@
+require("paren_path")
+require "#{interp}"
+
+import something
+use something
+include something
+mod something
+migration 0001, name: "bad"
+
+synced entity User
+  email: String
+end
+
+require "too_late"

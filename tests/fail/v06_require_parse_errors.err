@@ -1,0 +1,47 @@
+error: unexpected `(` after `require`
+ --> tests/fail/v06_require_parse_errors.12pm:1:8
+  |
+1 | require("paren_path")
+  |        ^ write `require "paren_path"` without parentheses
+
+error: `require` path cannot contain string interpolation
+ --> tests/fail/v06_require_parse_errors.12pm:2:9
+  |
+2 | require "#{interp}"
+  |         ^^^^^^^^^^^ use a plain string literal like `require "schema"`
+
+error: unknown declaration `import`; Noon loads other files with `require "path"`
+ --> tests/fail/v06_require_parse_errors.12pm:4:1
+  |
+4 | import something
+  | ^^^^^^ write `require "path"` at the top of the file
+
+error: unknown declaration `use`; Noon loads other files with `require "path"`
+ --> tests/fail/v06_require_parse_errors.12pm:5:1
+  |
+5 | use something
+  | ^^^ write `require "path"` at the top of the file
+
+error: unknown declaration `include`; Noon loads other files with `require "path"`
+ --> tests/fail/v06_require_parse_errors.12pm:6:1
+  |
+6 | include something
+  | ^^^^^^^ write `require "path"` at the top of the file
+
+error: unknown declaration `mod`; Noon loads other files with `require "path"`
+ --> tests/fail/v06_require_parse_errors.12pm:7:1
+  |
+7 | mod something
+  | ^^^ write `require "path"` at the top of the file
+
+error: migrations are loaded automatically from `migrations/`; do not `require` them
+ --> tests/fail/v06_require_parse_errors.12pm:8:1
+  |
+8 | migration 0001, name: "bad"
+  | ^^^^^^^^^ place migration files in `migrations/NNNN_name.12pm`
+
+error: `require` declarations must appear at the top of the file
+  --> tests/fail/v06_require_parse_errors.12pm:14:1
+   |
+14 | require "too_late"
+   | ^^^^^^^ move `require` declarations above other declarations

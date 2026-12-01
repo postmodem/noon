@@ -11,27 +11,35 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     js.in_view_or_compute = true;
 
     let mut out = String::new();
-    let items = js.tir.ast.items.clone();
+    let mut views: Vec<ast::ViewDecl> = js
+        .tir
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::View(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    views.sort_by(|a, b| a.name.name.cmp(&b.name.name));
 
-    for item in &items {
-        if let ast::ItemKind::View(v) = &item.kind {
-            let v_idx = js.tir.view_by_name[&v.name.name];
-            let params = js.tir.views[v_idx].params.clone();
-            js.push_vars();
-            let mut pnames = vec!["__store".to_string()];
-            for (pn, pt) in &params {
-                js.bind_var(pn, pt.clone());
-                pnames.push(pn.clone());
-            }
-            out.push_str(&format!(
-                "function ssr_{}({}) {{\n  let __out = \"\";\n",
-                v.name.name,
-                pnames.join(", ")
-            ));
-            emit_ssr_block(js, &v.body, false, &mut out, 2);
-            out.push_str("  return __out;\n}\n\n");
-            js.pop_vars();
+    for v in &views {
+        let v_idx = js.tir.view_by_name[&v.name.name];
+        let params = js.tir.views[v_idx].params.clone();
+        js.push_vars();
+        let mut pnames = vec!["__store".to_string()];
+        for (pn, pt) in &params {
+            js.bind_var(pn, pt.clone());
+            pnames.push(pn.clone());
         }
+        out.push_str(&format!(
+            "function ssr_{}({}) {{\n  let __out = \"\";\n",
+            v.name.name,
+            pnames.join(", ")
+        ));
+        emit_ssr_block(js, &v.body, false, &mut out, 2);
+        out.push_str("  return __out;\n}\n\n");
+        js.pop_vars();
     }
 
     // Route SSR dispatcher: `renderRouteSSR(matched, snap)`
@@ -40,41 +48,48 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str(
         "  if (snap.status === \"ok\") __store.applySnapshot(snap.slices, snap.viewer ?? null);\n",
     );
-    for item in &items {
-        if let ast::ItemKind::Route(r) = &item.kind {
-            let vname = &r.view.name;
-            let v_idx = js.tir.view_by_name[vname];
-            let r_idx = js.tir.route_by_view[&v_idx];
-            let params = js.tir.routes[r_idx].params.clone();
+    let mut routes: Vec<ast::RouteDecl> = js
+        .tir
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Route(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    routes.sort_by_key(|r| crate::check::route_specificity_key(&r.path));
+    for r in &routes {
+        let vname = &r.view.name;
+        let v_idx = js.tir.view_by_name[vname];
+        let r_idx = js.tir.route_by_view[&v_idx];
+        let params = js.tir.routes[r_idx].params.clone();
 
-            out.push_str(&format!("  if (matched.name === {vname:?}) {{\n"));
-            out.push_str("    if (snap.status !== \"ok\") {\n      let __out = \"\";\n");
-            js.push_vars();
-            emit_ssr_block(js, &r.not_found, false, &mut out, 6);
-            js.pop_vars();
-            out.push_str("      return __out;\n    }\n");
+        out.push_str(&format!("  if (matched.name === {vname:?}) {{\n"));
+        out.push_str("    if (snap.status !== \"ok\") {\n      let __out = \"\";\n");
+        js.push_vars();
+        emit_ssr_block(js, &r.not_found, false, &mut out, 6);
+        js.pop_vars();
+        out.push_str("      return __out;\n    }\n");
 
-            let mut call_args = vec!["__store".to_string()];
-            for (pn, pt) in &params {
-                match pt {
-                    Ty::Scope(s_idx) => {
-                        let sname = &js.tir.scopes[*s_idx].name;
-                        call_args
-                            .push(format!("__store.getRow({sname:?}, matched.params[{pn:?}])"));
-                    }
-                    Ty::Entity(e_idx) => {
-                        let ename = &js.tir.entities[*e_idx].name;
-                        call_args
-                            .push(format!("__store.getRow({ename:?}, matched.params[{pn:?}])"));
-                    }
-                    _ => call_args.push(format!("matched.params[{pn:?}]")),
+        let mut call_args = vec!["__store".to_string()];
+        for (pn, pt) in &params {
+            match pt {
+                Ty::Scope(s_idx) => {
+                    let sname = &js.tir.scopes[*s_idx].name;
+                    call_args.push(format!("__store.getRow({sname:?}, matched.params[{pn:?}])"));
                 }
+                Ty::Entity(e_idx) => {
+                    let ename = &js.tir.entities[*e_idx].name;
+                    call_args.push(format!("__store.getRow({ename:?}, matched.params[{pn:?}])"));
+                }
+                _ => call_args.push(format!("matched.params[{pn:?}]")),
             }
-            out.push_str(&format!(
-                "    return ssr_{vname}({});\n  }}\n",
-                call_args.join(", ")
-            ));
         }
+        out.push_str(&format!(
+            "    return ssr_{vname}({});\n  }}\n",
+            call_args.join(", ")
+        ));
     }
     out.push_str("  return \"\";\n}\n\n");
 
@@ -87,28 +102,36 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     js.in_view_or_compute = true;
 
     let mut out = String::new();
-    let items = js.tir.ast.items.clone();
+    let mut views: Vec<ast::ViewDecl> = js
+        .tir
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::View(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect();
+    views.sort_by(|a, b| a.name.name.cmp(&b.name.name));
     let mut el_seq = 0usize;
 
-    for item in &items {
-        if let ast::ItemKind::View(v) = &item.kind {
-            let v_idx = js.tir.view_by_name[&v.name.name];
-            let params = js.tir.views[v_idx].params.clone();
-            js.push_vars();
-            let mut pnames = vec!["__parent".to_string(), "__ctx".to_string()];
-            for (pn, pt) in &params {
-                js.bind_var(pn, pt.clone());
-                pnames.push(pn.clone());
-            }
-            out.push_str(&format!(
-                "function mount_{}({}) {{\n  const __store = __ctx.store;\n",
-                v.name.name,
-                pnames.join(", ")
-            ));
-            emit_dom_block(js, &v.body, "__parent", false, &mut el_seq, &mut out, 2);
-            out.push_str("}\n\n");
-            js.pop_vars();
+    for v in &views {
+        let v_idx = js.tir.view_by_name[&v.name.name];
+        let params = js.tir.views[v_idx].params.clone();
+        js.push_vars();
+        let mut pnames = vec!["__parent".to_string(), "__ctx".to_string()];
+        for (pn, pt) in &params {
+            js.bind_var(pn, pt.clone());
+            pnames.push(pn.clone());
         }
+        out.push_str(&format!(
+            "function mount_{}({}) {{\n  const __store = __ctx.store;\n",
+            v.name.name,
+            pnames.join(", ")
+        ));
+        emit_dom_block(js, &v.body, "__parent", false, &mut el_seq, &mut out, 2);
+        out.push_str("}\n\n");
+        js.pop_vars();
     }
 
     // Route client mounter & browser bootstrap
@@ -157,52 +180,61 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str("      __focusInfo = { tag: __ae.tagName.toLowerCase(), label: __lbl, index: __cands.indexOf(__ae), selStart: __selStart, selEnd: __selEnd, selDir: __selDir };\n");
     out.push_str("    }\n");
     out.push_str("    const __frag = __ctx.doc.createDocumentFragment();\n");
-    for item in &items {
-        if let ast::ItemKind::Route(r) = &item.kind {
-            let vname = &r.view.name;
-            let v_idx = js.tir.view_by_name[vname];
-            let r_idx = js.tir.route_by_view[&v_idx];
-            let params = js.tir.routes[r_idx].params.clone();
+    let mut routes: Vec<ast::RouteDecl> = js
+        .tir
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Route(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    routes.sort_by_key(|r| crate::check::route_specificity_key(&r.path));
+    for r in &routes {
+        let vname = &r.view.name;
+        let v_idx = js.tir.view_by_name[vname];
+        let r_idx = js.tir.route_by_view[&v_idx];
+        let params = js.tir.routes[r_idx].params.clone();
 
-            out.push_str(&format!("    if (__init.route === {vname:?}) {{\n"));
-            out.push_str("      if (__init.status !== \"ok\") {\n");
-            js.push_vars();
-            emit_dom_block(js, &r.not_found, "__frag", false, &mut el_seq, &mut out, 8);
-            js.pop_vars();
-            out.push_str("      } else {\n");
-            let mut call_args = vec!["__frag".to_string(), "__ctx".to_string()];
-            let mut guards = Vec::new();
-            for (pn, pt) in &params {
-                match pt {
-                    Ty::Scope(s_idx) => {
-                        let sname = &js.tir.scopes[*s_idx].name;
-                        let var = format!("__rp_{pn}");
-                        out.push_str(&format!(
-                            "        const {var} = __store.getRow({sname:?}, __init.params[{pn:?}]);\n"
-                        ));
-                        guards.push(format!("!{var}"));
-                        call_args.push(var);
-                    }
-                    Ty::Entity(e_idx) => {
-                        let ename = &js.tir.entities[*e_idx].name;
-                        let var = format!("__rp_{pn}");
-                        out.push_str(&format!(
-                            "        const {var} = __store.getRow({ename:?}, __init.params[{pn:?}]);\n"
-                        ));
-                        guards.push(format!("!{var}"));
-                        call_args.push(var);
-                    }
-                    _ => call_args.push(format!("__init.params[{pn:?}]")),
+        out.push_str(&format!("    if (__init.route === {vname:?}) {{\n"));
+        out.push_str("      if (__init.status !== \"ok\") {\n");
+        js.push_vars();
+        emit_dom_block(js, &r.not_found, "__frag", false, &mut el_seq, &mut out, 8);
+        js.pop_vars();
+        out.push_str("      } else {\n");
+        let mut call_args = vec!["__frag".to_string(), "__ctx".to_string()];
+        let mut guards = Vec::new();
+        for (pn, pt) in &params {
+            match pt {
+                Ty::Scope(s_idx) => {
+                    let sname = &js.tir.scopes[*s_idx].name;
+                    let var = format!("__rp_{pn}");
+                    out.push_str(&format!(
+                        "        const {var} = __store.getRow({sname:?}, __init.params[{pn:?}]);\n"
+                    ));
+                    guards.push(format!("!{var}"));
+                    call_args.push(var);
                 }
+                Ty::Entity(e_idx) => {
+                    let ename = &js.tir.entities[*e_idx].name;
+                    let var = format!("__rp_{pn}");
+                    out.push_str(&format!(
+                        "        const {var} = __store.getRow({ename:?}, __init.params[{pn:?}]);\n"
+                    ));
+                    guards.push(format!("!{var}"));
+                    call_args.push(var);
+                }
+                _ => call_args.push(format!("__init.params[{pn:?}]")),
             }
-            if !guards.is_empty() {
-                out.push_str(&format!("        if ({}) return;\n", guards.join(" || ")));
-            }
-            out.push_str(&format!(
-                "        mount_{vname}({});\n      }}\n    }}\n",
-                call_args.join(", ")
-            ));
         }
+        if !guards.is_empty() {
+            out.push_str(&format!("        if ({}) return;\n", guards.join(" || ")));
+        }
+        out.push_str(&format!(
+            "        mount_{vname}({});\n      }}\n    }}\n",
+            call_args.join(", ")
+        ));
     }
     out.push_str("    while (__root.firstChild) __root.removeChild(__root.firstChild);\n");
     out.push_str("    __root.appendChild(__frag);\n");
