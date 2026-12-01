@@ -1,0 +1,59 @@
+error: type `Regex` cannot be stored as a table column
+ --> tests/fail/v06_regex_boundary_errors.12pm:3:11
+  |
+3 |   bad_re: Regex
+  |           ^^^^^ use primitives, `Instant`, `OrderKey`, `Id<T>`, entity links, unit `enum`, or `Option<T>`
+
+error: type `RegexMatch` cannot be stored as a table column
+ --> tests/fail/v06_regex_boundary_errors.12pm:4:14
+  |
+4 |   bad_match: RegexMatch
+  |              ^^^^^^^^^^ use primitives, `Instant`, `OrderKey`, `Id<T>`, entity links, unit `enum`, or `Option<T>`
+
+error: client resource field `BadClientRes.re` cannot store `Regex`
+  --> tests/fail/v06_regex_boundary_errors.12pm:12:7
+   |
+12 |   re: Option<Regex> = None
+   |       ^^^^^^^^^^^^^ `Regex` and `RegexMatch` values cannot be stored in `client resource` fields
+
+error: client resource field `BadClientRes.m` cannot store `RegexMatch`
+  --> tests/fail/v06_regex_boundary_errors.12pm:13:6
+   |
+13 |   m: Option<RegexMatch> = None
+   |      ^^^^^^^^^^^^^^^^^^ `Regex` and `RegexMatch` values cannot be stored in `client resource` fields
+
+error: `mutation BadMutRegex` parameter `r` cannot use `Regex`
+  --> tests/fail/v06_regex_boundary_errors.12pm:16:10
+   |
+16 | mutation BadMutRegex(r: Regex) -> Option<RegexMatch>
+   |          ^^^^^^^^^^^ `Regex` and `RegexMatch` cannot cross mutation or wire boundaries
+
+error: `mutation BadMutRegex` cannot return `RegexMatch`
+  --> tests/fail/v06_regex_boundary_errors.12pm:16:10
+   |
+16 | mutation BadMutRegex(r: Regex) -> Option<RegexMatch>
+   |          ^^^^^^^^^^^ `Regex` and `RegexMatch` cannot cross mutation or wire boundaries
+
+error: `server action BadActionRegex` cannot expose `Regex` across the wire
+  --> tests/fail/v06_regex_boundary_errors.12pm:20:33
+   |
+20 | server action BadActionRegex(r: Regex) -> Option<RegexMatch>
+   |                                 ^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `server action BadActionRegex` cannot expose `RegexMatch` across the wire
+  --> tests/fail/v06_regex_boundary_errors.12pm:20:43
+   |
+20 | server action BadActionRegex(r: Regex) -> Option<RegexMatch>
+   |                                           ^^^^^^^^^^^^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
+
+error: `seed BadSeedRegex` parameter `r` cannot use type `Regex`
+  --> tests/fail/v06_regex_boundary_errors.12pm:28:19
+   |
+28 | seed BadSeedRegex(r: Regex) -> Option<RegexMatch>
+   |                   ^^^^^^^^ seed parameters must be scalars, handles, `Id<T>`, records, enums, `Option`, or lists
+
+error: `seed BadSeedRegex` cannot return type `RegexMatch`
+  --> tests/fail/v06_regex_boundary_errors.12pm:28:32
+   |
+28 | seed BadSeedRegex(r: Regex) -> Option<RegexMatch>
+   |                                ^^^^^^^^^^^^^^^^^^ seed return types cannot contain `Viewer`, `ClientResource`, `RouteTarget`, `Stamped`, `Component`, or `Result`

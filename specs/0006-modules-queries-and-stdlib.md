@@ -1,6 +1,6 @@
 # 0006 — Multi-file modules, query pushdown, collections, and pure stdlib
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0005-seeding-and-migrations.md`
 
 ## Goal
@@ -1111,3 +1111,37 @@ All string offsets, lengths, splits, and regex match positions operate on
    - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
      `cargo test`, and `nix flake check -L` all pass with zero external Rust
      crates and zero npm dependencies.
+
+---
+
+## Outcome
+
+Implemented across four commits for `0.6.0`:
+
+- **Multi-file `require` & split invariance (`src/loader.rs`, `src/source.rs`, `src/parser.rs`, `src/migrate/create.rs`):**
+  Top-of-file `require "rel/path"` loader with portable path validation, disk-case
+  matching, symlink confinement, diamond deduplication, multi-hop cycle diagnostics,
+  `const` dependency DAG + Kahn topo sort, canonical Kahn `derive_order`, canonical
+  route specificity + ambiguity rejection, and byte-for-byte file-split and
+  `require`-order build invariance.
+- **Exact column pruning, `SqlPred` pushdown, `.count`, and `.offset` (`src/sql_pred.rs`, `src/rir.rs`, `src/check/`, `src/emit/`, `runtime/client_store.mjs`):**
+  Type-directed `(TableRef, col)` read tracking across views, derives, queries,
+  predicates, and `def`s; NULL-safe SQL predicate lowering for route slices and
+  server-side `query`/`derive` calls with zero-residual-filter guard before
+  `ORDER BY`/`LIMIT`/`OFFSET`/`COUNT(*)`; SQLite-accurate index analysis in
+  `noon plan`; relational `.count` (scalar `SELECT COUNT(*)` slices,
+  `ClientStore.aggregates` reset on `session_changed`, and $O(\Delta)$ client
+  counters); and `.offset(n)` before `.limit(m)` with `checkOffset`/`InvalidOffset`.
+- **Canonical `Map<K, V>`, `[T].group_by`, `[T].sort_by`, and FK `.id` (`src/tir.rs`, `src/check/`, `src/emit/`, `runtime/core.mjs`, `runtime/client_store.mjs`):**
+  Copy-on-write `NoonMap` with canonical sorted keys, insertion-order-independent
+  equality, duplicate-key wire validation, recursive `__projectVal` server-column
+  stripping, recursive `hydrateWireVal` hydration, rejection of nested
+  `Option<Option<T>>` and `Option<Unit>`, `[T].group_by`, pure stable Schwartzian
+  `[T].sort_by`, and `idOf(...)` emission for `.id` on `Entity`/`Scope`.
+- **Pure stdlib & compile-time linear-time PikeVM `Regex` (`src/regex_vm.rs`, `runtime/core.mjs`, `src/check/expr.rs`, `src/emit/js.rs`, `src/parser.rs`):**
+  Unicode-scalar `String`, `[T]`, `Int`, `Float`, and lazy `Option.unwrap_or`
+  methods; narrowed `looks_like_relational_chain` for `DeriveName.first`/`.any?`;
+  view zero-N+1 loop guards across all `[T]` block combinators; parser support for
+  keyword member `.end`; and zero-crate compile-time PikeVM `Regex.compile` with
+  4,096-instruction budget, canonical `__NOON_REGEXES` emission, and linear-time
+  `NoonRegex` / `NoonRegexMatch` runtime.

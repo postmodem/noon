@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.5.0"));
+    assert!(stdout.starts_with("noon 0.6.0"));
 }
 
 #[test]
@@ -3918,6 +3918,303 @@ host.db.close();
         "node map wire check failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&node_out.stdout),
         String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v06_slice4_stdlib_and_regex() {
+    let base = std::env::temp_dir().join(format!("noon_v06_slice4_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let run_cmd = |args: &[&str]| -> String {
+        let out = Command::new(noon_bin()).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "noon {} failed:\nstdout:\n{}\nstderr:\n{}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let app_src = r##"PRICE_RE = Regex.compile("\\$(\\d+(?:\\.\\d{2})?)")
+KW_RE = Regex.compile("\\bclassic\\b", ignore_case: true)
+NEG_ALPHA_CI = Regex.compile("[^a-z]", ignore_case: true)
+STAR_A_RE = Regex.compile("a*")
+ANCHOR_A_RE = Regex.compile("^a")
+GREEDY_RE = Regex.compile("(a+)")
+LAZY_RE = Regex.compile("(a+?)")
+OPT_GROUP_RE = Regex.compile("(a)(b)?")
+PATHO_1_RE = Regex.compile("(a+)+$")
+PATHO_2_RE = Regex.compile("(a?){25}a{25}")
+ZERO_LOOP_1 = Regex.compile("(a*)*")
+ZERO_LOOP_2 = Regex.compile("(\\b)*")
+EMOJI_RE = Regex.compile("🚀(\\w+)")
+
+synced entity Item
+  title: String
+  score: Int
+end
+
+policy Item
+  allow Action::Read, Action::Insert, for: Public
+end
+
+client resource UiState
+  fallback_hits: Int = 0
+  last_unwrap: String = ""
+end
+
+derive AllItems
+  Item.all.order do |i| i.score end
+end
+
+server action RecordFallback -> String
+  spawn Item(id: Id.new, title: "fallback-hit", score: 99)
+  "from-server"
+end
+
+policy RecordFallback
+  allow Action::Call, for: Public
+end
+
+client def run_unwrap_check(use_some: Bool)
+  opt: Option<String> = use_some ? Some("fast") : None
+  val = opt.unwrap_or(call RecordFallback)
+  UiState.last_unwrap = val
+end
+
+def check_stdlib -> String
+  # 1. String methods including non-BMP Unicode scalars
+  s_emoji = "a🚀b🚀c"
+  idx_b = s_emoji.index_of("b").unwrap_or(-1)
+  idx_rocket = s_emoji.index_of("🚀").unwrap_or(-1)
+  idx_empty = "".index_of("").unwrap_or(-1)
+  idx_miss = "abc".index_of("z").unwrap_or(-1)
+  split_chars = "a🚀b".split("")
+  split_empty_chars = "".split("")
+  split_empty_comma = "".split(",")
+  split_trailing = "a,b,".split(",")
+  rep_lit = "aaa".replace("aa", "$1$&")
+  rep_empty_empty = "".replace("", "x")
+  rep_emoji_empty = "a🚀".replace("", "-")
+  up = "ab🚀cd".to_upper
+  has_sub = s_emoji.contains("🚀b") && s_emoji.contains("") && !s_emoji.contains("z")
+  sw_ew = s_emoji.starts_with("a🚀") && s_emoji.ends_with("🚀c")
+
+  # 2. Strict BigInt parse_int and finite parse_float
+  pi_max = "9007199254740991".parse_int.unwrap_or(-1)
+  pi_over = "9007199254740992".parse_int.unwrap_or(-1)
+  pi_min = "-9007199254740991".parse_int.unwrap_or(0)
+  pi_under = "-9007199254740992".parse_int.unwrap_or(0)
+  pi_neg0 = "-0".parse_int.unwrap_or(99)
+  pi_bad = "+1".parse_int == None && " 1".parse_int == None && "".parse_int == None
+  pf_neg0 = "-0.0".parse_float.unwrap_or(1.0).to_s
+  pf_dot = ".5".parse_float.unwrap_or(0.0)
+  pf_bad = "1e309".parse_float == None && "NaN".parse_float == None && "Infinity".parse_float == None && " 1.0".parse_float == None && "1.".parse_float == None
+
+  # 3. [T] methods, short-circuit, and expected-type inference
+  nums = [1, 2, 3, 4]
+  empty_nums: [Int] = []
+  f1 = nums.first.unwrap_or(-1)
+  l1 = nums.last.unwrap_or(-1)
+  f0 = empty_nums.first.unwrap_or(-1)
+  l0 = empty_nums.last.unwrap_or(-1)
+  has_pair = [[1, 2], [3, 4]].contains([3, 4]) && ![[1, 2]].contains([3, 4])
+  # Short-circuit: dividing by zero on second element must NOT execute!
+  sc_any = [1, 0].any? do |x| x == 1 || (10 / x) == 1 end
+  sc_all = [0, 0].all? do |x| x != 0 && (10 / x) == 1 end
+  vac_all = empty_nums.all? do |x| x > 100 end
+  joined = nums.filter do |x| x % 2 == 0 end.map do |x| x.to_s end.join("-")
+
+  # 4. Int / Float abs, min, max & lazy Option.unwrap_or
+  math_ok = (-7).abs == 7 && 3.min(8) == 3 && 3.max(8) == 8 && (-2.5).abs == 2.5 && (1.5).min(2.5) == 1.5 && (1.5).max(2.5) == 2.5
+  lazy_ok = Some(42).unwrap_or(1 / 0) == 42
+  opt_list: Option<[Int]> = None
+  inf_list = opt_list.unwrap_or([])
+  opt_map: Option<Map<String, Int>> = None
+  inf_map = opt_map.unwrap_or(Map.empty)
+
+  # 5. PikeVM Regex & RegexMatch
+  price_str = case PRICE_RE.find("Cost: $19.95!")
+  when Some(m) then "#{m.text}@#{m.start}..#{m.end}:#{m.group(1).unwrap_or("none")}"
+  when None then "none"
+  end
+  kw_ok = KW_RE.match?("A CLASSIC item") && !KW_RE.match?("classical")
+  neg_ci = NEG_ALPHA_CI.find_all("aB1zY2").map do |m| m.text end.join(",")
+  star_a = STAR_A_RE.find_all("a").map do |m| "#{m.text}@#{m.start}..#{m.end}" end.join("|")
+  anc_a = ANCHOR_A_RE.find_all("aa").map do |m| "#{m.text}@#{m.start}..#{m.end}" end.join("|")
+  greedy_g = case GREEDY_RE.find("aaa")
+  when Some(m) then m.group(1).unwrap_or("")
+  when None then ""
+  end
+  lazy_g = case LAZY_RE.find("aaa")
+  when Some(m) then m.group(1).unwrap_or("")
+  when None then ""
+  end
+  opt_g_ok = case OPT_GROUP_RE.find("a")
+  when Some(m) then m.group(1) == Some("a") && m.group(2) == None && m.group(0) == None && m.group(5) == None
+  when None then false
+  end
+  m_eq = PRICE_RE.find("$5") == PRICE_RE.find("$5") && PRICE_RE.find("$5") != PRICE_RE.find("$6")
+  emoji_m = case EMOJI_RE.find("hi🚀ok!")
+  when Some(m)
+    sliced = "hi🚀ok!".slice(m.start, m.end)
+    "#{m.text}|#{m.start}..#{m.end}|#{sliced == m.text}|#{m.group(1).unwrap_or("")}"
+  when None then "none"
+  end
+  re_rep = PRICE_RE.replace("a $1 and $2.50", "$1$&")
+  # Pathological linear-time & zero-width loop safety
+  a30 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
+  a25 = "aaaaaaaaaaaaaaaaaaaaaaaaa"
+  patho_ok = !PATHO_1_RE.match?(a30) && PATHO_2_RE.match?(a25) && ZERO_LOOP_1.match?("aa") && ZERO_LOOP_2.match?("hi")
+
+  "idx=#{idx_b},#{idx_rocket},#{idx_empty},#{idx_miss};split=#{split_chars.join("|")}/#{split_empty_chars.length}/#{split_empty_comma.length}/#{split_trailing.length};rep=#{rep_lit}/#{rep_empty_empty}/#{rep_emoji_empty};up=#{up};sub=#{has_sub}/#{sw_ew};pi=#{pi_max}/#{pi_over}/#{pi_min}/#{pi_under}/#{pi_neg0}/#{pi_bad};pf=#{pf_neg0}/#{pf_dot}/#{pf_bad};list=#{f1},#{l1},#{f0},#{l0}/#{has_pair}/#{sc_any}/#{!sc_all}/#{vac_all}/#{joined};math=#{math_ok}/#{lazy_ok}/#{inf_list.length}/#{inf_map.length};re=#{price_str};kw=#{kw_ok};neg=#{neg_ci};star=#{star_a};anc=#{anc_a};gl=#{greedy_g}/#{lazy_g}/#{opt_g_ok}/#{m_eq};em=#{emoji_m};rrep=#{re_rep};patho=#{patho_ok}"
+end
+
+seed Demo
+  spawn Item(id: Id.named("i1"), title: "Alpha", score: 10)
+  spawn Item(id: Id.named("i2"), title: "Beta", score: 20)
+end
+
+route "/" -> Home
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found")
+  end
+end
+
+view Home
+  first_title = case AllItems.first
+  when Some(it) then it.title
+  when None then "empty"
+  end
+  has_high = AllItems.any? do |it| it.score >= 20 end
+  Main do
+    P("summary:#{check_stdlib}")
+    P("view:first=#{first_title};high=#{has_high};count=#{AllItems.length};unwrap=#{UiState.last_unwrap}")
+    Button("Fast", on_click: run_unwrap_check(true))
+    Button("Slow", on_click: run_unwrap_check(false))
+  end
+end
+"##;
+
+    let app_path = base.join("app.12pm");
+    std::fs::write(&app_path, app_src).unwrap();
+    run_cmd(&["check", app_path.to_str().unwrap()]);
+
+    // 1. Drive test verifying SSR parity, stdlib/regex exactness, DeriveName.first & any? in view,
+    //    and short-circuiting of `await call RecordFallback` inside `Option.unwrap_or`!
+    let drive_script = base.join("test.drive");
+    std::fs::write(
+        &drive_script,
+        r#"seed 7
+clock 1764500000000
+run_seed Demo
+client c as public
+connect c /
+dom c
+assert ssr_parity c
+click c button:nth-of-type(1)
+dom c
+click c button:nth-of-type(2)
+dom c
+quit
+"#,
+    )
+    .unwrap();
+    let t0 = std::time::Instant::now();
+    let drv_out = run_cmd(&[
+        "drive",
+        app_path.to_str().unwrap(),
+        drive_script.to_str().unwrap(),
+    ]);
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_secs() < 15,
+        "pathological regex + drive took too long: {elapsed:?}"
+    );
+
+    let expected_summary = "summary:idx=2,1,0,-1;split=a|🚀|b/0/1/3;rep=$1$&a/x/-a-🚀-;up=AB🚀CD;sub=true/true;pi=9007199254740991/-1/-9007199254740991/0/0/true;pf=0/0.5/true;list=1,4,-1,-1/true/true/true/true/2-4;math=true/true/0/0;re=$19.95@6..12:19.95;kw=true;neg=1,2;star=a@0..1|@1..1;anc=a@0..1;gl=aaa/a/true/true;em=🚀ok|2..5|true|ok;rrep=a $1$& and $1$&;patho=true";
+    assert!(
+        drv_out.contains(expected_summary),
+        "expected exact stdlib+regex summary:\n  want: {expected_summary}\n  got:\n{drv_out}"
+    );
+    assert!(
+        drv_out.contains("view:first=Alpha;high=true;count=2;unwrap="),
+        "expected DeriveName.first and DeriveName.any? in view:\n{drv_out}"
+    );
+    // After clicking button 1 ("Fast" -> Some("fast").unwrap_or(await call RecordFallback)):
+    // count MUST remain 2 (server action NOT called!) and unwrap=fast.
+    assert!(
+        drv_out.contains("view:first=Alpha;high=true;count=2;unwrap=fast"),
+        "expected Some.unwrap_or to short-circuit without calling RecordFallback:\n{drv_out}"
+    );
+    // After clicking button 2 ("Slow" -> None.unwrap_or(await call RecordFallback)):
+    // RecordFallback runs, spawns 3rd item (count=3), and unwrap=from-server!
+    assert!(
+        drv_out.contains("view:first=Alpha;high=true;count=3;unwrap=from-server"),
+        "expected None.unwrap_or to evaluate await call RecordFallback:\n{drv_out}"
+    );
+
+    // 2. Multi-file split invariance with `Regex.compile` declared in different files & require orders!
+    let split_a = base.join("split_a");
+    let split_b = base.join("split_b");
+    std::fs::create_dir_all(&split_a).unwrap();
+    std::fs::create_dir_all(&split_b).unwrap();
+    std::fs::write(
+        split_a.join("re_z.12pm"),
+        "RE_Z = Regex.compile(\"z+\", ignore_case: true)\n",
+    )
+    .unwrap();
+    std::fs::write(split_a.join("re_a.12pm"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
+    std::fs::write(
+        split_a.join("app.12pm"),
+        "require \"re_z\"\nrequire \"re_a\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
+    )
+    .unwrap();
+
+    std::fs::write(
+        split_b.join("re_z.12pm"),
+        "RE_Z = Regex.compile(\"z+\", ignore_case: true)\n",
+    )
+    .unwrap();
+    std::fs::write(split_b.join("re_a.12pm"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
+    std::fs::write(
+        split_b.join("app.12pm"),
+        "require \"re_a\"\nrequire \"re_z\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
+    )
+    .unwrap();
+
+    let dist_a = base.join("dist_a");
+    let dist_b = base.join("dist_b");
+    run_cmd(&[
+        "build",
+        split_a.join("app.12pm").to_str().unwrap(),
+        "-o",
+        dist_a.to_str().unwrap(),
+    ]);
+    run_cmd(&[
+        "build",
+        split_b.join("app.12pm").to_str().unwrap(),
+        "-o",
+        dist_b.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(dist_a.join("server.mjs")).unwrap(),
+        std::fs::read_to_string(dist_b.join("server.mjs")).unwrap(),
+        "__NOON_REGEXES emission in server.mjs must be require-order invariant"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dist_a.join("client.mjs")).unwrap(),
+        std::fs::read_to_string(dist_b.join("client.mjs")).unwrap(),
+        "__NOON_REGEXES emission in client.mjs must be require-order invariant"
     );
 
     let _ = std::fs::remove_dir_all(&base);

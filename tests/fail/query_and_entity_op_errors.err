@@ -1,8 +1,8 @@
-error: `.first` is a relational query combinator, not a list method
-  --> tests/fail/query_and_entity_op_errors.12pm:34:6
+error: `def bad_list_first` returns `Option<Int>`, expected `Int`
+  --> tests/fail/query_and_entity_op_errors.12pm:34:3
    |
 34 |   xs.first
-   |      ^^^^^ index with `[0]` or apply `.first` to a table/`derive` query chain
+   |   ^^^^^^^^
 
 error: `.any?` is only valid in `policy`, `predicate`, and relational `.where` clauses
   --> tests/fail/query_and_entity_op_errors.12pm:26:14

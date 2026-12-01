@@ -1,13 +1,19 @@
-# Noon Language Reference (`0.4`)
+# Noon Language Reference (`0.6`)
 
-Noon (`.12pm`) is a compiled full-stack web language spanning SQLite schemas,
-declarative authorization policies, relational derivations, pure deterministic
-mutations, server actions with first-party authentication, compiler-owned
-styling, and compiled reactive views.
+Noon (`.12pm`) is a compiled full-stack web language spanning multi-file
+modules, SQLite schemas, declarative authorization policies, relational
+derivations, pure deterministic mutations, server actions with first-party
+authentication, compiler-owned styling, and compiled reactive views.
 
 ## 1. Lexical structure
 
 - Source files are UTF-8 with extension `.12pm`.
+- Multi-file applications compose files using top-of-file `require "rel/path"`
+  directives into one flat whole-program namespace (relative POSIX paths
+  without `.12pm`, `.`, `..`, backslashes, symlink escapes, or case mismatches;
+  diamond DAGs deduplicate; cycles are compile errors). Splitting declarations
+  across files or reordering `require` lines produces byte-for-byte identical
+  build outputs.
 - Line comments begin with `#`. `//` and `/* ... */` are rejected with a hint.
 - Newlines terminate statements unless:
   - inside `(...)` or `[...]` (nested `do ... end`, `if ... end`, `unless ...
@@ -29,11 +35,11 @@ styling, and compiled reactive views.
     methods/predicates (`has?`, `any?`, `pending?`, user predicates).
   - `get!` is a built-in contextual method name (`Table.get!(id)`); `!` is not
     allowed on user names.
-- Hard reserved keywords (29):
+- Hard reserved keywords (30):
   `auth`, `break`, `case`, `def`, `derive`, `do`, `else`, `elsif`, `end`,
   `enum`, `every`, `false`, `if`, `mutation`, `next`, `policy`, `predicate`,
-  `return`, `route`, `scope`, `struct`, `style`, `then`, `theme`, `true`,
-  `unless`, `view`, `when`, `while`.
+  `require`, `return`, `route`, `scope`, `struct`, `style`, `then`, `theme`,
+  `true`, `unless`, `view`, `when`, `while`.
   Tier words (`synced`, `server`, `client`), `action` (after `server`), and
   `call` (before a `PascalCase` action name) are contextual and remain valid as
   lowercase local, parameter, and column names.
@@ -65,17 +71,19 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 | Type | Semantics |
 |---|---|
 | `Unit` | Singleton value `Unit` (e.g. `Ok(Unit)`) |
-| `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); explicit `.to_f` |
-| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero) |
+| `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_f` |
+| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero) |
 | `Bool` | `true` or `false` |
-| `String` | Valid UTF-8; `.length` and `.slice(start, end)` operate on Unicode scalar values (trapping `OutOfBounds`); `.trim` and `.to_lower` (Unicode whitespace / lowercase); `<`/`>` compare by code point (`COLLATE BINARY`) |
+| `String` | Valid UTF-8; `.length`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim`, `.to_lower`, `.to_upper`, `.contains(sub)`, `.starts_with(prefix)`, `.ends_with(suffix)`, `.parse_int -> Option<Int>` (strict 53-bit), `.parse_float -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`) |
 | `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
 | `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers and `server action`s) |
 | `OrderKey` | Pure lexicographic base-62 ASCII key: `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` (traps `InvalidOrderKeyRange` if `a >= b`) |
-| `Option<T>` | `Some(T) \| None` |
+| `Option<T>` | `Some(T) \| None`; nested `Option<Option<T>>` and `Option<Unit>` are compile errors; lazy `.unwrap_or(default)` |
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
 | `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
-| `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only) |
+| `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only), `.first -> Option<T>`, `.last -> Option<T>`, `.contains(x)`, `.join(sep)` (on `[String]`), `.any? do \|x\| ... end`, `.all? do \|x\| ... end`, `.filter do \|x\| ... end`, `.map do \|x\| ... end`, `.group_by do \|x\| ... end -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] do \|x\| ... end` |
+| `Map<K, V>` | Canonical key-sorted in-memory map with copy-on-write value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals |
+| `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
 | `(a: T, b: U)` | Named tuple (at least 2 fields) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
 | `struct Name` | Named record constructed via `Name(field: val, ...)` (or `Name()` when every field has a default) |
@@ -95,8 +103,9 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   `Nulls`, `Layout`, `Align`, `Justify`, `TextAlign`, `Weight`, `Size`,
   `FontSize`, `Line`, `Paper`, `Font`, `Public`, `InputKind`) are reserved
   across all `PascalCase` declarations and cannot be used as runtime types.
-  `Password` and `Session` are reserved built-in namespaces. `Pending`,
-  `Confirmed`, and `ServerField` are not reserved and may be declared freely.
+  `Map`, `Regex`, `RegexMatch`, `Password`, and `Session` are reserved built-in
+  types/namespaces. `Pending`, `Confirmed`, and `ServerField` are not reserved
+  and may be declared freely.
 
 ## 3. Scoped Web-ECS & policies
 
@@ -149,10 +158,12 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     `Table.all[(with: ..., without: ...)]`, `Table.where do |x| ... end`, or an
     upstream relational `DeriveName` / `DeriveName(args...)`, chained with
     `.where`, `.join`, `.order[(desc: Bool, nulls: Nulls::First | Nulls::Last)]`,
-    `.then_order[...]`, `.limit(n)`, `.select do |...| (k: v, ...) end`, and
-    `.first` (plus `.any?` in `policy`, `predicate`, and relational `.where`).
-    Unordered table-backed queries sort deterministically by `id COLLATE BINARY
-    ASC`.
+    `.then_order[...]`, `.offset(n)` (before `.limit`; traps `InvalidOffset` on
+    negative `Int`), `.limit(m)`, `.select do |...| (k: v, ...) end`, and
+    terminal `.first`, `.count -> Int` (scalar `SELECT COUNT(*)` route slices
+    and $O(\Delta)$ client counters), or `.any?` (in `policy`, `predicate`, and
+    relational `.where`). Unordered table-backed queries sort deterministically
+    by `id COLLATE BINARY ASC`.
   - **Compute derive:** Pure expressions over other derives, `client tag`s, and
     `client resource`s.
   - The derive graph must be a DAG (cycles are compile errors).
@@ -232,8 +243,11 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   required static `loading ... end` and `not_found ... end` blocks, plus an
   optional route auth gate (`unauthenticated: Routes.Target` or
   `authenticated: Routes.Target`, pointing to a zero-parameter route with no
-  static redirect cycle). Typed URLs are constructed via `Routes.ViewName`
-  (zero parameters) or `Routes.ViewName(...)` (parameterized).
+  static redirect cycle). Routes match in canonical specificity order (static
+  literal segments before `:param` segments) regardless of file or declaration
+  order; structurally ambiguous routes are compile errors. Typed URLs are
+  constructed via `Routes.ViewName` (zero parameters) or `Routes.ViewName(...)`
+  (parameterized).
 - `view Name[(params...)] ... end`: Transitively read-only UI component.
   - All 27 built-in elements are `PascalCase`: containers (`Main`, `Header`,
     `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`,
@@ -263,7 +277,9 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
       flat SQL slices and sorted deterministically (default `id COLLATE BINARY
       ASC`, or ascending by `order:` with `id` tie-breaker).
     - Zero-N+1: `Table.get`, `Table.get!`, `query`, relational `derive` calls,
-      and nested `every` cannot appear inside `.each` or `every` in a `view`.
+      and nested `every` cannot appear inside `.each`, `every`, or `[T]` block
+      combinators (`.any?`, `.all?`, `.filter`, `.map`, `.group_by`, `.sort_by`)
+      in a `view`.
   - Event handlers (`on_click`, `on_focus`, `on_submit` on `Form`, `on_input:
     do |val| ... end` on `Input`/`TextArea`), `server action`s, `seed`s, and
     migration `backfill` blocks are the only places where `Id.new` and

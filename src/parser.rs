@@ -2635,6 +2635,13 @@ impl<'a> Parser<'a> {
                             span,
                         }
                     }
+                    TokenKind::Kw(Kw::End) => {
+                        let span = self.advance().span;
+                        Ident {
+                            name: "end".into(),
+                            span,
+                        }
+                    }
                     TokenKind::GetBang => {
                         let span = self.advance().span;
                         Ident {

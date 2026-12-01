@@ -1,0 +1,17 @@
+def bad_regex_compile(pat: String, flag: Bool) -> Unit
+  _e1 = Regex.compile("(abc")
+  _e2 = Regex.compile("(a)\\1")
+  _e3 = Regex.compile("(?=a)")
+  _e4 = Regex.compile("(?i)abc")
+  _e5 = Regex.compile("[z-a]")
+  _e6 = Regex.compile("a{3,1}")
+  _e7 = Regex.compile("a**")
+  _e8 = Regex.compile("a{5000}")
+  _e9 = Regex.compile(pat)
+  _e10 = Regex.compile("hi #{pat}")
+  _e11 = Regex.compile("abc", ignore_case: flag)
+  r1 = Regex.compile("a")
+  r2 = Regex.compile("b")
+  _eq = r1 == r2
+  _has = [r1].contains(r2)
+end

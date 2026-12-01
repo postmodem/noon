@@ -1,7 +1,7 @@
 // Client reactive store: snapshot-to-delta diffing, incremental derive engine with stats,
 // viewer & pending-action state, client tags, client resources, and fine-grained DOM subscriptions.
 
-import { NoonMap, strCmp } from "./core.mjs";
+import { NoonMap, NoonRegexMatch, strCmp } from "./core.mjs";
 
 function structuralEq(a, b) {
   if (a === b) return true;
@@ -11,6 +11,15 @@ function structuralEq(a, b) {
     if (a._map.size !== b._map.size) return false;
     for (const [k, v] of a._map) {
       if (!b._map.has(k) || !structuralEq(v, b._map.get(k))) return false;
+    }
+    return true;
+  }
+  if (a instanceof NoonRegexMatch || b instanceof NoonRegexMatch) {
+    if (!(a instanceof NoonRegexMatch && b instanceof NoonRegexMatch)) return false;
+    if (a.start !== b.start || a.end !== b.end || a.text !== b.text) return false;
+    if (a._groups.length !== b._groups.length) return false;
+    for (let i = 0; i < a._groups.length; i++) {
+      if (a._groups[i] !== b._groups[i]) return false;
     }
     return true;
   }

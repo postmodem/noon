@@ -88,6 +88,18 @@ impl<'a> JsEmitter<'a> {
         None
     }
 
+    pub fn emit_regexes(&self) -> String {
+        if self.tir.compiled_regexes.is_empty() {
+            return String::new();
+        }
+        let mut out = String::from("const __NOON_REGEXES = Object.freeze([\n");
+        for compiled in self.tir.compiled_regexes.values() {
+            out.push_str(&format!("  new NoonRegex({}),\n", compiled.to_js_literal()));
+        }
+        out.push_str("]);\n\n");
+        out
+    }
+
     pub fn emit_consts(&mut self) -> String {
         let mut out = String::new();
         let mut const_decls: HashMap<&str, &ast::ConstDecl> = HashMap::new();
@@ -3038,6 +3050,16 @@ impl<'a> JsEmitter<'a> {
         out.push_str(&format!("async function {fn_name}(__host, __rt) {{\n"));
         out.push_str("  const __viewer = null;\n");
         out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
+        if !synth_tir.compiled_regexes.is_empty() {
+            out.push_str("  const __NOON_REGEXES = Object.freeze([\n");
+            for compiled in synth_tir.compiled_regexes.values() {
+                out.push_str(&format!(
+                    "    new NoonRegex({}),\n",
+                    compiled.to_js_literal()
+                ));
+            }
+            out.push_str("  ]);\n");
+        }
 
         // Intermediate-schema `__BOOL_COLS` and row helpers scoped strictly to this backfill (S_i).
         out.push_str("  const __BOOL_COLS = {\n");
@@ -3786,7 +3808,10 @@ impl<'a> JsEmitter<'a> {
         let pad = " ".repeat(indent);
         match &stmt.kind {
             StmtKind::Assign {
-                target, op, value, ..
+                target,
+                ty: ty_ann,
+                op,
+                value,
             } => match target {
                 AssignTarget::Local(ident) if ident.name == "_" => {
                     let v_js = self.emit_expr(value);
@@ -3794,11 +3819,17 @@ impl<'a> JsEmitter<'a> {
                 }
                 AssignTarget::Local(ident) => {
                     let already_declared = self.lookup_var_ty(&ident.name).is_some();
+                    let resolved_ann = ty_ann.as_ref().map(|t| {
+                        let mut dummy = Vec::new();
+                        crate::check::resolve_type(self.tir, t, &mut dummy)
+                    });
                     if *op == AssignOp::Assign
                         && ident.name != "_"
                         && matches!(value.kind, ExprKind::If { .. } | ExprKind::Case { .. })
                     {
-                        let ty = self.infer_expr_ty(value);
+                        let ty = resolved_ann
+                            .filter(|t| !t.is_error())
+                            .unwrap_or_else(|| self.infer_expr_ty(value));
                         let synth_block = ast::Block {
                             stmts: vec![Stmt {
                                 kind: StmtKind::Expr(value.clone()),
@@ -3817,7 +3848,9 @@ impl<'a> JsEmitter<'a> {
                     } else {
                         let v_js = self.emit_expr(value);
                         if !already_declared && *op == AssignOp::Assign {
-                            let ty = self.infer_expr_ty(value);
+                            let ty = resolved_ann
+                                .filter(|t| !t.is_error())
+                                .unwrap_or_else(|| self.infer_expr_ty(value));
                             self.bind_var(&ident.name, ty);
                             let kw = if *self.tir.local_mutated.get(&ident.span).unwrap_or(&false) {
                                 "let"
@@ -4805,6 +4838,13 @@ impl<'a> JsEmitter<'a> {
                     }
                     "trim" => return format!("({t_js}).trim()"),
                     "to_lower" => return format!("({t_js}).toLowerCase()"),
+                    "to_upper" => return format!("({t_js}).toUpperCase()"),
+                    "parse_int" => return format!("parseIntStrict({t_js})"),
+                    "parse_float" => return format!("parseFloatStrict({t_js})"),
+                    "first" if matches!(t_ty, Ty::List(_)) => return format!("listFirst({t_js})"),
+                    "last" if matches!(t_ty, Ty::List(_)) => return format!("listLast({t_js})"),
+                    "abs" if t_ty == Ty::Int => return format!("intAbs({t_js})"),
+                    "abs" if t_ty == Ty::Float => return format!("floatAbs({t_js})"),
                     "to_i" => return format!("floatToInt({t_js})"),
                     "to_f" => return format!("floatCanon({t_js})"),
                     "to_s" => return self.emit_to_s_expr(target),
@@ -4984,6 +5024,34 @@ impl<'a> JsEmitter<'a> {
         let t_js = self.emit_expr(target);
         let p = params.first().map(|id| id.name.as_str()).unwrap_or("__x");
         match method.name.as_str() {
+            "any?" => {
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("({t_js}).some(({p}) => ({body_js}))")
+            }
+            "all?" => {
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("({t_js}).every(({p}) => ({body_js}))")
+            }
+            "filter" => {
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("({t_js}).filter(({p}) => ({body_js}))")
+            }
+            "map" => {
+                self.push_vars();
+                self.bind_var(p, elem_ty);
+                let body_js = self.emit_expr(body);
+                self.pop_vars();
+                format!("({t_js}).map(({p}) => ({body_js}))")
+            }
             "group_by" => {
                 let kk = self.tir.map_key_kinds.get(&span).copied().unwrap_or("str");
                 self.push_vars();
@@ -5063,6 +5131,14 @@ impl<'a> JsEmitter<'a> {
                     let a: Vec<String> = args.iter().map(|x| self.emit_expr(&x.value)).collect();
                     return format!("OrderKey.{}({})", method.name, a.join(", "));
                 }
+                ("Regex", "compile") => {
+                    if let Some(key) = self.tir.regex_compile_keys.get(&expr_span)
+                        && let Some(idx) = self.tir.compiled_regexes.keys().position(|k| k == key)
+                    {
+                        return format!("__NOON_REGEXES[{idx}]");
+                    }
+                    return "null".to_string();
+                }
                 ("Password", "hash") => {
                     let pw = self.emit_expr(&args[0].value);
                     return format!("(__markAwait(), await __host.crypto.hashPassword({pw}))");
@@ -5140,6 +5216,99 @@ impl<'a> JsEmitter<'a> {
         match method.name.as_str() {
             "trim" => format!("({t_js}).trim()"),
             "to_lower" => format!("({t_js}).toLowerCase()"),
+            "to_upper" => format!("({t_js}).toUpperCase()"),
+            "parse_int" => format!("parseIntStrict({t_js})"),
+            "parse_float" => format!("parseFloatStrict({t_js})"),
+            "contains" => {
+                let a = self.emit_expr(&args[0].value);
+                if t_ty == Ty::String {
+                    format!("({t_js}).includes({a})")
+                } else {
+                    format!("listContains({t_js}, {a})")
+                }
+            }
+            "starts_with" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).startsWith({a})")
+            }
+            "ends_with" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).endsWith({a})")
+            }
+            "index_of" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("strIndexOf({t_js}, {a})")
+            }
+            "split" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("strSplit({t_js}, {a})")
+            }
+            "replace" => {
+                if t_ty == Ty::Regex {
+                    let params = vec![
+                        ("text".to_string(), Ty::String),
+                        ("with".to_string(), Ty::String),
+                    ];
+                    let ordered = self.order_call_args(&params, args);
+                    format!("({t_js}).replace({}, {})", ordered[0], ordered[1])
+                } else {
+                    let params = vec![
+                        ("from".to_string(), Ty::String),
+                        ("to".to_string(), Ty::String),
+                    ];
+                    let ordered = self.order_call_args(&params, args);
+                    format!("strReplace({t_js}, {}, {})", ordered[0], ordered[1])
+                }
+            }
+            "first" => format!("listFirst({t_js})"),
+            "last" => format!("listLast({t_js})"),
+            "join" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).join({a})")
+            }
+            "abs" => {
+                if t_ty == Ty::Float {
+                    format!("floatAbs({t_js})")
+                } else {
+                    format!("intAbs({t_js})")
+                }
+            }
+            "min" => {
+                let a = self.emit_expr(&args[0].value);
+                if t_ty == Ty::Float {
+                    format!("floatMin({t_js}, {a})")
+                } else {
+                    format!("intMin({t_js}, {a})")
+                }
+            }
+            "max" => {
+                let a = self.emit_expr(&args[0].value);
+                if t_ty == Ty::Float {
+                    format!("floatMax({t_js}, {a})")
+                } else {
+                    format!("intMax({t_js}, {a})")
+                }
+            }
+            "unwrap_or" => {
+                let def_js = self.emit_expr(&args[0].value);
+                format!("(({t_js}) ?? ({def_js}))")
+            }
+            "match?" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).test({a})")
+            }
+            "find" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).find({a})")
+            }
+            "find_all" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).findAll({a})")
+            }
+            "group" => {
+                let a = self.emit_expr(&args[0].value);
+                format!("({t_js}).group({a})")
+            }
             "to_f" | "to_float" => format!("floatCanon({t_js})"),
             "to_i" | "to_int" => format!("floatToInt({t_js})"),
             "floor" => format!("floatFloor({t_js})"),
@@ -5543,6 +5712,33 @@ impl<'a> JsEmitter<'a> {
             ExprKind::Float(_) => Ty::Float,
             ExprKind::Bool(_) => Ty::Bool,
             ExprKind::Str(_) => Ty::String,
+            ExprKind::List(items) => {
+                let elem = items
+                    .first()
+                    .map(|e| self.infer_expr_ty_with_env(e, extra))
+                    .unwrap_or(Ty::Error);
+                Ty::List(Box::new(elem))
+            }
+            ExprKind::NamedTuple(fields) => Ty::NamedTuple(
+                fields
+                    .iter()
+                    .map(|(k, e)| (k.name.clone(), self.infer_expr_ty_with_env(e, extra)))
+                    .collect(),
+            ),
+            ExprKind::Unary { op, expr } => match op {
+                UnaryOp::Not => Ty::Bool,
+                UnaryOp::Neg => self.infer_expr_ty_with_env(expr, extra),
+            },
+            ExprKind::Binary { op, left, .. } => match op {
+                BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => {
+                    self.infer_expr_ty_with_env(left, extra)
+                }
+                _ => Ty::Bool,
+            },
+            ExprKind::Index { target, .. } => match self.infer_expr_ty_with_env(target, extra) {
+                Ty::List(inner) => *inner,
+                _ => Ty::Error,
+            },
             ExprKind::Var(name) => {
                 if let Some((_, ty)) = extra.iter().rev().find(|(n, _)| n == name) {
                     return ty.clone();
@@ -5650,12 +5846,29 @@ impl<'a> JsEmitter<'a> {
                         _ => {}
                     }
                 }
+                if let Ty::List(inner) = &t_ty {
+                    match field.name.as_str() {
+                        "first" | "last" => return Ty::Option(inner.clone()),
+                        "length" => return Ty::Int,
+                        _ => {}
+                    }
+                }
+                if t_ty == Ty::RegexMatch {
+                    match field.name.as_str() {
+                        "text" => return Ty::String,
+                        "start" | "end" => return Ty::Int,
+                        _ => {}
+                    }
+                }
                 match field.name.as_str() {
                     "length" | "len" | "to_i" | "floor" | "ceil" | "round" | "to_ms" => {
                         return Ty::Int;
                     }
+                    "abs" if matches!(t_ty, Ty::Int | Ty::Float) => return t_ty,
                     "to_f" => return Ty::Float,
-                    "to_s" | "trim" | "to_lower" => return Ty::String,
+                    "to_s" | "trim" | "to_lower" | "to_upper" => return Ty::String,
+                    "parse_int" if t_ty == Ty::String => return Ty::Option(Box::new(Ty::Int)),
+                    "parse_float" if t_ty == Ty::String => return Ty::Option(Box::new(Ty::Float)),
                     "id" => {
                         return match t_ty {
                             Ty::Scope(i) => Ty::Id(TableRef::Scope(i)),
@@ -5733,7 +5946,14 @@ impl<'a> JsEmitter<'a> {
                 .get(&name.name)
                 .map(|&i| self.tir.seeds[i].ret.clone())
                 .unwrap_or(Ty::Error),
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, args, .. } => match &callee.kind {
+                ExprKind::TypeRef(name) if name == "Some" => {
+                    let inner = args
+                        .first()
+                        .map(|a| self.infer_expr_ty_with_env(&a.value, extra))
+                        .unwrap_or(Ty::Error);
+                    Ty::Option(Box::new(inner))
+                }
                 ExprKind::TypeRef(name) => self
                     .tir
                     .derive_by_name
@@ -5766,6 +5986,7 @@ impl<'a> JsEmitter<'a> {
                         ("Password", "hash") => return Ty::String,
                         ("Password", "verify") => return Ty::Bool,
                         ("Session", "create" | "revoke" | "revoke_all") => return Ty::Unit,
+                        ("Regex", "compile") => return Ty::Regex,
                         _ => {}
                     }
                     if matches!(method.name.as_str(), "get" | "get!") {
@@ -5792,10 +6013,27 @@ impl<'a> JsEmitter<'a> {
                 }
                 match method.name.as_str() {
                     "to_f" | "to_float" => Ty::Float,
-                    "to_i" | "to_int" | "floor" | "ceil" | "round" | "to_ms" | "length" => Ty::Int,
-                    "to_s" | "trim" | "to_lower" => Ty::String,
-                    "has?" => Ty::Bool,
-                    "slice" => self.infer_expr_ty_with_env(target, extra),
+                    "to_i" | "to_int" | "floor" | "ceil" | "round" | "to_ms" | "length"
+                    | "start" | "end" => Ty::Int,
+                    "to_s" | "trim" | "to_lower" | "to_upper" | "replace" | "join" | "text" => {
+                        Ty::String
+                    }
+                    "has?" | "contains" | "starts_with" | "ends_with" | "match?" => Ty::Bool,
+                    "parse_int" | "index_of" => Ty::Option(Box::new(Ty::Int)),
+                    "parse_float" => Ty::Option(Box::new(Ty::Float)),
+                    "split" => Ty::List(Box::new(Ty::String)),
+                    "find" => Ty::Option(Box::new(Ty::RegexMatch)),
+                    "find_all" => Ty::List(Box::new(Ty::RegexMatch)),
+                    "group" => Ty::Option(Box::new(Ty::String)),
+                    "slice" | "abs" | "min" | "max" => self.infer_expr_ty_with_env(target, extra),
+                    "first" | "last" => match self.infer_expr_ty_with_env(target, extra) {
+                        Ty::List(inner) => Ty::Option(inner),
+                        _ => Ty::Error,
+                    },
+                    "unwrap_or" => match self.infer_expr_ty_with_env(target, extra) {
+                        Ty::Option(inner) => *inner,
+                        _ => Ty::Error,
+                    },
                     "get" => {
                         let recv_ty = self.infer_expr_ty_with_env(target, extra);
                         if let Ty::Map(_, v) = recv_ty {
@@ -5822,6 +6060,20 @@ impl<'a> JsEmitter<'a> {
             } => {
                 let recv_ty = self.infer_expr_ty_with_env(target, extra);
                 match method.name.as_str() {
+                    "any?" | "all?" => Ty::Bool,
+                    "filter" | "sort_by" => recv_ty,
+                    "map" => {
+                        if let Ty::List(elem_ty) = recv_ty {
+                            let mut sub_env = extra.to_vec();
+                            if let Some(p) = params.first() {
+                                sub_env.push((p.name.clone(), (*elem_ty).clone()));
+                            }
+                            let out_ty = self.infer_expr_ty_with_env(body, &sub_env);
+                            Ty::List(Box::new(out_ty))
+                        } else {
+                            Ty::Error
+                        }
+                    }
                     "group_by" => {
                         if let Ty::List(elem_ty) = recv_ty {
                             let mut sub_env = extra.to_vec();
@@ -5834,7 +6086,6 @@ impl<'a> JsEmitter<'a> {
                             Ty::Error
                         }
                     }
-                    "sort_by" => recv_ty,
                     _ => Ty::Error,
                 }
             }

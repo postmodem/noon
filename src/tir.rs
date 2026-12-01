@@ -30,6 +30,8 @@ pub enum Ty {
     Stamped(Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Regex,
+    RegexMatch,
     NamedTuple(Vec<(String, Ty)>),
     RouteTarget,
     StyleRef,
@@ -111,6 +113,8 @@ impl Ty {
             Ty::Stamped(inner) => format!("Stamped<{}>", inner.display(tir)),
             Ty::List(inner) => format!("[{}]", inner.display(tir)),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(tir), v.display(tir)),
+            Ty::Regex => "Regex".into(),
+            Ty::RegexMatch => "RegexMatch".into(),
             Ty::NamedTuple(fields) => {
                 let parts: Vec<String> = fields
                     .iter()
@@ -567,6 +571,10 @@ pub struct TirProgram {
     pub map_key_kinds: HashMap<Span, &'static str>,
     /// Inferred `Ty::Map(K, V)` for `Map.empty` spans so `JsEmitter::infer_expr_ty` resolves exact types.
     pub map_empty_tys: HashMap<Span, Ty>,
+    /// Deduplicated compile-time PikeVM regexes sorted canonically by `(pattern, ignore_case)`.
+    pub compiled_regexes: BTreeMap<(String, bool), crate::regex_vm::CompiledRegex>,
+    /// Maps each `Regex.compile(...)` call span to its canonical `(pattern, ignore_case)` key.
+    pub regex_compile_keys: HashMap<Span, (String, bool)>,
     /// Resolved `ensure Table(by: ...)` operations indexed by expression span.
     pub ensure_ops: HashMap<Span, EnsureOp>,
     /// Resolved target tables for `Id.named(...)` calls indexed by expression span.
@@ -638,6 +646,8 @@ impl TirProgram {
             map_mut_ops: HashMap::new(),
             map_key_kinds: HashMap::new(),
             map_empty_tys: HashMap::new(),
+            compiled_regexes: BTreeMap::new(),
+            regex_compile_keys: HashMap::new(),
             ensure_ops: HashMap::new(),
             named_id_targets: HashMap::new(),
             zero_arg_def_calls: HashMap::new(),
@@ -755,6 +765,8 @@ pub fn is_reserved_pascal_name(name: &str) -> bool {
             | "Viewer"
             | "Id"
             | "Map"
+            | "Regex"
+            | "RegexMatch"
             | "Option"
             | "Result"
             | "Stamped"

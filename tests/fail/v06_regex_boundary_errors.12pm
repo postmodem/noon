@@ -1,0 +1,30 @@
+synced entity Task
+  title: String
+  bad_re: Regex
+  bad_match: RegexMatch
+end
+
+policy Task
+  allow Action::Read, for: Public
+end
+
+client resource BadClientRes
+  re: Option<Regex> = None
+  m: Option<RegexMatch> = None
+end
+
+mutation BadMutRegex(r: Regex) -> Option<RegexMatch>
+  r.find("abc")
+end
+
+server action BadActionRegex(r: Regex) -> Option<RegexMatch>
+  r.find("abc")
+end
+
+policy BadActionRegex
+  allow Action::Call, for: Public
+end
+
+seed BadSeedRegex(r: Regex) -> Option<RegexMatch>
+  r.find("abc")
+end

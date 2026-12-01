@@ -6,8 +6,8 @@ suites run via `cargo test` and `nix flake check`.
 ## Suites
 
 - **Unit tests (`src/`):** Lexer casing/newline stack, parser grammar and
-  foreign-idiom hints, diagnostic rendering, SHA-256, and full screenplay
-  semantic checking.
+  foreign-idiom hints, diagnostic rendering, SHA-256, linear-time PikeVM regex
+  compilation, and full screenplay semantic checking.
 - **`tests/fail/` (`NAME.12pm` + `NAME.err`):** Exact `noon check` diagnostic
   output for trust-boundary leaks, missing policies, mutation purity rules,
   derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors, and
@@ -48,6 +48,15 @@ suites run via `cargo test` and `nix flake check`.
   INTO ?` backups (including paths with apostrophes), destructive gating,
   checksum tampering, live `PRAGMA` drift detection, fail-closed `noon run`,
   and `noon migrate baseline`.
+- **`v06_slice1..4_*`:** Verifies multi-file `require` loading, path/cycle/case/
+  symlink diagnostics, byte-for-byte file-split and `require`-order build
+  invariance, multi-file `noon migrate create`, exact entity+component column
+  pruning, NULL-safe `SqlPred` pushdown, zero-residual-filter SQL lowering,
+  scalar `.count` slices and $O(\Delta)$ client counters, `.offset(n)` /
+  `InvalidOffset`, canonical copy-on-write `Map<K, V>` wire round-tripping and
+  `server`-column stripping, `[T].group_by` (including FK `.id`), pure stable
+  `[T].sort_by`, Unicode-scalar `String` / `[T]` / `Int` / `Float` / lazy
+  `Option.unwrap_or` stdlib, and linear-time PikeVM `Regex` / `RegexMatch`.
 
 To regenerate expected golden files for review:
 

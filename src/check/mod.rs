@@ -934,6 +934,20 @@ fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                                 .label("client resources cannot store server-only types"),
                             );
                         }
+                        if !ty.is_error()
+                            && let Some(offender) = contains_regex_or_match_type(tir, ty)
+                        {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "client resource field `{}.{fname}` cannot store `{offender}`",
+                                        r.name.name
+                                    ),
+                                    ast_f.ty.span,
+                                )
+                                .label("`Regex` and `RegexMatch` values cannot be stored in `client resource` fields"),
+                            );
+                        }
                         if let Some(def_expr) = &ast_f.default {
                             let mut ctx =
                                 expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
@@ -1195,6 +1209,8 @@ pub(crate) fn resolve_type(
             "OrderKey" => Ty::OrderKey,
             "Unit" => Ty::Unit,
             "Viewer" => Ty::Viewer,
+            "Regex" => Ty::Regex,
+            "RegexMatch" => Ty::RegexMatch,
             _ => {
                 if let Some(&i) = tir.scope_by_name.get(name) {
                     Ty::Scope(i)
@@ -2578,6 +2594,18 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         .label("pass the `auth` user entity type instead"),
                     );
                 }
+                if let Some(offender) = contains_regex_or_match_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`mutation {}` parameter `{pname}` cannot use `{offender}`",
+                                m.name.name
+                            ),
+                            m.name.span,
+                        )
+                        .label("`Regex` and `RegexMatch` cannot cross mutation or wire boundaries"),
+                    );
+                }
             }
             if contains_viewer_type(tir, &ret) {
                 errors.push(
@@ -2589,6 +2617,15 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         m.name.span,
                     )
                     .label("return the `auth` user entity type instead"),
+                );
+            }
+            if let Some(offender) = contains_regex_or_match_type(tir, &ret) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("`mutation {}` cannot return `{offender}`", m.name.name),
+                        m.name.span,
+                    )
+                    .label("`Regex` and `RegexMatch` cannot cross mutation or wire boundaries"),
                 );
             }
             let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Mutation, errors);
@@ -2891,6 +2928,8 @@ fn forbidden_seed_type_rec(
         | Ty::Stamped(_)
         | Ty::Component(_)
         | Ty::TagRef(_)
+        | Ty::Regex
+        | Ty::RegexMatch
         | Ty::Result(_, _) => Some(ty.display(tir)),
         Ty::Option(inner) | Ty::List(inner) => {
             forbidden_seed_type_rec(tir, inner, false, visited_structs, visited_enums)
@@ -3825,9 +3864,12 @@ fn forbidden_wire_type_rec(
         Ty::Entity(i) if tir.entities[*i].tier == StorageTier::Server => Some(ty.display(tir)),
         Ty::Component(i) if tir.components[*i].tier == StorageTier::Server => Some(ty.display(tir)),
         Ty::Id(t) if tir.table_visibility(*t) == Visibility::ServerOnly => Some(ty.display(tir)),
-        Ty::Viewer | Ty::ClientResource(_) | Ty::RouteTarget | Ty::Stamped(_) => {
-            Some(ty.display(tir))
-        }
+        Ty::Viewer
+        | Ty::ClientResource(_)
+        | Ty::RouteTarget
+        | Ty::Stamped(_)
+        | Ty::Regex
+        | Ty::RegexMatch => Some(ty.display(tir)),
         Ty::Option(inner) | Ty::List(inner) => {
             forbidden_wire_type_rec(tir, inner, visited_structs, visited_enums)
         }
@@ -3853,6 +3895,100 @@ fn forbidden_wire_type_rec(
             tir.enums[*i].variants.iter().find_map(|v| {
                 v.fields.iter().find_map(|(_, t, _)| {
                     forbidden_wire_type_rec(tir, t, visited_structs, visited_enums)
+                })
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn contains_regex_type(tir: &TirProgram, ty: &Ty) -> bool {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    contains_regex_type_rec(tir, ty, &mut visited_structs, &mut visited_enums)
+}
+
+fn contains_regex_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> bool {
+    match ty {
+        Ty::Regex => true,
+        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
+            contains_regex_type_rec(tir, inner, visited_structs, visited_enums)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_regex_type_rec(tir, a, visited_structs, visited_enums)
+                || contains_regex_type_rec(tir, b, visited_structs, visited_enums)
+        }
+        Ty::NamedTuple(fs) => fs
+            .iter()
+            .any(|(_, t)| contains_regex_type_rec(tir, t, visited_structs, visited_enums)),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return false;
+            }
+            tir.structs[*i]
+                .fields
+                .iter()
+                .any(|(_, t, _)| contains_regex_type_rec(tir, t, visited_structs, visited_enums))
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return false;
+            }
+            tir.enums[*i].variants.iter().any(|v| {
+                v.fields.iter().any(|(_, t, _)| {
+                    contains_regex_type_rec(tir, t, visited_structs, visited_enums)
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn contains_regex_or_match_type(tir: &TirProgram, ty: &Ty) -> Option<String> {
+    let mut visited_structs = HashSet::new();
+    let mut visited_enums = HashSet::new();
+    contains_regex_or_match_type_rec(tir, ty, &mut visited_structs, &mut visited_enums)
+}
+
+fn contains_regex_or_match_type_rec(
+    tir: &TirProgram,
+    ty: &Ty,
+    visited_structs: &mut HashSet<usize>,
+    visited_enums: &mut HashSet<usize>,
+) -> Option<String> {
+    match ty {
+        Ty::Regex | Ty::RegexMatch => Some(ty.display(tir)),
+        Ty::Option(inner) | Ty::List(inner) | Ty::Stamped(inner) => {
+            contains_regex_or_match_type_rec(tir, inner, visited_structs, visited_enums)
+        }
+        Ty::Result(a, b) | Ty::Map(a, b) => {
+            contains_regex_or_match_type_rec(tir, a, visited_structs, visited_enums).or_else(|| {
+                contains_regex_or_match_type_rec(tir, b, visited_structs, visited_enums)
+            })
+        }
+        Ty::NamedTuple(fs) => fs.iter().find_map(|(_, t)| {
+            contains_regex_or_match_type_rec(tir, t, visited_structs, visited_enums)
+        }),
+        Ty::Struct(i) => {
+            if !visited_structs.insert(*i) {
+                return None;
+            }
+            tir.structs[*i].fields.iter().find_map(|(_, t, _)| {
+                contains_regex_or_match_type_rec(tir, t, visited_structs, visited_enums)
+            })
+        }
+        Ty::Enum(i) => {
+            if !visited_enums.insert(*i) {
+                return None;
+            }
+            tir.enums[*i].variants.iter().find_map(|v| {
+                v.fields.iter().find_map(|(_, t, _)| {
+                    contains_regex_or_match_type_rec(tir, t, visited_structs, visited_enums)
                 })
             })
         }

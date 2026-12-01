@@ -122,12 +122,18 @@ missing and unauthorized rows so protected routes never leak existence.
 
 ### Route-coalesced queries and incremental derives
 
-Relational chains (`Block.in(script).order ...`, `OrderedBlocks(script).where
-...`, `.join`, `.select`, `.limit`, `.first`) and direct ECS view loops
+Applications split cleanly across `.12pm` files with top-of-file `require
+"rel/path"` while preserving byte-for-byte identical builds. Relational chains
+(`Block.in(script).order ...`, `OrderedBlocks(script).where ...`, `.join`,
+`.offset`, `.limit`, `.select`, `.first`, `.count`) and direct ECS view loops
 (`every Block, BeatNote, in: script`) shred into flat parameterized SQL slices
-per route. Unused components are pruned from the SQL and wire format, N+1
-queries inside loops are compile errors, and the client propagates row-level
-deltas so unaffected downstream derives do zero work.
+per route with NULL-safe `WHERE` pushdown and exact column pruning. Unused
+entity and component columns are pruned from the SQL and wire format, `.count`-only
+tables transfer zero rows (`SELECT COUNT(*)`), N+1 queries inside loops are
+compile errors, and the client propagates row-level deltas so unaffected
+downstream derives do zero work. Canonical `Map<K, V>`, pure `.group_by` /
+`.sort_by`, Unicode-scalar stdlib methods, and compile-time linear-time PikeVM
+`Regex` work identically across server and client.
 
 ```ruby
 view ScriptOutline(script: Screenplay)
@@ -277,7 +283,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 | Read this | For |
 | --- | --- |
-| [`docs/language.md`](docs/language.md) | The `0.4` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.6` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
@@ -287,7 +293,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 
 ## Status
 
-Noon is at `0.4` and young. Until `1.0`, a cleaner syntax is worth a breaking
+Noon is at `0.6` and young. Until `1.0`, a cleaner syntax is worth a breaking
 change, and every spec that changes the language raises the minor version.
 
 It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,

@@ -11,6 +11,7 @@ mod loader;
 mod migrate;
 mod parser;
 mod plan;
+mod regex_vm;
 mod rir;
 mod sha256;
 mod source;

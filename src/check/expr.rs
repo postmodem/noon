@@ -129,6 +129,20 @@ impl ContextKind {
             ContextKind::View | ContextKind::DeriveCompute | ContextKind::Handler
         )
     }
+
+    fn allows_relational_chains(self) -> bool {
+        matches!(
+            self,
+            ContextKind::Policy
+                | ContextKind::Predicate
+                | ContextKind::DeriveRelational
+                | ContextKind::DeriveCompute
+                | ContextKind::Query
+                | ContextKind::ServerAction
+                | ContextKind::Seed { .. }
+                | ContextKind::MigrationBackfill
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1332,8 +1346,110 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         params: &[ast::Ident],
         body: &Expr,
         span: Span,
+        expected: Option<&Ty>,
     ) -> Ty {
         match method.name.as_str() {
+            "any?" | "all?" | "filter" | "map" => {
+                let t_ty = self.check_expr(target, None);
+                let elem_ty = match t_ty {
+                    Ty::List(inner) => *inner,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.error(
+                            format!(
+                                "`.{}` requires a list `[T]`, found `{}`",
+                                method.name,
+                                other.display(self.tir)
+                            ),
+                            target.span,
+                            None,
+                        );
+                        Ty::Error
+                    }
+                };
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else if !args.is_empty() {
+                    self.error(
+                        format!("`.{}` takes no parenthesized arguments", method.name),
+                        span,
+                        None,
+                    );
+                }
+                if params.len() != 1 {
+                    self.error(
+                        format!(
+                            "`.{}` block expects 1 parameter, found {}",
+                            method.name,
+                            params.len()
+                        ),
+                        span,
+                        None,
+                    );
+                    return Ty::Error;
+                }
+                self.push_scope();
+                let in_view = self.kind == ContextKind::View;
+                if in_view {
+                    self.in_view_each_depth += 1;
+                }
+                self.bind_loop_var(params[0].name.clone(), elem_ty.clone(), params[0].span);
+                let expected_body = match method.name.as_str() {
+                    "any?" | "all?" | "filter" => Some(&Ty::Bool),
+                    "map" => match expected {
+                        Some(Ty::List(u)) => Some(u.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let body_ty = self.check_expr(body, expected_body);
+                if in_view {
+                    self.in_view_each_depth -= 1;
+                }
+                self.pop_scope();
+                match method.name.as_str() {
+                    "any?" | "all?" => {
+                        if !body_ty.is_error() && body_ty != Ty::Bool {
+                            self.error(
+                                format!(
+                                    "`.{}` block has type `{}`, expected `Bool`",
+                                    method.name,
+                                    body_ty.display(self.tir)
+                                ),
+                                body.span,
+                                None,
+                            );
+                        }
+                        Ty::Bool
+                    }
+                    "filter" => {
+                        if !body_ty.is_error() && body_ty != Ty::Bool {
+                            self.error(
+                                format!(
+                                    "`.filter` block has type `{}`, expected `Bool`",
+                                    body_ty.display(self.tir)
+                                ),
+                                body.span,
+                                None,
+                            );
+                        }
+                        if elem_ty.is_error() {
+                            Ty::Error
+                        } else {
+                            Ty::List(Box::new(elem_ty))
+                        }
+                    }
+                    "map" => {
+                        if body_ty.is_error() {
+                            Ty::Error
+                        } else {
+                            Ty::List(Box::new(body_ty))
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+            }
             "group_by" => {
                 let t_ty = self.check_expr(target, None);
                 let elem_ty = match t_ty {
@@ -3082,6 +3198,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 params,
                 body,
                 expr.span,
+                expected,
             ),
         }
     }
@@ -3358,6 +3475,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Bool
             }
             BinaryOp::Eq | BinaryOp::Ne => {
+                if super::contains_regex_type(self.tir, &lt)
+                    || super::contains_regex_type(self.tir, &rt)
+                {
+                    self.error(
+                        "`Regex` does not support `==` or `!=`",
+                        span,
+                        Some("compare source strings or match results instead"),
+                    );
+                    return Ty::Error;
+                }
                 let eq_ok = lt == rt
                     || matches!(
                         (&lt, &rt),
@@ -3561,7 +3688,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ("key".to_string(), (**k).clone()),
                 ("value".to_string(), (**v).clone()),
             ]))),
-            (Ty::String, "trim" | "to_lower") => Ty::String,
+            (Ty::String, "trim" | "to_lower" | "to_upper") => Ty::String,
+            (Ty::String, "parse_int") => Ty::Option(Box::new(Ty::Int)),
+            (Ty::String, "parse_float") => Ty::Option(Box::new(Ty::Float)),
             (Ty::String | Ty::List(_), "len") => {
                 self.error(
                     "`.len` is not supported",
@@ -3570,14 +3699,41 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Int
             }
-            (Ty::List(_), "first") => {
+            (Ty::List(inner), "first" | "last") => match inner.as_ref() {
+                Ty::Option(_) => {
+                    self.error(
+                        format!(
+                            "cannot call `.{}` on `[{}]` because nested `Option<Option<T>>` is not allowed",
+                            field.name,
+                            inner.display(self.tir)
+                        ),
+                        field.span,
+                        Some("use an explicit `enum` instead of nested `Option<Option<T>>`"),
+                    );
+                    Ty::Error
+                }
+                Ty::Unit => {
+                    self.error(
+                        format!(
+                            "cannot call `.{}` on `[Unit]` because `Option<Unit>` is not allowed",
+                            field.name
+                        ),
+                        field.span,
+                        Some("use a `Bool` or `enum` instead of `Option<Unit>`"),
+                    );
+                    Ty::Error
+                }
+                _ => Ty::Option(inner.clone()),
+            },
+            (Ty::List(_), "any?") => {
                 self.error(
-                    "`.first` is a relational query combinator, not a list method",
+                    "`.any?` on a list requires a predicate block",
                     field.span,
-                    Some("index with `[0]` or apply `.first` to a table/`derive` query chain"),
+                    Some("add `do |x| <Bool> end`, or use `.length > 0`"),
                 );
                 Ty::Error
             }
+            (Ty::Int, "abs") => Ty::Int,
             (Ty::Int, "to_f") => Ty::Float,
             (Ty::Int, "to_float") => {
                 self.error(
@@ -3587,6 +3743,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Float
             }
+            (Ty::Float, "abs") => Ty::Float,
             (Ty::Float, "to_i" | "floor" | "ceil" | "round") => Ty::Int,
             (Ty::Float, "to_int") => {
                 self.error(
@@ -3597,6 +3754,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::Int
             }
             (Ty::Instant, "to_ms") => Ty::Int,
+            (Ty::RegexMatch, "text") => Ty::String,
+            (Ty::RegexMatch, "start" | "end") => Ty::Int,
             (_, "to_s") => {
                 if !supports_to_s(self.tir, &t_ty) {
                     self.error(
@@ -3897,6 +4056,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.check_call_args_against("OrderKey.between", &params, args, span);
                     return Ty::OrderKey;
                 }
+                ("Regex", "compile") => {
+                    return self.check_regex_compile(args, empty_parens, span);
+                }
                 ("Viewer", "current") => {
                     if let Some(ep) = empty_parens {
                         self.errors
@@ -4158,13 +4320,82 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Int
             }
-            (Ty::List(_), "first") => {
-                self.error(
-                    "`.first` is a relational query combinator, not a list method",
-                    method.span,
-                    Some("index with `[0]` or apply `.first` to a table/`derive` query chain"),
-                );
-                Ty::Error
+            (Ty::List(inner), "first" | "last") => {
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else if !args.is_empty() {
+                    self.error(format!("`.{}` takes no arguments", method.name), span, None);
+                }
+                match inner.as_ref() {
+                    Ty::Option(_) => {
+                        self.error(
+                            format!(
+                                "cannot call `.{}` on `[{}]` because nested `Option<Option<T>>` is not allowed",
+                                method.name,
+                                inner.display(self.tir)
+                            ),
+                            method.span,
+                            Some("use an explicit `enum` instead of nested `Option<Option<T>>`"),
+                        );
+                        Ty::Error
+                    }
+                    Ty::Unit => {
+                        self.error(
+                            format!(
+                                "cannot call `.{}` on `[Unit]` because `Option<Unit>` is not allowed",
+                                method.name
+                            ),
+                            method.span,
+                            Some("use a `Bool` or `enum` instead of `Option<Unit>`"),
+                        );
+                        Ty::Error
+                    }
+                    _ => Ty::Option(inner.clone()),
+                }
+            }
+            (Ty::List(inner), "contains") => {
+                if super::contains_regex_type(self.tir, inner) {
+                    self.error(
+                        format!(
+                            "cannot call `.contains` on `[{}]` because `Regex` does not support `==`",
+                            inner.display(self.tir)
+                        ),
+                        method.span,
+                        Some("compare source strings or match results instead"),
+                    );
+                }
+                let params = vec![("item".into(), (**inner).clone())];
+                self.check_call_args_against("List.contains", &params, args, span);
+                Ty::Bool
+            }
+            (Ty::List(inner), "join") => {
+                if !inner.is_error() && **inner != Ty::String {
+                    self.error(
+                        format!(
+                            "`.join` requires `[String]`, found `[{}]`",
+                            inner.display(self.tir)
+                        ),
+                        method.span,
+                        Some("convert elements to `String` with `.map do |x| x.to_s end` before `.join`"),
+                    );
+                }
+                let params = vec![("sep".into(), Ty::String)];
+                self.check_call_args_against("List.join", &params, args, span);
+                Ty::String
+            }
+            (Ty::Int, "abs") => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".abs", ep));
+                } else if !args.is_empty() {
+                    self.error("`.abs` takes no arguments", span, None);
+                }
+                Ty::Int
+            }
+            (Ty::Int, "min" | "max") => {
+                let params = vec![("other".into(), Ty::Int)];
+                self.check_call_args_against(&format!("Int.{}", method.name), &params, args, span);
+                Ty::Int
             }
             (Ty::Int, "to_f") => {
                 if let Some(ep) = empty_parens {
@@ -4179,6 +4410,24 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     "`.to_float()` is not supported",
                     method.span,
                     Some("use `.to_f` instead"),
+                );
+                Ty::Float
+            }
+            (Ty::Float, "abs") => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".abs", ep));
+                } else if !args.is_empty() {
+                    self.error("`.abs` takes no arguments", span, None);
+                }
+                Ty::Float
+            }
+            (Ty::Float, "min" | "max") => {
+                let params = vec![("other".into(), Ty::Float)];
+                self.check_call_args_against(
+                    &format!("Float.{}", method.name),
+                    &params,
+                    args,
+                    span,
                 );
                 Ty::Float
             }
@@ -4207,6 +4456,32 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 Ty::Int
             }
+            (Ty::Option(inner), "unwrap_or") => {
+                if args.len() != 1 || args[0].name.is_some() {
+                    self.error(
+                        "`.unwrap_or(default)` expects 1 positional argument",
+                        span,
+                        None,
+                    );
+                    for a in args {
+                        self.check_expr(&a.value, None);
+                    }
+                    return (**inner).clone();
+                }
+                let def_ty = self.check_expr(&args[0].value, Some(inner.as_ref()));
+                if !def_ty.is_error() && !inner.is_error() && def_ty != **inner {
+                    self.error(
+                        format!(
+                            "`.unwrap_or` default has type `{}`, expected `{}`",
+                            def_ty.display(self.tir),
+                            inner.display(self.tir)
+                        ),
+                        args[0].value.span,
+                        None,
+                    );
+                }
+                (**inner).clone()
+            }
             (_, "to_s") => {
                 if let Some(ep) = empty_parens {
                     self.errors.push(empty_parens_call_diag(".to_s", ep));
@@ -4222,7 +4497,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 Ty::String
             }
-            (Ty::String, "trim" | "to_lower") => {
+            (Ty::String, "trim" | "to_lower" | "to_upper") => {
                 if let Some(ep) = empty_parens {
                     self.errors
                         .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
@@ -4230,6 +4505,94 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.error(format!("`.{}` takes no arguments", method.name), span, None);
                 }
                 Ty::String
+            }
+            (Ty::String, "parse_int") => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".parse_int", ep));
+                } else if !args.is_empty() {
+                    self.error("`.parse_int` takes no arguments", span, None);
+                }
+                Ty::Option(Box::new(Ty::Int))
+            }
+            (Ty::String, "parse_float") => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".parse_float", ep));
+                } else if !args.is_empty() {
+                    self.error("`.parse_float` takes no arguments", span, None);
+                }
+                Ty::Option(Box::new(Ty::Float))
+            }
+            (Ty::String, "contains" | "starts_with" | "ends_with") => {
+                let param_name = match method.name.as_str() {
+                    "contains" => "sub",
+                    "starts_with" => "prefix",
+                    _ => "suffix",
+                };
+                let params = vec![(param_name.into(), Ty::String)];
+                self.check_call_args_against(
+                    &format!("String.{}", method.name),
+                    &params,
+                    args,
+                    span,
+                );
+                Ty::Bool
+            }
+            (Ty::String, "index_of") => {
+                let params = vec![("sub".into(), Ty::String)];
+                self.check_call_args_against("String.index_of", &params, args, span);
+                Ty::Option(Box::new(Ty::Int))
+            }
+            (Ty::String, "split") => {
+                let params = vec![("sep".into(), Ty::String)];
+                self.check_call_args_against("String.split", &params, args, span);
+                Ty::List(Box::new(Ty::String))
+            }
+            (Ty::String, "replace") => {
+                let params = vec![("from".into(), Ty::String), ("to".into(), Ty::String)];
+                self.check_call_args_against("String.replace", &params, args, span);
+                Ty::String
+            }
+            (Ty::Regex, "match?") => {
+                let params = vec![("text".into(), Ty::String)];
+                self.check_call_args_against("Regex.match?", &params, args, span);
+                Ty::Bool
+            }
+            (Ty::Regex, "find") => {
+                let params = vec![("text".into(), Ty::String)];
+                self.check_call_args_against("Regex.find", &params, args, span);
+                Ty::Option(Box::new(Ty::RegexMatch))
+            }
+            (Ty::Regex, "find_all") => {
+                let params = vec![("text".into(), Ty::String)];
+                self.check_call_args_against("Regex.find_all", &params, args, span);
+                Ty::List(Box::new(Ty::RegexMatch))
+            }
+            (Ty::Regex, "replace") => {
+                let params = vec![("text".into(), Ty::String), ("with".into(), Ty::String)];
+                self.check_call_args_against("Regex.replace", &params, args, span);
+                Ty::String
+            }
+            (Ty::RegexMatch, "text") => {
+                if let Some(ep) = empty_parens {
+                    self.errors.push(empty_parens_call_diag(".text", ep));
+                } else if !args.is_empty() {
+                    self.error("`.text` takes no arguments", span, None);
+                }
+                Ty::String
+            }
+            (Ty::RegexMatch, "start" | "end") => {
+                if let Some(ep) = empty_parens {
+                    self.errors
+                        .push(empty_parens_call_diag(&format!(".{}", method.name), ep));
+                } else if !args.is_empty() {
+                    self.error(format!("`.{}` takes no arguments", method.name), span, None);
+                }
+                Ty::Int
+            }
+            (Ty::RegexMatch, "group") => {
+                let params = vec![("index".into(), Ty::Int)];
+                self.check_call_args_against("RegexMatch.group", &params, args, span);
+                Ty::Option(Box::new(Ty::String))
             }
             (Ty::String, "slice") => {
                 let params = vec![("start".into(), Ty::Int), ("end".into(), Ty::Int)];
@@ -4325,6 +4688,143 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     method.span,
                     None,
                 );
+                Ty::Error
+            }
+        }
+    }
+
+    fn check_regex_compile(
+        &mut self,
+        args: &[CallArg],
+        empty_parens: Option<Span>,
+        span: Span,
+    ) -> Ty {
+        if empty_parens.is_some() || args.is_empty() {
+            self.error(
+                "`Regex.compile` requires a constant string literal pattern",
+                span,
+                Some("write `Regex.compile(\"pattern\")`"),
+            );
+            return Ty::Error;
+        }
+        let mut pat_expr: Option<&Expr> = None;
+        let mut ignore_case = false;
+        let mut seen_ignore_case = false;
+        let mut ok = true;
+
+        for (i, arg) in args.iter().enumerate() {
+            match &arg.name {
+                None => {
+                    if i == 0 && pat_expr.is_none() {
+                        pat_expr = Some(&arg.value);
+                    } else {
+                        self.error(
+                            "`Regex.compile` takes 1 positional pattern and optional `ignore_case:`",
+                            arg.span,
+                            None,
+                        );
+                        ok = false;
+                    }
+                }
+                Some(k) if k.name == "pattern" => {
+                    if pat_expr.is_some() {
+                        self.error(
+                            "duplicate `pattern:` argument in `Regex.compile`",
+                            k.span,
+                            None,
+                        );
+                        ok = false;
+                    } else {
+                        pat_expr = Some(&arg.value);
+                    }
+                }
+                Some(k) if k.name == "ignore_case" => {
+                    if seen_ignore_case {
+                        self.error(
+                            "duplicate `ignore_case:` option in `Regex.compile`",
+                            k.span,
+                            None,
+                        );
+                        ok = false;
+                    }
+                    seen_ignore_case = true;
+                    match &arg.value.kind {
+                        ExprKind::Bool(b) => ignore_case = *b,
+                        _ => {
+                            let _ = self.check_expr(&arg.value, Some(&Ty::Bool));
+                            self.error(
+                                "`Regex.compile` `ignore_case:` requires a constant `Bool` literal",
+                                arg.value.span,
+                                Some("pass `ignore_case: true` or `ignore_case: false`"),
+                            );
+                            ok = false;
+                        }
+                    }
+                }
+                Some(k) => {
+                    self.error(
+                        format!("unknown `Regex.compile` option `{}`", k.name),
+                        k.span,
+                        Some("only `ignore_case: true` / `false` is supported"),
+                    );
+                    ok = false;
+                }
+            }
+        }
+
+        let Some(pat_expr) = pat_expr else {
+            self.error(
+                "`Regex.compile` requires a constant string literal pattern",
+                span,
+                Some("write `Regex.compile(\"pattern\")`"),
+            );
+            return Ty::Error;
+        };
+
+        let mut static_pat = None;
+        if let ExprKind::Str(parts) = &pat_expr.kind {
+            let mut s = String::new();
+            let mut has_interp = false;
+            for p in parts {
+                match p {
+                    ast::StrPart::Lit(lit) => s.push_str(lit),
+                    ast::StrPart::Expr(_) => {
+                        has_interp = true;
+                        break;
+                    }
+                }
+            }
+            if !has_interp {
+                static_pat = Some(s);
+            }
+        }
+
+        let Some(pat) = static_pat else {
+            let _ = self.check_expr(pat_expr, Some(&Ty::String));
+            self.error(
+                "`Regex.compile` requires a compile-time constant string literal",
+                pat_expr.span,
+                Some("pass a literal string without `#{...}` interpolation"),
+            );
+            return Ty::Error;
+        };
+
+        if !ok {
+            return Ty::Error;
+        }
+
+        match crate::regex_vm::compile_regex(&pat, ignore_case) {
+            Ok(compiled) => {
+                let key = (pat, ignore_case);
+                self.tir
+                    .compiled_regexes
+                    .entry(key.clone())
+                    .or_insert(compiled);
+                self.tir.regex_compile_keys.insert(span, key);
+                Ty::Regex
+            }
+            Err(err) => {
+                self.error(err.message, pat_expr.span, err.hint.as_deref());
                 Ty::Error
             }
         }
@@ -5083,6 +5583,17 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 matches!(first_step, "in" | "all" | "where" | "any?" | "count")
             }
             ExprKind::TypeRef(name) if self.tir.derive_by_name.contains_key(name) => {
+                let d_idx = self.tir.derive_by_name[name];
+                if steps.len() == 1
+                    && matches!(first_step, "first" | "any?")
+                    && (!self.kind.allows_relational_chains()
+                        || self.tir.derives[d_idx].kind == DeriveKind::Compute
+                        || (first_step == "any?"
+                            && !matches!(self.kind, ContextKind::Policy | ContextKind::Predicate)
+                            && !self.in_rel_where))
+                {
+                    return false;
+                }
                 matches!(
                     first_step,
                     "where"
@@ -5098,22 +5609,38 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 )
             }
             ExprKind::Call { callee, .. } => {
-                matches!(
-                    &callee.kind,
-                    ExprKind::TypeRef(name) if self.tir.derive_by_name.contains_key(name)
-                ) && matches!(
-                    first_step,
-                    "where"
-                        | "join"
-                        | "order"
-                        | "then_order"
-                        | "offset"
-                        | "limit"
-                        | "select"
-                        | "first"
-                        | "any?"
-                        | "count"
-                )
+                if let ExprKind::TypeRef(name) = &callee.kind
+                    && let Some(&d_idx) = self.tir.derive_by_name.get(name)
+                {
+                    if steps.len() == 1
+                        && matches!(first_step, "first" | "any?")
+                        && (!self.kind.allows_relational_chains()
+                            || self.tir.derives[d_idx].kind == DeriveKind::Compute
+                            || (first_step == "any?"
+                                && !matches!(
+                                    self.kind,
+                                    ContextKind::Policy | ContextKind::Predicate
+                                )
+                                && !self.in_rel_where))
+                    {
+                        return false;
+                    }
+                    matches!(
+                        first_step,
+                        "where"
+                            | "join"
+                            | "order"
+                            | "then_order"
+                            | "offset"
+                            | "limit"
+                            | "select"
+                            | "first"
+                            | "any?"
+                            | "count"
+                    )
+                } else {
+                    false
+                }
             }
             _ => false,
         }

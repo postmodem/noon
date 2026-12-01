@@ -32,7 +32,21 @@ the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
   and `every` loops default to `id COLLATE BINARY ASC`.
 - Joined `synced component` slices select `(comp.entity_id IS NOT NULL)` as an
   exact presence flag and normalize SQLite `0`/`1` `Bool` columns on both server
-  reads and client snapshots.
+  reads and client snapshots. Type-directed `(TableRef, col)` read tracking
+  prunes unused entity and component columns transitively across views,
+  derives, queries, predicates, and `def`s.
+- Pushable relational `.where` predicates (including route-parameter FK filters
+  and NULL-safe `Option<T>` / `Bool` comparisons) lower into parameterized
+  SQLite `WHERE` clauses for both route slices and server-side `query`/`derive`
+  calls (never applying SQL `LIMIT`/`OFFSET`/`COUNT(*)` ahead of unpushed
+  residual predicates). Routes reading a table solely via `.count` emit scalar
+  `SELECT COUNT(*) AS count` slices (`wire: [count]`, transferring zero rows)
+  and cache them in `ClientStore.aggregates` (cleared on `session_changed`).
+- `NoonMap` enforces copy-on-write value semantics, canonical sorted-key
+  iteration, duplicate-key wire validation, recursive `__projectVal` server-column
+  stripping, and recursive `hydrateWireVal` hydration. `NoonRegex` executes
+  compiler-emitted PikeVM bytecode (`__NOON_REGEXES`) over Unicode scalar code
+  points in guaranteed linear time.
 - `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
   declaration-order-independent canonical schema descriptor (sorted tables,
   columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,

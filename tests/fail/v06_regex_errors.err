@@ -1,0 +1,77 @@
+error: unclosed `(` in `Regex` pattern
+ --> tests/fail/v06_regex_errors.12pm:2:23
+  |
+2 |   _e1 = Regex.compile("(abc")
+  |                       ^^^^^^ add a matching `)`
+
+error: backreferences are not supported in linear-time `Regex`
+ --> tests/fail/v06_regex_errors.12pm:3:23
+  |
+3 |   _e2 = Regex.compile("(a)\\1")
+  |                       ^^^^^^^^ capture the group and compare values in Noon
+
+error: lookaround assertions are not supported in `Regex`
+ --> tests/fail/v06_regex_errors.12pm:4:23
+  |
+4 |   _e3 = Regex.compile("(?=a)")
+  |                       ^^^^^^^ inspect context around `match.start` or `match.end` in Noon
+
+error: inline flag groups are not supported in `Regex`
+ --> tests/fail/v06_regex_errors.12pm:5:23
+  |
+5 |   _e4 = Regex.compile("(?i)abc")
+  |                       ^^^^^^^^^ pass `ignore_case: true` to `Regex.compile`
+
+error: reversed character class range `z-a` in `Regex` pattern
+ --> tests/fail/v06_regex_errors.12pm:6:23
+  |
+6 |   _e5 = Regex.compile("[z-a]")
+  |                       ^^^^^^^
+
+error: inverted quantifier bounds `{3,1}` in `Regex` pattern
+ --> tests/fail/v06_regex_errors.12pm:7:23
+  |
+7 |   _e6 = Regex.compile("a{3,1}")
+  |                       ^^^^^^^^ maximum repeat count must be >= minimum repeat count
+
+error: nested or duplicate quantifier in `Regex` pattern
+ --> tests/fail/v06_regex_errors.12pm:8:23
+  |
+8 |   _e7 = Regex.compile("a**")
+  |                       ^^^^^ wrap the repeated subexpression in `(?:...)` if repetition was intended
+
+error: compiled `Regex` exceeds the 4096-instruction budget
+ --> tests/fail/v06_regex_errors.12pm:9:23
+  |
+9 |   _e8 = Regex.compile("a{5000}")
+  |                       ^^^^^^^^^ simplify bounded repetitions like `{m,n}` to stay within the budget
+
+error: `Regex.compile` requires a compile-time constant string literal
+  --> tests/fail/v06_regex_errors.12pm:10:23
+   |
+10 |   _e9 = Regex.compile(pat)
+   |                       ^^^ pass a literal string without `#{...}` interpolation
+
+error: `Regex.compile` requires a compile-time constant string literal
+  --> tests/fail/v06_regex_errors.12pm:11:24
+   |
+11 |   _e10 = Regex.compile("hi #{pat}")
+   |                        ^^^^^^^^^^^ pass a literal string without `#{...}` interpolation
+
+error: `Regex.compile` `ignore_case:` requires a constant `Bool` literal
+  --> tests/fail/v06_regex_errors.12pm:12:44
+   |
+12 |   _e11 = Regex.compile("abc", ignore_case: flag)
+   |                                            ^^^^ pass `ignore_case: true` or `ignore_case: false`
+
+error: `Regex` does not support `==` or `!=`
+  --> tests/fail/v06_regex_errors.12pm:15:9
+   |
+15 |   _eq = r1 == r2
+   |         ^^^^^^^^ compare source strings or match results instead
+
+error: cannot call `.contains` on `[Regex]` because `Regex` does not support `==`
+  --> tests/fail/v06_regex_errors.12pm:16:15
+   |
+16 |   _has = [r1].contains(r2)
+   |               ^^^^^^^^ compare source strings or match results instead

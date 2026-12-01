@@ -51,8 +51,32 @@ export function intNeg(a) {
   return intCheck(-a);
 }
 
+export function intAbs(a) {
+  return a === 0 ? 0 : Math.abs(a);
+}
+
+export function intMin(a, b) {
+  return a < b ? a : b;
+}
+
+export function intMax(a, b) {
+  return a > b ? a : b;
+}
+
 export function floatCanon(x) {
   return Object.is(x, -0) ? 0 : x;
+}
+
+export function floatAbs(x) {
+  return floatCanon(Math.abs(x));
+}
+
+export function floatMin(a, b) {
+  return floatCanon(a < b ? a : b);
+}
+
+export function floatMax(a, b) {
+  return floatCanon(a > b ? a : b);
 }
 
 export function floatFinite(x) {
@@ -114,6 +138,69 @@ export function strCmp(a, b) {
     if (da !== db) return da < db ? -1 : 1;
   }
   return ca.length < cb.length ? -1 : ca.length > cb.length ? 1 : 0;
+}
+
+export function strIndexOf(s, sub) {
+  if (sub === "") return 0;
+  const utf16Idx = s.indexOf(sub);
+  if (utf16Idx < 0) return null;
+  let count = 0;
+  for (let i = 0; i < utf16Idx; ) {
+    const cp = s.codePointAt(i);
+    i += cp > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+}
+
+export function strSplit(s, sep) {
+  if (sep === "") return Array.from(s);
+  return s.split(sep);
+}
+
+export function strReplace(s, from, to) {
+  if (from === "") {
+    const chars = Array.from(s);
+    if (chars.length === 0) return to;
+    return to + chars.join(to) + to;
+  }
+  return s.split(from).join(to);
+}
+
+const STRICT_INT_RE = /^-?[0-9]+$/;
+const MIN_SAFE_BIGINT = BigInt(MIN_SAFE_INT);
+const MAX_SAFE_BIGINT = BigInt(MAX_SAFE_INT);
+
+export function parseIntStrict(s) {
+  if (!STRICT_INT_RE.test(s)) return null;
+  const big = BigInt(s);
+  if (big < MIN_SAFE_BIGINT || big > MAX_SAFE_BIGINT) return null;
+  const n = Number(big);
+  return n === 0 ? 0 : n;
+}
+
+const STRICT_FLOAT_RE = /^-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+export function parseFloatStrict(s) {
+  if (!STRICT_FLOAT_RE.test(s)) return null;
+  const n = Number(s);
+  if (!Number.isFinite(n)) return null;
+  return floatCanon(n);
+}
+
+export function listFirst(xs) {
+  return xs.length > 0 ? shareMap(xs[0]) : null;
+}
+
+export function listLast(xs) {
+  return xs.length > 0 ? shareMap(xs[xs.length - 1]) : null;
+}
+
+export function listContains(xs, val) {
+  for (let i = 0; i < xs.length; i++) {
+    if (deepEq(xs[i], val)) return true;
+  }
+  return false;
 }
 
 export function listGet(xs, i) {
@@ -466,6 +553,15 @@ export function deepEq(a, b) {
     }
     return true;
   }
+  if (a instanceof NoonRegexMatch || b instanceof NoonRegexMatch) {
+    if (!(a instanceof NoonRegexMatch && b instanceof NoonRegexMatch)) return false;
+    if (a.start !== b.start || a.end !== b.end || a.text !== b.text) return false;
+    if (a._groups.length !== b._groups.length) return false;
+    for (let i = 0; i < a._groups.length; i++) {
+      if (a._groups[i] !== b._groups[i]) return false;
+    }
+    return true;
+  }
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
     for (let i = 0; i < a.length; i++) {
@@ -515,4 +611,219 @@ export function escapeInitJson(obj) {
     .replaceAll("&", "\\u0026")
     .replaceAll("\u2028", "\\u2028")
     .replaceAll("\u2029", "\\u2029");
+}
+
+function isAsciiWordCp(cp) {
+  return (
+    (cp >= 48 && cp <= 57) ||
+    (cp >= 65 && cp <= 90) ||
+    cp === 95 ||
+    (cp >= 97 && cp <= 122)
+  );
+}
+
+function checkRegexAssert(kind, cps, pos) {
+  if (kind === 0) return pos === 0;
+  if (kind === 1) return pos === cps.length;
+  const before = pos > 0 && isAsciiWordCp(cps[pos - 1]);
+  const after = pos < cps.length && isAsciiWordCp(cps[pos]);
+  if (kind === 2) return before !== after;
+  return before === after;
+}
+
+function matchRegexClass(neg, ranges, cp) {
+  let lo = 0;
+  let hi = (ranges.length >>> 1) - 1;
+  let hit = false;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const rLo = ranges[mid * 2];
+    const rHi = ranges[mid * 2 + 1];
+    if (cp < rLo) {
+      hi = mid - 1;
+    } else if (cp > rHi) {
+      lo = mid + 1;
+    } else {
+      hit = true;
+      break;
+    }
+  }
+  return neg ? !hit : hit;
+}
+
+function pikeMatch(prog, cps, startPos) {
+  const groupCount = prog[0];
+  const insts = prog[1];
+  const numInsts = insts.length;
+  const numSlots = (groupCount + 1) * 2;
+  const visited = new Int32Array(numInsts);
+  let gen = 0;
+
+  function addThread(list, startPc, startSlots, pos, g) {
+    const stack = [[startPc, startSlots]];
+    while (stack.length > 0) {
+      const top = stack.pop();
+      const pc = top[0];
+      const slots = top[1];
+      if (visited[pc] === g) continue;
+      visited[pc] = g;
+      const inst = insts[pc];
+      const op = inst[0];
+      if (op === 5) {
+        stack.push([inst[1], slots]);
+      } else if (op === 6) {
+        stack.push([inst[2], slots]);
+        stack.push([inst[1], slots]);
+      } else if (op === 4) {
+        const ns = slots.slice();
+        ns[inst[1]] = pos;
+        stack.push([pc + 1, ns]);
+      } else if (op === 3) {
+        if (checkRegexAssert(inst[1], cps, pos)) {
+          stack.push([pc + 1, slots]);
+        }
+      } else {
+        list.push([pc, slots]);
+      }
+    }
+  }
+
+  let cur = [];
+  let curGen = ++gen;
+  let matched = null;
+
+  for (let pos = startPos; pos <= cps.length; pos++) {
+    if (matched === null) {
+      const fresh = new Int32Array(numSlots);
+      fresh.fill(-1);
+      addThread(cur, 0, fresh, pos, curGen);
+    }
+    if (cur.length === 0) break;
+
+    const next = [];
+    const nextGen = ++gen;
+    const hasChar = pos < cps.length;
+    const cp = hasChar ? cps[pos] : -1;
+
+    for (let i = 0; i < cur.length; i++) {
+      const pc = cur[i][0];
+      const slots = cur[i][1];
+      const inst = insts[pc];
+      const op = inst[0];
+      if (op === 7) {
+        matched = slots;
+        break;
+      }
+      if (!hasChar) continue;
+      if (op === 0) {
+        if (cp === inst[1]) addThread(next, pc + 1, slots, pos + 1, nextGen);
+      } else if (op === 1) {
+        if (cp !== 10) addThread(next, pc + 1, slots, pos + 1, nextGen);
+      } else if (op === 2) {
+        if (matchRegexClass(inst[1] === 1, inst[2], cp)) {
+          addThread(next, pc + 1, slots, pos + 1, nextGen);
+        }
+      }
+    }
+
+    cur = next;
+    curGen = nextGen;
+  }
+
+  return matched;
+}
+
+export class NoonRegexMatch {
+  constructor(text, start, end, groups) {
+    this.text = text;
+    this.start = start;
+    this.end = end;
+    this._groups = groups;
+  }
+
+  group(index) {
+    if (!Number.isInteger(index) || index < 1 || index > this._groups.length) {
+      return null;
+    }
+    return this._groups[index - 1];
+  }
+}
+
+function buildRegexMatch(chars, slots, groupCount) {
+  const start = slots[0];
+  const end = slots[1];
+  const text = chars.slice(start, end).join("");
+  const groups = new Array(groupCount);
+  for (let g = 1; g <= groupCount; g++) {
+    const gs = slots[g * 2];
+    const ge = slots[g * 2 + 1];
+    groups[g - 1] = gs >= 0 && ge >= gs ? chars.slice(gs, ge).join("") : null;
+  }
+  return new NoonRegexMatch(text, start, end, groups);
+}
+
+function toCodePoints(chars) {
+  const cps = new Int32Array(chars.length);
+  for (let i = 0; i < chars.length; i++) {
+    cps[i] = chars[i].codePointAt(0);
+  }
+  return cps;
+}
+
+export class NoonRegex {
+  constructor(prog) {
+    this._prog = prog;
+  }
+
+  test(text) {
+    const chars = Array.from(text);
+    const cps = toCodePoints(chars);
+    return pikeMatch(this._prog, cps, 0) !== null;
+  }
+
+  find(text) {
+    const chars = Array.from(text);
+    const cps = toCodePoints(chars);
+    const slots = pikeMatch(this._prog, cps, 0);
+    return slots ? buildRegexMatch(chars, slots, this._prog[0]) : null;
+  }
+
+  findAll(text) {
+    const chars = Array.from(text);
+    const cps = toCodePoints(chars);
+    const out = [];
+    let pos = 0;
+    while (pos <= cps.length) {
+      const slots = pikeMatch(this._prog, cps, pos);
+      if (!slots) break;
+      const m = buildRegexMatch(chars, slots, this._prog[0]);
+      out.push(m);
+      pos = m.end > m.start ? m.end : m.start + 1;
+    }
+    return out;
+  }
+
+  replace(text, replacement) {
+    const chars = Array.from(text);
+    const cps = toCodePoints(chars);
+    const parts = [];
+    let lastEnd = 0;
+    let pos = 0;
+    while (pos <= cps.length) {
+      const slots = pikeMatch(this._prog, cps, pos);
+      if (!slots) break;
+      const start = slots[0];
+      const end = slots[1];
+      if (start > lastEnd) {
+        parts.push(chars.slice(lastEnd, start).join(""));
+      }
+      parts.push(replacement);
+      lastEnd = end;
+      pos = end > start ? end : start + 1;
+    }
+    if (lastEnd < chars.length) {
+      parts.push(chars.slice(lastEnd).join(""));
+    }
+    return parts.join("");
+  }
 }
