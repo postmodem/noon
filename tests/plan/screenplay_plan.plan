@@ -14,9 +14,9 @@ route /scripts/:script -> ScriptWorkspace
        wire: [id, title, updated_at, has_Archived]
        index: PRIMARY KEY (screenplay.id)
     2. Block
-       sql: SELECT t.id, t.order_key, t.kind, t.text, t.updated_at FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
-       wire: [id, order_key, kind, text, updated_at]
-       index: idx_block_by_script_order
+       sql: SELECT t.id, t.order_key, t.kind, t.text FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, order_key, kind, text]
+       index: INDEX idx_block_by_script_order (seek + ordered)
   index warnings: 0
 
 derives (3):

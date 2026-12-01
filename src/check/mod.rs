@@ -3,7 +3,7 @@
 mod expr;
 mod view;
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
@@ -229,6 +229,9 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         name: p.name.name.clone(),
                         params: Vec::new(),
                         read_tables: HashSet::new(),
+                        read_columns: BTreeMap::new(),
+                        called_defs: BTreeSet::new(),
+                        called_queries: BTreeSet::new(),
                         span: item.span,
                     });
                     tir.predicate_by_name.insert(p.name.name.clone(), idx);
@@ -244,6 +247,10 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         ret: Ty::Error,
                         deps: Vec::new(),
                         reads_tables: HashSet::new(),
+                        direct_read_tables: HashSet::new(),
+                        read_columns: BTreeMap::new(),
+                        called_defs: BTreeSet::new(),
+                        called_queries: BTreeSet::new(),
                         uses_viewer: false,
                         uses_client: false,
                         span: item.span,
@@ -259,6 +266,9 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         params: Vec::new(),
                         ret: Ty::Error,
                         reads_tables: HashSet::new(),
+                        read_columns: BTreeMap::new(),
+                        called_defs: BTreeSet::new(),
+                        called_queries: BTreeSet::new(),
                         uses_viewer: false,
                         has_policy: false,
                         span: item.span,
@@ -274,6 +284,10 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         client: d.client,
                         params: Vec::new(),
                         ret: Ty::Unit,
+                        read_tables: HashSet::new(),
+                        read_columns: BTreeMap::new(),
+                        called_defs: BTreeSet::new(),
+                        called_queries: BTreeSet::new(),
                         span: item.span,
                     });
                     tir.def_by_name.insert(d.name.name.clone(), idx);
@@ -334,8 +348,11 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         params: Vec::new(),
                         called_views: HashSet::new(),
                         called_derives: HashSet::new(),
-                        called_queries: HashSet::new(),
+                        called_queries: BTreeSet::new(),
+                        called_defs: BTreeSet::new(),
                         read_tables: HashSet::new(),
+                        direct_read_tables: HashSet::new(),
+                        read_columns: BTreeMap::new(),
                         span: item.span,
                     });
                     tir.view_by_name.insert(v.name.name.clone(), idx);
@@ -1599,9 +1616,15 @@ fn check_predicates(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 );
             }
             let reads = checker.read_tables.clone();
+            let read_cols = checker.read_columns.clone();
+            let called_defs = checker.called_defs.clone();
+            let called_queries = checker.called_queries.clone();
             let calls = checker.called_predicates.clone();
             drop(checker);
             tir.predicates[idx].read_tables = reads;
+            tir.predicates[idx].read_columns = read_cols;
+            tir.predicates[idx].called_defs = called_defs;
+            tir.predicates[idx].called_queries = called_queries;
             call_edges.insert(idx, calls);
         }
     }
@@ -1968,6 +1991,15 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                     None,
                 );
             }
+            let def_reads = checker.read_tables.clone();
+            let def_read_cols = checker.read_columns.clone();
+            let def_called_defs = checker.called_defs.clone();
+            let def_called_queries = checker.called_queries.clone();
+            drop(checker);
+            tir.defs[idx].read_tables = def_reads;
+            tir.defs[idx].read_columns = def_read_cols;
+            tir.defs[idx].called_defs = def_called_defs;
+            tir.defs[idx].called_queries = def_called_queries;
         }
     }
 }
@@ -2087,6 +2119,10 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             );
         }
         let reads = checker.read_tables.clone();
+        let direct_reads = checker.direct_read_tables.clone();
+        let read_cols = checker.read_columns.clone();
+        let called_defs = checker.called_defs.clone();
+        let called_queries = checker.called_queries.clone();
         let own_uses_viewer = checker.uses_viewer;
         let own_uses_client = checker.uses_client;
         drop(checker);
@@ -2102,6 +2138,10 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 .any(|&dep| tir.derives[dep].uses_client);
         tir.derives[idx].ret = declared_ret.unwrap_or(got);
         tir.derives[idx].reads_tables = reads;
+        tir.derives[idx].direct_read_tables = direct_reads;
+        tir.derives[idx].read_columns = read_cols;
+        tir.derives[idx].called_defs = called_defs;
+        tir.derives[idx].called_queries = called_queries;
         tir.derives[idx].uses_viewer = uses_viewer;
         tir.derives[idx].uses_client = uses_client;
     }
@@ -2377,10 +2417,16 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 );
             }
             let reads = checker.read_tables.clone();
+            let read_cols = checker.read_columns.clone();
+            let called_defs = checker.called_defs.clone();
+            let called_queries = checker.called_queries.clone();
             let uses_viewer = checker.uses_viewer;
             drop(checker);
             tir.queries[idx].ret = declared_ret.unwrap_or(got);
             tir.queries[idx].reads_tables = reads;
+            tir.queries[idx].read_columns = read_cols;
+            tir.queries[idx].called_defs = called_defs;
+            tir.queries[idx].called_queries = called_queries;
             tir.queries[idx].uses_viewer = uses_viewer;
         }
     }

@@ -3742,6 +3742,10 @@ fn build_intermediate_tir(
                 client: false,
                 params: info.params.clone(),
                 ret: info.ret.clone(),
+                read_tables: info.read_tables.clone(),
+                read_columns: info.read_columns.clone(),
+                called_defs: info.called_defs.clone(),
+                called_queries: info.called_queries.clone(),
                 span: info.span,
             });
             tir.def_by_name.insert(info.name.clone(), idx);

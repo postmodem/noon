@@ -28,6 +28,8 @@ export class ClientStore {
     this._initialResources = initialResources;
     // Map<TableName, Map<id, rowObject>>
     this.tables = new Map();
+    // Map<AggregateKey, number> for server-computed scalar count slices
+    this.aggregates = new Map();
     // Map<TagName, Set<id>>
     this.localTags = new Map();
     // Authenticated viewer (projected non-server User row or null)
@@ -92,6 +94,7 @@ export class ClientStore {
   // Leaves pendingActions and listeners intact, and pauses renders until navigate/applySnapshot.
   resetAll() {
     this.tables.clear();
+    this.aggregates.clear();
     this.localTags.clear();
     this.derives.clear();
     this.viewer = null;
@@ -100,6 +103,14 @@ export class ClientStore {
       this.resources[k] = { ...v };
     }
     this.awaitingSessionSync = true;
+  }
+
+  hasAggregate(key) {
+    return this.aggregates.has(key);
+  }
+
+  getAggregate(key) {
+    return this.aggregates.get(key) ?? 0;
   }
 
   getRow(table, id) {
@@ -167,9 +178,9 @@ export class ClientStore {
     this.notify();
   }
 
-  // Applies a fresh snapshot (map of tableName -> array of row objects) and optional viewer,
-  // computing exact row-level deltas and propagating incrementally through registered derives.
-  applySnapshot(snapshotTables, viewer = undefined) {
+  // Applies a fresh snapshot (map of tableName -> array of row objects), optional viewer,
+  // and optional scalar aggregates map, computing exact row-level deltas and propagating incrementally.
+  applySnapshot(snapshotTables, viewer = undefined, snapshotAggregates = undefined) {
     const tableDeltas = new Map();
     const nextTableNames = new Set(Object.keys(snapshotTables || {}));
 
@@ -213,14 +224,66 @@ export class ClientStore {
       }
     }
 
+    const aggregateDeltas = new Set();
+    if (snapshotAggregates !== undefined) {
+      const nextAgg = new Map();
+      for (const [k, v] of Object.entries(snapshotAggregates || {})) {
+        nextAgg.set(k, v);
+        if (!this.aggregates.has(k) || this.aggregates.get(k) !== v) {
+          aggregateDeltas.add(k);
+        }
+      }
+      for (const k of this.aggregates.keys()) {
+        if (!nextAgg.has(k)) {
+          aggregateDeltas.add(k);
+        }
+      }
+      this.aggregates = nextAgg;
+    }
+
     const viewerChanged = viewer !== undefined && !structuralEq(this.viewer, viewer);
     if (viewer !== undefined) {
       this.viewer = viewer;
     }
     this.awaitingSessionSync = false;
 
-    this.propagateDeltas(tableDeltas, false, viewerChanged);
+    this.propagateDeltas(tableDeltas, false, viewerChanged, aggregateDeltas);
     this.notify();
+  }
+
+  evalAggregateDerive(name, key) {
+    this.ensureStats(name);
+    let node = this.derives.get(key);
+    if (!node || node.kind !== "aggregate") {
+      node = {
+        kind: "aggregate",
+        name,
+        key,
+        value: this.getAggregate(key),
+      };
+      this.derives.set(key, node);
+    }
+    return node.value;
+  }
+
+  evalRelationalCountDerive(name, key, spec) {
+    this.ensureStats(name);
+    let node = this.derives.get(key);
+    if (!node || node.kind !== "relational_count") {
+      let count = 0;
+      for (const r of spec.fetchSource(this)) {
+        if (spec.matches(r, this)) count += 1;
+      }
+      node = {
+        kind: "relational_count",
+        name,
+        key,
+        spec,
+        count,
+      };
+      this.derives.set(key, node);
+    }
+    return node.count;
   }
 
   // Registers or retrieves an incremental relational derive over a table or upstream derive.
@@ -259,13 +322,65 @@ export class ClientStore {
     return node.value;
   }
 
-  propagateDeltas(tableDeltas, localChanged, viewerChanged = false) {
+  propagateDeltas(tableDeltas, localChanged, viewerChanged = false, aggregateDeltas = new Set()) {
     // Evaluate registered derives in insertion (topological) order.
     const deriveDeltas = new Map();
 
     for (const node of this.derives.values()) {
       const stats = this.ensureStats(node.name);
-      if (node.kind === "relational") {
+      if (node.kind === "aggregate") {
+        if (aggregateDeltas.has(node.key)) {
+          const nextVal = this.getAggregate(node.key);
+          if (nextVal !== node.value) {
+            node.value = nextVal;
+            stats.recomputations += 1;
+            stats.deltas += 1;
+            deriveDeltas.set(node.key, [{ op: "update" }]);
+          }
+        }
+      } else if (node.kind === "relational_count") {
+        if ((node.spec.usesLocal && localChanged) || (node.spec.usesViewer && viewerChanged)) {
+          let nextCount = 0;
+          for (const r of node.spec.fetchSource(this)) {
+            if (node.spec.matches(r, this)) nextCount += 1;
+          }
+          if (nextCount !== node.count) {
+            node.count = nextCount;
+            stats.recomputations += 1;
+            stats.deltas += 1;
+            deriveDeltas.set(node.key, [{ op: "update" }]);
+          }
+          continue;
+        }
+        let upstream = null;
+        if (node.spec.sourceTable) {
+          upstream = tableDeltas.get(node.spec.sourceTable) ?? [];
+        } else if (node.spec.sourceDeriveKey) {
+          upstream = deriveDeltas.get(node.spec.sourceDeriveKey) ?? [];
+        }
+        if (!upstream || upstream.length === 0) {
+          continue;
+        }
+        let delta = 0;
+        let touched = 0;
+        for (const d of upstream) {
+          const oldMatch = d.oldRow !== null && node.spec.matches(d.oldRow, this);
+          const newMatch = d.newRow !== null && node.spec.matches(d.newRow, this);
+          if (!oldMatch && newMatch) {
+            delta += 1;
+            touched += 1;
+          } else if (oldMatch && !newMatch) {
+            delta -= 1;
+            touched += 1;
+          }
+        }
+        if (delta !== 0) {
+          node.count += delta;
+          stats.recomputations += 1;
+          stats.deltas += touched;
+          deriveDeltas.set(node.key, [{ op: "update" }]);
+        }
+      } else if (node.kind === "relational") {
         let upstream = null;
         if (node.spec.sourceTable) {
           upstream = tableDeltas.get(node.spec.sourceTable) ?? [];

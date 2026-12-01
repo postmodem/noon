@@ -1,14 +1,18 @@
 //! Relational IR (`RirProgram`): SQLite DDL, `schema_version`, route-coalesced query shredding,
 //! policy hoisting, dependency extraction, and index analysis.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{self, ColumnModifier, NullsOrder, PolicyAction, SortDir, StorageTier, TagTier};
 use crate::sha256;
+use crate::source::Span;
+use crate::sql_pred::{
+    SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds, collect_pred_joins, eval_sql_val,
+    extract_index_constraints, extract_sql_pred, pred_covers, render_sql_pred, simplify_pred,
+};
 use crate::tir::*;
 
 type OrderByKey = (String, SortDir, Option<NullsOrder>);
-type OrderByMap = BTreeMap<TableRef, Vec<OrderByKey>>;
 
 pub struct RirProgram {
     pub ddl: String,
@@ -37,22 +41,38 @@ pub struct HoistedGuard {
     pub predicates: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SliceScopeBinding {
     /// Route parameter directly provides the scope (already checked by hoisted guard).
     RouteParam { param_name: String },
-    /// Scoped via an expression (e.g. `scene.script` or a top-level constant `CONST`)
+    /// Scoped via a route-evaluable `SqlVal` (e.g. `scene.script` or a top-level constant `CONST`)
     /// whose target scope must be read-checked before querying.
-    Expr { expr: ast::Expr, scope_idx: usize },
+    Val { val: SqlVal, scope_idx: usize },
+}
+
+#[derive(Clone, Debug)]
+pub enum RouteSliceKind {
+    Rows,
+    Count {
+        derive_name: String,
+        arg_vals: Vec<SqlVal>,
+        policy_filtered: bool,
+        residual_filtered: bool,
+        rq_span: Option<Span>,
+        derive_params: Vec<(String, Ty)>,
+    },
 }
 
 #[derive(Clone, Debug)]
 pub struct RouteSlice {
+    pub kind: RouteSliceKind,
     pub name: String,
     pub table: TableRef,
     pub table_name: String,
     pub scope_binding: Option<SliceScopeBinding>,
     pub pk_param: Option<String>,
+    pub where_pred: SqlPred,
+    pub where_binds: Vec<SqlVal>,
     pub projected_columns: Vec<String>,
     pub joined_tags: Vec<String>,
     pub joined_components: Vec<(String, Vec<String>)>,
@@ -68,6 +88,65 @@ pub struct DerivePlan {
     pub deps: Vec<String>,
 }
 
+/// Returns `true` if `derive` `d_idx` is a single-table non-joined relational `.count` derive.
+pub fn is_single_table_relational_count_derive(tir: &TirProgram, d_idx: usize) -> bool {
+    if tir.derives[d_idx].kind != DeriveKind::Relational {
+        return false;
+    }
+    let Some(rq) = find_derive_rq(tir, d_idx) else {
+        return false;
+    };
+    rq.is_count && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
+}
+
+fn find_derive_decl(tir: &TirProgram, d_idx: usize) -> Option<&ast::DeriveDecl> {
+    let target_name = &tir.derives[d_idx].name;
+    for item in &tir.ast.items {
+        if let ast::ItemKind::Derive(d) = &item.kind
+            && &d.name.name == target_name
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn find_derive_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
+    let d = find_derive_decl(tir, d_idx)?;
+    if let Some(ast::Stmt {
+        kind: ast::StmtKind::Expr(expr),
+        ..
+    }) = d.body.stmts.first()
+    {
+        return tir.relational_queries.get(&expr.span);
+    }
+    None
+}
+
+fn find_view_decl(tir: &TirProgram, v_idx: usize) -> Option<&ast::ViewDecl> {
+    let target_name = &tir.views[v_idx].name;
+    for item in &tir.ast.items {
+        if let ast::ItemKind::View(v) = &item.kind
+            && &v.name.name == target_name
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn find_query_decl(tir: &TirProgram, q_idx: usize) -> Option<&ast::QueryDecl> {
+    let target_name = &tir.queries[q_idx].name;
+    for item in &tir.ast.items {
+        if let ast::ItemKind::Query(q) = &item.kind
+            && &q.name.name == target_name
+        {
+            return Some(q);
+        }
+    }
+    None
+}
+
 pub fn build(tir: &TirProgram) -> RirProgram {
     let ddl = emit_ddl(tir);
     let schema_version = compute_schema_version_from_tir(tir);
@@ -81,6 +160,9 @@ pub fn build(tir: &TirProgram) -> RirProgram {
     for &d_idx in &tir.derive_order {
         let info = &tir.derives[d_idx];
         let mode = match info.kind {
+            DeriveKind::Relational if is_single_table_relational_count_derive(tir, d_idx) => {
+                "incremental (relational count)".to_string()
+            }
             DeriveKind::Relational => "incremental (relational filter/sort)".to_string(),
             DeriveKind::Compute => "incremental (compute over derives)".to_string(),
         };
@@ -562,14 +644,906 @@ fn sql_index_def(tbl: &str, idx: &IndexInfo, is_scoped: bool) -> String {
     )
 }
 
+#[derive(Clone, Debug)]
+struct RowConsumer {
+    scope_binding: Option<SliceScopeBinding>,
+    pred: SqlPred,
+    order_by: Option<Vec<OrderByKey>>,
+}
+
+#[derive(Clone, Debug)]
+struct CountCandidate {
+    derive_idx: usize,
+    derive_name: String,
+    table: TableRef,
+    scope_binding: Option<SliceScopeBinding>,
+    pred: SqlPred,
+    exact_pred: bool,
+    arg_vals: Vec<SqlVal>,
+    rq_span: Span,
+    derive_params: Vec<(String, Ty)>,
+}
+
+struct RouteCollector<'a> {
+    tir: &'a TirProgram,
+    row_consumers: BTreeMap<TableRef, Vec<RowConsumer>>,
+    count_candidates: Vec<CountCandidate>,
+    row_reach_tables: BTreeSet<TableRef>,
+    visited: BTreeSet<String>,
+}
+
+impl<'a> RouteCollector<'a> {
+    fn new(tir: &'a TirProgram) -> Self {
+        Self {
+            tir,
+            row_consumers: BTreeMap::new(),
+            count_candidates: Vec::new(),
+            row_reach_tables: BTreeSet::new(),
+            visited: BTreeSet::new(),
+        }
+    }
+
+    fn env_key(env: &SubstEnv) -> String {
+        let parts: Vec<String> = env
+            .iter()
+            .map(|(k, v)| match v {
+                SubstVal::Sql(sv) => format!("{k}={}", sv.canon_key()),
+                SubstVal::Dynamic => format!("{k}=*"),
+            })
+            .collect();
+        parts.join(";")
+    }
+
+    fn record_row_consumer(
+        &mut self,
+        tref: TableRef,
+        scope_binding: Option<SliceScopeBinding>,
+        pred: SqlPred,
+        order_by: Option<Vec<OrderByKey>>,
+    ) {
+        self.row_reach_tables.insert(tref);
+        self.row_consumers
+            .entry(tref)
+            .or_default()
+            .push(RowConsumer {
+                scope_binding,
+                pred,
+                order_by,
+            });
+    }
+
+    fn visit_view(&mut self, v_idx: usize, env: &SubstEnv) {
+        let key = format!("V:{v_idx}:{}", Self::env_key(env));
+        if !self.visited.insert(key) {
+            return;
+        }
+        self.row_reach_tables
+            .extend(self.tir.views[v_idx].direct_read_tables.iter().copied());
+        if let Some(vdecl) = find_view_decl(self.tir, v_idx) {
+            let mut local_env = env.clone();
+            self.visit_block(&vdecl.body, &mut local_env);
+        }
+    }
+
+    fn visit_query(&mut self, q_idx: usize, env: &SubstEnv) {
+        let key = format!("Q:{q_idx}:{}", Self::env_key(env));
+        if !self.visited.insert(key) {
+            return;
+        }
+        self.row_reach_tables
+            .extend(self.tir.queries[q_idx].reads_tables.iter().copied());
+        if let Some(qdecl) = find_query_decl(self.tir, q_idx) {
+            let mut local_env = env.clone();
+            self.visit_block(&qdecl.body, &mut local_env);
+        }
+    }
+
+    fn visit_derive_call(
+        &mut self,
+        d_idx: usize,
+        call_args: &[ast::CallArg],
+        caller_env: &SubstEnv,
+    ) {
+        let dinfo = &self.tir.derives[d_idx];
+        let mut child_env = SubstEnv::new();
+        let mut static_args = Vec::with_capacity(dinfo.params.len());
+        let mut all_args_static = true;
+        for (i, (pname, _)) in dinfo.params.iter().enumerate() {
+            let val_opt = call_args
+                .get(i)
+                .and_then(|a| eval_sql_val(self.tir, caller_env, &a.value));
+            match val_opt {
+                Some(sv) => {
+                    static_args.push(sv.clone());
+                    child_env.insert(pname.clone(), SubstVal::Sql(sv));
+                }
+                None => {
+                    all_args_static = false;
+                    child_env.insert(pname.clone(), SubstVal::Dynamic);
+                }
+            }
+        }
+
+        // Check if this is an eligible single-table relational `.count` derive.
+        if all_args_static
+            && !dinfo.uses_client
+            && is_single_table_relational_count_derive(self.tir, d_idx)
+            && let Some(cand) = self.try_extract_count_candidate(d_idx, &child_env, &static_args)
+        {
+            self.count_candidates.push(cand);
+            return;
+        }
+
+        let key = format!("D:{d_idx}:{}", Self::env_key(&child_env));
+        if !self.visited.insert(key) {
+            return;
+        }
+
+        // Non-scalar derive: direct tables are row-reachable; upstream derives are visited recursively.
+        self.row_reach_tables
+            .extend(dinfo.direct_read_tables.iter().copied());
+        if let Some(ddecl) = find_derive_decl(self.tir, d_idx) {
+            if dinfo.kind == DeriveKind::Relational
+                && let Some(ast::Stmt {
+                    kind: ast::StmtKind::Expr(expr),
+                    ..
+                }) = ddecl.body.stmts.first()
+                && let Some(rq) = self.tir.relational_queries.get(&expr.span)
+            {
+                self.visit_relational_query(rq, &child_env);
+            } else {
+                let mut local_env = child_env;
+                self.visit_block(&ddecl.body, &mut local_env);
+            }
+        }
+    }
+
+    fn try_extract_count_candidate(
+        &self,
+        d_idx: usize,
+        env: &SubstEnv,
+        arg_vals: &[SqlVal],
+    ) -> Option<CountCandidate> {
+        let rq = find_derive_rq(self.tir, d_idx)?;
+        if !rq.is_count {
+            return None;
+        }
+        // Unwrap linear single-table upstream derive chains (rejecting joins/limit/offset/client).
+        let (tref, scope_binding, pred, exact) = self.flatten_single_table_rq(rq, env, true)?;
+        Some(CountCandidate {
+            derive_idx: d_idx,
+            derive_name: self.tir.derives[d_idx].name.clone(),
+            table: tref,
+            scope_binding,
+            pred,
+            exact_pred: exact,
+            arg_vals: arg_vals.to_vec(),
+            rq_span: rq.span,
+            derive_params: self.tir.derives[d_idx].params.clone(),
+        })
+    }
+
+    /// Flattens a single-table relational query (possibly chained over single-table upstream derives)
+    /// into `(base_table, scope_binding, combined_pred, is_exact)`.
+    /// When `for_count` is true, refuses upstream derives containing `.join`, `.limit`, `.offset`,
+    /// `.select`, or `uses_client`.
+    fn flatten_single_table_rq(
+        &self,
+        rq: &RelationalQuery,
+        env: &SubstEnv,
+        for_count: bool,
+    ) -> Option<(TableRef, Option<SliceScopeBinding>, SqlPred, bool)> {
+        if rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. })) {
+            return None;
+        }
+        let (tref, scope_binding, mut preds, mut exact) = match &rq.source.kind {
+            RelSourceKind::Scope(s_idx) => (TableRef::Scope(*s_idx), None, Vec::new(), true),
+            RelSourceKind::Entity(e_idx) => {
+                let tref = TableRef::Entity(*e_idx);
+                let sb = if let Some(sc_idx) = self.tir.entities[*e_idx].scope {
+                    let sc_expr = rq.source.scope.as_ref()?;
+                    let sv = eval_sql_val(self.tir, env, sc_expr)?;
+                    Some(sql_val_to_scope_binding(sv, sc_idx))
+                } else {
+                    None
+                };
+                (tref, sb, Vec::new(), true)
+            }
+            RelSourceKind::Derive { idx, args } => {
+                let up_info = &self.tir.derives[*idx];
+                if for_count && up_info.uses_client {
+                    return None;
+                }
+                let up_rq = find_derive_rq(self.tir, *idx)?;
+                if for_count
+                    && up_rq.stages.iter().any(|s| {
+                        matches!(
+                            s,
+                            RelStage::Join { .. }
+                                | RelStage::Limit { .. }
+                                | RelStage::Offset { .. }
+                                | RelStage::Select { .. }
+                        )
+                    })
+                {
+                    return None;
+                }
+                let mut up_env = SubstEnv::new();
+                for (i, (pname, _)) in up_info.params.iter().enumerate() {
+                    if let Some(sv) = args
+                        .get(i)
+                        .and_then(|a| eval_sql_val(self.tir, env, &a.value))
+                    {
+                        up_env.insert(pname.clone(), SubstVal::Sql(sv));
+                    } else {
+                        up_env.insert(pname.clone(), SubstVal::Dynamic);
+                    }
+                }
+                let (tref, sb, up_pred, up_exact) =
+                    self.flatten_single_table_rq(up_rq, &up_env, for_count)?;
+                (tref, sb, vec![up_pred], up_exact)
+            }
+        };
+
+        // Add `with:` / `without:` filters
+        for &wf in &rq.source.with_filters {
+            match wf {
+                TableRef::Tag(t_idx) => {
+                    if self.tir.tags[t_idx].tier == TagTier::Synced {
+                        preds.push(SqlPred::HasTag(t_idx));
+                        if self.tir.tags[t_idx].has_policy {
+                            exact = false;
+                        }
+                    } else {
+                        exact = false;
+                    }
+                }
+                TableRef::Component(c_idx) => {
+                    if self.tir.components[c_idx].tier == StorageTier::Synced {
+                        preds.push(SqlPred::HasComp(c_idx));
+                        if self.tir.components[c_idx].has_policy {
+                            exact = false;
+                        }
+                    } else {
+                        exact = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &wof in &rq.source.without_filters {
+            match wof {
+                TableRef::Tag(t_idx) => {
+                    if self.tir.tags[t_idx].tier == TagTier::Synced
+                        && !self.tir.tags[t_idx].has_policy
+                    {
+                        preds.push(SqlPred::WithoutTag(t_idx));
+                    } else {
+                        exact = false;
+                    }
+                }
+                TableRef::Component(c_idx) => {
+                    if self.tir.components[c_idx].tier == StorageTier::Synced
+                        && !self.tir.components[c_idx].has_policy
+                    {
+                        preds.push(SqlPred::WithoutComp(c_idx));
+                    } else {
+                        exact = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Extract `.where` stages
+        for st in &rq.stages {
+            if let RelStage::Where { params, cond, .. } = st {
+                let row_param = params.first().map(String::as_str).unwrap_or("__r");
+                let (p, ex) = extract_sql_pred(self.tir, row_param, tref, env, cond);
+                let (p_safe, safe_ex) = strip_policy_without_preds(self.tir, p);
+                preds.push(p_safe);
+                if !ex || !safe_ex {
+                    exact = false;
+                }
+            }
+        }
+
+        Some((
+            tref,
+            scope_binding,
+            simplify_pred(SqlPred::And(preds)),
+            exact,
+        ))
+    }
+
+    fn visit_relational_query(&mut self, rq: &RelationalQuery, env: &SubstEnv) {
+        for &tref in &rq.active_tables {
+            self.row_reach_tables.insert(tref);
+        }
+        for &tref in rq
+            .source
+            .with_filters
+            .iter()
+            .chain(rq.source.without_filters.iter())
+        {
+            self.row_reach_tables.insert(tref);
+        }
+
+        // If joined, every joined table is conservatively widened to `True` unless narrowed;
+        // base table still extracts single-table `.where` prefixes before `.join`.
+        let has_join = rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }));
+        if has_join {
+            for &tref in &rq.active_tables {
+                if matches!(tref, TableRef::Scope(_) | TableRef::Entity(_)) {
+                    self.record_row_consumer(tref, None, SqlPred::True, None);
+                }
+            }
+        }
+
+        match &rq.source.kind {
+            RelSourceKind::Scope(s_idx) => {
+                let tref = TableRef::Scope(*s_idx);
+                let (pred, order_by) = self.extract_rq_pred_and_order(rq, tref, env);
+                self.record_row_consumer(tref, None, pred, order_by);
+            }
+            RelSourceKind::Entity(e_idx) => {
+                let tref = TableRef::Entity(*e_idx);
+                let sb = self.tir.entities[*e_idx].scope.and_then(|sc_idx| {
+                    let sc_expr = rq.source.scope.as_ref()?;
+                    let sv = eval_sql_val(self.tir, env, sc_expr)?;
+                    Some(sql_val_to_scope_binding(sv, sc_idx))
+                });
+                let (pred, order_by) = self.extract_rq_pred_and_order(rq, tref, env);
+                self.record_row_consumer(tref, sb, pred, order_by);
+            }
+            RelSourceKind::Derive { idx, args } => {
+                self.visit_derive_call(*idx, args, env);
+                // Also record order_by if this downstream derive orders the upstream table.
+                if let Some((tref, sb, pred, _)) = self.flatten_single_table_rq(rq, env, false) {
+                    let order_by = extract_rq_order_by(self.tir, rq, tref);
+                    if order_by.is_some() {
+                        self.record_row_consumer(tref, sb, pred, order_by);
+                    }
+                }
+            }
+        }
+    }
+
+    fn extract_rq_pred_and_order(
+        &self,
+        rq: &RelationalQuery,
+        tref: TableRef,
+        env: &SubstEnv,
+    ) -> (SqlPred, Option<Vec<OrderByKey>>) {
+        let mut preds = Vec::new();
+        for &wf in &rq.source.with_filters {
+            match wf {
+                TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
+                    preds.push(SqlPred::HasTag(t_idx));
+                }
+                TableRef::Component(c_idx)
+                    if self.tir.components[c_idx].tier == StorageTier::Synced =>
+                {
+                    preds.push(SqlPred::HasComp(c_idx));
+                }
+                _ => {}
+            }
+        }
+        for &wof in &rq.source.without_filters {
+            match wof {
+                TableRef::Tag(t_idx)
+                    if self.tir.tags[t_idx].tier == TagTier::Synced
+                        && !self.tir.tags[t_idx].has_policy =>
+                {
+                    preds.push(SqlPred::WithoutTag(t_idx));
+                }
+                TableRef::Component(c_idx)
+                    if self.tir.components[c_idx].tier == StorageTier::Synced
+                        && !self.tir.components[c_idx].has_policy =>
+                {
+                    preds.push(SqlPred::WithoutComp(c_idx));
+                }
+                _ => {}
+            }
+        }
+        for st in &rq.stages {
+            match st {
+                RelStage::Join { .. } => break,
+                RelStage::Where { params, cond, .. } => {
+                    let row_param = params.first().map(String::as_str).unwrap_or("__r");
+                    let (p, _) = extract_sql_pred(self.tir, row_param, tref, env, cond);
+                    let (p_safe, _) = strip_policy_without_preds(self.tir, p);
+                    preds.push(p_safe);
+                }
+                _ => {}
+            }
+        }
+        let order_by = extract_rq_order_by(self.tir, rq, tref);
+        (simplify_pred(SqlPred::And(preds)), order_by)
+    }
+
+    fn visit_block(&mut self, block: &ast::Block, env: &mut SubstEnv) {
+        for stmt in &block.stmts {
+            self.visit_stmt(stmt, env);
+        }
+    }
+
+    fn visit_stmt(&mut self, stmt: &ast::Stmt, env: &mut SubstEnv) {
+        match &stmt.kind {
+            ast::StmtKind::Assign { target, value, .. } => {
+                self.visit_expr(value, env);
+                if let ast::AssignTarget::Local(ident) = target {
+                    if let Some(sv) = eval_sql_val(self.tir, env, value) {
+                        env.insert(ident.name.clone(), SubstVal::Sql(sv));
+                    } else {
+                        env.insert(ident.name.clone(), SubstVal::Dynamic);
+                    }
+                }
+            }
+            ast::StmtKind::Element {
+                name, args, body, ..
+            } => {
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+                // Check if this element is actually a child view call!
+                if let Some(&child_v_idx) = self.tir.view_by_name.get(&name.name) {
+                    let mut child_env = SubstEnv::new();
+                    let child_params = &self.tir.views[child_v_idx].params;
+                    for (i, (pname, _)) in child_params.iter().enumerate() {
+                        let val_opt = args
+                            .iter()
+                            .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                            .or_else(|| args.get(i).filter(|a| a.name.is_none()))
+                            .and_then(|a| eval_sql_val(self.tir, env, &a.value));
+                        match val_opt {
+                            Some(sv) => {
+                                child_env.insert(pname.clone(), SubstVal::Sql(sv));
+                            }
+                            None => {
+                                child_env.insert(pname.clone(), SubstVal::Dynamic);
+                            }
+                        }
+                    }
+                    self.visit_view(child_v_idx, &child_env);
+                }
+                if let Some(b) = body {
+                    let mut child = env.clone();
+                    self.visit_block(b, &mut child);
+                }
+            }
+            ast::StmtKind::Each {
+                collection,
+                key,
+                binding,
+                body,
+                ..
+            } => {
+                self.visit_expr(collection, env);
+                let mut child = env.clone();
+                child.insert(binding.name.clone(), SubstVal::Dynamic);
+                if let Some(k) = key {
+                    let mut kenv = child.clone();
+                    kenv.insert(k.param.name.clone(), SubstVal::Dynamic);
+                    self.visit_expr(&k.expr, &kenv);
+                }
+                self.visit_block(body, &mut child);
+            }
+            ast::StmtKind::Every {
+                entity,
+                scope,
+                with_filters,
+                without_filters,
+                order,
+                bindings,
+                body,
+                ..
+            } => {
+                if let Some(sc_expr) = scope {
+                    self.visit_expr(sc_expr, env);
+                }
+                if let Some(&e_idx) = self.tir.entity_by_name.get(&entity.name) {
+                    let tref = TableRef::Entity(e_idx);
+                    let sb = self.tir.entities[e_idx].scope.and_then(|sc_idx| {
+                        let sc_expr = scope.as_ref()?;
+                        let sv = eval_sql_val(self.tir, env, sc_expr)?;
+                        Some(sql_val_to_scope_binding(sv, sc_idx))
+                    });
+                    let mut preds = Vec::new();
+                    for wf in with_filters {
+                        if let Some(&t_idx) = self.tir.tag_by_name.get(&wf.name)
+                            && self.tir.tags[t_idx].tier == TagTier::Synced
+                        {
+                            preds.push(SqlPred::HasTag(t_idx));
+                        } else if let Some(&c_idx) = self.tir.component_by_name.get(&wf.name)
+                            && self.tir.components[c_idx].tier == StorageTier::Synced
+                        {
+                            preds.push(SqlPred::HasComp(c_idx));
+                        }
+                    }
+                    for wof in without_filters {
+                        if let Some(&t_idx) = self.tir.tag_by_name.get(&wof.name)
+                            && self.tir.tags[t_idx].tier == TagTier::Synced
+                            && !self.tir.tags[t_idx].has_policy
+                        {
+                            preds.push(SqlPred::WithoutTag(t_idx));
+                        } else if let Some(&c_idx) = self.tir.component_by_name.get(&wof.name)
+                            && self.tir.components[c_idx].tier == StorageTier::Synced
+                            && !self.tir.components[c_idx].has_policy
+                        {
+                            preds.push(SqlPred::WithoutComp(c_idx));
+                        }
+                    }
+                    let order_by = order.as_ref().and_then(|ord| {
+                        if let ast::ExprKind::Field { target, field } = &ord.expr.kind
+                            && let ast::ExprKind::Var(p) = &target.kind
+                            && p == &ord.param.name
+                        {
+                            let nullable = self.tir.entities[e_idx]
+                                .columns
+                                .iter()
+                                .find(|c| c.name == field.name)
+                                .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                            let nulls = if nullable {
+                                Some(NullsOrder::Last)
+                            } else {
+                                None
+                            };
+                            Some(vec![(field.name.clone(), SortDir::Asc, nulls)])
+                        } else {
+                            None
+                        }
+                    });
+                    self.record_row_consumer(
+                        tref,
+                        sb,
+                        simplify_pred(SqlPred::And(preds)),
+                        order_by,
+                    );
+                }
+                let mut child = env.clone();
+                for b in bindings {
+                    child.insert(b.name.clone(), SubstVal::Dynamic);
+                }
+                self.visit_block(body, &mut child);
+            }
+            ast::StmtKind::While { cond, body } => {
+                self.visit_expr(cond, env);
+                let mut child = env.clone();
+                self.visit_block(body, &mut child);
+            }
+            ast::StmtKind::PostfixIf {
+                stmt: inner, cond, ..
+            } => {
+                self.visit_expr(cond, env);
+                self.visit_stmt(inner, env);
+            }
+            ast::StmtKind::Expr(e) => self.visit_expr(e, env),
+            ast::StmtKind::Return(Some(e)) => self.visit_expr(e, env),
+            ast::StmtKind::RunMutation { args, .. } => {
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+            }
+            ast::StmtKind::Navigate { target } => self.visit_expr(target, env),
+            _ => {}
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &ast::Expr, env: &SubstEnv) {
+        if let Some(rq) = self.tir.relational_queries.get(&expr.span) {
+            self.visit_relational_query(rq, env);
+            return;
+        }
+        match &expr.kind {
+            ast::ExprKind::TypeRef(_) => {
+                if let Some(&d_idx) = self.tir.zero_arg_derive_calls.get(&expr.span) {
+                    self.visit_derive_call(d_idx, &[], env);
+                } else if let Some(&v_idx) = self.tir.zero_arg_view_calls.get(&expr.span) {
+                    self.visit_view(v_idx, &SubstEnv::new());
+                }
+            }
+            ast::ExprKind::Call { callee, args, .. } => {
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+                if let ast::ExprKind::TypeRef(name) = &callee.kind {
+                    if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
+                        self.visit_derive_call(d_idx, args, env);
+                    } else if let Some(&v_idx) = self.tir.view_by_name.get(name) {
+                        let mut child_env = SubstEnv::new();
+                        let child_params = &self.tir.views[v_idx].params;
+                        for (i, (pname, _)) in child_params.iter().enumerate() {
+                            let val_opt = args
+                                .iter()
+                                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                                .or_else(|| args.get(i).filter(|a| a.name.is_none()))
+                                .and_then(|a| eval_sql_val(self.tir, env, &a.value));
+                            match val_opt {
+                                Some(sv) => {
+                                    child_env.insert(pname.clone(), SubstVal::Sql(sv));
+                                }
+                                None => {
+                                    child_env.insert(pname.clone(), SubstVal::Dynamic);
+                                }
+                            }
+                        }
+                        self.visit_view(v_idx, &child_env);
+                    } else if let Some(&q_idx) = self.tir.query_by_name.get(name) {
+                        let mut q_env = SubstEnv::new();
+                        for (i, (pname, _)) in self.tir.queries[q_idx].params.iter().enumerate() {
+                            if let Some(sv) = args
+                                .get(i)
+                                .and_then(|a| eval_sql_val(self.tir, env, &a.value))
+                            {
+                                q_env.insert(pname.clone(), SubstVal::Sql(sv));
+                            } else {
+                                q_env.insert(pname.clone(), SubstVal::Dynamic);
+                            }
+                        }
+                        self.visit_query(q_idx, &q_env);
+                    }
+                } else {
+                    self.visit_expr(callee, env);
+                }
+            }
+            ast::ExprKind::Field { target, .. } => self.visit_expr(target, env),
+            ast::ExprKind::MethodCall { target, args, .. } => {
+                self.visit_expr(target, env);
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+            }
+            ast::ExprKind::MethodBlock {
+                target,
+                args,
+                params,
+                body,
+                ..
+            } => {
+                self.visit_expr(target, env);
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+                let mut child = env.clone();
+                for p in params {
+                    child.insert(p.name.clone(), SubstVal::Dynamic);
+                }
+                self.visit_expr(body, &child);
+            }
+            ast::ExprKind::Binary { left, right, .. } => {
+                self.visit_expr(left, env);
+                self.visit_expr(right, env);
+            }
+            ast::ExprKind::Unary { expr: inner, .. } => self.visit_expr(inner, env),
+            ast::ExprKind::Index { target, index } => {
+                self.visit_expr(target, env);
+                self.visit_expr(index, env);
+            }
+            ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+                for x in xs {
+                    self.visit_expr(x, env);
+                }
+            }
+            ast::ExprKind::NamedTuple(fs) => {
+                for (_, x) in fs {
+                    self.visit_expr(x, env);
+                }
+            }
+            ast::ExprKind::Str(parts) => {
+                for p in parts {
+                    if let ast::StrPart::Expr(e) = p {
+                        self.visit_expr(e, env);
+                    }
+                }
+            }
+            ast::ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.visit_expr(cond, env);
+                self.visit_expr(then_expr, env);
+                self.visit_expr(else_expr, env);
+            }
+            ast::ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+                ..
+            } => {
+                self.visit_expr(cond, env);
+                let mut tenv = env.clone();
+                self.visit_block(then_block, &mut tenv);
+                if let Some(eb) = else_block {
+                    let mut eenv = env.clone();
+                    self.visit_block(eb, &mut eenv);
+                }
+            }
+            ast::ExprKind::Case {
+                subject,
+                arms,
+                else_block,
+            } => {
+                self.visit_expr(subject, env);
+                for arm in arms {
+                    let mut aenv = env.clone();
+                    self.visit_block(&arm.body, &mut aenv);
+                }
+                if let Some(eb) = else_block {
+                    let mut eenv = env.clone();
+                    self.visit_block(eb, &mut eenv);
+                }
+            }
+            ast::ExprKind::Each {
+                collection,
+                key,
+                binding,
+                body,
+                ..
+            } => {
+                self.visit_expr(collection, env);
+                let mut child = env.clone();
+                child.insert(binding.name.clone(), SubstVal::Dynamic);
+                if let Some(k) = key {
+                    let mut kenv = child.clone();
+                    kenv.insert(k.param.name.clone(), SubstVal::Dynamic);
+                    self.visit_expr(&k.expr, &kenv);
+                }
+                self.visit_block(body, &mut child);
+            }
+            ast::ExprKind::EnumVariant { args, .. } => {
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+            }
+            ast::ExprKind::HandlerBlock { param, body } => {
+                let mut child = env.clone();
+                if let Some(p) = param {
+                    child.insert(p.name.clone(), SubstVal::Dynamic);
+                }
+                self.visit_block(body, &mut child);
+            }
+            ast::ExprKind::HandlerStmt(stmt) => {
+                let mut child = env.clone();
+                self.visit_stmt(stmt, &mut child);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn sql_val_to_scope_binding(sv: SqlVal, scope_idx: usize) -> SliceScopeBinding {
+    if let SqlVal::RouteParam {
+        ref param_name,
+        col: None,
+        ..
+    } = sv
+    {
+        SliceScopeBinding::RouteParam {
+            param_name: param_name.clone(),
+        }
+    } else {
+        SliceScopeBinding::Val { val: sv, scope_idx }
+    }
+}
+
+/// Strips `WithoutTag`/`WithoutComp` when the tag/component has a `policy` (so denied reads
+/// don't drop rows from SQL), and marks `exact = false` if any tag/comp with a policy appears.
+fn strip_policy_without_preds(tir: &TirProgram, pred: SqlPred) -> (SqlPred, bool) {
+    match pred {
+        SqlPred::HasTag(t_idx) => (SqlPred::HasTag(t_idx), !tir.tags[t_idx].has_policy),
+        SqlPred::HasComp(c_idx) => (SqlPred::HasComp(c_idx), !tir.components[c_idx].has_policy),
+        SqlPred::WithoutTag(t_idx) => {
+            if tir.tags[t_idx].has_policy {
+                (SqlPred::True, false)
+            } else {
+                (SqlPred::WithoutTag(t_idx), true)
+            }
+        }
+        SqlPred::WithoutComp(c_idx) => {
+            if tir.components[c_idx].has_policy {
+                (SqlPred::True, false)
+            } else {
+                (SqlPred::WithoutComp(c_idx), true)
+            }
+        }
+        SqlPred::And(ps) => {
+            let mut out = Vec::with_capacity(ps.len());
+            let mut exact = true;
+            for p in ps {
+                let (sp, ex) = strip_policy_without_preds(tir, p);
+                out.push(sp);
+                exact &= ex;
+            }
+            (simplify_pred(SqlPred::And(out)), exact)
+        }
+        SqlPred::Or(ps) => {
+            let mut out = Vec::with_capacity(ps.len());
+            let mut exact = true;
+            for p in ps {
+                let (sp, ex) = strip_policy_without_preds(tir, p);
+                out.push(sp);
+                exact &= ex;
+            }
+            (simplify_pred(SqlPred::Or(out)), exact)
+        }
+        other => (other, true),
+    }
+}
+
+fn extract_rq_order_by(
+    tir: &TirProgram,
+    rq: &RelationalQuery,
+    tref: TableRef,
+) -> Option<Vec<OrderByKey>> {
+    let cols = tir.table_columns(tref);
+    for st in &rq.stages {
+        if let RelStage::Order { keys, .. } = st {
+            let mut spec = Vec::new();
+            for k in keys {
+                if let ast::ExprKind::Field { target, field } = &k.expr.kind
+                    && let ast::ExprKind::Var(p) = &target.kind
+                    && k.params.first().is_some_and(|fp| fp == p)
+                {
+                    let nullable = cols
+                        .iter()
+                        .find(|c| c.name == field.name)
+                        .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                    let dir = if k.desc { SortDir::Desc } else { SortDir::Asc };
+                    let nulls = k.nulls.or(if nullable {
+                        Some(NullsOrder::Last)
+                    } else {
+                        None
+                    });
+                    spec.push((field.name.clone(), dir, nulls));
+                }
+            }
+            if !spec.is_empty() {
+                return Some(spec);
+            }
+        }
+    }
+    None
+}
+
+pub fn policy_has_row_read_condition(
+    tir: &TirProgram,
+    tref: TableRef,
+    scope_binding: &Option<SliceScopeBinding>,
+) -> bool {
+    let ptarget = match tref {
+        TableRef::Scope(i) => PolicyTarget::Scope(i),
+        TableRef::Entity(e_idx) => {
+            let ent = &tir.entities[e_idx];
+            if ent.scope.is_some() && !ent.has_policy {
+                // Scoped entity inheriting scope policy: hoisted when scope_binding is present!
+                return scope_binding.is_none();
+            }
+            if ent.scope.is_some() && scope_binding.is_none() {
+                return true;
+            }
+            PolicyTarget::Entity(e_idx)
+        }
+        TableRef::Component(i) => PolicyTarget::Component(i),
+        TableRef::Tag(i) => PolicyTarget::Tag(i),
+    };
+    let Some(pol) = tir.policy_for(ptarget) else {
+        return false;
+    };
+    pol.rules
+        .iter()
+        .any(|r| r.actions.contains(&PolicyAction::Read) && r.condition.is_some())
+}
+
 fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePlan {
-    // 1. Collect all transitively reachable views and derives from this route.
+    // 1. Collect all transitively reachable views, derives, queries, and defs from this route.
     let mut reach_views = BTreeSet::new();
-    let mut stack = vec![route.view_idx];
-    while let Some(v_idx) = stack.pop() {
+    let mut v_stack = vec![route.view_idx];
+    while let Some(v_idx) = v_stack.pop() {
         if reach_views.insert(v_idx) {
             for &child in &tir.views[v_idx].called_views {
-                stack.push(child);
+                v_stack.push(child);
             }
         }
     }
@@ -587,39 +1561,116 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         }
     }
 
-    let mut reach_tables: BTreeSet<TableRef> = BTreeSet::new();
-    for (_, pty) in &route.params {
+    let mut reach_queries = BTreeSet::new();
+    for &v in &reach_views {
+        reach_queries.extend(tir.views[v].called_queries.iter().copied());
+    }
+    for &d in &reach_derives {
+        reach_queries.extend(tir.derives[d].called_queries.iter().copied());
+    }
+    let mut q_stack: Vec<usize> = reach_queries.iter().copied().collect();
+    while let Some(q_idx) = q_stack.pop() {
+        for &sub_q in &tir.queries[q_idx].called_queries {
+            if reach_queries.insert(sub_q) {
+                q_stack.push(sub_q);
+            }
+        }
+    }
+
+    let mut reach_defs = BTreeSet::new();
+    let mut def_stack: Vec<usize> = Vec::new();
+    for &v in &reach_views {
+        def_stack.extend(tir.views[v].called_defs.iter().copied());
+    }
+    for &d in &reach_derives {
+        def_stack.extend(tir.derives[d].called_defs.iter().copied());
+    }
+    for &q in &reach_queries {
+        def_stack.extend(tir.queries[q].called_defs.iter().copied());
+    }
+    while let Some(def_idx) = def_stack.pop() {
+        if reach_defs.insert(def_idx) {
+            for &sub in &tir.defs[def_idx].called_defs {
+                def_stack.push(sub);
+            }
+        }
+    }
+
+    // 2. Union type-directed, table-qualified `read_columns` across all reachable declarations.
+    let mut read_cols_by_table: BTreeMap<TableRef, BTreeSet<String>> = BTreeMap::new();
+    let union_cols = |target: &mut BTreeMap<TableRef, BTreeSet<String>>,
+                      src: &BTreeMap<TableRef, BTreeSet<String>>| {
+        for (&tref, cols) in src {
+            target.entry(tref).or_default().extend(cols.iter().cloned());
+        }
+    };
+    for &v in &reach_views {
+        union_cols(&mut read_cols_by_table, &tir.views[v].read_columns);
+    }
+    for &d in &reach_derives {
+        union_cols(&mut read_cols_by_table, &tir.derives[d].read_columns);
+    }
+    for &q in &reach_queries {
+        union_cols(&mut read_cols_by_table, &tir.queries[q].read_columns);
+    }
+    for &def_idx in &reach_defs {
+        union_cols(&mut read_cols_by_table, &tir.defs[def_idx].read_columns);
+    }
+
+    // 3. Walk call sites from route.view_idx with RouteParam substitution.
+    let mut init_env = SubstEnv::new();
+    let mut scope_param_for: BTreeMap<usize, String> = BTreeMap::new();
+    let mut entity_param_for: BTreeMap<usize, String> = BTreeMap::new();
+    let mut collector = RouteCollector::new(tir);
+
+    for (pname, pty) in &route.params {
+        init_env.insert(
+            pname.clone(),
+            SubstVal::Sql(SqlVal::RouteParam {
+                param_name: pname.clone(),
+                col: None,
+                ty: pty.clone(),
+            }),
+        );
         match pty {
             Ty::Scope(i) => {
-                reach_tables.insert(TableRef::Scope(*i));
+                scope_param_for.insert(*i, pname.clone());
+                collector.row_reach_tables.insert(TableRef::Scope(*i));
             }
             Ty::Entity(i) => {
-                reach_tables.insert(TableRef::Entity(*i));
+                entity_param_for.insert(*i, pname.clone());
+                collector.row_reach_tables.insert(TableRef::Entity(*i));
             }
             _ => {}
         }
     }
-    for &v in &reach_views {
-        reach_tables.extend(tir.views[v].read_tables.iter().copied());
+    for &def_idx in &reach_defs {
+        collector
+            .row_reach_tables
+            .extend(tir.defs[def_idx].read_tables.iter().copied());
     }
+    collector.visit_view(route.view_idx, &init_env);
+
+    // Also ensure any table directly read by a non-scalar derive or query is row-reachable.
+    let scalar_derive_idxs: BTreeSet<usize> = collector
+        .count_candidates
+        .iter()
+        .map(|c| c.derive_idx)
+        .collect();
     for &d in &reach_derives {
-        reach_tables.extend(tir.derives[d].reads_tables.iter().copied());
+        if !scalar_derive_idxs.contains(&d) {
+            collector
+                .row_reach_tables
+                .extend(tir.derives[d].direct_read_tables.iter().copied());
+        }
+    }
+    for &q in &reach_queries {
+        collector
+            .row_reach_tables
+            .extend(tir.queries[q].reads_tables.iter().copied());
     }
 
-    // 2. Collect exact columns read, sort orders, and scope expressions on each reachable table.
-    let mut read_cols_by_table: BTreeMap<TableRef, BTreeSet<String>> = BTreeMap::new();
-    let mut order_by_entity: OrderByMap = BTreeMap::new();
-    let mut scope_exprs: BTreeMap<TableRef, ast::Expr> = BTreeMap::new();
-    collect_route_column_reads(
-        tir,
-        &reach_views,
-        &reach_derives,
-        &mut read_cols_by_table,
-        &mut order_by_entity,
-        &mut scope_exprs,
-    );
-
-    // 3. Hoisted route guards & read-revocation vs. write-policy dependencies.
+    // 4. Hoisted route guards & read-revocation vs. write-policy dependencies.
     let mut hoisted_guards = Vec::new();
     let mut read_rev_deps: BTreeSet<String> = BTreeSet::new();
     let mut write_pol_deps: BTreeSet<String> = BTreeSet::new();
@@ -658,12 +1709,12 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         }
     }
 
-    // 4. Determine which synced tags/components are read vs pruned.
+    // 5. Determine which synced tags/components are read vs pruned on row-reachable tables.
     let mut read_tags_for: BTreeMap<TableRef, Vec<usize>> = BTreeMap::new();
     let mut read_comps_for: BTreeMap<TableRef, Vec<usize>> = BTreeMap::new();
     let mut pruned_components = Vec::new();
 
-    for &tref in &reach_tables {
+    for &tref in &collector.row_reach_tables {
         match tref {
             TableRef::Tag(t_idx) => {
                 let tag = &tir.tags[t_idx];
@@ -683,42 +1734,35 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
 
     for tags in read_tags_for.values_mut() {
         tags.sort_by(|a, b| tir.tags[*a].name.cmp(&tir.tags[*b].name));
+        tags.dedup();
     }
     for comps in read_comps_for.values_mut() {
         comps.sort_by(|a, b| tir.components[*a].name.cmp(&tir.components[*b].name));
+        comps.dedup();
     }
 
     for (c_idx, comp) in tir.components.iter().enumerate() {
         if comp.tier == StorageTier::Synced
-            && reach_tables.contains(&comp.target)
-            && !reach_tables.contains(&TableRef::Component(c_idx))
+            && collector.row_reach_tables.contains(&comp.target)
+            && !collector
+                .row_reach_tables
+                .contains(&TableRef::Component(c_idx))
         {
             pruned_components.push(comp.name.clone());
         }
     }
     pruned_components.sort();
 
-    // 5. Build flat parameterized SQL slices for every reachable scope & synced entity.
+    // 6. Build row slices for every row-reachable scope & synced entity.
     let mut slices = Vec::new();
     let mut index_warnings = Vec::new();
+    let mut row_slice_coverage: BTreeMap<
+        TableRef,
+        (Option<SliceScopeBinding>, Option<String>, SqlPred),
+    > = BTreeMap::new();
 
-    let mut scope_param_for: BTreeMap<usize, String> = BTreeMap::new();
-    let mut entity_param_for: BTreeMap<usize, String> = BTreeMap::new();
-    let route_param_names: HashSet<String> = route.params.iter().map(|(n, _)| n.clone()).collect();
-    for (pname, pty) in &route.params {
-        match pty {
-            Ty::Scope(i) => {
-                scope_param_for.insert(*i, pname.clone());
-            }
-            Ty::Entity(i) => {
-                entity_param_for.insert(*i, pname.clone());
-            }
-            _ => {}
-        }
-    }
-
-    // Emit scope slices first (by name), then synced entity slices (by name).
-    let mut ordered_tables: Vec<TableRef> = reach_tables
+    let mut ordered_tables: Vec<TableRef> = collector
+        .row_reach_tables
         .iter()
         .copied()
         .filter(|t| {
@@ -735,22 +1779,64 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     });
 
     for tref in ordered_tables {
+        let consumers = collector
+            .row_consumers
+            .get(&tref)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let slice = build_table_slice(
             tir,
             tref,
             &scope_param_for,
             &entity_param_for,
-            &route_param_names,
-            &scope_exprs,
+            consumers,
             &read_cols_by_table,
             &read_tags_for,
             &read_comps_for,
-            &order_by_entity,
             &mut index_warnings,
+        );
+        row_slice_coverage.insert(
+            tref,
+            (
+                slice.scope_binding.clone(),
+                slice.pk_param.clone(),
+                slice.where_pred.clone(),
+            ),
         );
         slices.push(slice);
     }
+
+    // 7. Build scalar `.count` slices for candidates not already covered by a row slice.
+    let mut count_candidates = collector.count_candidates;
+    // Deduplicate identical (derive_idx, arg_vals) pairs and sort canonically.
+    count_candidates.sort_by(|a, b| {
+        let ak: Vec<String> = a.arg_vals.iter().map(SqlVal::canon_key).collect();
+        let bk: Vec<String> = b.arg_vals.iter().map(SqlVal::canon_key).collect();
+        (tir.table_name(a.table), a.derive_name.as_str(), ak).cmp(&(
+            tir.table_name(b.table),
+            b.derive_name.as_str(),
+            bk,
+        ))
+    });
+    count_candidates.dedup_by(|a, b| a.derive_idx == b.derive_idx && a.arg_vals == b.arg_vals);
+
+    for cand in count_candidates {
+        let covered_by_row_slice = if let Some((row_sb, row_pk, row_pred)) =
+            row_slice_coverage.get(&cand.table)
+        {
+            row_pk.is_none() && row_sb == &cand.scope_binding && pred_covers(row_pred, &cand.pred)
+        } else {
+            false
+        };
+        if covered_by_row_slice {
+            continue;
+        }
+        let cslice = build_count_slice(tir, &cand, &mut index_warnings);
+        slices.push(cslice);
+    }
+
     index_warnings.sort();
+    index_warnings.dedup();
 
     RoutePlan {
         route_idx,
@@ -765,45 +1851,25 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     }
 }
 
-fn is_route_evaluable_scope_expr(
-    tir: &TirProgram,
-    expr: &ast::Expr,
-    route_param_names: &HashSet<String>,
-) -> bool {
-    match &expr.kind {
-        ast::ExprKind::Var(v) => route_param_names.contains(v),
-        ast::ExprKind::Const(c) => tir.const_by_name.contains_key(c),
-        ast::ExprKind::Field { target, .. } => {
-            is_route_evaluable_scope_expr(tir, target, route_param_names)
-        }
-        _ => false,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_table_slice(
     tir: &TirProgram,
     tref: TableRef,
     scope_param_for: &BTreeMap<usize, String>,
     entity_param_for: &BTreeMap<usize, String>,
-    route_param_names: &HashSet<String>,
-    scope_exprs: &BTreeMap<TableRef, ast::Expr>,
+    consumers: &[RowConsumer],
     read_cols_by_table: &BTreeMap<TableRef, BTreeSet<String>>,
     read_tags_for: &BTreeMap<TableRef, Vec<usize>>,
     read_comps_for: &BTreeMap<TableRef, Vec<usize>>,
-    order_by_entity: &OrderByMap,
     index_warnings: &mut Vec<String>,
 ) -> RouteSlice {
     let type_name = tir.table_name(tref).to_string();
     let tbl = sql_table_name(&type_name);
     let cols = tir.table_columns(tref);
 
-    // Choose minimal projected client-visible columns (always `id`; never `server` columns).
-    let explicit_reads = read_cols_by_table.get(&tref);
-    let mut projected = vec!["id".to_string()];
     let mut is_scoped = false;
-    let mut scope_binding = None;
-    let mut pk_param = None;
+    let mut scope_binding: Option<SliceScopeBinding> = None;
+    let mut pk_param: Option<String> = None;
 
     match tref {
         TableRef::Scope(s_idx) => {
@@ -817,25 +1883,56 @@ fn build_table_slice(
                     scope_binding = Some(SliceScopeBinding::RouteParam {
                         param_name: pname.clone(),
                     });
-                } else if let Some(sc_expr) = scope_exprs.get(&tref)
-                    && is_route_evaluable_scope_expr(tir, sc_expr, route_param_names)
-                {
-                    scope_binding = Some(SliceScopeBinding::Expr {
-                        expr: sc_expr.clone(),
-                        scope_idx: sc_idx,
-                    });
+                } else {
+                    // Use consumer scope binding if all consumers share the same scope binding.
+                    let unique_sbs: Vec<&SliceScopeBinding> = consumers
+                        .iter()
+                        .filter_map(|c| c.scope_binding.as_ref())
+                        .collect();
+                    if let Some(first) = unique_sbs.first()
+                        && unique_sbs.iter().all(|sb| sb == first)
+                        && unique_sbs.len() == consumers.len()
+                    {
+                        scope_binding = Some((*first).clone());
+                    }
                 }
             }
         }
         _ => {}
     }
 
+    // If the route has a PK param for this table AND also scans other rows of the same table
+    // via a derive/query/`every` consumer, don't restrict the slice to `WHERE t.id = ?`.
+    if pk_param.is_some() && !consumers.is_empty() {
+        pk_param = None;
+    }
+
+    // Coalesce `SqlPred` across all consumers on this route.
+    let where_pred = if pk_param.is_some() || consumers.is_empty() {
+        SqlPred::True
+    } else {
+        coalesce_preds(consumers.iter().map(|c| c.pred.clone()).collect())
+    };
+
+    // Determine primary `order_by` from consumers (first non-empty order spec).
+    let mut order_by: Vec<OrderByKey> = consumers
+        .iter()
+        .find_map(|c| c.order_by.clone())
+        .unwrap_or_default();
+
+    // Exact type-directed column projection (no `set.is_empty()` fallback!).
+    let explicit_reads = read_cols_by_table.get(&tref);
+    let mut projected = vec!["id".to_string()];
+    if is_scoped
+        && (scope_binding.is_none() || explicit_reads.is_some_and(|set| set.contains("_scope")))
+    {
+        projected.push("_scope".to_string());
+    }
     for col in cols {
         if col.modifier == ColumnModifier::Server {
             continue;
         }
-        let include = explicit_reads.is_none_or(|set| set.is_empty() || set.contains(&col.name));
-        if include {
+        if explicit_reads.is_some_and(|set| set.contains(&col.name)) {
             projected.push(col.name.clone());
         }
     }
@@ -846,43 +1943,66 @@ fn build_table_slice(
     let mut joined_tags = Vec::new();
     let mut joined_components = Vec::new();
 
-    if let Some(t_idxs) = read_tags_for.get(&tref) {
-        for &t_idx in t_idxs {
-            let tname = &tir.tags[t_idx].name;
-            let t_sql = sql_table_name(tname);
-            let alias = format!("tag_{t_sql}");
-            joins.push(format!(
-                "LEFT JOIN {t_sql} AS {alias} ON {alias}.entity_id = t.id"
-            ));
-            select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
-            wire_tuple.push(format!("has_{tname}"));
-            joined_tags.push(tname.clone());
+    // Ensure any tag/component referenced in `where_pred` is also LEFT JOINed.
+    let mut pred_tags = BTreeSet::new();
+    let mut pred_comps = BTreeSet::new();
+    collect_pred_joins(&where_pred, &mut pred_tags, &mut pred_comps);
+
+    let mut all_tag_idxs: Vec<usize> = read_tags_for.get(&tref).cloned().unwrap_or_default();
+    for t_idx in pred_tags {
+        if !all_tag_idxs.contains(&t_idx) {
+            all_tag_idxs.push(t_idx);
         }
     }
+    all_tag_idxs.sort_by(|a, b| tir.tags[*a].name.cmp(&tir.tags[*b].name));
 
-    if let Some(c_idxs) = read_comps_for.get(&tref) {
-        for &c_idx in c_idxs {
-            let comp = &tir.components[c_idx];
-            let c_sql = sql_table_name(&comp.name);
-            let alias = format!("comp_{c_sql}");
-            joins.push(format!(
-                "LEFT JOIN {c_sql} AS {alias} ON {alias}.entity_id = t.id"
-            ));
-            select_exprs.push(format!(
-                "({alias}.entity_id IS NOT NULL) AS __has_{}",
-                comp.name
-            ));
-            let mut c_cols = Vec::new();
-            for col in &comp.columns {
-                if col.modifier == ColumnModifier::Server {
-                    continue;
-                }
+    for t_idx in all_tag_idxs {
+        let tname = &tir.tags[t_idx].name;
+        let t_sql = sql_table_name(tname);
+        let alias = format!("tag_{t_sql}");
+        joins.push(format!(
+            "LEFT JOIN {t_sql} AS {alias} ON {alias}.entity_id = t.id"
+        ));
+        select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
+        wire_tuple.push(format!("has_{tname}"));
+        joined_tags.push(tname.clone());
+    }
+
+    let mut all_comp_idxs: Vec<usize> = read_comps_for.get(&tref).cloned().unwrap_or_default();
+    for c_idx in pred_comps {
+        if !all_comp_idxs.contains(&c_idx) {
+            all_comp_idxs.push(c_idx);
+        }
+    }
+    all_comp_idxs.sort_by(|a, b| tir.components[*a].name.cmp(&tir.components[*b].name));
+
+    for c_idx in all_comp_idxs {
+        let comp = &tir.components[c_idx];
+        let c_sql = sql_table_name(&comp.name);
+        let alias = format!("comp_{c_sql}");
+        joins.push(format!(
+            "LEFT JOIN {c_sql} AS {alias} ON {alias}.entity_id = t.id"
+        ));
+        select_exprs.push(format!(
+            "({alias}.entity_id IS NOT NULL) AS __has_{}",
+            comp.name
+        ));
+        let comp_reads = read_cols_by_table.get(&TableRef::Component(c_idx));
+        let mut c_cols = Vec::new();
+        for col in &comp.columns {
+            if col.modifier == ColumnModifier::Server {
+                continue;
+            }
+            if comp_reads.is_some_and(|set| set.contains(&col.name)) {
                 select_exprs.push(format!("{alias}.{} AS {}_{}", col.name, c_sql, col.name));
                 wire_tuple.push(format!("{}.{}", comp.name, col.name));
                 c_cols.push(col.name.clone());
             }
-            joined_components.push((comp.name.clone(), c_cols));
         }
+        if c_cols.is_empty() {
+            wire_tuple.push(format!("has_{}", comp.name));
+        }
+        joined_components.push((comp.name.clone(), c_cols));
     }
 
     let mut sql = format!("SELECT {} FROM {tbl} AS t", select_exprs.join(", "));
@@ -891,13 +2011,24 @@ fn build_table_slice(
         sql.push_str(j);
     }
 
+    let mut where_parts = Vec::new();
+    let mut where_binds = Vec::new();
     if pk_param.is_some() {
-        sql.push_str(" WHERE t.id = ?");
-    } else if is_scoped && scope_binding.is_some() {
-        sql.push_str(" WHERE t._scope = ?");
+        where_parts.push("t.id = ?".to_string());
+    } else {
+        if is_scoped && scope_binding.is_some() {
+            where_parts.push("t._scope = ?".to_string());
+        }
+        if !where_pred.is_true() {
+            let (pred_sql, pred_binds) = render_sql_pred(tir, &where_pred, "t");
+            where_parts.push(pred_sql);
+            where_binds.extend(pred_binds);
+        }
+    }
+    if !where_parts.is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
 
-    let mut order_by = order_by_entity.get(&tref).cloned().unwrap_or_default();
     if pk_param.is_none() {
         let ends_with_id = order_by.last().is_some_and(|(c, _, _)| c == "id");
         if !ends_with_id {
@@ -926,20 +2057,21 @@ fn build_table_slice(
         sql.push_str(&format!(" ORDER BY {}", order_parts.join(", ")));
     }
 
-    // Index usage analysis.
-    let index_used = if pk_param.is_some() {
-        format!("PRIMARY KEY ({tbl}.id)")
-    } else {
-        match find_covering_index(tir, tref, is_scoped, &order_by) {
-            Some(idx_desc) => idx_desc,
-            None => {
-                index_warnings.push(format!(
-                    "table `{type_name}` lacks an index covering its filter/sort order"
-                ));
-                "FULL SCAN".to_string()
-            }
-        }
-    };
+    let (index_used, maybe_warn) = analyze_index(
+        tir,
+        tref,
+        is_scoped,
+        scope_binding.is_some(),
+        pk_param.is_some(),
+        &where_pred,
+        &order_by,
+        &projected,
+        !joins.is_empty(),
+        false,
+    );
+    if let Some(w) = maybe_warn {
+        index_warnings.push(w);
+    }
 
     let slice_name = if joined_tags.is_empty() && joined_components.is_empty() {
         type_name.clone()
@@ -951,16 +2083,141 @@ fn build_table_slice(
     };
 
     RouteSlice {
+        kind: RouteSliceKind::Rows,
         name: slice_name,
         table: tref,
         table_name: type_name,
         scope_binding,
         pk_param,
+        where_pred,
+        where_binds,
         projected_columns: projected,
         joined_tags,
         joined_components,
         sql,
         wire_tuple,
+        index_used,
+    }
+}
+
+fn build_count_slice(
+    tir: &TirProgram,
+    cand: &CountCandidate,
+    index_warnings: &mut Vec<String>,
+) -> RouteSlice {
+    let type_name = tir.table_name(cand.table).to_string();
+    let tbl = sql_table_name(&type_name);
+    let is_scoped =
+        matches!(cand.table, TableRef::Entity(e_idx) if tir.entities[e_idx].scope.is_some());
+
+    let mut pred_tags = BTreeSet::new();
+    let mut pred_comps = BTreeSet::new();
+    collect_pred_joins(&cand.pred, &mut pred_tags, &mut pred_comps);
+
+    let tag_policy = pred_tags.iter().any(|&t| tir.tags[t].has_policy);
+    let comp_policy = pred_comps.iter().any(|&c| tir.components[c].has_policy);
+    let policy_filtered = policy_has_row_read_condition(tir, cand.table, &cand.scope_binding)
+        || tag_policy
+        || comp_policy;
+    let residual_filtered = !cand.exact_pred;
+    let pure_sql_count = !policy_filtered && !residual_filtered;
+
+    let mut joins = Vec::new();
+    let mut joined_tags = Vec::new();
+    let mut joined_components = Vec::new();
+    for t_idx in pred_tags {
+        let tname = &tir.tags[t_idx].name;
+        let t_sql = sql_table_name(tname);
+        joins.push(format!(
+            "LEFT JOIN {t_sql} AS tag_{t_sql} ON tag_{t_sql}.entity_id = t.id"
+        ));
+        joined_tags.push(tname.clone());
+    }
+    for c_idx in pred_comps {
+        let cname = &tir.components[c_idx].name;
+        let c_sql = sql_table_name(cname);
+        joins.push(format!(
+            "LEFT JOIN {c_sql} AS comp_{c_sql} ON comp_{c_sql}.entity_id = t.id"
+        ));
+        joined_components.push((cname.clone(), Vec::new()));
+    }
+
+    let select_clause = if pure_sql_count {
+        "COUNT(*) AS count".to_string()
+    } else {
+        "t.id".to_string()
+    };
+    let mut sql = format!("SELECT {select_clause} FROM {tbl} AS t");
+    for j in &joins {
+        sql.push(' ');
+        sql.push_str(j);
+    }
+
+    let mut where_parts = Vec::new();
+    let mut where_binds = Vec::new();
+    if is_scoped && cand.scope_binding.is_some() {
+        where_parts.push("t._scope = ?".to_string());
+    }
+    if !cand.pred.is_true() {
+        let (pred_sql, pred_binds) = render_sql_pred(tir, &cand.pred, "t");
+        where_parts.push(pred_sql);
+        where_binds.extend(pred_binds);
+    }
+    if !where_parts.is_empty() {
+        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
+    }
+
+    let proj_for_idx = if pure_sql_count {
+        Vec::new()
+    } else {
+        vec!["id".to_string()]
+    };
+    let (mut index_used, maybe_warn) = analyze_index(
+        tir,
+        cand.table,
+        is_scoped,
+        cand.scope_binding.is_some(),
+        false,
+        &cand.pred,
+        &[],
+        &proj_for_idx,
+        !joins.is_empty(),
+        pure_sql_count,
+    );
+    if !pure_sql_count {
+        let note = match (policy_filtered, residual_filtered) {
+            (true, true) => " (policy-filtered, residual-filtered count)",
+            (true, false) => " (policy-filtered count)",
+            (false, true) => " (residual-filtered count)",
+            (false, false) => "",
+        };
+        index_used.push_str(note);
+    }
+    if let Some(w) = maybe_warn {
+        index_warnings.push(w);
+    }
+
+    RouteSlice {
+        kind: RouteSliceKind::Count {
+            derive_name: cand.derive_name.clone(),
+            arg_vals: cand.arg_vals.clone(),
+            policy_filtered,
+            residual_filtered,
+            rq_span: Some(cand.rq_span),
+            derive_params: cand.derive_params.clone(),
+        },
+        name: format!("{type_name} (count: {})", cand.derive_name),
+        table: cand.table,
+        table_name: type_name,
+        scope_binding: cand.scope_binding.clone(),
+        pk_param: None,
+        where_pred: cand.pred.clone(),
+        where_binds,
+        projected_columns: Vec::new(),
+        joined_tags,
+        joined_components,
+        sql,
+        wire_tuple: vec!["count".to_string()],
         index_used,
     }
 }
@@ -978,38 +2235,347 @@ fn is_string_col(cols: &[ColumnInfo], name: &str) -> bool {
     })
 }
 
-fn find_covering_index(
+fn is_nullable_col(cols: &[ColumnInfo], name: &str) -> bool {
+    cols.iter()
+        .find(|c| c.name == name)
+        .is_some_and(|c| matches!(c.ty, Ty::Option(_)))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OrderMatch {
+    Ordered,
+    TieBreakSort,
+    TempSort(Vec<String>),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn analyze_index(
     tir: &TirProgram,
     tref: TableRef,
     is_scoped: bool,
+    has_scope_filter: bool,
+    has_pk_filter: bool,
+    where_pred: &SqlPred,
     order_by: &[OrderByKey],
-) -> Option<String> {
-    let indexes = match tref {
+    projected_cols: &[String],
+    has_left_joins: bool,
+    is_count_sql: bool,
+) -> (String, Option<String>) {
+    let type_name = tir.table_name(tref);
+    let tbl = sql_table_name(type_name);
+    let cols = tir.table_columns(tref);
+
+    if has_pk_filter {
+        return (format!("PRIMARY KEY ({tbl}.id)"), None);
+    }
+
+    let mut constraints = extract_index_constraints(where_pred);
+    if is_scoped && has_scope_filter {
+        constraints.eq_cols.insert("_scope".to_string());
+        constraints.all_filter_cols.insert("_scope".to_string());
+    }
+
+    // Check PK lookup via WHERE `t.id = ?`
+    if constraints.eq_cols.contains("id") && !has_left_joins {
+        return (format!("PRIMARY KEY ({tbl}.id)"), None);
+    }
+
+    // Unfiltered unscoped PK scan (`ORDER BY t.id ASC` or unfiltered `SELECT COUNT(*)`)
+    let pk_only_order = order_by.is_empty()
+        || (order_by.len() == 1 && order_by[0].0 == "id" && order_by[0].1 == SortDir::Asc);
+    if !is_scoped && constraints.all_filter_cols.is_empty() && pk_only_order {
+        return (format!("PRIMARY KEY ({tbl}.id)"), None);
+    }
+
+    // Columns required in an index for SQLite to treat it as COVERING.
+    let mut needed_cols: BTreeSet<String> = constraints.all_filter_cols.clone();
+    if !is_count_sql {
+        for c in projected_cols {
+            needed_cols.insert(c.clone());
+        }
+        for (c, _, _) in order_by {
+            needed_cols.insert(c.clone());
+        }
+    }
+
+    let declared_indexes = match tref {
         TableRef::Scope(i) => &tir.scopes[i].indexes,
         TableRef::Entity(i) => &tir.entities[i].indexes,
         TableRef::Component(i) => &tir.components[i].indexes,
-        TableRef::Tag(_) => return None,
+        TableRef::Tag(_) => &[][..],
     };
-    let tbl = sql_table_name(tir.table_name(tref));
-    let sort_cols: Vec<&str> = order_by.iter().map(|(c, _, _)| c.as_str()).collect();
 
-    for idx in indexes {
-        if idx.columns.len() >= sort_cols.len()
-            && sort_cols
-                .iter()
-                .zip(idx.columns.iter())
-                .all(|(a, b)| a == b)
-        {
-            return Some(format!("idx_{tbl}_{}", idx.name));
+    // Build candidate list: declared indexes + built-in `idx_<tbl>__scope` if scoped.
+    let mut candidates: Vec<(String, Vec<String>, bool)> = declared_indexes
+        .iter()
+        .map(|idx| {
+            (
+                format!("idx_{tbl}_{}", idx.name),
+                canonical_index_sql_cols(idx, is_scoped),
+                idx.unique,
+            )
+        })
+        .collect();
+    if is_scoped {
+        candidates.push((
+            format!("idx_{tbl}__scope"),
+            vec!["_scope".to_string()],
+            false,
+        ));
+    }
+
+    // Best candidate tuple: `(tier_score, filter_score, covering_score, neg_name, description)`
+    let mut best: Option<(u8, usize, u8, String, String)> = None;
+
+    for (idx_name, idx_cols, is_unique) in &candidates {
+        let mut pos = 0usize;
+        let mut consumed_eq = 0usize;
+        let mut consumed_in = false;
+        let mut range_col: Option<&str> = None;
+
+        while pos < idx_cols.len() {
+            let c = idx_cols[pos].as_str();
+            if constraints.eq_cols.contains(c) {
+                consumed_eq += 1;
+                pos += 1;
+            } else if constraints.in_cols.contains(c) {
+                consumed_in = true;
+                pos += 1;
+                break;
+            } else if constraints.range_cols.contains(c) {
+                range_col = Some(c);
+                pos += 1;
+                break;
+            } else {
+                break;
+            }
+        }
+
+        let used_seek = consumed_eq > 0 || consumed_in || range_col.is_some();
+        let is_covering = !has_left_joins && needed_cols.iter().all(|c| idx_cols.contains(c));
+        let filter_score = consumed_eq * 2 + usize::from(consumed_in || range_col.is_some());
+
+        if is_count_sql {
+            if !used_seek && !constraints.all_filter_cols.is_empty() {
+                continue;
+            }
+            if !used_seek && !is_covering {
+                continue;
+            }
+            let tier = if is_covering { 4 } else { 3 };
+            let desc = if is_covering {
+                format!("COVERING INDEX {idx_name} (count)")
+            } else {
+                format!("INDEX {idx_name} (count)")
+            };
+            let cand_key = (
+                tier,
+                filter_score,
+                u8::from(is_covering),
+                idx_name.clone(),
+                desc,
+            );
+            if best.as_ref().is_none_or(|b| {
+                (
+                    cand_key.0,
+                    cand_key.1,
+                    cand_key.2,
+                    std::cmp::Reverse(&cand_key.3),
+                ) > (b.0, b.1, b.2, std::cmp::Reverse(&b.3))
+            }) {
+                best = Some(cand_key);
+            }
+            continue;
+        }
+
+        // Match `order_by` against remaining index columns (or the single range column).
+        let order_match = match_order_by_index(
+            cols,
+            idx_cols,
+            *is_unique,
+            pos,
+            consumed_in,
+            range_col,
+            &constraints.eq_cols,
+            order_by,
+        );
+
+        let (tier, desc) = match &order_match {
+            OrderMatch::Ordered => {
+                let d = if is_covering {
+                    format!("COVERING INDEX {idx_name} (seek + ordered)")
+                } else {
+                    format!("INDEX {idx_name} (seek + ordered)")
+                };
+                (if is_covering { 5 } else { 4 }, d)
+            }
+            OrderMatch::TieBreakSort => {
+                if !used_seek && order_by.len() <= 1 {
+                    continue;
+                }
+                (3, format!("INDEX {idx_name} (seek + tie-break sort)"))
+            }
+            OrderMatch::TempSort(rem_cols) => {
+                if !used_seek {
+                    continue;
+                }
+                (
+                    2,
+                    format!(
+                        "INDEX {idx_name} (seek only; temp sort on {})",
+                        rem_cols.join(", ")
+                    ),
+                )
+            }
+        };
+
+        let cand_key = (
+            tier,
+            filter_score,
+            u8::from(is_covering),
+            idx_name.clone(),
+            desc,
+        );
+        if best.as_ref().is_none_or(|b| {
+            (
+                cand_key.0,
+                cand_key.1,
+                cand_key.2,
+                std::cmp::Reverse(&cand_key.3),
+            ) > (b.0, b.1, b.2, std::cmp::Reverse(&b.3))
+        }) {
+            best = Some(cand_key);
         }
     }
-    if is_scoped && (sort_cols.is_empty() || sort_cols == ["id"]) {
-        return Some(format!("idx_{tbl}__scope"));
+
+    if let Some((_, _, _, _, desc)) = best {
+        return (desc, None);
     }
-    if !is_scoped && sort_cols == ["id"] {
-        return Some(format!("PRIMARY KEY ({tbl}.id)"));
+
+    // Build concrete index suggestion for `FULL SCAN`.
+    let mut suggested: Vec<String> = Vec::new();
+    for c in &constraints.eq_cols {
+        if c != "_scope" && !suggested.contains(c) {
+            suggested.push(c.clone());
+        }
     }
-    None
+    for c in &constraints.in_cols {
+        if !suggested.contains(c) {
+            suggested.push(c.clone());
+        }
+    }
+    for c in &constraints.range_cols {
+        if !suggested.contains(c) {
+            suggested.push(c.clone());
+        }
+    }
+    for (c, _, _) in order_by {
+        if c != "id" && !suggested.contains(c) {
+            suggested.push(c.clone());
+        }
+    }
+    let warning = if suggested.is_empty() {
+        format!("table `{type_name}` lacks an index covering its filter/sort order")
+    } else {
+        let idx_name = format!("by_{}", suggested.join("_"));
+        format!(
+            "table `{type_name}` lacks an index covering its filter/sort order (consider `index {idx_name}({})`)",
+            suggested.join(", ")
+        )
+    };
+    ("FULL SCAN".to_string(), Some(warning))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn match_order_by_index(
+    cols: &[ColumnInfo],
+    idx_cols: &[String],
+    is_unique: bool,
+    pos: usize,
+    consumed_in: bool,
+    range_col: Option<&str>,
+    eq_cols: &BTreeSet<String>,
+    order_by: &[OrderByKey],
+) -> OrderMatch {
+    if order_by.is_empty() {
+        return OrderMatch::Ordered;
+    }
+
+    // Filter out `order_by` keys that are already equality-constrained.
+    let active_order: Vec<&OrderByKey> = order_by
+        .iter()
+        .filter(|(c, _, _)| !eq_cols.contains(c))
+        .collect();
+    if active_order.is_empty() {
+        return OrderMatch::Ordered;
+    }
+
+    // Split off trailing deterministic `id ASC` tie-break if present alongside primary keys.
+    let has_trailing_id_tie = active_order.len() >= 2
+        && active_order
+            .last()
+            .is_some_and(|(c, dir, _)| c == "id" && *dir == SortDir::Asc);
+    let primary_order = if has_trailing_id_tie {
+        &active_order[..active_order.len() - 1]
+    } else {
+        &active_order[..]
+    };
+
+    // Multi-element `IN` prevents SQLite from using index order directly.
+    if consumed_in {
+        let rem: Vec<String> = active_order.iter().map(|(c, _, _)| c.clone()).collect();
+        return OrderMatch::TempSort(rem);
+    }
+
+    let mut k_pos = if let Some(rc) = range_col {
+        if primary_order.first().is_some_and(|(c, _, _)| c == rc) {
+            pos - 1
+        } else {
+            let rem: Vec<String> = active_order.iter().map(|(c, _, _)| c.clone()).collect();
+            return OrderMatch::TempSort(rem);
+        }
+    } else {
+        pos
+    };
+
+    // Check consistent sort direction and SQLite NULL-order compatibility across primary keys.
+    let expected_dir = primary_order[0].1;
+    for (col, dir, nulls) in primary_order {
+        if *dir != expected_dir {
+            let rem: Vec<String> = active_order.iter().map(|(c, _, _)| c.clone()).collect();
+            return OrderMatch::TempSort(rem);
+        }
+        if is_nullable_col(cols, col) {
+            let null_ok = match dir {
+                SortDir::Asc => *nulls == Some(NullsOrder::First),
+                SortDir::Desc => *nulls == Some(NullsOrder::Last),
+            };
+            if !null_ok {
+                let rem: Vec<String> = active_order.iter().map(|(c, _, _)| c.clone()).collect();
+                return OrderMatch::TempSort(rem);
+            }
+        }
+        if k_pos < idx_cols.len() && idx_cols[k_pos] == *col {
+            k_pos += 1;
+        } else {
+            let rem: Vec<String> = active_order.iter().map(|(c, _, _)| c.clone()).collect();
+            return OrderMatch::TempSort(rem);
+        }
+    }
+
+    // All primary order keys matched! Now check trailing `id ASC` tie-break.
+    if !has_trailing_id_tie {
+        return OrderMatch::Ordered;
+    }
+    // Eliminated if index is `UNIQUE` and all index columns were consumed by eq + primary_order.
+    if is_unique && k_pos == idx_cols.len() {
+        return OrderMatch::Ordered;
+    }
+    // Eliminated if primary sort is `ASC` and the next index column is `id`.
+    if expected_dir == SortDir::Asc && k_pos < idx_cols.len() && idx_cols[k_pos] == "id" {
+        return OrderMatch::Ordered;
+    }
+    OrderMatch::TieBreakSort
 }
 
 fn extract_policy_deps(
@@ -1210,344 +2776,6 @@ fn collect_policy_expr_refs(
                     }
                 }
             }
-        }
-        _ => {}
-    }
-}
-
-fn collect_route_column_reads(
-    tir: &TirProgram,
-    reach_views: &BTreeSet<usize>,
-    reach_derives: &BTreeSet<usize>,
-    reads: &mut BTreeMap<TableRef, BTreeSet<String>>,
-    order_by_entity: &mut OrderByMap,
-    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
-) {
-    let mut visited_fields: HashSet<String> = HashSet::new();
-    for item in &tir.ast.items {
-        match &item.kind {
-            ast::ItemKind::Derive(d) => {
-                if let Some(&d_idx) = tir.derive_by_name.get(&d.name.name)
-                    && reach_derives.contains(&d_idx)
-                {
-                    collect_block_field_names(
-                        tir,
-                        &d.body,
-                        &mut visited_fields,
-                        order_by_entity,
-                        scope_exprs,
-                    );
-                    if let Some(ast::Stmt {
-                        kind: ast::StmtKind::Expr(expr),
-                        ..
-                    }) = d.body.stmts.first()
-                        && let Some(rq) = tir.relational_queries.get(&expr.span)
-                    {
-                        let src_tref = match rq.source.kind {
-                            RelSourceKind::Entity(e_idx) => Some(TableRef::Entity(e_idx)),
-                            RelSourceKind::Scope(s_idx) => Some(TableRef::Scope(s_idx)),
-                            RelSourceKind::Derive { .. } => None,
-                        };
-                        if let Some(tref) = src_tref {
-                            if let Some(sc_expr) = &rq.source.scope {
-                                scope_exprs.entry(tref).or_insert_with(|| sc_expr.clone());
-                            }
-                            let cols = tir.table_columns(tref);
-                            for st in &rq.stages {
-                                if let RelStage::Order { keys, .. } = st {
-                                    let mut spec = Vec::new();
-                                    for k in keys {
-                                        if let ast::ExprKind::Field { target, field } = &k.expr.kind
-                                            && let ast::ExprKind::Var(p) = &target.kind
-                                            && k.params.first().is_some_and(|fp| fp == p)
-                                        {
-                                            let nullable = cols
-                                                .iter()
-                                                .find(|c| c.name == field.name)
-                                                .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
-                                            let dir =
-                                                if k.desc { SortDir::Desc } else { SortDir::Asc };
-                                            let nulls = k.nulls.or(if nullable {
-                                                Some(NullsOrder::Last)
-                                            } else {
-                                                None
-                                            });
-                                            spec.push((field.name.clone(), dir, nulls));
-                                            visited_fields.insert(field.name.clone());
-                                        }
-                                    }
-                                    if !spec.is_empty() {
-                                        order_by_entity.entry(tref).or_insert(spec);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            ast::ItemKind::View(v) => {
-                if let Some(&v_idx) = tir.view_by_name.get(&v.name.name)
-                    && reach_views.contains(&v_idx)
-                {
-                    collect_block_field_names(
-                        tir,
-                        &v.body,
-                        &mut visited_fields,
-                        order_by_entity,
-                        scope_exprs,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    for (s_idx, scope) in tir.scopes.iter().enumerate() {
-        let entry = reads.entry(TableRef::Scope(s_idx)).or_default();
-        for col in &scope.columns {
-            if col.modifier != ColumnModifier::Server && visited_fields.contains(&col.name) {
-                entry.insert(col.name.clone());
-            }
-        }
-    }
-    for (e_idx, ent) in tir.entities.iter().enumerate() {
-        if ent.tier != StorageTier::Synced {
-            continue;
-        }
-        let entry = reads.entry(TableRef::Entity(e_idx)).or_default();
-        for col in &ent.columns {
-            if col.modifier != ColumnModifier::Server && visited_fields.contains(&col.name) {
-                entry.insert(col.name.clone());
-            }
-        }
-    }
-}
-
-fn collect_block_field_names(
-    tir: &TirProgram,
-    block: &ast::Block,
-    out: &mut HashSet<String>,
-    order_by_entity: &mut OrderByMap,
-    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
-) {
-    for stmt in &block.stmts {
-        collect_stmt_field_names(tir, stmt, out, order_by_entity, scope_exprs);
-    }
-}
-
-fn collect_stmt_field_names(
-    tir: &TirProgram,
-    stmt: &ast::Stmt,
-    out: &mut HashSet<String>,
-    order_by_entity: &mut OrderByMap,
-    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
-) {
-    match &stmt.kind {
-        ast::StmtKind::Assign { value, .. } => {
-            collect_expr_field_names(tir, value, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::Element { args, body, .. } => {
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-            if let Some(b) = body {
-                collect_block_field_names(tir, b, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::StmtKind::Each {
-            collection,
-            key,
-            body,
-            ..
-        } => {
-            collect_expr_field_names(tir, collection, out, order_by_entity, scope_exprs);
-            if let Some(k) = key {
-                collect_expr_field_names(tir, &k.expr, out, order_by_entity, scope_exprs);
-            }
-            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::Every {
-            entity,
-            scope,
-            order,
-            body,
-            ..
-        } => {
-            if let Some(&e_idx) = tir.entity_by_name.get(&entity.name) {
-                let tref = TableRef::Entity(e_idx);
-                if let Some(sc_expr) = scope {
-                    collect_expr_field_names(tir, sc_expr, out, order_by_entity, scope_exprs);
-                    scope_exprs.entry(tref).or_insert_with(|| sc_expr.clone());
-                }
-                if let Some(ord) = order {
-                    collect_expr_field_names(tir, &ord.expr, out, order_by_entity, scope_exprs);
-                    if let ast::ExprKind::Field { target, field } = &ord.expr.kind
-                        && let ast::ExprKind::Var(p) = &target.kind
-                        && p == &ord.param.name
-                    {
-                        let nullable = tir.entities[e_idx]
-                            .columns
-                            .iter()
-                            .find(|c| c.name == field.name)
-                            .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
-                        let nulls = if nullable {
-                            Some(NullsOrder::Last)
-                        } else {
-                            None
-                        };
-                        order_by_entity
-                            .entry(tref)
-                            .or_insert_with(|| vec![(field.name.clone(), SortDir::Asc, nulls)]);
-                    }
-                }
-            }
-            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::While { cond, body } => {
-            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
-            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::PostfixIf {
-            stmt: inner, cond, ..
-        } => {
-            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
-            collect_stmt_field_names(tir, inner, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::Expr(e) => {
-            collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::Return(Some(e)) => {
-            collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
-        }
-        ast::StmtKind::RunMutation { args, .. } => {
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::StmtKind::Navigate { target } => {
-            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
-        }
-        _ => {}
-    }
-}
-
-fn collect_expr_field_names(
-    tir: &TirProgram,
-    expr: &ast::Expr,
-    out: &mut HashSet<String>,
-    order_by_entity: &mut OrderByMap,
-    scope_exprs: &mut BTreeMap<TableRef, ast::Expr>,
-) {
-    match &expr.kind {
-        ast::ExprKind::Field { target, field } => {
-            out.insert(field.name.clone());
-            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::MethodCall { target, args, .. } => {
-            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::MethodBlock {
-            target, args, body, ..
-        } => {
-            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-            collect_expr_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::Call { callee, args, .. } => {
-            collect_expr_field_names(tir, callee, out, order_by_entity, scope_exprs);
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::Binary { left, right, .. } => {
-            collect_expr_field_names(tir, left, out, order_by_entity, scope_exprs);
-            collect_expr_field_names(tir, right, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::Unary { expr, .. } => {
-            collect_expr_field_names(tir, expr, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::Index { target, index } => {
-            collect_expr_field_names(tir, target, out, order_by_entity, scope_exprs);
-            collect_expr_field_names(tir, index, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::List(items) | ast::ExprKind::Tuple(items) => {
-            for e in items {
-                collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::NamedTuple(fields) => {
-            for (_, e) in fields {
-                collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::Str(parts) => {
-            for p in parts {
-                if let ast::StrPart::Expr(e) = p {
-                    collect_expr_field_names(tir, e, out, order_by_entity, scope_exprs);
-                }
-            }
-        }
-        ast::ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
-            collect_expr_field_names(tir, then_expr, out, order_by_entity, scope_exprs);
-            collect_expr_field_names(tir, else_expr, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::If {
-            cond,
-            then_block,
-            else_block,
-            ..
-        } => {
-            collect_expr_field_names(tir, cond, out, order_by_entity, scope_exprs);
-            collect_block_field_names(tir, then_block, out, order_by_entity, scope_exprs);
-            if let Some(eb) = else_block {
-                collect_block_field_names(tir, eb, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::Case {
-            subject,
-            arms,
-            else_block,
-        } => {
-            collect_expr_field_names(tir, subject, out, order_by_entity, scope_exprs);
-            for arm in arms {
-                collect_block_field_names(tir, &arm.body, out, order_by_entity, scope_exprs);
-            }
-            if let Some(eb) = else_block {
-                collect_block_field_names(tir, eb, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::Each {
-            collection,
-            key,
-            body,
-            ..
-        } => {
-            collect_expr_field_names(tir, collection, out, order_by_entity, scope_exprs);
-            if let Some(k) = key {
-                collect_expr_field_names(tir, &k.expr, out, order_by_entity, scope_exprs);
-            }
-            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::EnumVariant { args, .. } => {
-            for a in args {
-                collect_expr_field_names(tir, &a.value, out, order_by_entity, scope_exprs);
-            }
-        }
-        ast::ExprKind::HandlerBlock { body, .. } => {
-            collect_block_field_names(tir, body, out, order_by_entity, scope_exprs);
-        }
-        ast::ExprKind::HandlerStmt(stmt) => {
-            collect_stmt_field_names(tir, stmt, out, order_by_entity, scope_exprs);
         }
         _ => {}
     }

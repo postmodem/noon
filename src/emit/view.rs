@@ -46,7 +46,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str("export function renderRouteSSR(matched, snap) {\n");
     out.push_str("  const __store = new ClientStore(INITIAL_RESOURCES);\n");
     out.push_str(
-        "  if (snap.status === \"ok\") __store.applySnapshot(snap.slices, snap.viewer ?? null);\n",
+        "  if (snap.status === \"ok\") __store.applySnapshot(snap.slices, snap.viewer ?? null, snap.aggregates ?? {});\n",
     );
     let mut routes: Vec<ast::RouteDecl> = js
         .tir
@@ -260,7 +260,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
   if (initEl) {
     const init = JSON.parse(initEl.textContent || "{}");
     const store = createStore();
-    if (init.status === "ok" && init.slices) store.applySnapshot(init.slices, init.viewer ?? null);
+    if (init.status === "ok" && init.slices) store.applySnapshot(init.slices, init.viewer ?? null, init.aggregates ?? {});
     let clientId = "browser_" + Math.random().toString(36).slice(2, 10);
     let nextMutId = 1;
     const host = {
@@ -278,7 +278,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
           return;
         }
         if (snap.status === "ok") {
-          store.applySnapshot(snap.slices, snap.viewer ?? null);
+          store.applySnapshot(snap.slices, snap.viewer ?? null, snap.aggregates ?? {});
         } else {
           store.awaitingSessionSync = false;
           window.location.reload();

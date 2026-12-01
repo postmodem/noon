@@ -3170,3 +3170,404 @@ fn v06_slice1_require_diagnostics() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v06_slice2_pushdown_count_and_offset() {
+    let base = std::env::temp_dir().join(format!("noon_v06_slice2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+
+    let app_path = base.join("app.12pm");
+    std::fs::write(
+        &app_path,
+        r##"
+enum Status
+  Open
+  Closed
+end
+
+synced entity User
+  email: String
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+synced entity Task
+  title: String
+  status: Status = Status::Open
+  archived: Bool = false
+  assignee: Option<String> = None
+  priority: Int = 0
+  index by_status(status)
+end
+
+policy Task
+  allow Action::Read, Action::Insert, Action::Update, for: Public
+end
+
+synced entity SecretNote
+  owner: User
+  text: String
+end
+
+policy SecretNote
+  allow Action::Read, for: Viewer do |viewer, n|
+    n.owner == viewer.id
+  end
+end
+
+def title_starts_a(t: Task) -> Bool
+  t.title == "Alpha" || t.title == "Apricot"
+end
+
+derive AllTasks
+  Task.all.order do |t| t.title end
+end
+
+derive OpenCount -> Int
+  Task.all.where do |t| t.status == Status::Open end.count
+end
+
+derive ClosedCount -> Int
+  Task.all.where do |t| t.status == Status::Closed end.count
+end
+
+derive ClosedBanner -> String
+  "Closed=#{ClosedCount}"
+end
+
+derive MyNotesCount -> Int
+  SecretNote.all.count
+end
+
+derive NotBobAndActive
+  Task.all
+    .where do |t| !(t.archived || t.assignee == Some("bob")) end
+    .order do |t| t.title end
+end
+
+derive UnassignedTasks
+  Task.all
+    .where do |t| t.assignee == None end
+    .order do |t| t.title end
+end
+
+derive NotBobViaNeq
+  Task.all
+    .where do |t| t.assignee != Some("bob") end
+    .order do |t| t.title end
+end
+
+derive PagedTasks(skip: Int, take: Int)
+  Task.all
+    .order(desc: true) do |t| t.priority end
+    .offset(skip)
+    .limit(take)
+end
+
+query PageSlice(skip: Int, take: Int) -> [Task]
+  Task.all
+    .where do |t| !t.archived end
+    .order(desc: true) do |t| t.priority end
+    .offset(skip)
+    .limit(take)
+end
+
+query SkipOnly(skip: Int) -> [Task]
+  Task.all
+    .order(desc: true) do |t| t.priority end
+    .offset(skip)
+end
+
+query ResidualPaged(skip: Int, take: Int) -> [Task]
+  Task.all
+    .where do |t| t.status == Status::Open && title_starts_a(t) end
+    .order do |t| t.title end
+    .offset(skip)
+    .limit(take)
+end
+
+query CountByAssignee(who: Option<String>) -> Int
+  Task.all
+    .where do |t| t.assignee == who end
+    .count
+end
+
+mutation RenameTask(t: Task, title: String)
+  t.update(title: title)
+end
+
+mutation SetStatus(t: Task, status: Status)
+  t.update(status: status)
+end
+
+server action RunQueries(skip: Int, take: Int) -> String
+  p1 = PageSlice(skip, take)
+  p2 = SkipOnly(skip)
+  p3 = ResidualPaged(0, 1)
+  c_none = CountByAssignee(None)
+  c_bob = CountByAssignee(Some("bob"))
+  c_open = Task.all.where do |t| t.status == Status::Open end.count
+  p1_t = p1.length > 0 ? p1[0].title : "empty"
+  p3_t = p3.length > 0 ? p3[0].title : "empty"
+  "p1=#{p1.length}:#{p1_t}|p2=#{p2.length}|p3=#{p3.length}:#{p3_t}|cn=#{c_none}|cb=#{c_bob}|co=#{c_open}"
+end
+
+policy RunQueries
+  allow Action::Call, for: Public
+end
+
+server action SignOut -> Unit
+  Session.revoke
+end
+
+policy SignOut
+  allow Action::Call, for: Public
+end
+
+seed Demo -> (u1: User, u2: User, t_open: Task, t_closed: Task)
+  u1 = ensure User(by: by_email, email: "alice@example.com")
+  u2 = ensure User(by: by_email, email: "bob@example.com")
+  t1 = ensure Task(by: id, id: Id.named("t1"), title: "Alpha", status: Status::Open, archived: false, assignee: None, priority: 30)
+  _t2 = ensure Task(by: id, id: Id.named("t2"), title: "Beta", status: Status::Open, archived: false, assignee: Some("bob"), priority: 20)
+  t3 = ensure Task(by: id, id: Id.named("t3"), title: "Gamma", status: Status::Closed, archived: false, assignee: Some("alice"), priority: 10)
+  _t4 = ensure Task(by: id, id: Id.named("t4"), title: "Apricot", status: Status::Open, archived: true, assignee: None, priority: 40)
+  _n1 = ensure SecretNote(by: id, id: Id.named("n1"), owner: u1, text: "a1")
+  _n2 = ensure SecretNote(by: id, id: Id.named("n2"), owner: u1, text: "a2")
+  _n3 = ensure SecretNote(by: id, id: Id.named("n3"), owner: u2, text: "b1")
+  (u1: u1, u2: u2, t_open: t1, t_closed: t3)
+end
+
+route "/counts" -> CountsPage
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+route "/all" -> AllTasksPage
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+route "/nulls" -> NullsPage
+  loading
+    P("...")
+  end
+  not_found
+    P("...")
+  end
+end
+
+view CountsPage
+  Main(Layout::Column) do
+    H1("#{ClosedBanner} Notes=#{MyNotesCount}")
+  end
+end
+
+view AllTasksPage
+  tasks = AllTasks
+  Main(Layout::Column) do
+    H1("Open=#{OpenCount}")
+    tasks.each do |t|
+      P(t.title)
+    end
+  end
+end
+
+view NullsPage
+  a = NotBobAndActive
+  u = UnassignedTasks
+  n = NotBobViaNeq
+  pg = PagedTasks(1, 2)
+  Main(Layout::Column) do
+    P("not_bob_active=#{a.length}|unassigned=#{u.length}|neq_bob=#{n.length}|paged=#{pg.length}")
+    pg.each do |t|
+      P("pg:#{t.title}")
+    end
+  end
+end
+"##,
+    )
+    .unwrap();
+
+    // 1. Build and inspect generated `server.mjs` SQL lowering.
+    let dist_dir = base.join("dist");
+    let build_out = Command::new(noon_bin())
+        .args([
+            "build",
+            app_path.to_str().unwrap(),
+            "-o",
+            dist_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "build failed:\n{}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let server_mjs = std::fs::read_to_string(dist_dir.join("server.mjs")).unwrap();
+    assert!(
+        server_mjs.contains("LIMIT ? OFFSET ?"),
+        "expected SQLite LIMIT ? OFFSET ? pushdown in server.mjs"
+    );
+    assert!(
+        server_mjs.contains("LIMIT -1 OFFSET ?"),
+        "expected SQLite LIMIT -1 OFFSET ? pushdown for offset-only query"
+    );
+    assert!(
+        server_mjs.contains("SELECT COUNT(*) AS count FROM task AS t WHERE t.assignee IS ?"),
+        "expected SQLite Option IS ? count pushdown in server.mjs"
+    );
+    assert!(
+        server_mjs.contains("t.archived = 0 AND t.assignee IS NOT ?"),
+        "expected De Morgan NULL-safe pushdown in server.mjs"
+    );
+
+    // 2. Drive end-to-end tests: scalar counts, session_changed aggregate clear,
+    //    O(delta) client relational_count, 3-valued NULL pushdown, offset/limit, and InvalidOffset trap.
+    let drive_path = base.join("slice2.drive");
+    std::fs::write(
+        &drive_path,
+        r##"
+seed 7
+clock 1764500000000
+run_seed Demo as d
+client alice as $d.u1
+connect alice /counts
+dom alice
+assert ssr_parity alice
+mutate alice SetStatus {"t":"$d.t_open","status":"Closed"}
+dom alice
+assert ssr_parity alice
+action alice SignOut {}
+connect alice /counts
+dom alice
+assert ssr_parity alice
+mutate alice SetStatus {"t":"$d.t_open","status":"Open"}
+client viewer as $d.u2
+connect viewer /all
+dom viewer
+assert ssr_parity viewer
+mutate viewer RenameTask {"t":"$d.t_closed","title":"Gamma Renamed"}
+derive_stats viewer OpenCount
+mutate viewer SetStatus {"t":"$d.t_closed","status":"Open"}
+derive_stats viewer OpenCount
+dom viewer
+assert ssr_parity viewer
+mutate viewer SetStatus {"t":"$d.t_closed","status":"Closed"}
+connect viewer /nulls
+dom viewer
+assert ssr_parity viewer
+quit
+"##,
+    )
+    .unwrap();
+
+    let drv = Command::new(noon_bin())
+        .args([
+            "drive",
+            app_path.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        drv.status.success(),
+        "drive failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&drv.stdout),
+        String::from_utf8_lossy(&drv.stderr)
+    );
+    let out = String::from_utf8_lossy(&drv.stdout);
+    // Initial scalar counts for alice: 1 Closed, 2 SecretNotes owned by alice
+    assert!(out.contains("Closed=1 Notes=2"), "initial counts:\n{out}");
+    // After toggling t_open -> Closed: Closed=2
+    assert!(out.contains("Closed=2 Notes=2"), "updated count:\n{out}");
+    // After SignOut: session_changed cleared aggregates and public sees Notes=0
+    assert!(
+        out.contains("Closed=2 Notes=0"),
+        "post-logout count:\n{out}"
+    );
+    // O(delta) OpenCount on /all: 3 Open initially, 0 recomps on closed rename, 4 Open after toggle
+    assert!(out.contains("Open=3"), "initial OpenCount:\n{out}");
+    assert!(
+        out.contains("derive_stats viewer OpenCount: recomputations=0 deltas=0"),
+        "expected 0 recomps on non-matching row update:\n{out}"
+    );
+    assert!(
+        out.contains("derive_stats viewer OpenCount: recomputations=1 deltas=1"),
+        "expected 1 delta on status toggle:\n{out}"
+    );
+    assert!(out.contains("Open=4"), "incremented OpenCount:\n{out}");
+    // 3-valued NULL pushdown & De Morgan on /nulls:
+    // NotBobAndActive = {Alpha, Gamma Renamed} (2)
+    // UnassignedTasks = {Alpha, Apricot} (2)
+    // NotBobViaNeq    = {Alpha, Apricot, Gamma Renamed} (3 — NULL matches `!= Some("bob")`!)
+    // PagedTasks(1,2) = [Alpha(30), Beta(20)] (2 — skipping Apricot(40))
+    assert!(
+        out.contains("not_bob_active=2|unassigned=2|neq_bob=3|paged=2"),
+        "null pushdown / paged check:\n{out}"
+    );
+    assert!(out.contains("pg:Alpha") && out.contains("pg:Beta"), "{out}");
+
+    // 3. Direct Node test of server-side SQL lowered queries + out-of-bounds offset + InvalidOffset trap.
+    let node_check = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ readFileSync }} from "node:fs";
+import {{ createSqliteHost }} from {host_url:?};
+import * as app from {srv_url:?};
+
+const schemaSql = readFileSync({sql_path:?}, "utf8");
+const host = createSqliteHost(":memory:", schemaSql, {{ seed: 7, startTimeMs: 1764500000000 }});
+await app.executeSeed(host, "Demo", {{}});
+
+const r1 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 1, take: 2 }}, schema_version: app.schemaVersion }});
+assert.equal(r1.body.status, "ok", JSON.stringify(r1));
+assert.equal(r1.body.value, "p1=2:Beta|p2=3|p3=1:Alpha|cn=2|cb=1|co=3");
+
+const r2 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 99, take: 2 }}, schema_version: app.schemaVersion }});
+assert.equal(r2.body.status, "ok", JSON.stringify(r2));
+assert.equal(r2.body.value, "p1=0:empty|p2=0|p3=1:Alpha|cn=2|cb=1|co=3");
+
+const r3 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: -1, take: 2 }}, schema_version: app.schemaVersion }});
+assert.ok(
+  r3.body.status !== "ok" && JSON.stringify(r3).includes("InvalidOffset"),
+  "expected InvalidOffset trap on negative offset, got: " + JSON.stringify(r3)
+);
+host.db.close();
+"#,
+        host_url = format!("file://{}", dist_dir.join("server_host.mjs").display()),
+        srv_url = format!("file://{}", dist_dir.join("server.mjs").display()),
+        sql_path = dist_dir.join("schema.sql").to_str().unwrap(),
+    );
+    let node_out = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &node_check,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        node_out.status.success(),
+        "node server query check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

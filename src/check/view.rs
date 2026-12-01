@@ -77,13 +77,19 @@ pub(crate) fn check_view_decl(
     let called_views = checker.called_views.clone();
     let called_derives = checker.called_derives.clone();
     let called_queries = checker.called_queries.clone();
+    let called_defs = checker.called_defs.clone();
     let read_tables = checker.read_tables.clone();
+    let direct_read_tables = checker.direct_read_tables.clone();
+    let read_columns = checker.read_columns.clone();
     drop(checker);
 
     tir.views[view_idx].called_views = called_views;
     tir.views[view_idx].called_derives = called_derives;
     tir.views[view_idx].called_queries = called_queries;
+    tir.views[view_idx].called_defs = called_defs;
     tir.views[view_idx].read_tables = read_tables;
+    tir.views[view_idx].direct_read_tables = direct_read_tables;
+    tir.views[view_idx].read_columns = read_columns;
 }
 
 pub(crate) fn check_view_block(
@@ -353,7 +359,7 @@ fn check_every_stmt(
     // 1. Resolve entity/scope target.
     let (entity_ty, target_ref, expected_scope) =
         if let Some(&s_idx) = checker.tir.scope_by_name.get(&entity.name) {
-            checker.read_tables.insert(TableRef::Scope(s_idx));
+            checker.record_direct_table_read(TableRef::Scope(s_idx));
             (Ty::Scope(s_idx), Some(TableRef::Scope(s_idx)), None)
         } else if let Some(&e_idx) = checker.tir.entity_by_name.get(&entity.name) {
             let tier = checker.tir.entities[e_idx].tier;
@@ -365,7 +371,7 @@ fn check_every_stmt(
                     Some("server entities are restricted to server-side `policy` and `predicate`"),
                 );
             }
-            checker.read_tables.insert(TableRef::Entity(e_idx));
+            checker.record_direct_table_read(TableRef::Entity(e_idx));
             (Ty::Entity(e_idx), Some(TableRef::Entity(e_idx)), sc)
         } else {
             checker.error(
@@ -472,7 +478,7 @@ fn check_every_stmt(
             );
             checker.error(msg, c.span, None);
         }
-        checker.read_tables.insert(TableRef::Component(c_idx));
+        checker.record_direct_table_read(TableRef::Component(c_idx));
         comp_tys.push(Ty::Component(c_idx));
     }
 
@@ -515,7 +521,7 @@ fn check_every_stmt(
                         None,
                     );
                 }
-                checker.read_tables.insert(TableRef::Component(c_idx));
+                checker.record_direct_table_read(TableRef::Component(c_idx));
                 Some(TableRef::Component(c_idx))
             } else if let Some(&t_idx) = checker.tir.tag_by_name.get(&f.name) {
                 let tag_target = checker.tir.tags[t_idx].target;
@@ -530,7 +536,7 @@ fn check_every_stmt(
                     );
                     checker.error(msg, f.span, None);
                 }
-                checker.read_tables.insert(TableRef::Tag(t_idx));
+                checker.record_direct_table_read(TableRef::Tag(t_idx));
                 Some(TableRef::Tag(t_idx))
             } else {
                 checker.error(

@@ -1,6 +1,6 @@
 //! Expression, statement, query, and pattern checker with visibility and purity enforcement.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, Expr, ExprKind, Pattern, PatternBinding,
@@ -169,12 +169,15 @@ pub(crate) struct ExprChecker<'a, 'e> {
     in_rel_where: bool,
     pub in_view_each_depth: usize,
     pub read_tables: HashSet<TableRef>,
+    pub direct_read_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
     pub written_tables: BTreeSet<TableRef>,
     pub applied_seeds: Vec<(usize, Span)>,
     pub called_predicates: Vec<(usize, Span)>,
     pub called_views: HashSet<usize>,
     pub called_derives: HashSet<usize>,
-    pub called_queries: HashSet<usize>,
+    pub called_queries: BTreeSet<usize>,
+    pub called_defs: BTreeSet<usize>,
     pub uses_viewer: bool,
     pub uses_client: bool,
     pub uses_password: bool,
@@ -199,12 +202,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             in_rel_where: false,
             in_view_each_depth: 0,
             read_tables: HashSet::new(),
+            direct_read_tables: HashSet::new(),
+            read_columns: BTreeMap::new(),
             written_tables: BTreeSet::new(),
             applied_seeds: Vec::new(),
             called_predicates: Vec::new(),
             called_views: HashSet::new(),
             called_derives: HashSet::new(),
-            called_queries: HashSet::new(),
+            called_queries: BTreeSet::new(),
+            called_defs: BTreeSet::new(),
             uses_viewer: false,
             uses_client: false,
             uses_password: false,
@@ -212,6 +218,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             uses_despawn: false,
             forbidden_schema_deps: HashSet::new(),
         }
+    }
+
+    pub fn record_direct_table_read(&mut self, tref: TableRef) {
+        self.read_tables.insert(tref);
+        self.direct_read_tables.insert(tref);
     }
 
     pub fn error(&mut self, msg: impl Into<String>, span: Span, label: Option<&str>) {
@@ -2333,6 +2344,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             Some("views, derives, policies, and synced mutations cannot call `client def`"),
                         );
                     }
+                    self.called_defs.insert(d_idx);
                     self.tir.zero_arg_def_calls.insert(expr.span, d_idx);
                     ret
                 } else if let Some(&p_idx) = self.tir.predicate_by_name.get(name) {
@@ -3278,7 +3290,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         return Ty::Error;
                     }
-                    self.check_column_read(&name, &cols, field)
+                    self.check_column_read(TableRef::Entity(u_idx), &name, &cols, field)
                 } else {
                     self.error(
                         "`Viewer` requires an `auth <UserEntity>` declaration",
@@ -3294,7 +3306,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 let cols = self.tir.scopes[*idx].columns.clone();
                 let name = self.tir.scopes[*idx].name.clone();
-                self.check_column_read(&name, &cols, field)
+                self.check_column_read(TableRef::Scope(*idx), &name, &cols, field)
             }
             (Ty::Entity(idx), _) => {
                 if field.name == "id" {
@@ -3302,6 +3314,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 if field.name == "scope" {
                     if let Some(sc) = self.tir.entities[*idx].scope {
+                        self.read_columns
+                            .entry(TableRef::Entity(*idx))
+                            .or_default()
+                            .insert("_scope".to_string());
                         return Ty::Scope(sc);
                     }
                     self.error(
@@ -3316,7 +3332,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 let cols = self.tir.entities[*idx].columns.clone();
                 let name = self.tir.entities[*idx].name.clone();
-                self.check_column_read(&name, &cols, field)
+                self.check_column_read(TableRef::Entity(*idx), &name, &cols, field)
             }
             (Ty::Component(idx), _) => {
                 if field.name == "entity" {
@@ -3324,7 +3340,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 let cols = self.tir.components[*idx].columns.clone();
                 let name = self.tir.components[*idx].name.clone();
-                self.check_column_read(&name, &cols, field)
+                self.check_column_read(TableRef::Component(*idx), &name, &cols, field)
             }
             (Ty::Struct(idx), _) => {
                 if let Some((_, ty, _)) = self.tir.structs[*idx]
@@ -3374,6 +3390,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
     fn check_column_read(
         &mut self,
+        tref: TableRef,
         table_name: &str,
         cols: &[ColumnInfo],
         field: &ast::Ident,
@@ -3389,6 +3406,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             return Ty::Error;
         };
+        self.read_columns
+            .entry(tref)
+            .or_default()
+            .insert(col.name.clone());
         match col.modifier {
             ast::ColumnModifier::Server if !self.kind.allows_server_reads() => {
                 self.error(
@@ -3949,7 +3970,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
             }
         }
-        self.read_tables.insert(TableRef::Tag(t_idx));
+        self.record_direct_table_read(TableRef::Tag(t_idx));
         Ty::Bool
     }
 
@@ -3998,7 +4019,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             );
             return Ty::Error;
         }
-        self.read_tables.insert(TableRef::Component(c_idx));
+        self.record_direct_table_read(TableRef::Component(c_idx));
         Ty::Option(Box::new(Ty::Component(c_idx)))
     }
 
@@ -4377,6 +4398,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
                 // Def / Client def call
                 if let Some(&d_idx) = self.tir.def_by_name.get(name) {
+                    self.called_defs.insert(d_idx);
                     let is_client = self.tir.defs[d_idx].client;
                     if is_client && !self.kind.allows_local_writes() {
                         self.error(
@@ -4584,7 +4606,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             return Ty::Error;
         };
 
-        self.read_tables.insert(tref);
+        self.record_direct_table_read(tref);
         let id_ty = self.check_expr(id, Some(&Ty::Id(tref)));
         if !id_ty.is_error() && id_ty != Ty::Id(tref) {
             self.error(
@@ -4623,7 +4645,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     cur = target;
                 }
                 ExprKind::Field { target, field }
-                    if matches!(field.name.as_str(), "all" | "first" | "any?") =>
+                    if matches!(field.name.as_str(), "all" | "first" | "any?" | "count") =>
                 {
                     steps.push(field.name.as_str());
                     cur = target;
@@ -4640,7 +4662,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 if self.tir.scope_by_name.contains_key(name)
                     || self.tir.entity_by_name.contains_key(name) =>
             {
-                matches!(first_step, "in" | "all" | "where" | "any?")
+                matches!(first_step, "in" | "all" | "where" | "any?" | "count")
             }
             ExprKind::TypeRef(name) if self.tir.derive_by_name.contains_key(name) => {
                 matches!(
@@ -4649,10 +4671,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         | "join"
                         | "order"
                         | "then_order"
+                        | "offset"
                         | "limit"
                         | "select"
                         | "first"
                         | "any?"
+                        | "count"
                 )
             }
             ExprKind::Call { callee, .. } => {
@@ -4665,10 +4689,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         | "join"
                         | "order"
                         | "then_order"
+                        | "offset"
                         | "limit"
                         | "select"
                         | "first"
                         | "any?"
+                        | "count"
                 )
             }
             _ => false,
@@ -4769,7 +4795,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     cur = target;
                 }
                 ExprKind::Field { target, field }
-                    if matches!(field.name.as_str(), "all" | "first" | "any?") =>
+                    if matches!(field.name.as_str(), "all" | "first" | "any?" | "count") =>
                 {
                     steps.push(ChainStep::Field {
                         name: field,
@@ -4862,7 +4888,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 let (source_kind, rty, tref, entity_scope) = if let Some(&s_idx) =
                     self.tir.scope_by_name.get(table_name)
                 {
-                    self.read_tables.insert(TableRef::Scope(s_idx));
+                    self.record_direct_table_read(TableRef::Scope(s_idx));
                     (
                         RelSourceKind::Scope(s_idx),
                         Ty::Scope(s_idx),
@@ -4881,7 +4907,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 Some("server entities are restricted to server-side `policy` and `predicate`"),
                             );
                     }
-                    self.read_tables.insert(TableRef::Entity(e_idx));
+                    self.record_direct_table_read(TableRef::Entity(e_idx));
                     (
                         RelSourceKind::Entity(e_idx),
                         Ty::Entity(e_idx),
@@ -5042,6 +5068,19 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             );
                         }
                     }
+                    step if step.name().name == "count" => {
+                        let hint = if entity_scope.is_some() {
+                            format!("use `{table_name}.in(scope).count`")
+                        } else {
+                            format!("use `{table_name}.all.count`")
+                        };
+                        self.error(
+                            format!("cannot call `.count` directly on `{table_name}`"),
+                            step.span(),
+                            Some(&hint),
+                        );
+                        return Ty::Error;
+                    }
                     step => {
                         self.error(
                             format!(
@@ -5157,11 +5196,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let mut out_row = row_ty;
         let mut seen_order = false;
         let mut last_was_order = false;
+        let mut seen_offset = false;
         let mut seen_limit = false;
         let mut seen_select = false;
         let mut seen_terminal = false;
         let mut is_first = false;
         let mut is_any = false;
+        let mut is_count = false;
         let mut rel_stages: Vec<RelStage> = Vec::new();
 
         for step in &steps[stage_start..] {
@@ -5170,7 +5211,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.error(
                     format!("cannot chain `.{mname}` after a terminal combinator"),
                     step.name().span,
-                    Some("`.first` and `.any?` must be the final stage of a query"),
+                    Some("`.first`, `.any?`, and `.count` must be the final stage of a query"),
                 );
                 continue;
             }
@@ -5182,6 +5223,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             "`.where` cannot follow `.limit`",
                             step.name().span,
                             Some("only `.select` and `.first` may follow `.limit`"),
+                        );
+                    } else if seen_offset {
+                        self.error(
+                            "`.where` cannot follow `.offset`",
+                            step.name().span,
+                            Some("only `.limit`, `.select`, and `.first` may follow `.offset`"),
                         );
                     }
                     last_was_order = false;
@@ -5234,9 +5281,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                 }
                 "join" => {
-                    if seen_limit || seen_select {
+                    if seen_offset || seen_limit || seen_select {
                         self.error(
-                            "`.join` cannot follow `.limit` or `.select`",
+                            "`.join` cannot follow `.offset`, `.limit`, or `.select`",
                             step.name().span,
                             None,
                         );
@@ -5274,7 +5321,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         continue;
                     };
                     let (jty, jtref) = if let Some(&s_idx) = self.tir.scope_by_name.get(jname) {
-                        self.read_tables.insert(TableRef::Scope(s_idx));
+                        self.record_direct_table_read(TableRef::Scope(s_idx));
                         (Ty::Scope(s_idx), Some(TableRef::Scope(s_idx)))
                     } else if let Some(&e_idx) = self.tir.entity_by_name.get(jname) {
                         if self.tir.entities[e_idx].tier == ast::StorageTier::Server
@@ -5286,7 +5333,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 None,
                             );
                         }
-                        self.read_tables.insert(TableRef::Entity(e_idx));
+                        self.record_direct_table_read(TableRef::Entity(e_idx));
                         (Ty::Entity(e_idx), Some(TableRef::Entity(e_idx)))
                     } else if let Some(&c_idx) = self.tir.component_by_name.get(jname) {
                         if self.tir.components[c_idx].tier == ast::StorageTier::Server
@@ -5298,7 +5345,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                 None,
                             );
                         }
-                        self.read_tables.insert(TableRef::Component(c_idx));
+                        self.record_direct_table_read(TableRef::Component(c_idx));
                         (Ty::Component(c_idx), Some(TableRef::Component(c_idx)))
                     } else {
                         self.error(
@@ -5346,6 +5393,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             format!("`.{mname}` cannot follow `.limit`"),
                             step.name().span,
                             Some("only `.select` and `.first` may follow `.limit`"),
+                        );
+                    } else if seen_offset {
+                        self.error(
+                            format!("`.{mname}` cannot follow `.offset`"),
+                            step.name().span,
+                            Some("place `.order` before `.offset` and `.limit`"),
                         );
                     }
                     if mname == "order" {
@@ -5519,6 +5572,58 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             });
                         }
                     }
+                }
+                "offset" => {
+                    if seen_limit {
+                        self.error(
+                            "`.offset` cannot follow `.limit`",
+                            step.name().span,
+                            Some("place `.offset(...)` before `.limit(...)`"),
+                        );
+                    }
+                    if seen_offset {
+                        self.error("duplicate `.offset` in query chain", step.name().span, None);
+                    }
+                    if seen_select {
+                        self.error(
+                            "`.offset` cannot follow `.select`",
+                            step.name().span,
+                            Some("place `.offset(...)` before `.select`"),
+                        );
+                    }
+                    seen_offset = true;
+                    last_was_order = false;
+                    let ChainStep::Call { args, span, .. } = step else {
+                        self.error(
+                            "`.offset(n)` expects 1 positional `Int` argument",
+                            step.span(),
+                            None,
+                        );
+                        continue;
+                    };
+                    if args.len() != 1 || args[0].name.is_some() {
+                        self.error(
+                            "`.offset(n)` expects 1 positional `Int` argument",
+                            *span,
+                            None,
+                        );
+                        continue;
+                    }
+                    let cty = self.check_expr(&args[0].value, Some(&Ty::Int));
+                    if !cty.is_error() && cty != Ty::Int {
+                        self.error(
+                            format!(
+                                "`.offset` requires `Int`, found `{}`",
+                                cty.display(self.tir)
+                            ),
+                            args[0].value.span,
+                            None,
+                        );
+                    }
+                    rel_stages.push(RelStage::Offset {
+                        count: args[0].value.clone(),
+                        span: *span,
+                    });
                 }
                 "limit" => {
                     if seen_limit {
@@ -5731,6 +5836,56 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                     }
                 }
+                "count" => {
+                    if matches!(self.kind, ContextKind::Policy | ContextKind::Predicate) {
+                        self.error(
+                            "`.count` is not allowed in `policy` or `predicate`",
+                            step.name().span,
+                            Some("use `.any?` in `policy` and `predicate`"),
+                        );
+                    }
+                    if seen_order || seen_offset || seen_limit || seen_select {
+                        self.error(
+                            "`.count` cannot follow `.order`, `.offset`, `.limit`, or `.select`",
+                            step.name().span,
+                            Some("remove ordering/slicing/projection before `.count`, or use `.length` on the resulting list"),
+                        );
+                    }
+                    match step {
+                        ChainStep::Field { .. } => {}
+                        ChainStep::Call {
+                            args,
+                            empty_parens,
+                            span,
+                            ..
+                        } => {
+                            if let Some(ep) = empty_parens {
+                                self.error(
+                                    "unexpected `()` after `.count`",
+                                    *ep,
+                                    Some("write `.count` without `()`"),
+                                );
+                            } else if !args.is_empty() {
+                                self.error(
+                                    "`.count` takes no arguments",
+                                    *span,
+                                    Some("write `.count` without `()`"),
+                                );
+                            }
+                        }
+                        ChainStep::Block { span, .. } => {
+                            self.error(
+                                "`.count` does not take a `do ... end` block",
+                                *span,
+                                Some("write `.count` without `()`"),
+                            );
+                        }
+                    }
+                    is_count = true;
+                    seen_terminal = true;
+                    last_was_order = false;
+                    rel_stages.push(RelStage::Count { span: step.span() });
+                }
                 other => {
                     self.error(
                         format!("unknown relational combinator `.{other}`"),
@@ -5750,12 +5905,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 row_ty: out_row.clone(),
                 is_any,
                 is_first,
+                is_count,
                 span: expr.span,
             },
         );
 
         if is_any {
             Ty::Bool
+        } else if is_count {
+            Ty::Int
         } else if is_first {
             Ty::Option(Box::new(out_row))
         } else {
@@ -5901,7 +6059,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         self.error(msg, fspan, None);
                     }
-                    self.read_tables.insert(TableRef::Component(c_idx));
+                    self.record_direct_table_read(TableRef::Component(c_idx));
                     Some(TableRef::Component(c_idx))
                 } else if let Some(&t_idx) = self.tir.tag_by_name.get(fname) {
                     let (tag_tier, tag_target) =
@@ -5924,7 +6082,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         self.error(msg, fspan, None);
                     }
-                    self.read_tables.insert(TableRef::Tag(t_idx));
+                    self.record_direct_table_read(TableRef::Tag(t_idx));
                     Some(TableRef::Tag(t_idx))
                 } else {
                     self.error(
@@ -6672,10 +6830,12 @@ fn is_relational_method_name(name: &str) -> bool {
             | "join"
             | "order"
             | "then_order"
+            | "offset"
             | "limit"
             | "select"
             | "first"
             | "any?"
+            | "count"
     )
 }
 
@@ -6695,12 +6855,17 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
                 cur = target;
             }
             ExprKind::MethodCall { target, method, .. }
-                if matches!(method.name.as_str(), "in" | "all" | "limit" | "first") =>
+                if matches!(
+                    method.name.as_str(),
+                    "in" | "all" | "offset" | "limit" | "first" | "count"
+                ) =>
             {
                 steps.push(method.name.as_str());
                 cur = target;
             }
-            ExprKind::Field { target, field } if matches!(field.name.as_str(), "all" | "first") => {
+            ExprKind::Field { target, field }
+                if matches!(field.name.as_str(), "all" | "first" | "count") =>
+            {
                 steps.push(field.name.as_str());
                 cur = target;
             }
@@ -6715,7 +6880,7 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
         ExprKind::TypeRef(name)
             if tir.scope_by_name.contains_key(name) || tir.entity_by_name.contains_key(name) =>
         {
-            matches!(first_step, "in" | "all" | "where")
+            matches!(first_step, "in" | "all" | "where" | "count")
         }
         ExprKind::TypeRef(name) => {
             if let Some(&d_idx) = tir.derive_by_name.get(name)
@@ -6723,7 +6888,15 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
             {
                 matches!(
                     first_step,
-                    "where" | "join" | "order" | "then_order" | "limit" | "select" | "first"
+                    "where"
+                        | "join"
+                        | "order"
+                        | "then_order"
+                        | "offset"
+                        | "limit"
+                        | "select"
+                        | "first"
+                        | "count"
                 )
             } else {
                 false
@@ -6736,7 +6909,15 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
             {
                 matches!(
                     first_step,
-                    "where" | "join" | "order" | "then_order" | "limit" | "select" | "first"
+                    "where"
+                        | "join"
+                        | "order"
+                        | "then_order"
+                        | "offset"
+                        | "limit"
+                        | "select"
+                        | "first"
+                        | "count"
                 )
             } else {
                 false

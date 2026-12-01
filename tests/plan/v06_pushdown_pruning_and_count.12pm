@@ -1,0 +1,137 @@
+enum Status
+  Open
+  Review
+  Closed
+end
+
+synced entity User
+  name: String
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+synced entity Project
+  title: String
+  secret_note: String
+  index by_title(title)
+end
+
+policy Project
+  allow Action::Read, for: Public
+end
+
+synced entity Task
+  project: Project
+  title: String
+  status: Status
+  archived: Bool = false
+  assignee: Option<String> = None
+  priority: Int = 0
+  index by_project(project)
+  index by_status(status)
+  index by_status_prio(status, priority)
+end
+
+policy Task
+  allow Action::Read, for: Public
+end
+
+synced component Details, on: Task
+  summary: String
+  long_body: String
+end
+
+synced component Flagged, on: Task
+  reason: String
+end
+
+synced component UnusedComp, on: Task
+  blob: String
+end
+
+synced entity PrivateNote
+  owner: User
+  body: String
+end
+
+policy PrivateNote
+  allow Action::Read, for: Viewer do |viewer, n|
+    n.owner == viewer.id
+  end
+end
+
+client resource Filters
+  min_priority: Int = 0
+end
+
+def read_summary(t: Task) -> String
+  case t.get(Details)
+  when Some(d) then d.summary
+  when None then ""
+  end
+end
+
+derive ProjectTasks(p: Project)
+  Task.all
+    .where do |t| t.project == p && !t.archived && t.priority >= Filters.min_priority end
+    .order do |t| t.title end
+end
+
+derive ActiveStatusTasks
+  Task.all
+    .where do |t| t.status == Status::Open || t.status == Status::Review end
+    .order(desc: true) do |t| t.priority end
+end
+
+derive ClosedCount -> Int
+  Task.all
+    .where do |t| t.status == Status::Closed end
+    .count
+end
+
+derive MyNoteCount -> Int
+  PrivateNote.all.count
+end
+
+route "/projects/:p" -> ProjectDetail(p: Project)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+route "/dashboard" -> Dashboard
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view ProjectDetail(p: Project)
+  tasks = ProjectTasks(p)
+  Main(Layout::Column) do
+    H1(p.title)
+    tasks.each do |t|
+      flag_mark = t.get(Flagged) != None ? "*" : ""
+      P("#{t.title}: #{read_summary(t)}#{flag_mark}")
+    end
+  end
+end
+
+view Dashboard
+  active = ActiveStatusTasks
+  Main(Layout::Column) do
+    H1("Closed: #{ClosedCount} Notes: #{MyNoteCount}")
+    active.each do |t|
+      P(t.title)
+    end
+  end
+end

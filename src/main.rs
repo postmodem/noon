@@ -14,6 +14,7 @@ mod plan;
 mod rir;
 mod sha256;
 mod source;
+mod sql_pred;
 mod style;
 mod tir;
 mod vir;

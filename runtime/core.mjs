@@ -143,6 +143,13 @@ export function checkLimit(n) {
   return n;
 }
 
+export function checkOffset(n) {
+  if (!Number.isInteger(n) || n < 0) {
+    throw new NoonTrap("InvalidOffset");
+  }
+  return n;
+}
+
 // Base-62 printable ASCII in strict code-point order: '0'..'9' < 'A'..'Z' < 'a'..'z'.
 const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const B62_LEN = B62.length;

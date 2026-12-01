@@ -1,14 +1,18 @@
 //! Shared `.12pm` → ESM JavaScript emitter for expressions, statements, policies,
 //! mutations, server queries, and incremental client derives.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, ColumnModifier, Expr, ExprKind, NullsOrder,
     Pattern, PatternBinding, PatternKind, PolicyAction, PolicyAudience, PolicyDecl, PolicyEffect,
     Stmt, StmtKind, StorageTier, StyleEntry, TagTier, UnaryOp,
 };
-use crate::rir::{RirProgram, SliceScopeBinding, sql_table_name};
+use crate::rir::{RirProgram, RouteSliceKind, SliceScopeBinding, sql_table_name};
+use crate::sql_pred::{
+    SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, render_sql_pred,
+    simplify_pred,
+};
 use crate::tir::{
     CheckedStyle, ColumnInfo, DeriveKind, EnsureLookup, EntityOp, PolicyTarget, RelOrderKey,
     RelSourceKind, RelStage, RelationalQuery, TableRef, TirProgram, Ty,
@@ -409,13 +413,36 @@ impl<'a> JsEmitter<'a> {
                 }) = decl.body.stmts.first()
                     && let Some(rq) = self.tir.relational_queries.get(&expr.span).cloned()
                 {
-                    let spec_js = self.emit_client_relational_derive_spec(&rq, info.uses_viewer);
-                    out.push_str(&format!(
-                        "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalRelationalDerive({:?}, __key, {spec_js});\n}}\n\n",
-                        info.name,
-                        param_names.join(", "),
-                        info.name
-                    ));
+                    let can_incremental_count = rq.is_count
+                        && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
+                        && self.upstream_emits_row_deltas(&rq.source.kind);
+                    if can_incremental_count {
+                        let spec_js = self.emit_client_relational_count_spec(&rq, info.uses_viewer);
+                        out.push_str(&format!(
+                            "function derive_{}({}) {{\n  const __key = {key_expr};\n  if (__store.hasAggregate(__key)) return __store.evalAggregateDerive({:?}, __key);\n  return __store.evalRelationalCountDerive({:?}, __key, {spec_js});\n}}\n\n",
+                            info.name,
+                            param_names.join(", "),
+                            info.name,
+                            info.name
+                        ));
+                    } else {
+                        let spec_js =
+                            self.emit_client_relational_derive_spec(&rq, info.uses_viewer);
+                        let agg_check = if rq.is_count {
+                            format!(
+                                "  if (__store.hasAggregate(__key)) return __store.evalAggregateDerive({:?}, __key);\n",
+                                info.name
+                            )
+                        } else {
+                            String::new()
+                        };
+                        out.push_str(&format!(
+                            "function derive_{}({}) {{\n  const __key = {key_expr};\n{agg_check}  return __store.evalRelationalDerive({:?}, __key, {spec_js});\n}}\n\n",
+                            info.name,
+                            param_names.join(", "),
+                            info.name
+                        ));
+                    }
                 }
             } else {
                 // Compute derive: collect upstream derive keys used by this derive.
@@ -569,10 +596,12 @@ impl<'a> JsEmitter<'a> {
             matches!(
                 s,
                 RelStage::Join { .. }
+                    | RelStage::Offset { .. }
                     | RelStage::Limit { .. }
                     | RelStage::Select { .. }
                     | RelStage::First { .. }
                     | RelStage::Any { .. }
+                    | RelStage::Count { .. }
             )
         });
 
@@ -630,13 +659,153 @@ impl<'a> JsEmitter<'a> {
             .iter()
             .any(|s| matches!(s, RelStage::Select { .. }));
         let has_join = rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }));
-        let no_id_rows = rq.is_first || rq.is_any || has_select || has_join;
+        let no_id_rows = rq.is_first || rq.is_any || rq.is_count || has_select || has_join;
         let compute_body =
             self.emit_relational_pipeline_body(rq, &fetch_rows_js, &source_filters, &row_ty, false);
 
         format!(
             "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    extraTables: [{}],\n    usesLocal: {uses_local},\n    usesViewer: {uses_viewer},\n    fullRecompute: true,\n    noIdRows: {no_id_rows},\n    matches() {{ return true; }},\n    compare: null,\n    computeFull(__store) {{\n{compute_body}\n    }},\n  }}",
             extra_tables.join(", ")
+        )
+    }
+
+    fn upstream_emits_row_deltas(&self, kind: &RelSourceKind) -> bool {
+        match kind {
+            RelSourceKind::Entity(_) | RelSourceKind::Scope(_) => true,
+            RelSourceKind::Derive { idx, .. } => {
+                let dname = &self.tir.derives[*idx].name;
+                for item in &self.tir.ast.items {
+                    if let ast::ItemKind::Derive(d) = &item.kind
+                        && &d.name.name == dname
+                        && let Some(Stmt {
+                            kind: StmtKind::Expr(expr),
+                            ..
+                        }) = d.body.stmts.first()
+                        && let Some(up_rq) = self.tir.relational_queries.get(&expr.span)
+                    {
+                        let up_has_no_id = up_rq.is_first
+                            || up_rq.is_any
+                            || up_rq.is_count
+                            || up_rq.stages.iter().any(|s| {
+                                matches!(s, RelStage::Join { .. } | RelStage::Select { .. })
+                            });
+                        return !up_has_no_id;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    fn emit_client_relational_count_spec(
+        &mut self,
+        rq: &RelationalQuery,
+        uses_viewer: bool,
+    ) -> String {
+        let (source_table_js, source_derive_key_js, fetch_rows_js, row_ty) = match &rq.source.kind {
+            RelSourceKind::Entity(e_idx) => {
+                let ename = self.tir.entities[*e_idx].name.clone();
+                (
+                    format!("{ename:?}"),
+                    "null".to_string(),
+                    format!("__store.getRows({ename:?})"),
+                    Ty::Entity(*e_idx),
+                )
+            }
+            RelSourceKind::Scope(s_idx) => {
+                let sname = self.tir.scopes[*s_idx].name.clone();
+                (
+                    format!("{sname:?}"),
+                    "null".to_string(),
+                    format!("__store.getRows({sname:?})"),
+                    Ty::Scope(*s_idx),
+                )
+            }
+            RelSourceKind::Derive { idx, args } => {
+                let target = self.tir.derives[*idx].name.clone();
+                let params = self.tir.derives[*idx].params.clone();
+                let ordered = self.order_call_args(&params, args);
+                let mut key_parts = vec![format!("{target:?}")];
+                for a in &ordered {
+                    key_parts.push(format!("idOf({a})"));
+                }
+                let mut call_args = vec!["__store".to_string()];
+                call_args.extend(ordered);
+                let inner_ty = match &self.tir.derives[*idx].ret {
+                    Ty::List(inner) => (**inner).clone(),
+                    other => other.clone(),
+                };
+                (
+                    "null".to_string(),
+                    format!("[{}].join(\":\")", key_parts.join(", ")),
+                    format!("derive_{target}({})", call_args.join(", ")),
+                    inner_ty,
+                )
+            }
+        };
+
+        let mut uses_local = false;
+        let mut filter_conds = Vec::new();
+        if let Some(sc_expr) = &rq.source.scope {
+            let sc_js = self.emit_expr(sc_expr);
+            filter_conds.push(format!(
+                "(__row._scope === undefined || __row._scope === idOf({sc_js}))"
+            ));
+        }
+        for &wf in &rq.source.with_filters {
+            match wf {
+                TableRef::Tag(t_idx) => {
+                    let tname = &self.tir.tags[t_idx].name;
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
+                        uses_local = true;
+                        filter_conds.push(format!("__store.hasLocalTag({tname:?}, __row.id)"));
+                    } else {
+                        filter_conds.push(format!("Boolean(__row.has_{tname})"));
+                    }
+                }
+                TableRef::Component(c_idx) => {
+                    let cname = &self.tir.components[c_idx].name;
+                    filter_conds.push(format!("__row.__comp_{cname} != null"));
+                }
+                _ => {}
+            }
+        }
+        for &wof in &rq.source.without_filters {
+            match wof {
+                TableRef::Tag(t_idx) => {
+                    let tname = &self.tir.tags[t_idx].name;
+                    if self.tir.tags[t_idx].tier == TagTier::Client {
+                        uses_local = true;
+                        filter_conds.push(format!("!__store.hasLocalTag({tname:?}, __row.id)"));
+                    } else {
+                        filter_conds.push(format!("!__row.has_{tname}"));
+                    }
+                }
+                TableRef::Component(c_idx) => {
+                    let cname = &self.tir.components[c_idx].name;
+                    filter_conds.push(format!("__row.__comp_{cname} == null"));
+                }
+                _ => {}
+            }
+        }
+        for st in &rq.stages {
+            if let RelStage::Where { params, cond, .. } = st {
+                let p = params.first().map(String::as_str).unwrap_or("__r");
+                self.push_vars();
+                self.bind_var(p, row_ty.clone());
+                let c_js = self.emit_expr(cond);
+                self.pop_vars();
+                filter_conds.push(format!("(({p}) => ({c_js}))(__row)"));
+            }
+        }
+        let match_expr = if filter_conds.is_empty() {
+            "true".to_string()
+        } else {
+            filter_conds.join(" && ")
+        };
+
+        format!(
+            "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    usesLocal: {uses_local},\n    usesViewer: {uses_viewer},\n    matches(__row, __store) {{ return {match_expr}; }},\n    fetchSource(__store) {{ return {fetch_rows_js}; }},\n  }}"
         )
     }
 
@@ -770,6 +939,16 @@ impl<'a> JsEmitter<'a> {
                     ));
                     sorted = true;
                 }
+                RelStage::Offset { count, .. } => {
+                    if !sorted && !projected {
+                        out.push_str(tie_break_sort);
+                        sorted = true;
+                    }
+                    let n_js = self.emit_expr(count);
+                    out.push_str(&format!(
+                        "      __rows = __rows.slice(checkOffset({n_js}));\n"
+                    ));
+                }
                 RelStage::Limit { count, .. } => {
                     if !sorted && !projected {
                         out.push_str(tie_break_sort);
@@ -837,6 +1016,10 @@ impl<'a> JsEmitter<'a> {
                     }
                     return out;
                 }
+                RelStage::Count { .. } => {
+                    out.push_str("      return __rows.length;\n");
+                    return out;
+                }
             }
         }
 
@@ -851,12 +1034,70 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
+    fn emit_sql_val_raw_js(&self, sv: &SqlVal) -> String {
+        match sv {
+            SqlVal::Int(n) => n.to_string(),
+            SqlVal::Float(f) => format!("floatCanon({f:?})"),
+            SqlVal::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+            SqlVal::Str(s) => format!("{s:?}"),
+            SqlVal::RouteParam {
+                param_name, col, ..
+            } => match col {
+                None => format!("__param_{param_name}"),
+                Some(c) => format!("__param_{param_name}.{c}"),
+            },
+            SqlVal::QueryParam { name, col, .. } => match col {
+                None => name.clone(),
+                Some(c) => format!("{name}.{c}"),
+            },
+            SqlVal::Const { const_idx, .. } => self.tir.consts[*const_idx].name.clone(),
+        }
+    }
+
+    fn emit_sql_val_bind_js(&self, sv: &SqlVal) -> String {
+        let raw = self.emit_sql_val_raw_js(sv);
+        let ty = match sv {
+            SqlVal::Int(_) => return raw,
+            SqlVal::Float(_) => return raw,
+            SqlVal::Bool(b) => return if *b { "1".to_string() } else { "0".to_string() },
+            SqlVal::Str(_) => return raw,
+            SqlVal::RouteParam { ty, .. }
+            | SqlVal::QueryParam { ty, .. }
+            | SqlVal::Const { ty, .. } => ty,
+        };
+        match ty {
+            Ty::Bool => format!("(({raw}) ? 1 : 0)"),
+            Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool) => {
+                format!("((__v) => __v === null ? null : (__v ? 1 : 0))({raw})")
+            }
+            Ty::Entity(_) | Ty::Scope(_) | Ty::Id(_) => format!("idOf({raw})"),
+            Ty::Option(inner)
+                if matches!(inner.as_ref(), Ty::Entity(_) | Ty::Scope(_) | Ty::Id(_)) =>
+            {
+                format!("((__v) => __v === null ? null : idOf(__v))({raw})")
+            }
+            _ => raw,
+        }
+    }
+
     fn emit_server_relational_query(&mut self, rq: &RelationalQuery) -> String {
+        let is_server = self.side == EmitSide::Server && !self.in_view_or_compute;
+
+        // Server-side SQL pushdown for direct Scope/Entity relational queries.
+        if is_server
+            && matches!(
+                rq.source.kind,
+                RelSourceKind::Entity(_) | RelSourceKind::Scope(_)
+            )
+        {
+            return self.emit_server_sql_lowered_query(rq);
+        }
+
         let (fetch_rows_js, row_ty) = match &rq.source.kind {
             RelSourceKind::Entity(e_idx) => {
                 let ename = self.tir.entities[*e_idx].name.clone();
                 let esql = sql_table_name(&ename);
-                if self.side == EmitSide::Server && !self.in_view_or_compute {
+                if is_server {
                     (
                         format!("__srvAllRows(__host, {esql:?}, {ename:?})"),
                         Ty::Entity(*e_idx),
@@ -868,7 +1109,7 @@ impl<'a> JsEmitter<'a> {
             RelSourceKind::Scope(s_idx) => {
                 let sname = self.tir.scopes[*s_idx].name.clone();
                 let ssql = sql_table_name(&sname);
-                if self.side == EmitSide::Server && !self.in_view_or_compute {
+                if is_server {
                     (
                         format!("__srvAllRows(__host, {ssql:?}, {sname:?})"),
                         Ty::Scope(*s_idx),
@@ -884,7 +1125,7 @@ impl<'a> JsEmitter<'a> {
                     Ty::List(inner) => (**inner).clone(),
                     other => other.clone(),
                 };
-                if self.side == EmitSide::Server && !self.in_view_or_compute {
+                if is_server {
                     let mut call_args = vec!["__host".to_string(), "__viewer".to_string()];
                     call_args.extend(self.order_call_args(&params, args));
                     (
@@ -902,7 +1143,6 @@ impl<'a> JsEmitter<'a> {
             }
         };
 
-        let is_server = self.side == EmitSide::Server && !self.in_view_or_compute;
         let mut source_filters = Vec::new();
         if let Some(sc_expr) = &rq.source.scope {
             let sc_js = self.emit_expr(sc_expr);
@@ -976,6 +1216,340 @@ impl<'a> JsEmitter<'a> {
             &row_ty,
             is_server,
         );
+        format!("(() => {{\n{body}\n    }})()")
+    }
+
+    fn emit_server_sql_lowered_query(&mut self, rq: &RelationalQuery) -> String {
+        let (tref, table_name, sql_tbl, row_ty) = match rq.source.kind {
+            RelSourceKind::Entity(e_idx) => {
+                let name = self.tir.entities[e_idx].name.clone();
+                let sql = sql_table_name(&name);
+                (TableRef::Entity(e_idx), name, sql, Ty::Entity(e_idx))
+            }
+            RelSourceKind::Scope(s_idx) => {
+                let name = self.tir.scopes[s_idx].name.clone();
+                let sql = sql_table_name(&name);
+                (TableRef::Scope(s_idx), name, sql, Ty::Scope(s_idx))
+            }
+            _ => unreachable!(),
+        };
+
+        // Build `SubstEnv` from all in-scope variables (enclosing query/action/seed/backfill params & locals).
+        let mut env = SubstEnv::new();
+        for scope in &self.var_types {
+            for (vname, vty) in scope {
+                env.insert(
+                    vname.clone(),
+                    SubstVal::Sql(SqlVal::QueryParam {
+                        name: vname.clone(),
+                        col: None,
+                        ty: vty.clone(),
+                    }),
+                );
+            }
+        }
+
+        let mut preds = Vec::new();
+        let mut exact_all_filters = true;
+        for &wf in &rq.source.with_filters {
+            match wf {
+                TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
+                    preds.push(SqlPred::HasTag(t_idx));
+                }
+                TableRef::Component(c_idx)
+                    if self.tir.components[c_idx].tier == StorageTier::Synced =>
+                {
+                    preds.push(SqlPred::HasComp(c_idx));
+                }
+                _ => {
+                    exact_all_filters = false;
+                }
+            }
+        }
+        for &wof in &rq.source.without_filters {
+            match wof {
+                TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
+                    preds.push(SqlPred::WithoutTag(t_idx));
+                }
+                TableRef::Component(c_idx)
+                    if self.tir.components[c_idx].tier == StorageTier::Synced =>
+                {
+                    preds.push(SqlPred::WithoutComp(c_idx));
+                }
+                _ => {
+                    exact_all_filters = false;
+                }
+            }
+        }
+
+        let has_join = rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }));
+        for st in &rq.stages {
+            match st {
+                RelStage::Join { .. } => break,
+                RelStage::Where { params, cond, .. } => {
+                    let row_param = params.first().map(String::as_str).unwrap_or("__r");
+                    let (p, ex) = extract_sql_pred(self.tir, row_param, tref, &env, cond);
+                    preds.push(p);
+                    if !ex {
+                        exact_all_filters = false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let pushed_pred = simplify_pred(SqlPred::And(preds));
+
+        let mut pred_tags = BTreeSet::new();
+        let mut pred_comps = BTreeSet::new();
+        collect_pred_joins(&pushed_pred, &mut pred_tags, &mut pred_comps);
+
+        let mut joins_sql = String::new();
+        for t_idx in pred_tags {
+            let t_sql = sql_table_name(&self.tir.tags[t_idx].name);
+            joins_sql.push_str(&format!(
+                " LEFT JOIN {t_sql} AS tag_{t_sql} ON tag_{t_sql}.entity_id = t.id"
+            ));
+        }
+        for c_idx in pred_comps {
+            let c_sql = sql_table_name(&self.tir.components[c_idx].name);
+            joins_sql.push_str(&format!(
+                " LEFT JOIN {c_sql} AS comp_{c_sql} ON comp_{c_sql}.entity_id = t.id"
+            ));
+        }
+
+        let mut where_parts = Vec::new();
+        let mut bind_exprs = Vec::new();
+        if let Some(sc_expr) = &rq.source.scope {
+            let sc_js = self.emit_expr(sc_expr);
+            where_parts.push("t._scope = ?".to_string());
+            bind_exprs.push(format!("idOf({sc_js})"));
+        }
+        if !pushed_pred.is_true() {
+            let (pred_sql, pred_binds) = render_sql_pred(self.tir, &pushed_pred, "t");
+            where_parts.push(pred_sql);
+            for b in pred_binds {
+                bind_exprs.push(self.emit_sql_val_bind_js(&b));
+            }
+        }
+        let where_clause = if where_parts.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", where_parts.join(" AND "))
+        };
+
+        // Case 1: Pure SQL `SELECT COUNT(*)` when 100% of filters lowered and no `.join`.
+        if rq.is_count && exact_all_filters && !has_join {
+            let sql =
+                format!("SELECT COUNT(*) AS count FROM {sql_tbl} AS t{joins_sql}{where_clause}");
+            return format!(
+                "(() => {{ const __c = __host.sql.get({sql:?}, [{}]); return __c ? Number(__c.count) : 0; }})()",
+                bind_exprs.join(", ")
+            );
+        }
+
+        // Check if all `.order` keys (if any) lower cleanly to SQL columns.
+        let cols = self.tir.table_columns(tref);
+        let mut all_order_sql = true;
+        let mut sql_order_parts: Vec<String> = Vec::new();
+        let mut offset_expr: Option<&Expr> = None;
+        let mut limit_expr: Option<&Expr> = None;
+        type SelectStageRef<'s> = (&'s [String], &'s [(String, Expr)]);
+        let mut select_stage: Option<SelectStageRef<'_>> = None;
+        let mut any_stage: Option<(&[String], Option<&Expr>)> = None;
+
+        for st in &rq.stages {
+            match st {
+                RelStage::Order { keys, .. } => {
+                    for k in keys {
+                        if let ExprKind::Field { target, field } = &k.expr.kind
+                            && let ExprKind::Var(p) = &target.kind
+                            && k.params.first().is_some_and(|fp| fp == p)
+                            && (field.name == "id" || cols.iter().any(|c| c.name == field.name))
+                        {
+                            let nullable = cols
+                                .iter()
+                                .find(|c| c.name == field.name)
+                                .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                            let d = if k.desc { "DESC" } else { "ASC" };
+                            let is_str = field.name == "id"
+                                || cols.iter().any(|c| {
+                                    if c.name != field.name {
+                                        return false;
+                                    }
+                                    let inner = match &c.ty {
+                                        Ty::Option(i) => i.as_ref(),
+                                        other => other,
+                                    };
+                                    matches!(
+                                        inner,
+                                        Ty::String | Ty::OrderKey | Ty::Id(_) | Ty::Enum(_)
+                                    )
+                                });
+                            let collate = if is_str { " COLLATE BINARY" } else { "" };
+                            let nulls_sql = match k.nulls.or(if nullable {
+                                Some(NullsOrder::Last)
+                            } else {
+                                None
+                            }) {
+                                Some(NullsOrder::First) => " NULLS FIRST",
+                                Some(NullsOrder::Last) => " NULLS LAST",
+                                None => "",
+                            };
+                            sql_order_parts
+                                .push(format!("t.{}{collate} {d}{nulls_sql}", field.name));
+                        } else {
+                            all_order_sql = false;
+                        }
+                    }
+                }
+                RelStage::Offset { count, .. } => offset_expr = Some(count),
+                RelStage::Limit { count, .. } => limit_expr = Some(count),
+                RelStage::Select { params, fields, .. } => select_stage = Some((params, fields)),
+                RelStage::Any { params, cond, .. } => any_stage = Some((params, cond.as_ref())),
+                _ => {}
+            }
+        }
+
+        // Case 2: Zero-residual-filter full SQL pushdown (`WHERE` + `ORDER BY` + `LIMIT`/`OFFSET`)!
+        if exact_all_filters && !has_join && all_order_sql {
+            // Fast path for `.any?` with no residual condition
+            if let Some((any_params, any_cond)) = any_stage {
+                let mut any_exact = true;
+                let mut extra_sql = String::new();
+                let mut extra_binds = Vec::new();
+                if let Some(ac) = any_cond {
+                    let row_param = any_params.first().map(String::as_str).unwrap_or("__r");
+                    let (ap, ex) = extract_sql_pred(self.tir, row_param, tref, &env, ac);
+                    if ex && !ap.is_true() {
+                        let mut a_tags = BTreeSet::new();
+                        let mut a_comps = BTreeSet::new();
+                        collect_pred_joins(&ap, &mut a_tags, &mut a_comps);
+                        if a_tags.is_empty() && a_comps.is_empty() {
+                            let (asql, abinds) = render_sql_pred(self.tir, &ap, "t");
+                            extra_sql = asql;
+                            for b in abinds {
+                                extra_binds.push(self.emit_sql_val_bind_js(&b));
+                            }
+                        } else {
+                            any_exact = false;
+                        }
+                    } else if !ex {
+                        any_exact = false;
+                    }
+                }
+                if any_exact {
+                    let mut all_where = where_parts.clone();
+                    if !extra_sql.is_empty() {
+                        all_where.push(extra_sql);
+                    }
+                    let mut all_binds = bind_exprs.clone();
+                    all_binds.extend(extra_binds);
+                    let w = if all_where.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" WHERE {}", all_where.join(" AND "))
+                    };
+                    let sql = format!("SELECT 1 AS ok FROM {sql_tbl} AS t{joins_sql}{w} LIMIT 1");
+                    return format!(
+                        "(__host.sql.get({sql:?}, [{}]) !== null)",
+                        all_binds.join(", ")
+                    );
+                }
+            }
+
+            // Build `ORDER BY ... , t.id COLLATE BINARY ASC`
+            let mut order_parts = sql_order_parts;
+            if !order_parts.last().is_some_and(|s| s.starts_with("t.id ")) {
+                order_parts.push("t.id COLLATE BINARY ASC".to_string());
+            }
+            let order_clause = format!(" ORDER BY {}", order_parts.join(", "));
+
+            // Build `LIMIT` / `OFFSET` clauses (always validating via `checkOffset`/`checkLimit`!).
+            let mut limit_clause = String::new();
+            let mut slice_binds = Vec::new();
+            match (limit_expr, offset_expr) {
+                (Some(lim), Some(off)) => {
+                    let off_js = self.emit_expr(off);
+                    let lim_js = self.emit_expr(lim);
+                    limit_clause.push_str(" LIMIT ? OFFSET ?");
+                    slice_binds.push(format!("checkLimit({lim_js})"));
+                    slice_binds.push(format!("checkOffset({off_js})"));
+                }
+                (Some(lim), None) => {
+                    let lim_js = self.emit_expr(lim);
+                    limit_clause.push_str(" LIMIT ?");
+                    slice_binds.push(format!("checkLimit({lim_js})"));
+                }
+                (None, Some(off)) => {
+                    let off_js = self.emit_expr(off);
+                    limit_clause.push_str(" LIMIT -1 OFFSET ?");
+                    slice_binds.push(format!("checkOffset({off_js})"));
+                }
+                (None, None) => {
+                    if rq.is_first {
+                        limit_clause.push_str(" LIMIT 1");
+                    }
+                }
+            }
+
+            let mut all_binds = bind_exprs;
+            all_binds.extend(slice_binds);
+            let sql = format!(
+                "SELECT t.* FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}{limit_clause}"
+            );
+            let query_call = format!(
+                "__srvQueryRows(__host, {sql:?}, [{}], {table_name:?})",
+                all_binds.join(", ")
+            );
+
+            if let Some((params, fields)) = select_stage {
+                let p = params.first().map(String::as_str).unwrap_or("__r");
+                self.push_vars();
+                self.bind_var(p, row_ty);
+                let fs: Vec<String> = fields
+                    .iter()
+                    .map(|(k, e)| format!("{k}: {}", self.emit_expr(e)))
+                    .collect();
+                self.pop_vars();
+                let mapped = format!("({query_call}).map(({p}) => ({{ {} }}))", fs.join(", "));
+                if rq.is_first {
+                    return format!("((__r) => __r.length > 0 ? __r[0] : null)({mapped})");
+                }
+                return mapped;
+            }
+            if rq.is_first {
+                return format!("((__r) => __r.length > 0 ? __r[0] : null)({query_call})");
+            }
+            if let Some((any_params, Some(ac))) = any_stage {
+                let p = any_params.first().map(String::as_str).unwrap_or("__r");
+                self.push_vars();
+                self.bind_var(p, row_ty);
+                let c_js = self.emit_expr(ac);
+                self.pop_vars();
+                return format!("({query_call}).some(({p}) => ({c_js}))");
+            }
+            return query_call;
+        }
+
+        // Case 3: Residual JS filter, non-SQL sort key, or `.join` remains.
+        // Push only the sound `WHERE` prefix into SQLite and execute residual stages in JS.
+        let fetch_sql = format!("SELECT t.* FROM {sql_tbl} AS t{joins_sql}{where_clause}");
+        let fetch_rows_js = format!(
+            "__srvQueryRows(__host, {fetch_sql:?}, [{}], {table_name:?})",
+            bind_exprs.join(", ")
+        );
+        // Keep residual source filters only if needed (e.g. client tag or unpushed with/without).
+        let mut source_filters = Vec::new();
+        for &wf in &rq.source.with_filters {
+            if let TableRef::Tag(t_idx) = wf
+                && self.tir.tags[t_idx].tier != TagTier::Synced
+            {
+                let tname = &self.tir.tags[t_idx].name;
+                source_filters.push(format!("__store.hasLocalTag({tname:?}, __row.id)"));
+            }
+        }
+        let body =
+            self.emit_relational_pipeline_body(rq, &fetch_rows_js, &source_filters, &row_ty, true);
         format!("(() => {{\n{body}\n    }})()")
     }
 
@@ -1064,6 +1638,12 @@ impl<'a> JsEmitter<'a> {
         out.push_str("}\n");
         out.push_str("function __srvAllRows(__host, sqlTable, tableName) {\n");
         out.push_str("  return __host.sql.all(`SELECT * FROM ${sqlTable}`).map((row) => {\n");
+        out.push_str("    row.__noon_table = tableName;\n");
+        out.push_str("    return __normBools(tableName, row);\n");
+        out.push_str("  });\n");
+        out.push_str("}\n");
+        out.push_str("function __srvQueryRows(__host, sql, params, tableName) {\n");
+        out.push_str("  return __host.sql.all(sql, params).map((row) => {\n");
         out.push_str("    row.__noon_table = tableName;\n");
         out.push_str("    return __normBools(tableName, row);\n");
         out.push_str("  });\n");
@@ -2424,6 +3004,12 @@ impl<'a> JsEmitter<'a> {
         out.push_str("      return __normBools(tableName, row);\n");
         out.push_str("    });\n");
         out.push_str("  }\n");
+        out.push_str("  function __srvQueryRows(__h, sql, params, tableName) {\n");
+        out.push_str("    return __h.sql.all(sql, params).map((row) => {\n");
+        out.push_str("      row.__noon_table = tableName;\n");
+        out.push_str("      return __normBools(tableName, row);\n");
+        out.push_str("    });\n");
+        out.push_str("  }\n");
 
         js.push_vars();
         let body = js.emit_block_returning(block, false);
@@ -2515,149 +3101,348 @@ impl<'a> JsEmitter<'a> {
                 }
             }
 
-            out.push_str("      const slices = {};\n");
+            out.push_str("      const slices = {};\n      const aggregates = {};\n");
             for slice in &rp.slices {
                 let slice_sql_tbl = sql_table_name(&slice.table_name);
-                let needs_row_policy_filter = match slice.table {
-                    TableRef::Scope(_) => slice.pk_param.is_none(),
-                    TableRef::Entity(e_idx) => {
-                        if slice.pk_param.is_some() {
-                            false
-                        } else if slice.scope_binding.is_some() {
-                            self.tir.entities[e_idx].has_policy
-                        } else {
-                            true
-                        }
-                    }
-                    _ => false,
-                };
-
                 out.push_str("      {\n");
-                let bind_args = if let Some(pk) = &slice.pk_param {
-                    format!("[matched.params[{pk:?}]]")
+                let mut bind_items: Vec<String> = Vec::new();
+                let mut has_scope_val_guard = false;
+                let mut scope_id_expr: Option<String> = None;
+
+                if let Some(pk) = &slice.pk_param {
+                    bind_items.push(format!("matched.params[{pk:?}]"));
                 } else if let Some(binding) = &slice.scope_binding {
                     match binding {
                         SliceScopeBinding::RouteParam { param_name } => {
-                            format!("[matched.params[{param_name:?}]]")
+                            let s = format!("matched.params[{param_name:?}]");
+                            scope_id_expr = Some(s.clone());
+                            bind_items.push(s);
                         }
-                        SliceScopeBinding::Expr { expr, scope_idx } => {
+                        SliceScopeBinding::Val { val, scope_idx } => {
                             let sc_name = &self.tir.scopes[*scope_idx].name;
                             let sc_sql = sql_table_name(sc_name);
-                            let expr_js = self.emit_route_scope_expr(expr, &route.params);
+                            let val_js = self.emit_sql_val_raw_js(val);
                             out.push_str(&format!(
-                                "        const __scRow = __srvGetRow(__host, {sc_sql:?}, {sc_name:?}, idOf({expr_js}));\n"
+                                "        const __scRow = __srvGetRow(__host, {sc_sql:?}, {sc_name:?}, idOf({val_js}));\n"
                             ));
-                            out.push_str(&format!(
-                                "        if (!__scRow || !policy_{sc_name}(__host, __viewer, \"read\", __scRow)) {{\n          slices[{:?}] = [];\n        }} else {{\n",
-                                slice.table_name
-                            ));
-                            "[__scRow.id]".to_string()
+                            match &slice.kind {
+                                RouteSliceKind::Rows => {
+                                    out.push_str(&format!(
+                                        "        if (!__scRow || !policy_{sc_name}(__host, __viewer, \"read\", __scRow)) {{\n          slices[{:?}] = [];\n        }} else {{\n",
+                                        slice.table_name
+                                    ));
+                                }
+                                RouteSliceKind::Count {
+                                    derive_name,
+                                    arg_vals,
+                                    ..
+                                } => {
+                                    let mut kparts = vec![format!("{derive_name:?}")];
+                                    for av in arg_vals {
+                                        kparts.push(format!(
+                                            "idOf({})",
+                                            self.emit_sql_val_raw_js(av)
+                                        ));
+                                    }
+                                    out.push_str(&format!(
+                                        "        if (!__scRow || !policy_{sc_name}(__host, __viewer, \"read\", __scRow)) {{\n          aggregates[[{}].join(\":\")] = 0;\n        }} else {{\n",
+                                        kparts.join(", ")
+                                    ));
+                                }
+                            }
+                            has_scope_val_guard = true;
+                            scope_id_expr = Some("__scRow.id".to_string());
+                            bind_items.push("__scRow.id".to_string());
                         }
                     }
-                } else {
-                    "[]".to_string()
-                };
-
-                let has_scope_expr_guard =
-                    matches!(slice.scope_binding, Some(SliceScopeBinding::Expr { .. }));
-                let ind = if has_scope_expr_guard {
+                }
+                for wb in &slice.where_binds {
+                    bind_items.push(self.emit_sql_val_bind_js(wb));
+                }
+                let bind_args = format!("[{}]", bind_items.join(", "));
+                let ind = if has_scope_val_guard {
                     "          "
                 } else {
                     "        "
                 };
 
-                out.push_str(&format!(
-                    "{ind}const __raw = __host.sql.all({:?}, {bind_args});\n",
-                    slice.sql
-                ));
-                out.push_str(&format!("{ind}const __outRows = [];\n"));
-                out.push_str(&format!("{ind}for (const r of __raw) {{\n"));
-                if needs_row_policy_filter {
-                    out.push_str(&format!(
-                        "{ind}  const __fullRow = __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id);\n{ind}  if (!__fullRow || !policy_{}(__host, __viewer, \"read\", __fullRow)) continue;\n",
-                        slice.table_name, slice.table_name
-                    ));
-                }
-                out.push_str(&format!(
-                    "{ind}  const __obj = {{ ...r, __noon_table: {:?} }};\n",
-                    slice.table_name
-                ));
-                for tag_name in &slice.joined_tags {
-                    let t_idx = self.tir.tag_by_name[tag_name];
-                    if self.tir.tags[t_idx].has_policy {
+                match &slice.kind {
+                    RouteSliceKind::Rows => {
+                        let needs_row_policy_filter = match slice.table {
+                            TableRef::Scope(_) => slice.pk_param.is_none(),
+                            TableRef::Entity(e_idx) => {
+                                if slice.pk_param.is_some() {
+                                    false
+                                } else if slice.scope_binding.is_some() {
+                                    self.tir.entities[e_idx].has_policy
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => false,
+                        };
                         out.push_str(&format!(
-                            "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name}) && policy_{tag_name}(__host, __viewer, \"read\", r.id, __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id));\n",
+                            "{ind}const __raw = __host.sql.all({:?}, {bind_args});\n",
+                            slice.sql
+                        ));
+                        out.push_str(&format!("{ind}const __outRows = [];\n"));
+                        out.push_str(&format!("{ind}for (const r of __raw) {{\n"));
+                        if needs_row_policy_filter {
+                            out.push_str(&format!(
+                                "{ind}  const __fullRow = __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id);\n{ind}  if (!__fullRow || !policy_{}(__host, __viewer, \"read\", __fullRow)) continue;\n",
+                                slice.table_name, slice.table_name
+                            ));
+                        }
+                        out.push_str(&format!(
+                            "{ind}  const __obj = {{ ...r, __noon_table: {:?} }};\n",
                             slice.table_name
                         ));
-                    } else {
+                        for tag_name in &slice.joined_tags {
+                            let t_idx = self.tir.tag_by_name[tag_name];
+                            if self.tir.tags[t_idx].has_policy {
+                                out.push_str(&format!(
+                                    "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name}) && policy_{tag_name}(__host, __viewer, \"read\", r.id, __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id));\n",
+                                    slice.table_name
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name});\n"
+                                ));
+                            }
+                        }
+                        for (comp_name, comp_cols) in &slice.joined_components {
+                            let c_idx = self.tir.component_by_name[comp_name];
+                            let c_sql = sql_table_name(comp_name);
+                            let comp_info = &self.tir.components[c_idx];
+                            let fields: Vec<String> = comp_cols
+                                .iter()
+                                .map(|c| {
+                                    let cty = comp_info
+                                        .columns
+                                        .iter()
+                                        .find(|ci| &ci.name == c)
+                                        .map(|ci| &ci.ty);
+                                    match cty {
+                                        Some(Ty::Bool) => format!("{c}: Boolean(r.{c_sql}_{c})"),
+                                        Some(Ty::Option(inner))
+                                            if matches!(inner.as_ref(), Ty::Bool) =>
+                                        {
+                                            format!(
+                                                "{c}: r.{c_sql}_{c} === null ? null : Boolean(r.{c_sql}_{c})"
+                                            )
+                                        }
+                                        _ => format!("{c}: r.{c_sql}_{c}"),
+                                    }
+                                })
+                                .collect();
+                            let present_cond = if comp_info.has_policy {
+                                format!(
+                                    "Boolean(r.__has_{comp_name}) && policy_{comp_name}(__host, __viewer, \"read\", r.id, __srvGetComp(__host, {c_sql:?}, {comp_name:?}, r.id))"
+                                )
+                            } else {
+                                format!("Boolean(r.__has_{comp_name})")
+                            };
+                            out.push_str(&format!(
+                                "{ind}  __obj.__comp_{comp_name} = ({present_cond}) ? {{ {} }} : null;\n",
+                                fields.join(", ")
+                            ));
+                        }
+                        for col in self.tir.table_columns(slice.table) {
+                            if !slice.projected_columns.contains(&col.name) {
+                                continue;
+                            }
+                            match &col.ty {
+                                Ty::Bool => {
+                                    out.push_str(&format!(
+                                        "{ind}  __obj.{0} = Boolean(r.{0});\n",
+                                        col.name
+                                    ));
+                                }
+                                Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool) => {
+                                    out.push_str(&format!(
+                                        "{ind}  __obj.{0} = r.{0} === null ? null : Boolean(r.{0});\n",
+                                        col.name
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        out.push_str(&format!("{ind}  __outRows.push(__obj);\n"));
+                        out.push_str(&format!("{ind}}}\n"));
                         out.push_str(&format!(
-                            "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name});\n"
+                            "{ind}slices[{:?}] = __outRows;\n",
+                            slice.table_name
                         ));
                     }
-                }
-                for (comp_name, comp_cols) in &slice.joined_components {
-                    let c_idx = self.tir.component_by_name[comp_name];
-                    let c_sql = sql_table_name(comp_name);
-                    let comp_info = &self.tir.components[c_idx];
-                    let fields: Vec<String> = comp_cols
-                        .iter()
-                        .map(|c| {
-                            let cty = comp_info
-                                .columns
-                                .iter()
-                                .find(|ci| &ci.name == c)
-                                .map(|ci| &ci.ty);
-                            match cty {
-                                Some(Ty::Bool) => format!("{c}: Boolean(r.{c_sql}_{c})"),
-                                Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Bool) => {
-                                    format!(
-                                        "{c}: r.{c_sql}_{c} === null ? null : Boolean(r.{c_sql}_{c})"
-                                    )
+                    RouteSliceKind::Count {
+                        derive_name,
+                        arg_vals,
+                        policy_filtered,
+                        residual_filtered,
+                        rq_span,
+                        derive_params,
+                        ..
+                    } => {
+                        let mut kparts = vec![format!("{derive_name:?}")];
+                        for av in arg_vals {
+                            kparts.push(format!("idOf({})", self.emit_sql_val_raw_js(av)));
+                        }
+                        out.push_str(&format!(
+                            "{ind}const __aggKey = [{}].join(\":\");\n",
+                            kparts.join(", ")
+                        ));
+                        if !*policy_filtered && !*residual_filtered {
+                            // Unconditional/hoisted read policy: check table policy once if needed.
+                            let needs_once_policy = match slice.table {
+                                TableRef::Scope(_) => true,
+                                TableRef::Entity(e_idx) => {
+                                    self.tir.entities[e_idx].has_policy
+                                        || self.tir.entities[e_idx].scope.is_none()
                                 }
-                                _ => format!("{c}: r.{c_sql}_{c}"),
+                                _ => false,
+                            };
+                            if needs_once_policy {
+                                let target_arg = if let Some(sc_id) = &scope_id_expr {
+                                    format!("{{ _scope: {sc_id} }}")
+                                } else {
+                                    "null".to_string()
+                                };
+                                out.push_str(&format!(
+                                    "{ind}if (!policy_{}(__host, __viewer, \"read\", {target_arg})) {{\n{ind}  aggregates[__aggKey] = 0;\n{ind}}} else {{\n{ind}  const __cntRow = __host.sql.get({:?}, {bind_args});\n{ind}  aggregates[__aggKey] = __cntRow ? Number(__cntRow.count) : 0;\n{ind}}}\n",
+                                    slice.table_name, slice.sql
+                                ));
+                            } else {
+                                out.push_str(&format!(
+                                    "{ind}const __cntRow = __host.sql.get({:?}, {bind_args});\n{ind}aggregates[__aggKey] = __cntRow ? Number(__cntRow.count) : 0;\n",
+                                    slice.sql
+                                ));
                             }
-                        })
-                        .collect();
-                    let present_cond = if comp_info.has_policy {
-                        format!(
-                            "Boolean(r.__has_{comp_name}) && policy_{comp_name}(__host, __viewer, \"read\", r.id, __srvGetComp(__host, {c_sql:?}, {comp_name:?}, r.id))"
-                        )
-                    } else {
-                        format!("Boolean(r.__has_{comp_name})")
-                    };
-                    out.push_str(&format!(
-                        "{ind}  __obj.__comp_{comp_name} = ({present_cond}) ? {{ {} }} : null;\n",
-                        fields.join(", ")
-                    ));
-                }
-                // Convert SQLite 0/1 Bool columns to true/false on client snapshot objects.
-                for col in self.tir.table_columns(slice.table) {
-                    if !slice.projected_columns.contains(&col.name) {
-                        continue;
-                    }
-                    match &col.ty {
-                        Ty::Bool => {
+                        } else {
+                            // Policy-filtered and/or residual-filtered count: evaluate per-row on server,
+                            // emit ONLY the scalar integer on the wire.
                             out.push_str(&format!(
-                                "{ind}  __obj.{0} = Boolean(r.{0});\n",
-                                col.name
+                                "{ind}const __raw = __host.sql.all({:?}, {bind_args});\n{ind}let __cnt = 0;\n",
+                                slice.sql
                             ));
-                        }
-                        Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool) => {
+                            // Bind derive parameters for residual `.where` evaluation if needed.
+                            if *residual_filtered {
+                                self.push_vars();
+                                for ((pname, pty), av) in derive_params.iter().zip(arg_vals.iter())
+                                {
+                                    let val_js = self.emit_sql_val_raw_js(av);
+                                    out.push_str(&format!("{ind}const __dp_{pname} = {val_js};\n"));
+                                    self.bind_var(pname, pty.clone());
+                                }
+                            }
+                            out.push_str(&format!("{ind}for (const r of __raw) {{\n"));
                             out.push_str(&format!(
-                                "{ind}  __obj.{0} = r.{0} === null ? null : Boolean(r.{0});\n",
-                                col.name
+                                "{ind}  const __fullRow = __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id);\n",
+                                slice.table_name
                             ));
+                            if *policy_filtered {
+                                out.push_str(&format!(
+                                    "{ind}  if (!__fullRow || !policy_{}(__host, __viewer, \"read\", __fullRow)) continue;\n",
+                                    slice.table_name
+                                ));
+                            } else {
+                                out.push_str(&format!("{ind}  if (!__fullRow) continue;\n"));
+                            }
+                            if *residual_filtered
+                                && let Some(span) = rq_span
+                                && let Some(rq) = self.tir.relational_queries.get(span).cloned()
+                            {
+                                let row_ty = self.tir.table_ty(slice.table);
+                                for (pname, _) in derive_params {
+                                    out.push_str(&format!(
+                                        "{ind}  const {pname} = __dp_{pname};\n"
+                                    ));
+                                }
+                                for &wf in &rq.source.with_filters {
+                                    match wf {
+                                        TableRef::Tag(t_idx) => {
+                                            let tname = &self.tir.tags[t_idx].name;
+                                            let tsql = sql_table_name(tname);
+                                            if self.tir.tags[t_idx].has_policy {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (!(__srvHasTag(__host, {tsql:?}, r.id) && policy_{tname}(__host, __viewer, \"read\", r.id, __fullRow))) continue;\n"
+                                                ));
+                                            } else {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (!__srvHasTag(__host, {tsql:?}, r.id)) continue;\n"
+                                                ));
+                                            }
+                                        }
+                                        TableRef::Component(c_idx) => {
+                                            let cname = &self.tir.components[c_idx].name;
+                                            let csql = sql_table_name(cname);
+                                            if self.tir.components[c_idx].has_policy {
+                                                out.push_str(&format!(
+                                                    "{ind}  const __c_{cname} = __srvGetComp(__host, {csql:?}, {cname:?}, r.id);\n{ind}  if (!(__c_{cname} !== null && policy_{cname}(__host, __viewer, \"read\", r.id, __c_{cname}))) continue;\n"
+                                                ));
+                                            } else {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (__srvGetComp(__host, {csql:?}, {cname:?}, r.id) === null) continue;\n"
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                for &wof in &rq.source.without_filters {
+                                    match wof {
+                                        TableRef::Tag(t_idx) => {
+                                            let tname = &self.tir.tags[t_idx].name;
+                                            let tsql = sql_table_name(tname);
+                                            if self.tir.tags[t_idx].has_policy {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (__srvHasTag(__host, {tsql:?}, r.id) && policy_{tname}(__host, __viewer, \"read\", r.id, __fullRow)) continue;\n"
+                                                ));
+                                            } else {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (__srvHasTag(__host, {tsql:?}, r.id)) continue;\n"
+                                                ));
+                                            }
+                                        }
+                                        TableRef::Component(c_idx) => {
+                                            let cname = &self.tir.components[c_idx].name;
+                                            let csql = sql_table_name(cname);
+                                            if self.tir.components[c_idx].has_policy {
+                                                out.push_str(&format!(
+                                                    "{ind}  const __c_{cname} = __srvGetComp(__host, {csql:?}, {cname:?}, r.id);\n{ind}  if (__c_{cname} !== null && policy_{cname}(__host, __viewer, \"read\", r.id, __c_{cname})) continue;\n"
+                                                ));
+                                            } else {
+                                                out.push_str(&format!(
+                                                    "{ind}  if (__srvGetComp(__host, {csql:?}, {cname:?}, r.id) !== null) continue;\n"
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                for st in &rq.stages {
+                                    if let RelStage::Where { params, cond, .. } = st {
+                                        let rp_name =
+                                            params.first().map(String::as_str).unwrap_or("__r");
+                                        self.push_vars();
+                                        self.bind_var(rp_name, row_ty.clone());
+                                        let c_js = self.emit_expr(cond);
+                                        self.pop_vars();
+                                        out.push_str(&format!(
+                                            "{ind}  if (!(({rp_name}) => ({c_js}))(__fullRow)) continue;\n"
+                                        ));
+                                    }
+                                }
+                            }
+                            if *residual_filtered {
+                                self.pop_vars();
+                            }
+                            out.push_str(&format!("{ind}  __cnt += 1;\n"));
+                            out.push_str(&format!("{ind}}}\n"));
+                            out.push_str(&format!("{ind}aggregates[__aggKey] = __cnt;\n"));
                         }
-                        _ => {}
                     }
                 }
-                out.push_str(&format!("{ind}  __outRows.push(__obj);\n"));
-                out.push_str(&format!("{ind}}}\n"));
-                out.push_str(&format!(
-                    "{ind}slices[{:?}] = __outRows;\n",
-                    slice.table_name
-                ));
-                if has_scope_expr_guard {
+                if has_scope_val_guard {
                     out.push_str("        }\n");
                 }
                 out.push_str("      }\n");
@@ -2673,31 +3458,13 @@ impl<'a> JsEmitter<'a> {
             };
             out.push_str(&viewer_stmt);
             out.push_str("      __host.sql.exec(\"COMMIT\");\n");
-            out.push_str("      return { status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices, viewer: __snapViewer };\n");
+            out.push_str("      return { status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices, aggregates, viewer: __snapViewer };\n");
             out.push_str("    }\n");
         }
         out.push_str("    __host.sql.exec(\"COMMIT\");\n    return { status: \"not_found\" };\n");
         out.push_str("  } catch (err) {\n    try { __host.sql.exec(\"ROLLBACK\"); } catch {}\n    throw err;\n  }\n}\n\n");
 
         out
-    }
-
-    fn emit_route_scope_expr(&mut self, expr: &Expr, route_params: &[(String, Ty)]) -> String {
-        match &expr.kind {
-            ExprKind::Var(v) if route_params.iter().any(|(pn, _)| pn == v) => {
-                format!("__param_{v}")
-            }
-            ExprKind::Const(c) => c.clone(),
-            ExprKind::Field { target, field } => {
-                let t = self.emit_route_scope_expr(target, route_params);
-                if field.name == "scope" {
-                    format!("({t})._scope")
-                } else {
-                    format!("({t}).{}", field.name)
-                }
-            }
-            _ => self.emit_expr(expr),
-        }
     }
 
     pub fn emit_block_returning(&mut self, block: &ast::Block, returns_val: bool) -> String {

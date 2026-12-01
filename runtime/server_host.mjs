@@ -643,6 +643,7 @@ export function createServerHandler(app, host, assets, opts = {}) {
         status: snap.status,
         schema_version: app.schemaVersion,
         slices: snap.status === "ok" ? snap.slices : {},
+        aggregates: snap.status === "ok" ? (snap.aggregates ?? {}) : {},
         viewer: snap.status === "ok" ? (snap.viewer ?? null) : null,
       };
       const html =

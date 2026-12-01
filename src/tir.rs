@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{self, ColumnModifier, StorageTier, TagTier};
 use crate::source::Span;
@@ -224,6 +224,9 @@ pub struct PredicateInfo {
     pub name: String,
     pub params: Vec<(String, Ty)>,
     pub read_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
+    pub called_defs: BTreeSet<usize>,
+    pub called_queries: BTreeSet<usize>,
     pub span: Span,
 }
 
@@ -241,6 +244,10 @@ pub struct DeriveInfo {
     pub ret: Ty,
     pub deps: Vec<usize>,
     pub reads_tables: HashSet<TableRef>,
+    pub direct_read_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
+    pub called_defs: BTreeSet<usize>,
+    pub called_queries: BTreeSet<usize>,
     pub uses_viewer: bool,
     pub uses_client: bool,
     pub span: Span,
@@ -252,6 +259,9 @@ pub struct QueryInfo {
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub reads_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
+    pub called_defs: BTreeSet<usize>,
+    pub called_queries: BTreeSet<usize>,
     pub uses_viewer: bool,
     pub has_policy: bool,
     pub span: Span,
@@ -263,6 +273,10 @@ pub struct DefInfo {
     pub client: bool,
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
+    pub read_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
+    pub called_defs: BTreeSet<usize>,
+    pub called_queries: BTreeSet<usize>,
     pub span: Span,
 }
 
@@ -340,8 +354,11 @@ pub struct ViewInfo {
     pub params: Vec<(String, Ty)>,
     pub called_views: HashSet<usize>,
     pub called_derives: HashSet<usize>,
-    pub called_queries: HashSet<usize>,
+    pub called_queries: BTreeSet<usize>,
+    pub called_defs: BTreeSet<usize>,
     pub read_tables: HashSet<TableRef>,
+    pub direct_read_tables: HashSet<TableRef>,
+    pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
     pub span: Span,
 }
 
@@ -424,6 +441,10 @@ pub enum RelStage {
         keys: Vec<RelOrderKey>,
         span: Span,
     },
+    Offset {
+        count: ast::Expr,
+        span: Span,
+    },
     Limit {
         count: ast::Expr,
         span: Span,
@@ -441,6 +462,9 @@ pub enum RelStage {
         cond: Option<ast::Expr>,
         span: Span,
     },
+    Count {
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -451,6 +475,7 @@ pub struct RelationalQuery {
     pub row_ty: Ty,
     pub is_any: bool,
     pub is_first: bool,
+    pub is_count: bool,
     pub span: Span,
 }
 
