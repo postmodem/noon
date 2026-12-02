@@ -1,19 +1,19 @@
 # Noon
 
-A compiled full-stack web language (`.12pm` source files). Noon is currently in
-early design (pre-0.1), before its first spec or compiler implementation.
+A compiled full-stack web language (`.12pm` source files). The compiler is
+written in Rust with no crates and emits Node ESM, SQLite, and atomic CSS.
 `README.md` has the overview and `docs/principles.md` defines the guiding
-principles.
+principles. `docs/building.md` and `docs/testing.md` cover the build and test
+workflow.
 
 ## What defines what
 
 - `docs/principles.md` comes before any spec: every spec says how it serves the
   principles, and any change that works against one says so and why.
-- `specs/NNNN-name.md` will hold one spec per change, with a status line,
+- `specs/NNNN-name.md` holds one spec per change, with a status line,
   acceptance criteria, and—once implemented—an Outcome. Work starts from an
   approved spec; a draft spec is not to be implemented.
-- Once the language begins implementation, `docs/language.md` will be the
-  authoritative definition of the language.
+- `docs/language.md` is the authoritative definition of the language.
 
 ## Style
 
