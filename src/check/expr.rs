@@ -2664,7 +2664,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
     }
 
+    /// Checks `expr` and records its type in `tir.expr_types`.
     pub fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
+        let ty = self.check_expr_kind(expr, expected);
+        self.tir.expr_types.insert(expr.span, ty.clone());
+        ty
+    }
+
+    fn check_expr_kind(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         // Check Noon-native relational combinator chains before general method/field dispatch.
         if self.looks_like_relational_chain(expr) {
             return self.check_relational_chain(expr);

@@ -809,6 +809,7 @@ pub fn fold_migrations(
         let mut rebuild_tables = BTreeSet::new();
         let mut has_rebuild = false;
         let mut exposes_server_data = false;
+        let mut uses_case_table = false;
         let mut steps_out: Vec<CompiledStep> = Vec::new();
         let mut backfill_despawn_spans: Vec<Span> = Vec::new();
         let mut backfill_pw_spans: Vec<Span> = Vec::new();
@@ -1518,6 +1519,7 @@ pub fn fold_migrations(
                                     &new_col.ty,
                                     "fill",
                                     &indep_consts,
+                                    &mut uses_case_table,
                                     &mut errors,
                                 ) {
                                     Some((sql, guard)) => {
@@ -1820,6 +1822,7 @@ pub fn fold_migrations(
                             &resolved_new_ty,
                             "using",
                             &indep_consts,
+                            &mut uses_case_table,
                             &mut errors,
                         ) {
                             Some(lowered) => lowered,
@@ -2065,6 +2068,7 @@ pub fn fold_migrations(
                     risk = risk.max(RiskClass::Risky);
                     let mut synth_tir =
                         build_intermediate_tir(&state, app_tir, &indep_consts, &indep_defs);
+                    let errors_before = errors.len();
                     let bf_res = crate::check::check_backfill_block(
                         &mut synth_tir,
                         body,
@@ -2079,7 +2083,11 @@ pub fn fold_migrations(
                     }
                     backfill_counter += 1;
                     let fn_name = format!("__mig_{}_backfill_{}", entry.version, backfill_counter);
-                    let js_code = crate::emit::emit_backfill_js(&synth_tir, body, &fn_name);
+                    let js_code = if errors.len() > errors_before {
+                        String::new()
+                    } else {
+                        crate::emit::emit_backfill_js(&synth_tir, body, &fn_name)
+                    };
                     steps_out.push(CompiledStep::Backfill {
                         fn_name,
                         js_code,
@@ -2132,6 +2140,7 @@ pub fn fold_migrations(
             has_rebuild,
             has_password_backfill,
             exposes_server_data,
+            uses_case_table,
             steps: steps_out,
             target_catalog,
         });
@@ -2540,10 +2549,12 @@ fn validate_migration_const_default(
 /// Trap conditions collected while lowering a `fill:` or `using:` expression, in Noon
 /// evaluation order (operands left to right, inner before outer). Each condition is
 /// conjoined with the branch conditions under which its operation is evaluated.
+/// `uses_case_table` records whether the lowered SQL calls `noon_lower` or `noon_upper`.
 #[derive(Default)]
 struct TrapGuards {
     conds: Vec<(String, &'static str)>,
     path: Vec<String>,
+    uses_case_table: bool,
 }
 
 impl TrapGuards {
@@ -2599,6 +2610,7 @@ impl TrapGuards {
 
 /// Lowers an inline `fill:` or `using:` expression to a dialect-free SQL expression (§2.3),
 /// with the guard query that reproduces its traps over the existing rows of `pre_tbl`.
+/// Sets `uses_case_table` when the SQL calls `noon_lower` or `noon_upper`.
 #[allow(clippy::too_many_arguments)]
 fn lower_sql_fill(
     state: &SchemaState,
@@ -2608,6 +2620,7 @@ fn lower_sql_fill(
     expected_ty: &ColTy,
     clause: &'static str,
     indep_consts: &HashMap<String, (ColTy, Expr)>,
+    uses_case_table: &mut bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<(String, Option<Box<TrapGuardPlan>>)> {
     let (row_param, expr) = match fill {
@@ -2639,6 +2652,7 @@ fn lower_sql_fill(
         ));
         return None;
     }
+    *uses_case_table |= guards.uses_case_table;
     let guard = guards.query(pre_tbl).map(|sql| {
         Box::new(TrapGuardPlan {
             sql,
@@ -2855,7 +2869,8 @@ fn lower_sql_expr(
                 return None;
             }
 
-            // Scalar methods: `Int.to_f`, `Float.to_i`, `String.trim`, `String.to_lower`
+            // Scalar methods: `Int.to_f`, `Float.to_i`, `String.trim`, `String.to_lower`,
+            // `String.to_upper`; the string methods call the migrator's SQL functions.
             let (t_ty, t_sql) = lower_sql_expr(
                 state,
                 pre_tbl,
@@ -2875,8 +2890,15 @@ fn lower_sql_expr(
                     g.int_overflow(&sql);
                     Some((ColTy::Int, sql))
                 }
-                (ColTy::String, "trim") => Some((ColTy::String, format!("trim({t_sql})"))),
-                (ColTy::String, "to_lower") => Some((ColTy::String, format!("lower({t_sql})"))),
+                (ColTy::String, "trim") => Some((ColTy::String, format!("noon_trim({t_sql})"))),
+                (ColTy::String, "to_lower") => {
+                    g.uses_case_table = true;
+                    Some((ColTy::String, format!("noon_lower({t_sql})")))
+                }
+                (ColTy::String, "to_upper") => {
+                    g.uses_case_table = true;
+                    Some((ColTy::String, format!("noon_upper({t_sql})")))
+                }
                 _ => cannot_lower(errors, expr.span),
             }
         }

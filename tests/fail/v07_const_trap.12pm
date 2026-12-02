@@ -1,0 +1,3 @@
+# A constant whose initializer always traps is a compile error.
+
+MAX_PAGES = 10 / 0

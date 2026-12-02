@@ -233,6 +233,8 @@ pub struct CompiledMigration {
     pub has_rebuild: bool,
     pub has_password_backfill: bool,
     pub exposes_server_data: bool,
+    /// Lowered SQL calls `noon_lower` or `noon_upper`, which read the case table.
+    pub uses_case_table: bool,
     pub steps: Vec<CompiledStep>,
     pub target_catalog: CatalogSnapshot,
 }

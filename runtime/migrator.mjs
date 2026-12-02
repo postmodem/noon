@@ -542,6 +542,22 @@ export function formatMigrationSqlLines(mig) {
   return lines;
 }
 
+/**
+ * Registers the SQL functions that lowered `fill:` and `using:` expressions call:
+ * `noon_trim(x)` is `.trim`, and `noon_lower(x)` / `noon_upper(x)` are `.to_lower` /
+ * `.to_upper` over the app's case table (present when a migration calls them).
+ * Each maps `NULL` to `NULL`.
+ */
+function registerMigrationFunctions(host, app) {
+  const opts = { deterministic: true, directOnly: true };
+  host.db.function("noon_trim", opts, (s) => (s === null ? null : strTrim(s)));
+  const table = app.migrationCaseTable;
+  if (table) {
+    host.db.function("noon_lower", opts, (s) => (s === null ? null : table.lower(s)));
+    host.db.function("noon_upper", opts, (s) => (s === null ? null : table.upper(s)));
+  }
+}
+
 export async function migrateUp(host, app, dbPath, opts = {}) {
   if (!app.hasMigrations) {
     throw new Error("no `migrations/` directory was loaded; pass `--migrations DIR`");
@@ -582,6 +598,7 @@ export async function migrateUp(host, app, dbPath, opts = {}) {
 
   // One instant for the whole run: backups, `applied_at`, and backfills.
   host = Object.create(host, { instant: { value: host.clock.now() } });
+  registerMigrationFunctions(host, app);
 
   // Destructive gate on populated databases (never blocks brand-new empty DBs).
   if (!state.empty && !opts.allowDestructive) {

@@ -1,0 +1,34 @@
+# Number text folded into constants at compile time: ECMAScript
+# `Number::toString` layout for exponents and small magnitudes.
+
+BIG = "n=#{1e21}"
+TINY = "#{1e-7}"
+SMALL = "#{1.5e-7}"
+MICRO = "#{1e-6}"
+HALF = 1.0 / 2.0
+SUM = 0.1 + 0.2
+
+def label(x: Float) -> String
+  "x=#{x}"
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  Main do
+    P(BIG)
+    P(TINY)
+    P(SMALL)
+    P(MICRO)
+    P(label(HALF))
+    P(label(SUM))
+    P(label(SUM * 1e21))
+  end
+end

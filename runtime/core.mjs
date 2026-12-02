@@ -18,33 +18,47 @@ export function intCheck(n) {
   return n === 0 ? 0 : n;
 }
 
+// The Int operations take operands within ±(2^53 − 1). The IEEE result of
+// `+`, `-`, and `*` on such operands is exact whenever the true result is in
+// that range and has magnitude ≥ 2^53 otherwise, so one range check decides
+// overflow exactly.
+
 export function intAdd(a, b) {
-  return intCheck(a + b);
+  const s = a + b;
+  if (s > 9007199254740991 || s < -9007199254740991) {
+    throw new NoonTrap("IntOverflow", `integer overflow: ${s}`);
+  }
+  return s;
 }
 
 export function intSub(a, b) {
-  return intCheck(a - b);
+  const d = a - b;
+  if (d > 9007199254740991 || d < -9007199254740991) {
+    throw new NoonTrap("IntOverflow", `integer overflow: ${d}`);
+  }
+  return d;
 }
 
 export function intMul(a, b) {
-  const big = BigInt(a) * BigInt(b);
-  if (big < BigInt(MIN_SAFE_INT) || big > BigInt(MAX_SAFE_INT)) {
+  const p = a * b;
+  if (p > 9007199254740991 || p < -9007199254740991) {
     throw new NoonTrap("IntOverflow");
   }
-  const n = Number(big);
-  return n === 0 ? 0 : n;
+  return p === 0 ? 0 : p;
 }
 
+// `Math.trunc(a / b)` is the exact truncated quotient for |a| < 2^53, and
+// `a % b` is exact; neither can leave the Int range.
 export function intDiv(a, b) {
   if (b === 0) throw new NoonTrap("DivByZero");
   const q = Math.trunc(a / b);
-  return intCheck(q === 0 ? 0 : q);
+  return q === 0 ? 0 : q;
 }
 
 export function intRem(a, b) {
   if (b === 0) throw new NoonTrap("DivByZero");
   const r = a % b;
-  return intCheck(r === 0 ? 0 : r);
+  return r === 0 ? 0 : r;
 }
 
 export function intNeg(a) {
@@ -86,6 +100,66 @@ export function floatFinite(x) {
   return floatCanon(x);
 }
 
+// Float arithmetic: the raw operation, a finiteness check, and `-0.0`
+// canonicalization (`r === 0` holds for both zeros).
+
+export function floatAdd(a, b) {
+  const r = a + b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r === 0 ? 0 : r;
+}
+
+export function floatSub(a, b) {
+  const r = a - b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r === 0 ? 0 : r;
+}
+
+export function floatMul(a, b) {
+  const r = a * b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r === 0 ? 0 : r;
+}
+
+export function floatDiv(a, b) {
+  const r = a / b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r === 0 ? 0 : r;
+}
+
+export function floatRem(a, b) {
+  const r = a % b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r === 0 ? 0 : r;
+}
+
+// Float arithmetic without `-0.0` canonicalization, for call sites whose
+// result is known not to be `-0.0`.
+
+export function floatAddNoNegZero(a, b) {
+  const r = a + b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r;
+}
+
+export function floatSubNoNegZero(a, b) {
+  const r = a - b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r;
+}
+
+export function floatMulNoNegZero(a, b) {
+  const r = a * b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r;
+}
+
+export function floatDivNoNegZero(a, b) {
+  const r = a / b;
+  if (!Number.isFinite(r)) throw new NoonTrap("NonFiniteFloat");
+  return r;
+}
+
 export function floatToInt(x) {
   floatFinite(x);
   return intCheck(Math.trunc(x));
@@ -104,17 +178,36 @@ export function floatCeil(x) {
 export function floatRound(x) {
   floatFinite(x);
   // Half away from zero: (0.5).round() == 1, (-0.5).round() == -1.
-  const r = x >= 0 ? Math.floor(x + 0.5) : Math.ceil(x - 0.5);
+  // `x - t` is exact, so no sum rounds before the comparison.
+  const t = Math.trunc(x);
+  const r = Math.abs(x - t) >= 0.5 ? t + Math.sign(x) : t;
   return intCheck(r === 0 ? 0 : r);
 }
 
+// Strings are sequences of Unicode scalar values. A string with no surrogate
+// code unit has one code unit per scalar, so its UTF-16 operations are exact.
+const SURROGATE_RE = /[\uD800-\uDFFF]/;
+
 export function strLen(s) {
+  if (!SURROGATE_RE.test(s)) return s.length;
   let count = 0;
   for (const _ of s) count += 1;
   return count;
 }
 
 export function strSlice(s, start, end) {
+  if (!SURROGATE_RE.test(s)) {
+    if (
+      !Number.isInteger(start) ||
+      !Number.isInteger(end) ||
+      start < 0 ||
+      start > end ||
+      end > s.length
+    ) {
+      throw new NoonTrap("OutOfBounds", `string slice (${start}, ${end}) out of bounds (len ${s.length})`);
+    }
+    return s.slice(start, end);
+  }
   const chars = Array.from(s);
   if (
     !Number.isInteger(start) ||
@@ -128,26 +221,55 @@ export function strSlice(s, start, end) {
   return chars.slice(start, end).join("");
 }
 
+// Code-point order of two well-formed strings: compares UTF-16 code units and,
+// at the first difference, moves surrogates (0xD800–0xDFFF) above
+// 0xE000–0xFFFF, since every supplementary scalar sorts after every BMP one.
 export function strCmp(a, b) {
-  const ca = Array.from(a);
-  const cb = Array.from(b);
-  const n = Math.min(ca.length, cb.length);
+  if (a === b) return 0;
+  const la = a.length;
+  const lb = b.length;
+  const n = la < lb ? la : lb;
   for (let i = 0; i < n; i++) {
-    const da = ca[i].codePointAt(0);
-    const db = cb[i].codePointAt(0);
-    if (da !== db) return da < db ? -1 : 1;
+    let x = a.charCodeAt(i);
+    let y = b.charCodeAt(i);
+    if (x !== y) {
+      if (x >= 0xd800 && y >= 0xd800) {
+        x = x >= 0xe000 ? x - 0x800 : x + 0x2000;
+        y = y >= 0xe000 ? y - 0x800 : y + 0x2000;
+      }
+      return x < y ? -1 : 1;
+    }
   }
-  return ca.length < cb.length ? -1 : ca.length > cb.length ? 1 : 0;
+  return la < lb ? -1 : 1;
+}
+
+function isHighSurrogate(u) {
+  return u >= 0xd800 && u <= 0xdbff;
+}
+
+function isLowSurrogate(u) {
+  return u >= 0xdc00 && u <= 0xdfff;
+}
+
+// True when UTF-16 index `i` of `s` does not split a surrogate pair.
+function isScalarBoundary(s, i) {
+  return !(i > 0 && i < s.length && isLowSurrogate(s.charCodeAt(i)) && isHighSurrogate(s.charCodeAt(i - 1)));
 }
 
 export function strIndexOf(s, sub) {
   if (sub === "") return 0;
-  const utf16Idx = s.indexOf(sub);
+  if (!SURROGATE_RE.test(s)) {
+    const idx = s.indexOf(sub);
+    return idx < 0 ? null : idx;
+  }
+  let utf16Idx = s.indexOf(sub);
+  while (utf16Idx >= 0 && !(isScalarBoundary(s, utf16Idx) && isScalarBoundary(s, utf16Idx + sub.length))) {
+    utf16Idx = s.indexOf(sub, utf16Idx + 1);
+  }
   if (utf16Idx < 0) return null;
   let count = 0;
   for (let i = 0; i < utf16Idx; ) {
-    const cp = s.codePointAt(i);
-    i += cp > 0xffff ? 2 : 1;
+    i += s.codePointAt(i) > 0xffff ? 2 : 1;
     count += 1;
   }
   return count;
@@ -189,11 +311,11 @@ export function parseFloatStrict(s) {
 }
 
 export function listFirst(xs) {
-  return xs.length > 0 ? shareMap(xs[0]) : null;
+  return xs.length > 0 ? xs[0] : null;
 }
 
 export function listLast(xs) {
-  return xs.length > 0 ? shareMap(xs[xs.length - 1]) : null;
+  return xs.length > 0 ? xs[xs.length - 1] : null;
 }
 
 export function listContains(xs, val) {
@@ -247,105 +369,349 @@ function mapKeyCmp(keyKind) {
   return strCmp;
 }
 
+// B+ tree of order 32: every node holds at most 31 keys and every node but
+// the root at least 15. Leaves hold the entries (`keys`, `vals`); internal
+// nodes hold separators (`keys`) and children (`kids`), with every key in
+// `kids[i]` < `keys[i]` <= every key in `kids[i + 1]`.
+const MAP_MAX_KEYS = 31;
+const MAP_MIN_KEYS = 15;
+
+function mapLeaf(keys, vals) {
+  return { leaf: true, keys, vals, kids: null };
+}
+
+function mapInner(keys, kids) {
+  return { leaf: false, keys, vals: null, kids };
+}
+
+function mapClone(node) {
+  if (node.leaf) return mapLeaf(node.keys.slice(), node.vals.slice());
+  const kids = new Array(node.kids.length);
+  for (let i = 0; i < kids.length; i++) kids[i] = mapClone(node.kids[i]);
+  return mapInner(node.keys.slice(), kids);
+}
+
+function mapEachLeaf(node, fn) {
+  if (node.leaf) {
+    fn(node);
+    return;
+  }
+  for (let i = 0; i < node.kids.length; i++) mapEachLeaf(node.kids[i], fn);
+}
+
+// Splits `n` items into `parts` runs whose lengths differ by at most one.
+function mapRuns(n, parts) {
+  const runs = [];
+  let start = 0;
+  for (let p = 0; p < parts; p++) {
+    const end = start + Math.floor((n - start) / (parts - p));
+    runs.push([start, end]);
+    start = end;
+  }
+  return runs;
+}
+
+// Builds a tree from strictly increasing keys without comparisons.
+function mapBuild(keys, vals) {
+  if (keys.length <= MAP_MAX_KEYS) return mapLeaf(keys, vals);
+  let nodes = [];
+  let lows = [];
+  for (const [s, e] of mapRuns(keys.length, Math.ceil(keys.length / MAP_MAX_KEYS))) {
+    nodes.push(mapLeaf(keys.slice(s, e), vals.slice(s, e)));
+    lows.push(keys[s]);
+  }
+  while (nodes.length > 1) {
+    const nextNodes = [];
+    const nextLows = [];
+    const parts = Math.ceil(nodes.length / (MAP_MAX_KEYS + 1));
+    for (const [s, e] of mapRuns(nodes.length, parts)) {
+      nextNodes.push(mapInner(lows.slice(s + 1, e), nodes.slice(s, e)));
+      nextLows.push(lows[s]);
+    }
+    nodes = nextNodes;
+    lows = nextLows;
+  }
+  return nodes[0];
+}
+
+// `NoonMap` is a `Map<K, V>` stored as a B+ tree ordered by the canonical key
+// comparator. Lookups and updates cost O(log n) comparisons; iteration,
+// equality, and wire encoding walk the leaves in key order and compare nothing;
+// copying costs O(n).
+//
+// Ownership API (the compiler's ownership pass decides which to call):
+// - `m.setOwned(k, v)` / `m.removeOwned(k)` mutate `m` in place; the caller
+//   owns `m`.
+// - `m.copy()` returns a copy and counts one in `NoonMap.copies`.
+//
+// `NoonMap.copies` counts copies and `NoonMap.comparisons` counts key
+// comparisons; `NoonMap.resetCounters()` sets both to 0.
 export class NoonMap {
-  constructor(keyKind, entriesMap = null, shared = false) {
+  static copies = 0;
+  static comparisons = 0;
+
+  static resetCounters() {
+    NoonMap.copies = 0;
+    NoonMap.comparisons = 0;
+  }
+
+  constructor(keyKind) {
     this._keyKind = keyKind;
     this._cmp = mapKeyCmp(keyKind);
-    this._map = entriesMap ? entriesMap : new Map();
-    this._shared = shared;
+    this._root = mapLeaf([], []);
+    this._size = 0;
   }
 
   static empty(keyKind) {
     return new NoonMap(keyKind);
   }
 
-  static fromEntries(keyKind, entries, shared = false) {
-    const m = new Map();
-    for (const [k, v] of entries) {
-      m.set(k, v);
+  // Entries in strictly increasing key order build the tree directly; any
+  // other order inserts each entry, and a later duplicate key wins.
+  static fromEntries(keyKind, entries) {
+    const m = new NoonMap(keyKind);
+    const keys = new Array(entries.length);
+    const vals = new Array(entries.length);
+    let sorted = true;
+    for (let i = 0; i < entries.length; i++) {
+      keys[i] = entries[i][0];
+      vals[i] = entries[i][1];
+      if (sorted && i > 0) {
+        NoonMap.comparisons++;
+        if (m._cmp(keys[i - 1], keys[i]) >= 0) sorted = false;
+      }
     }
-    return new NoonMap(keyKind, m, shared);
+    if (sorted) {
+      m._root = mapBuild(keys, vals);
+      m._size = keys.length;
+    } else {
+      for (let i = 0; i < keys.length; i++) m.setOwned(keys[i], vals[i]);
+    }
+    return m;
   }
 
-  set(k, v) {
-    if (this._shared) {
-      const next = new Map(this._map);
-      next.set(k, v);
-      return new NoonMap(this._keyKind, next, false);
+  // Index of `k` in `keys` when present, otherwise `-(insertion point) - 1`.
+  _search(keys, k) {
+    const cmp = this._cmp;
+    let lo = 0;
+    let hi = keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      NoonMap.comparisons++;
+      const c = cmp(k, keys[mid]);
+      if (c === 0) return mid;
+      if (c < 0) hi = mid;
+      else lo = mid + 1;
     }
-    this._map.set(k, v);
-    return this;
+    return -lo - 1;
   }
 
-  remove(k) {
-    if (this._shared) {
-      if (!this._map.has(k)) return this;
-      const next = new Map(this._map);
-      next.delete(k);
-      return new NoonMap(this._keyKind, next, false);
+  _child(node, k) {
+    const i = this._search(node.keys, k);
+    return i >= 0 ? i + 1 : -i - 1;
+  }
+
+  _leafFor(k) {
+    let node = this._root;
+    while (!node.leaf) node = node.kids[this._child(node, k)];
+    return node;
+  }
+
+  copy() {
+    NoonMap.copies++;
+    const m = new NoonMap(this._keyKind);
+    m._root = mapClone(this._root);
+    m._size = this._size;
+    return m;
+  }
+
+  setOwned(k, v) {
+    const split = this._insert(this._root, k, v);
+    if (split) this._root = mapInner([split[0]], [this._root, split[1]]);
+  }
+
+  // Returns `[separator, right]` when `node` splits.
+  _insert(node, k, v) {
+    if (node.leaf) {
+      const i = this._search(node.keys, k);
+      if (i >= 0) {
+        node.vals[i] = v;
+        return null;
+      }
+      const at = -i - 1;
+      node.keys.splice(at, 0, k);
+      node.vals.splice(at, 0, v);
+      this._size++;
+      if (node.keys.length <= MAP_MAX_KEYS) return null;
+      const mid = node.keys.length >>> 1;
+      const right = mapLeaf(node.keys.splice(mid), node.vals.splice(mid));
+      return [right.keys[0], right];
     }
-    this._map.delete(k);
-    return this;
+    const ci = this._child(node, k);
+    const split = this._insert(node.kids[ci], k, v);
+    if (!split) return null;
+    node.keys.splice(ci, 0, split[0]);
+    node.kids.splice(ci + 1, 0, split[1]);
+    if (node.keys.length <= MAP_MAX_KEYS) return null;
+    const mid = node.keys.length >>> 1;
+    const rightKeys = node.keys.splice(mid);
+    const sep = rightKeys.shift();
+    return [sep, mapInner(rightKeys, node.kids.splice(mid + 1))];
+  }
+
+  removeOwned(k) {
+    if (!this._delete(this._root, k)) return;
+    if (!this._root.leaf && this._root.keys.length === 0) this._root = this._root.kids[0];
+  }
+
+  _delete(node, k) {
+    if (node.leaf) {
+      const i = this._search(node.keys, k);
+      if (i < 0) return false;
+      node.keys.splice(i, 1);
+      node.vals.splice(i, 1);
+      this._size--;
+      return true;
+    }
+    const ci = this._child(node, k);
+    if (!this._delete(node.kids[ci], k)) return false;
+    if (node.kids[ci].keys.length < MAP_MIN_KEYS) this._rebalance(node, ci);
+    return true;
+  }
+
+  // Restores the minimum fill of `parent.kids[i]` by borrowing from or
+  // merging with a sibling.
+  _rebalance(parent, i) {
+    const node = parent.kids[i];
+    const left = i > 0 ? parent.kids[i - 1] : null;
+    const right = i + 1 < parent.kids.length ? parent.kids[i + 1] : null;
+    if (left && left.keys.length > MAP_MIN_KEYS) {
+      if (node.leaf) {
+        node.keys.unshift(left.keys.pop());
+        node.vals.unshift(left.vals.pop());
+        parent.keys[i - 1] = node.keys[0];
+      } else {
+        node.keys.unshift(parent.keys[i - 1]);
+        node.kids.unshift(left.kids.pop());
+        parent.keys[i - 1] = left.keys.pop();
+      }
+      return;
+    }
+    if (right && right.keys.length > MAP_MIN_KEYS) {
+      if (node.leaf) {
+        node.keys.push(right.keys.shift());
+        node.vals.push(right.vals.shift());
+        parent.keys[i] = right.keys[0];
+      } else {
+        node.keys.push(parent.keys[i]);
+        node.kids.push(right.kids.shift());
+        parent.keys[i] = right.keys.shift();
+      }
+      return;
+    }
+    const at = left ? i - 1 : i;
+    const a = parent.kids[at];
+    const b = parent.kids[at + 1];
+    if (a.leaf) {
+      for (let j = 0; j < b.keys.length; j++) {
+        a.keys.push(b.keys[j]);
+        a.vals.push(b.vals[j]);
+      }
+    } else {
+      a.keys.push(parent.keys[at]);
+      for (let j = 0; j < b.keys.length; j++) a.keys.push(b.keys[j]);
+      for (let j = 0; j < b.kids.length; j++) a.kids.push(b.kids[j]);
+    }
+    parent.keys.splice(at, 1);
+    parent.kids.splice(at + 1, 1);
   }
 
   get(k) {
-    if (!this._map.has(k)) return null;
-    const v = this._map.get(k);
-    if (v instanceof NoonMap) v._shared = true;
-    return v;
+    const leaf = this._leafFor(k);
+    const i = this._search(leaf.keys, k);
+    return i >= 0 ? leaf.vals[i] : null;
   }
 
   has(k) {
-    return this._map.has(k);
+    return this._search(this._leafFor(k).keys, k) >= 0;
   }
 
   get length() {
-    return this._map.size;
+    return this._size;
+  }
+
+  // Calls `fn(key, value)` for every entry in key order.
+  forEach(fn) {
+    mapEachLeaf(this._root, (leaf) => {
+      for (let i = 0; i < leaf.keys.length; i++) fn(leaf.keys[i], leaf.vals[i]);
+    });
   }
 
   keys() {
-    return Array.from(this._map.keys()).sort(this._cmp);
+    const out = [];
+    mapEachLeaf(this._root, (leaf) => {
+      for (let i = 0; i < leaf.keys.length; i++) out.push(leaf.keys[i]);
+    });
+    return out;
   }
 
   values() {
-    return this.keys().map((k) => {
-      const v = this._map.get(k);
-      if (v instanceof NoonMap) v._shared = true;
-      return v;
-    });
+    const out = [];
+    this.forEach((_k, v) => out.push(v));
+    return out;
   }
 
   entries() {
-    return this.keys().map((k) => {
-      const v = this._map.get(k);
-      if (v instanceof NoonMap) v._shared = true;
-      return { key: k, value: v };
-    });
+    const out = [];
+    this.forEach((k, v) => out.push({ key: k, value: v }));
+    return out;
+  }
+
+  // Wire form: `[[key, f(value)], ...]` in key order.
+  toWire(f) {
+    const out = [];
+    this.forEach((k, v) => out.push([k, f(v)]));
+    return out;
   }
 
   toJSON() {
-    return this.keys().map((k) => [k, this._map.get(k)]);
+    const out = [];
+    this.forEach((k, v) => out.push([k, v]));
+    return out;
   }
-}
 
-export function shareMap(v) {
-  if (v instanceof NoonMap) v._shared = true;
-  return v;
+  // Map equality: equal lengths, equal keys in order, and `valEq` on values.
+  static equal(a, b, valEq) {
+    if (a._size !== b._size) return false;
+    const keys = new Array(a._size);
+    const vals = new Array(a._size);
+    let n = 0;
+    a.forEach((k, v) => {
+      keys[n] = k;
+      vals[n] = v;
+      n++;
+    });
+    let i = 0;
+    let eq = true;
+    b.forEach((k, v) => {
+      if (eq && (keys[i] !== k || !valEq(vals[i], v))) eq = false;
+      i++;
+    });
+    return eq;
+  }
 }
 
 export function groupBy(xs, keyKind, keyFn) {
-  const m = new Map();
+  const m = new NoonMap(keyKind);
   for (let i = 0; i < xs.length; i++) {
     const item = xs[i];
     const k = keyFn(item);
-    let bucket = m.get(k);
-    if (!bucket) {
-      bucket = [];
-      m.set(k, bucket);
-    }
-    bucket.push(item);
+    const leaf = m._leafFor(k);
+    const at = m._search(leaf.keys, k);
+    if (at >= 0) leaf.vals[at].push(item);
+    else m.setOwned(k, [item]);
   }
-  return new NoonMap(keyKind, m, false);
+  return m;
 }
 
 export function sortBy(xs, keyFn, desc = false, nullsFirst = false) {
@@ -379,15 +745,12 @@ export function hydrateWireVal(v, spec) {
   if (v === null || v === undefined || !spec) return v ?? null;
   switch (spec.k) {
     case "map": {
-      if (v instanceof NoonMap) {
-        v._shared = true;
-        return v;
-      }
+      if (v instanceof NoonMap) return v;
       const entries = [];
       for (const [k, val] of v) {
         entries.push([k, hydrateWireVal(val, spec.val)]);
       }
-      return NoonMap.fromEntries(spec.key_kind, entries, true);
+      return NoonMap.fromEntries(spec.key_kind, entries);
     }
     case "option":
       return v === null ? null : hydrateWireVal(v, spec.inner);
@@ -750,11 +1113,7 @@ export function deepEq(a, b) {
   }
   if (a instanceof NoonMap || b instanceof NoonMap) {
     if (!(a instanceof NoonMap && b instanceof NoonMap)) return false;
-    if (a._map.size !== b._map.size) return false;
-    for (const [k, v] of a._map) {
-      if (!b._map.has(k) || !deepEq(v, b._map.get(k))) return false;
-    }
-    return true;
+    return NoonMap.equal(a, b, deepEq);
   }
   if (a instanceof NoonRegexMatch || b instanceof NoonRegexMatch) {
     if (!(a instanceof NoonRegexMatch && b instanceof NoonRegexMatch)) return false;
@@ -798,13 +1157,18 @@ export function toS(val, enumNames = null) {
   return String(val);
 }
 
+const HTML_SPECIAL_RE = /[&<>"']/;
+const HTML_SPECIAL_GLOBAL_RE = /[&<>"']/g;
+const HTML_ENTITIES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
+function htmlEntity(ch) {
+  return HTML_ENTITIES[ch];
+}
+
 export function escapeHtml(str) {
-  return String(str)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
+  const s = typeof str === "string" ? str : String(str);
+  if (!HTML_SPECIAL_RE.test(s)) return s;
+  return s.replace(HTML_SPECIAL_GLOBAL_RE, htmlEntity);
 }
 
 export function escapeInitJson(obj) {

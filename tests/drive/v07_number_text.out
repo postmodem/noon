@@ -1,0 +1,12 @@
+connect viewer / -> ok
+assert ssr_parity viewer -> ok
+dom viewer:
+  <main>
+    <p>n=1e+21</p>
+    <p>1e-7</p>
+    <p>1.5e-7</p>
+    <p>0.000001</p>
+    <p>x=0.5</p>
+    <p>x=0.30000000000000004</p>
+    <p>x=300000000000000070000</p>
+  </main>

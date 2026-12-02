@@ -1,0 +1,6 @@
+seed 1
+client viewer as public
+connect viewer /
+assert ssr_parity viewer
+dom viewer
+quit

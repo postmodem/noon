@@ -24,7 +24,9 @@ authentication, compiler-owned styling, and compiled reactive views.
   - immediately before `.`, `?`, or `:`.
   Semicolons are not part of the grammar.
 - Identifier casing is a total disjoint partition enforced by the lexer:
-  - `UPPER_CASE` (`MAX_PAGES`, `V2`): top-level compile-time constants.
+  - `UPPER_CASE` (`MAX_PAGES`, `V2`): top-level compile-time constants. The
+    compiler evaluates each constant; one whose initializer always traps is a
+    compile error (``constant `MAX_PAGES` traps with `DivByZero` ``).
   - `PascalCase` (`Screenplay`, `BlockKind`, `H1`..`H6`, `X`): types, scopes,
     entities, components, tags, enums, variants, structs, client resources,
     derives, queries, mutations, server actions, themes, pages, styles, built-in
@@ -50,6 +52,10 @@ authentication, compiler-owned styling, and compiled reactive views.
   - `Bool`: `true`, `false` (no truthiness anywhere).
   - `String`: double-quoted with `\n`, `\t`, `\r`, `\\`, `\"`, `\#`, and
     `"#{expr}"` interpolation (calls `.to_s` and auto-escapes in views).
+    `Int.to_s`, `Float.to_s`, and interpolated numbers are ECMAScript
+    `Number::toString` text: the shortest round-tripping digits, in decimal for
+    1e-6 ≤ |x| < 1e21 and as `d.ddde±n` otherwise (`"#{1e21}"` is `"1e+21"`,
+    `"#{1e-7}"` is `"1e-7"`, `"#{1e-6}"` is `"0.000001"`).
   - Dimensions (valid in `theme`, `page`, `style`, view props): `<number>` +
     `px`, `pt`, `in`, `rem`, `vh`, or `%`.
 - Operators (highest to lowest precedence): postfix `.`/`()`/`[]`, unary `!`/`-`,
@@ -82,7 +88,7 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
 | `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
 | `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only), `.first -> Option<T>`, `.last -> Option<T>`, `.contains(x)`, `.join(sep)` (on `[String]`), `.any? do \|x\| ... end`, `.all? do \|x\| ... end`, `.filter do \|x\| ... end`, `.map do \|x\| ... end`, `.group_by do \|x\| ... end -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] do \|x\| ... end` |
-| `Map<K, V>` | Canonical key-sorted in-memory map with copy-on-write value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals |
+| `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals |
 | `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
 | `(a: T, b: U)` | Named tuple (at least 2 fields) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
@@ -388,6 +394,12 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   `-0.0` becomes `0.0`. Interpolating a `Float` into a string is a compile
   error, because SQL's text for reals differs from Noon's; compute such text
   in a `backfill ... end` block.
+- `.to_lower`, `.to_upper`, and `.trim` in `fill:` / `using:` lower exactly,
+  as defined in Section 2: they become calls to `noon_lower(x)`,
+  `noon_upper(x)`, and `noon_trim(x)`, deterministic SQL functions the
+  migrator registers on its connection and backs with Noon's case table and
+  `.trim` set (`NULL` in, `NULL` out). `noon migrate plan` shows these calls
+  as they appear in the SQL.
 - Server-authority `backfill ... end` blocks are typechecked and emitted
   against the intermediate schema $S_i$ at that step (forbidding
   schema-dependent `def`s, forbidding `.despawn` inside rebuild migrations, and

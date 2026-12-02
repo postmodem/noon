@@ -571,6 +571,8 @@ pub struct TirProgram {
     pub map_key_kinds: HashMap<Span, &'static str>,
     /// Inferred `Ty::Map(K, V)` for `Map.empty` spans so `JsEmitter::infer_expr_ty` resolves exact types.
     pub map_empty_tys: HashMap<Span, Ty>,
+    /// Checked type of every expression, keyed by the expression's span.
+    pub expr_types: HashMap<Span, Ty>,
     /// Deduplicated compile-time PikeVM regexes sorted canonically by `(pattern, ignore_case)`.
     pub compiled_regexes: BTreeMap<(String, bool), crate::regex_vm::CompiledRegex>,
     /// Maps each `Regex.compile(...)` call span to its canonical `(pattern, ignore_case)` key.
@@ -646,6 +648,7 @@ impl TirProgram {
             map_mut_ops: HashMap::new(),
             map_key_kinds: HashMap::new(),
             map_empty_tys: HashMap::new(),
+            expr_types: HashMap::new(),
             compiled_regexes: BTreeMap::new(),
             regex_compile_keys: HashMap::new(),
             ensure_ops: HashMap::new(),

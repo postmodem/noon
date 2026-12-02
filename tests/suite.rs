@@ -275,6 +275,12 @@ assert.throws(() => floatFinite(NaN), (e) => e instanceof NoonTrap && e.code ===
 assert.throws(() => floatFinite(Infinity), (e) => e instanceof NoonTrap && e.code === "NonFiniteFloat");
 assert.equal(floatRound(0.5), 1);
 assert.equal(floatRound(-0.5), -1);
+assert.equal(floatRound(2.5), 3);
+assert.equal(floatRound(-2.5), -3);
+assert.ok(Object.is(floatRound(0.49999999999999994), 0));
+assert.ok(Object.is(floatRound(-0.4), 0));
+assert.equal(floatRound(4503599627370497), 4503599627370497);
+assert.equal(floatRound(-4503599627370497), -4503599627370497);
 assert.equal(strLen("a😀b"), 3);
 assert.equal(strSlice("a😀b", 1, 2), "😀");
 assert.throws(() => strSlice("a😀b", 0, 4), (e) => e instanceof NoonTrap && e.code === "OutOfBounds");
@@ -5162,14 +5168,19 @@ fn v07_case_table_emission() {
         assert!(!read(&plain, file).contains("__NOON_CASE"), "{file}");
     }
 
+    // `lowered` and `uppered` fold to string literals, so only the server's
+    // `Relabel` mutation calls `.to_upper` at run time.
     let both = base.join("both");
     build("tests/drive/v07_case_and_trim.12pm", &both);
-    for file in ["server.mjs", "client.mjs"] {
+    for (file, tables) in [("server.mjs", 1), ("client.mjs", 0)] {
+        let text = read(&both, file);
         assert_eq!(
-            read(&both, file).matches("const __NOON_CASE = ").count(),
-            1,
+            text.matches("const __NOON_CASE = ").count(),
+            tables,
             "{file}"
         );
+        assert!(text.contains("return \"ǆ ας σ ας. ασα 𖺻\";"), "{file}");
+        assert!(text.contains("return \"SS Ǆ\";"), "{file}");
     }
 
     for dir in [&screenplay, &plain, &both] {
@@ -5186,4 +5197,1333 @@ fn v07_case_table_emission() {
         }
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Compares each primitive fast path in `runtime/core.mjs` with its general
+/// definition on 200,000 seeded random inputs, including trap names.
+const PRIMITIVE_FAST_PATHS_JS: &str = r##"
+import assert from "node:assert/strict";
+import {
+  MAX_SAFE_INT, MIN_SAFE_INT, NoonTrap,
+  intAdd, intSub, intMul, intDiv, intRem,
+  floatAdd, floatSub, floatMul, floatDiv, floatRem,
+  floatAddNoNegZero, floatSubNoNegZero, floatMulNoNegZero, floatDivNoNegZero,
+  strCmp, strLen, strSlice, strIndexOf, escapeHtml,
+} from "./runtime/core.mjs";
+
+const N = 200000;
+
+// mulberry32 with a fixed seed.
+let rngState = 0x0007c0de;
+function rand32() {
+  rngState = (rngState + 0x6d2b79f5) | 0;
+  let t = rngState;
+  t = Math.imul(t ^ (t >>> 15), t | 1);
+  t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+  return (t ^ (t >>> 14)) >>> 0;
+}
+const randInt = (lo, hi) => lo + Math.floor((rand32() / 4294967296) * (hi - lo + 1));
+const pick = (xs) => xs[randInt(0, xs.length - 1)];
+
+// Outcome of a call: a value or a trap name.
+function run(f) {
+  try {
+    return { value: f() };
+  } catch (e) {
+    if (e instanceof NoonTrap) return { trap: e.code };
+    throw e;
+  }
+}
+function same(x, y) {
+  if ("trap" in x || "trap" in y) return x.trap === y.trap;
+  return Object.is(x.value, y.value);
+}
+function check(name, fast, general, args) {
+  const a = run(() => fast(...args));
+  const b = run(() => general(...args));
+  if (!same(a, b)) {
+    assert.fail(`${name}(${args.map((v) => JSON.stringify(typeof v === "number" && Object.is(v, -0) ? "-0" : v)).join(", ")}): fast ${JSON.stringify(a)} general ${JSON.stringify(b)}`);
+  }
+  return a;
+}
+const trapName = (f) => run(f).trap;
+
+// General definitions.
+const BIG_MIN = BigInt(MIN_SAFE_INT);
+const BIG_MAX = BigInt(MAX_SAFE_INT);
+function intExact(r) {
+  if (r < BIG_MIN || r > BIG_MAX) throw new NoonTrap("IntOverflow");
+  return Number(r);
+}
+const generalIntAdd = (a, b) => intExact(BigInt(a) + BigInt(b));
+const generalIntSub = (a, b) => intExact(BigInt(a) - BigInt(b));
+const generalIntMul = (a, b) => intExact(BigInt(a) * BigInt(b));
+function generalIntDiv(a, b) {
+  if (b === 0) throw new NoonTrap("DivByZero");
+  return intExact(BigInt(a) / BigInt(b));
+}
+function generalIntRem(a, b) {
+  if (b === 0) throw new NoonTrap("DivByZero");
+  return intExact(BigInt(a) % BigInt(b));
+}
+function floatGeneral(x) {
+  if (!Number.isFinite(x)) throw new NoonTrap("NonFiniteFloat");
+  return Object.is(x, -0) ? 0 : x;
+}
+function floatRaw(x) {
+  if (!Number.isFinite(x)) throw new NoonTrap("NonFiniteFloat");
+  return x;
+}
+function generalStrCmp(a, b) {
+  const ca = Array.from(a, (c) => c.codePointAt(0));
+  const cb = Array.from(b, (c) => c.codePointAt(0));
+  const n = Math.min(ca.length, cb.length);
+  for (let i = 0; i < n; i++) {
+    if (ca[i] !== cb[i]) return ca[i] < cb[i] ? -1 : 1;
+  }
+  return ca.length < cb.length ? -1 : ca.length > cb.length ? 1 : 0;
+}
+const generalStrLen = (s) => Array.from(s).length;
+function generalStrSlice(s, start, end) {
+  const chars = Array.from(s);
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start > end || end > chars.length) {
+    throw new NoonTrap("OutOfBounds");
+  }
+  return chars.slice(start, end).join("");
+}
+function generalStrIndexOf(s, sub) {
+  const cs = Array.from(s);
+  const cu = Array.from(sub);
+  for (let i = 0; i + cu.length <= cs.length; i++) {
+    let j = 0;
+    while (j < cu.length && cs[i + j] === cu[j]) j++;
+    if (j === cu.length) return i;
+  }
+  return null;
+}
+function generalEscapeHtml(v) {
+  let out = "";
+  for (const c of String(v)) {
+    out += c === "&" ? "&amp;" : c === "<" ? "&lt;" : c === ">" ? "&gt;" : c === '"' ? "&quot;" : c === "'" ? "&#39;" : c;
+  }
+  return out;
+}
+
+// Inputs.
+const INT_EDGES = [
+  0, 1, -1, 2, -2, 5, -5, MAX_SAFE_INT, MIN_SAFE_INT, MAX_SAFE_INT - 1, MIN_SAFE_INT + 1,
+  2 ** 52, -(2 ** 52), 2 ** 26, -(2 ** 26), 2 ** 27, 94906265, 94906266, -94906266, 3, 7,
+];
+function randSafeInt() {
+  switch (randInt(0, 4)) {
+    case 0:
+      return randInt(-1000, 1000);
+    case 1: {
+      const m = (rand32() % 2097152) * 4294967296 + rand32();
+      return rand32() & 1 ? -m : m;
+    }
+    case 2:
+      return randInt(-(2 ** 27), 2 ** 27);
+    case 3:
+      return pick(INT_EDGES);
+    default: {
+      // Uniform bit length, so products and sums straddle the range edge.
+      const bits = randInt(0, 53);
+      const m = Math.min(Math.floor((rand32() / 4294967296 + (rand32() / 4294967296) / 4294967296) * 2 ** bits), MAX_SAFE_INT);
+      return rand32() & 1 ? -m : m;
+    }
+  }
+}
+const canonInt = (n) => (n === 0 ? 0 : n);
+
+const F64 = new DataView(new ArrayBuffer(8));
+const FLOAT_EDGES = [0, 1, -1, 0.5, -0.5, 0.1, 3, -3, Number.MAX_VALUE, -Number.MAX_VALUE, Number.MIN_VALUE, -Number.MIN_VALUE, 2 ** 53, 1e308, -1e308, 1e-308];
+function randFloat() {
+  switch (randInt(0, 3)) {
+    case 0: {
+      for (;;) {
+        F64.setUint32(0, rand32());
+        F64.setUint32(4, rand32());
+        const x = F64.getFloat64(0);
+        if (Number.isFinite(x)) return x;
+      }
+    }
+    case 1:
+      return (rand32() / 4294967296 - 0.5) * 2000;
+    case 2:
+      return randInt(-50, 50);
+    default:
+      return pick(FLOAT_EDGES);
+  }
+}
+
+const CATEGORIES = [
+  () => (randInt(0, 3) === 0 ? pick([0x26, 0x3c, 0x3e, 0x22, 0x27]) : randInt(0, 0x7f)), // ASCII
+  () => { for (;;) { const c = randInt(0x80, 0xffff); if (c < 0xd800 || c > 0xdfff) return c; } }, // BMP
+  () => randInt(0x10000, 0x10ffff), // astral
+  () => pick([() => randInt(0xe000, 0xf8ff), () => randInt(0xf0000, 0xffffd), () => randInt(0x100000, 0x10fffd)])(), // private use
+  () => randInt(0xd800, 0xdfff), // lone surrogate
+];
+function randString(allowLone, maxLen = 12) {
+  const cats = CATEGORIES.slice(0, allowLone ? 5 : 4);
+  const mix = cats.filter(() => rand32() & 1);
+  const use = mix.length === 0 || randInt(0, 2) === 0 ? [cats[0]] : mix;
+  const len = randInt(0, maxLen);
+  let s = "";
+  for (let i = 0; i < len; i++) s += String.fromCodePoint(pick(use)());
+  return s;
+}
+function relatedString(a, allowLone) {
+  const chars = Array.from(a);
+  switch (randInt(0, 3)) {
+    case 0:
+      return a;
+    case 1:
+      return chars.slice(0, randInt(0, chars.length)).join("") + randString(allowLone, 3);
+    case 2:
+      return randString(allowLone);
+    default:
+      return chars.slice(0, randInt(0, chars.length)).join("");
+  }
+}
+
+// Int.
+assert.ok(Object.is(intMul(0, -5), 0), "0 * -5 is 0 under Object.is");
+assert.ok(Object.is(intMul(-5, 0), 0), "-5 * 0 is 0 under Object.is");
+assert.equal(trapName(() => intMul(94906266, 94906266)), "IntOverflow");
+assert.equal(trapName(() => intAdd(MAX_SAFE_INT, 1)), "IntOverflow");
+assert.equal(trapName(() => intSub(MIN_SAFE_INT, 1)), "IntOverflow");
+assert.equal(trapName(() => intDiv(1, 0)), "DivByZero");
+assert.equal(trapName(() => intRem(1, 0)), "DivByZero");
+assert.ok(Object.is(intDiv(-1, 2), 0));
+assert.ok(Object.is(intRem(-4, 2), 0));
+for (const [name, fast, general] of [
+  ["intAdd", intAdd, generalIntAdd],
+  ["intSub", intSub, generalIntSub],
+  ["intMul", intMul, generalIntMul],
+  ["intDiv", intDiv, generalIntDiv],
+  ["intRem", intRem, generalIntRem],
+]) {
+  check(name, fast, general, [0, -5]);
+  check(name, fast, general, [-5, 0]);
+  const traps = new Set();
+  for (let i = 0; i < N; i++) {
+    const r = check(name, fast, general, [canonInt(randSafeInt()), canonInt(randSafeInt())]);
+    if (r.trap) traps.add(r.trap);
+  }
+  if (name === "intDiv" || name === "intRem") assert.ok(traps.has("DivByZero"), `${name} exercised DivByZero`);
+  else assert.ok(traps.has("IntOverflow"), `${name} exercised IntOverflow`);
+}
+
+// Float.
+assert.equal(trapName(() => floatAdd(Number.MAX_VALUE, Number.MAX_VALUE)), "NonFiniteFloat");
+assert.equal(trapName(() => floatDiv(1, 0)), "NonFiniteFloat");
+assert.equal(trapName(() => floatDiv(0, 0)), "NonFiniteFloat");
+assert.equal(trapName(() => floatRem(1, 0)), "NonFiniteFloat");
+assert.ok(Object.is(floatMul(-3, 0), 0));
+assert.ok(Object.is(floatMulNoNegZero(-3, 0), -0));
+const FLOAT_OPS = [
+  ["floatAdd", floatAdd, floatAddNoNegZero, (a, b) => a + b],
+  ["floatSub", floatSub, floatSubNoNegZero, (a, b) => a - b],
+  ["floatMul", floatMul, floatMulNoNegZero, (a, b) => a * b],
+  ["floatDiv", floatDiv, floatDivNoNegZero, (a, b) => a / b],
+  ["floatRem", floatRem, null, (a, b) => a % b],
+];
+for (const [name, fast, noNegZero, op] of FLOAT_OPS) {
+  const traps = new Set();
+  for (let i = 0; i < N; i++) {
+    const args = [randFloat(), randFloat()];
+    const r = check(name, fast, (a, b) => floatGeneral(op(a, b)), args);
+    if (r.trap) traps.add(r.trap);
+    if (noNegZero) {
+      const raw = check(`${name}NoNegZero`, noNegZero, (a, b) => floatRaw(op(a, b)), args);
+      if (!("value" in raw) || !Object.is(raw.value, -0)) assert.ok(same(raw, r), `${name}NoNegZero agrees off -0.0`);
+    }
+  }
+  if (name !== "floatSub") assert.ok(traps.has("NonFiniteFloat"), `${name} exercised NonFiniteFloat`);
+}
+
+// Strings.
+assert.ok(strCmp("￿", "\u{1f600}") < 0 && "￿" > "\u{1f600}");
+assert.ok(strCmp("\u{10000}", "") > 0);
+assert.equal(strCmp("", ""), 0);
+for (let i = 0; i < N; i++) {
+  const a = randString(false);
+  const b = relatedString(a, false);
+  check("strCmp", strCmp, generalStrCmp, [a, b]);
+  check("strCmp", strCmp, generalStrCmp, [b, a]);
+}
+let surrogatePaths = 0;
+for (let i = 0; i < N; i++) {
+  const s = randString(true);
+  if (/[\ud800-\udfff]/.test(s)) surrogatePaths++;
+  check("strLen", strLen, generalStrLen, [s]);
+  const n = Array.from(s).length;
+  const start = randInt(-1, n + 1);
+  const end = randInt(0, 3) === 0 ? randInt(-1, n + 1) : randInt(Math.max(start, 0), n);
+  check("strSlice", strSlice, generalStrSlice, [s, start, end]);
+  let sub;
+  switch (randInt(0, 4)) {
+    case 0: {
+      const chars = Array.from(s);
+      const from = randInt(0, chars.length);
+      sub = chars.slice(from, randInt(from, chars.length)).join("");
+      break;
+    }
+    case 1: {
+      const from = randInt(0, s.length);
+      sub = s.slice(from, randInt(from, Math.min(s.length, from + 3)));
+      break;
+    }
+    case 2:
+      sub = "";
+      break;
+    default:
+      sub = randString(true, 3);
+  }
+  check("strIndexOf", strIndexOf, generalStrIndexOf, [s, sub]);
+  check("escapeHtml", escapeHtml, generalEscapeHtml, [randInt(0, 9) === 0 ? pick([randSafeInt(), randFloat(), true, false]) : s]);
+}
+assert.ok(surrogatePaths > N / 4 && surrogatePaths < N - N / 4, `both string paths exercised (${surrogatePaths})`);
+assert.equal(strIndexOf("\u{1f600}", "\ude00"), null);
+assert.equal(strIndexOf("\u{1f600}\ude00", "\ude00"), 1);
+assert.equal(strIndexOf("a\ud83d", "\ud83d"), 1);
+assert.equal(strIndexOf("\ud83d\u{1f600}", "\ud83d"), 0);
+assert.equal(escapeHtml(`<a href="x">&'</a>`), "&lt;a href=&quot;x&quot;&gt;&amp;&#39;&lt;/a&gt;");
+assert.equal(escapeHtml(42), "42");
+"##;
+
+#[test]
+fn v07_primitive_fast_paths() {
+    run_node_script("v07_primitive_fast_paths", PRIMITIVE_FAST_PATHS_JS);
+
+    let bundle = build_screenplay_bundle("v07_primitive_fast_paths");
+    let core = std::fs::read_to_string(bundle.join("core.mjs")).expect("read built core.mjs");
+    let _ = std::fs::remove_dir_all(&bundle);
+    for name in ["intAdd", "intSub", "intMul", "intDiv", "intRem"] {
+        let body = js_function_body(&core, name);
+        assert!(!body.contains("BigInt"), "`{name}` uses BigInt:\n{body}");
+    }
+    let str_cmp = js_function_body(&core, "strCmp");
+    assert!(
+        !str_cmp.contains("Array.from"),
+        "`strCmp` allocates:\n{str_cmp}"
+    );
+    let escape = js_function_body(&core, "escapeHtml");
+    assert_eq!(
+        escape.matches("replace").count(),
+        1,
+        "`escapeHtml` must make exactly one `replace` call:\n{escape}"
+    );
+    for name in ["strLen", "strSlice", "strIndexOf"] {
+        let body = js_function_body(&core, name);
+        assert_eq!(
+            body.matches("SURROGATE_RE.test(").count(),
+            1,
+            "`{name}` must test for surrogates once:\n{body}"
+        );
+    }
+}
+
+#[test]
+fn v07_noonmap_btree() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { NoonMap, groupBy, deepEq, strCmp } from "./runtime/core.mjs";
+
+let state = 0x2545f491;
+function rnd(n) {
+  state ^= state << 13;
+  state >>>= 0;
+  state ^= state >>> 17;
+  state ^= state << 5;
+  state >>>= 0;
+  return state % n;
+}
+function shuffle(xs) {
+  for (let i = xs.length - 1; i > 0; i--) {
+    const j = rnd(i + 1);
+    [xs[i], xs[j]] = [xs[j], xs[i]];
+  }
+  return xs;
+}
+
+const CMP = {
+  num: (a, b) => (a < b ? -1 : a > b ? 1 : 0),
+  bool: (a, b) => (a === b ? 0 : a ? 1 : -1),
+  str: strCmp,
+};
+
+// Checks the B+ tree shape of `m` and returns its height.
+function checkTree(m) {
+  const cmp = CMP[m._keyKind];
+  let leafDepth = -1;
+  let count = 0;
+  let prev;
+  let hasPrev = false;
+  function walk(node, depth, lo, hasLo, hi, hasHi) {
+    if (node !== m._root) {
+      assert.ok(node.keys.length >= 15, `underfull node: ${node.keys.length}`);
+    }
+    assert.ok(node.keys.length <= 31, `overfull node: ${node.keys.length}`);
+    for (const k of node.keys) {
+      if (hasLo) assert.ok(cmp(lo, k) <= 0, "key below its separator");
+      if (hasHi) assert.ok(cmp(k, hi) < 0, "key at or above its separator");
+    }
+    for (let i = 1; i < node.keys.length; i++) {
+      assert.ok(cmp(node.keys[i - 1], node.keys[i]) < 0, "keys not strictly increasing");
+    }
+    if (node.leaf) {
+      assert.equal(node.vals.length, node.keys.length);
+      if (leafDepth < 0) leafDepth = depth;
+      assert.equal(depth, leafDepth, "leaves at different depths");
+      for (const k of node.keys) {
+        if (hasPrev) assert.ok(cmp(prev, k) < 0, "leaf walk out of order");
+        prev = k;
+        hasPrev = true;
+        count++;
+      }
+      return;
+    }
+    assert.equal(node.kids.length, node.keys.length + 1);
+    for (let i = 0; i < node.kids.length; i++) {
+      walk(
+        node.kids[i],
+        depth + 1,
+        i > 0 ? node.keys[i - 1] : lo,
+        i > 0 || hasLo,
+        i < node.keys.length ? node.keys[i] : hi,
+        i < node.keys.length || hasHi,
+      );
+    }
+  }
+  walk(m._root, 0, undefined, false, undefined, false);
+  assert.equal(count, m.length, "size does not match the leaves");
+  return leafDepth + 1;
+}
+
+// Sorted-array reference model.
+class Model {
+  constructor(kind, keys = [], vals = []) {
+    this.kind = kind;
+    this.cmp = CMP[kind];
+    this.keys = keys;
+    this.vals = vals;
+  }
+  find(k) {
+    let lo = 0;
+    let hi = this.keys.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      const c = this.cmp(k, this.keys[mid]);
+      if (c === 0) return mid;
+      if (c < 0) hi = mid;
+      else lo = mid + 1;
+    }
+    return -lo - 1;
+  }
+  set(k, v) {
+    const i = this.find(k);
+    if (i >= 0) this.vals[i] = v;
+    else {
+      this.keys.splice(-i - 1, 0, k);
+      this.vals.splice(-i - 1, 0, v);
+    }
+  }
+  remove(k) {
+    const i = this.find(k);
+    if (i >= 0) {
+      this.keys.splice(i, 1);
+      this.vals.splice(i, 1);
+    }
+  }
+  get(k) {
+    const i = this.find(k);
+    return i >= 0 ? this.vals[i] : null;
+  }
+  copy() {
+    return new Model(this.kind, this.keys.slice(), this.vals.slice());
+  }
+}
+
+function sameAsModel(m, model) {
+  assert.equal(m.length, model.keys.length);
+  assert.deepEqual(m.keys(), model.keys);
+  assert.deepEqual(m.values(), model.vals);
+  const entries = m.entries();
+  for (let i = 0; i < entries.length; i++) {
+    assert.equal(entries[i].key, model.keys[i]);
+    assert.equal(entries[i].value, model.vals[i]);
+  }
+  assert.ok(deepEq(m, NoonMap.fromEntries(model.kind, model.keys.map((k, i) => [k, model.vals[i]]))));
+}
+
+// 100,000 keys inserted in seeded random order.
+const N = 100000;
+const BOUND = N * 2 * Math.ceil(Math.log2(N));
+for (const [kind, mk] of [
+  ["num", (i) => i * 7 - 300000],
+  ["str", (i) => `key-${i.toString(36)}-\u{1F600}`],
+]) {
+  const order = shuffle(Array.from({ length: N }, (_, i) => mk(i)));
+  NoonMap.resetCounters();
+  let m = NoonMap.empty(kind);
+  for (const k of order) m.setOwned(k, k);
+  assert.ok(NoonMap.comparisons <= BOUND, `${kind}: ${NoonMap.comparisons} comparisons > ${BOUND}`);
+  assert.equal(NoonMap.copies, 0);
+  assert.equal(m.length, N);
+  const height = checkTree(m);
+  assert.ok(height >= 4, `${kind}: height ${height}`);
+  const expected = order.slice().sort(CMP[kind]);
+  NoonMap.resetCounters();
+  const keys = m.keys();
+  const values = m.values();
+  const entries = m.entries();
+  const wire = JSON.stringify(m);
+  const projected = m.toWire((v) => v);
+  let walked = 0;
+  m.forEach(() => walked++);
+  assert.equal(NoonMap.comparisons, 0, `${kind}: iteration compared keys`);
+  assert.deepEqual(keys, expected);
+  assert.deepEqual(values, expected);
+  assert.equal(entries.length, N);
+  assert.deepEqual(JSON.parse(wire), expected.map((k) => [k, k]));
+  assert.equal(projected.length, N);
+  assert.equal(walked, N);
+  const other = NoonMap.fromEntries(kind, JSON.parse(wire));
+  assert.ok(NoonMap.comparisons <= N - 1, `${kind}: sorted build compared ${NoonMap.comparisons} times`);
+  checkTree(other);
+  NoonMap.resetCounters();
+  assert.ok(deepEq(m, other));
+  assert.equal(NoonMap.comparisons, 0, `${kind}: == compared keys`);
+  NoonMap.resetCounters();
+  const c = m.copy();
+  assert.equal(NoonMap.copies, 1);
+  assert.equal(NoonMap.comparisons, 0);
+  c.removeOwned(expected[0]);
+  assert.equal(m.length, N);
+  assert.equal(c.length, N - 1);
+}
+
+// Randomized model test: 200,000 operations over several maps per key kind.
+const KEYGEN = {
+  num: () => [0, -1, 1, 9007199254740991, -9007199254740991, 1700000000000][rnd(6)] + (rnd(4) === 0 ? 0 : rnd(160) - 80),
+  bool: () => rnd(2) === 0,
+  str: () => {
+    const parts = ["", "a", "b", "é", "￿", "\u{10000}", "\u{1F600}", "z", "0"];
+    let s = "";
+    const n = rnd(4);
+    for (let i = 0; i < n; i++) s += parts[rnd(parts.length)];
+    if (rnd(3) === 0) s += String(rnd(20));
+    return s;
+  },
+};
+const OPS = 200000;
+let op = 0;
+for (const kind of ["num", "str", "bool"]) {
+  const slots = [{ m: NoonMap.empty(kind), model: new Model(kind) }];
+  const count = kind === "bool" ? 20000 : 90000;
+  for (let n = 0; n < count; n++, op++) {
+    const s = slots[rnd(slots.length)];
+    const k = KEYGEN[kind]();
+    const r = rnd(100);
+    if (r < 40) {
+      const v = rnd(1000);
+      s.m.setOwned(k, v);
+      s.model.set(k, v);
+    } else if (r < 60) {
+      s.m.removeOwned(k);
+      s.model.remove(k);
+    } else if (r < 72) {
+      assert.equal(s.m.get(k), s.model.get(k));
+    } else if (r < 82) {
+      assert.equal(s.m.has(k), s.model.find(k) >= 0);
+    } else if (r < 88) {
+      // A copy updated in place leaves its original unchanged.
+      const before = NoonMap.copies;
+      const next = s.m.copy();
+      const v = rnd(1000);
+      const nextModel = s.model.copy();
+      if (r < 85) {
+        next.setOwned(k, v);
+        nextModel.set(k, v);
+      } else {
+        next.removeOwned(k);
+        nextModel.remove(k);
+      }
+      assert.equal(NoonMap.copies - before, 1);
+      sameAsModel(next, nextModel);
+      sameAsModel(s.m, s.model);
+      assert.equal(deepEq(next, s.m), deepEq(nextModel.keys, s.model.keys) && deepEq(nextModel.vals, s.model.vals));
+      if (slots.length < 6) slots.push({ m: next, model: nextModel });
+      else slots[rnd(slots.length)] = { m: next, model: nextModel };
+    } else {
+      const before = NoonMap.copies;
+      const c = s.m.copy();
+      assert.equal(NoonMap.copies - before, 1);
+      const entry = { m: c, model: s.model.copy() };
+      if (slots.length < 6) slots.push(entry);
+      else slots[rnd(slots.length)] = entry;
+    }
+    sameAsModel(s.m, s.model);
+    if (op % 500 === 0) for (const t of slots) checkTree(t.m);
+  }
+  for (const t of slots) {
+    checkTree(t.m);
+    sameAsModel(t.m, t.model);
+  }
+}
+assert.equal(op, OPS);
+
+// Deletion rebalancing: fill and drain several levels in different orders.
+const SIZES = [0, 1, 15, 16, 31, 32, 33, 47, 48, 63, 496, 497, 512, 513, 993, 15872, 15873, 16400, 40000];
+const ORDERS = ["asc", "desc", "random", "middle", "alternate"];
+function arrange(keys, how) {
+  const xs = keys.slice();
+  switch (how) {
+    case "asc": return xs;
+    case "desc": return xs.reverse();
+    case "random": return shuffle(xs);
+    case "middle": {
+      const out = [];
+      let lo = (xs.length >> 1) - 1;
+      let hi = xs.length >> 1;
+      while (lo >= 0 || hi < xs.length) {
+        if (hi < xs.length) out.push(xs[hi++]);
+        if (lo >= 0) out.push(xs[lo--]);
+      }
+      return out;
+    }
+    default: {
+      const out = [];
+      for (let i = 0, j = xs.length - 1; i <= j; i++, j--) {
+        out.push(xs[i]);
+        if (i !== j) out.push(xs[j]);
+      }
+      return out;
+    }
+  }
+}
+let maxHeight = 0;
+for (const size of SIZES) {
+  const keys = Array.from({ length: size }, (_, i) => i * 3);
+  for (const fill of ORDERS) {
+    for (const drain of ORDERS) {
+      if (size > 20000 && !(fill === drain || fill === "random")) continue;
+      const m = NoonMap.empty("num");
+      for (const k of arrange(keys, fill)) m.setOwned(k, -k);
+      const height = checkTree(m);
+      maxHeight = Math.max(maxHeight, height);
+      assert.deepEqual(m.keys(), keys);
+      const fresh = NoonMap.fromEntries("num", keys.map((k) => [k, -k]));
+      checkTree(fresh);
+      assert.ok(deepEq(m, fresh));
+      const step = size <= 1000 ? 1 : 97;
+      let left = size;
+      for (const k of arrange(keys, drain)) {
+        assert.equal(m.has(k), true);
+        m.removeOwned(k);
+        m.removeOwned(k + 1);
+        left--;
+        assert.equal(m.length, left);
+        assert.equal(m.has(k), false);
+        if (left % step === 0 || left < 40) checkTree(m);
+      }
+      assert.equal(m.length, 0);
+      assert.equal(m._root.leaf, true);
+      assert.deepEqual(m.keys(), []);
+    }
+  }
+}
+assert.ok(maxHeight >= 4, `max height ${maxHeight}`);
+
+// Direct construction at every size up to two levels, and out-of-order entries.
+for (let n = 0; n <= 1100; n++) {
+  const entries = Array.from({ length: n }, (_, i) => [i, i]);
+  const m = NoonMap.fromEntries("num", entries);
+  checkTree(m);
+  assert.equal(m.length, n);
+}
+const dup = NoonMap.fromEntries("str", [["b", 1], ["a", 2], ["b", 3]]);
+assert.deepEqual(JSON.parse(JSON.stringify(dup)), [["a", 2], ["b", 3]]);
+
+// `group_by` buckets in key order.
+const g = groupBy([5, 3, 8, 3, 5, 1], "num", (x) => x % 4);
+assert.deepEqual(g.toWire((v) => v), [[0, [8]], [1, [5, 5, 1]], [3, [3, 3]]]);
+
+// A nested map read out of a map is the stored map; a copy of it is independent.
+const inner = NoonMap.empty("str");
+inner.setOwned("x", 1);
+const outer = NoonMap.empty("num");
+outer.setOwned(1, inner);
+assert.equal(outer.get(1), inner);
+const changed = outer.get(1).copy();
+changed.setOwned("y", 2);
+assert.equal(inner.length, 1);
+assert.equal(changed.length, 2);
+"#;
+    run_node_script("v07_noonmap_btree", script);
+}
+
+#[test]
+fn v07_number_text_literals() {
+    let dir = std::env::temp_dir().join(format!("noon_numtext_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            "tests/drive/v07_number_text.12pm",
+            "-o",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run noon build");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for file in ["server.mjs", "client.mjs"] {
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        for line in [
+            "export const BIG = \"n=1e+21\";",
+            "export const TINY = \"1e-7\";",
+            "export const SMALL = \"1.5e-7\";",
+            "export const MICRO = \"0.000001\";",
+            "export const SUM = 0.30000000000000004;",
+        ] {
+            assert!(text.contains(line), "{file} lacks `{line}`");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v07_no_emit_harness_command() {
+    let out = Command::new(noon_bin())
+        .args(["emit-harness", "examples/screenplay.12pm"])
+        .output()
+        .expect("run noon");
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("unknown command `emit-harness`"),
+        "stderr: {stderr}"
+    );
+}
+
+/// One seeded row of `v07_migration_case_mapping`: its id and `name`, whether `nick`
+/// starts equal to `name` (otherwise `None`), and the expected `.to_lower`,
+/// `.to_upper`, and `.trim` of `name` and `nick` after `using:` (`v.trim.to_lower`).
+struct CaseRow {
+    id: &'static str,
+    name: &'static str,
+    has_nick: bool,
+    lower: &'static str,
+    upper: &'static str,
+    trim: &'static str,
+    nick: &'static str,
+}
+
+const CASE_ROWS: [CaseRow; 7] = [
+    CaseRow {
+        id: "r1",
+        name: "ǅ",
+        has_nick: true,
+        lower: "ǆ",
+        upper: "Ǆ",
+        trim: "ǅ",
+        nick: "ǆ",
+    },
+    CaseRow {
+        id: "r2",
+        name: "ß",
+        has_nick: true,
+        lower: "ß",
+        upper: "SS",
+        trim: "ß",
+        nick: "ß",
+    },
+    CaseRow {
+        id: "r3",
+        name: "ΑΣ",
+        has_nick: true,
+        lower: "ας",
+        upper: "ΑΣ",
+        trim: "ΑΣ",
+        nick: "ας",
+    },
+    CaseRow {
+        id: "r4",
+        name: "ΑΣ.",
+        has_nick: true,
+        lower: "ας.",
+        upper: "ΑΣ.",
+        trim: "ΑΣ.",
+        nick: "ας.",
+    },
+    CaseRow {
+        id: "r5",
+        name: "İ",
+        has_nick: true,
+        lower: "i\u{307}",
+        upper: "İ",
+        trim: "İ",
+        nick: "i\u{307}",
+    },
+    CaseRow {
+        id: "r6",
+        name: "\u{feff}\u{3000}\u{2028}Ab\u{85}",
+        has_nick: true,
+        lower: "\u{feff}\u{3000}\u{2028}ab\u{85}",
+        upper: "\u{feff}\u{3000}\u{2028}AB\u{85}",
+        trim: "Ab\u{85}",
+        nick: "ab\u{85}",
+    },
+    CaseRow {
+        id: "r7",
+        name: "\u{2028}\u{3000} y \u{3000}\u{feff}",
+        has_nick: false,
+        lower: "\u{2028}\u{3000} y \u{3000}\u{feff}",
+        upper: "\u{2028}\u{3000} Y \u{3000}\u{feff}",
+        trim: "y",
+        nick: "none",
+    },
+];
+
+/// `char(...)` of the code points of `s`, so a drive script line holds any string.
+fn sql_char_literal(s: &str) -> String {
+    let cps: Vec<String> = s.chars().map(|c| (c as u32).to_string()).collect();
+    format!("char({})", cps.join(", "))
+}
+
+#[test]
+fn v07_migration_case_mapping() {
+    let base = std::env::temp_dir().join(format!("noon_v07_mcase_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let mig_v1 = base.join("mig_v1");
+    let mig = base.join("migrations");
+    let mig_trim = base.join("mig_trim");
+    for d in [&mig_v1, &mig, &mig_trim] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let app_src = |cols: &str, body: &str| {
+        format!(
+            r#"synced entity Item
+  name: String
+{cols}end
+
+policy Item
+  allow Action::Read, for: Public
+end
+
+route "/" -> Home
+  loading
+    P("loading")
+  end
+  not_found
+    P("not found")
+  end
+end
+
+view Home
+  Main do
+{body}  end
+end
+"#
+        )
+    };
+    // No program calls `.to_lower` or `.to_upper`, so any case table comes from the migrations.
+    let app_v1 = base.join("app_v1.12pm");
+    let app = base.join("app.12pm");
+    let app_trim = base.join("app_trim.12pm");
+    std::fs::write(
+        &app_v1,
+        app_src("  nick: Option<String>\n", "    P(\"ok\")\n"),
+    )
+    .unwrap();
+    let cols = "  nick: String\n  lo: String\n  up: String\n  tr: String\n";
+    std::fs::write(
+        &app,
+        app_src(
+            cols,
+            "    every Item do |i|\n      P(\"[#{i.lo}] [#{i.up}] [#{i.tr}] [#{i.nick}] #{i.tr.length}\")\n    end\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(&app_trim, app_src(cols, "    P(\"ok\")\n")).unwrap();
+    let m1 = r#"migration 0001, name: "initial"
+  create_entity synced Item
+    name: String
+    nick: Option<String>
+  end
+end
+"#;
+    for d in [&mig_v1, &mig, &mig_trim] {
+        std::fs::write(d.join("0001_initial.12pm"), m1).unwrap();
+    }
+    let m2 = |lo: &str, up: &str, tr: &str, nick: &str| {
+        format!(
+            "migration 0002, name: \"case\"\n  add_column Item.lo: String, fill: |row| {lo}\n  add_column Item.up: String, fill: |row| {up}\n  add_column Item.tr: String, fill: |row| {tr}\n  alter_column Item.nick: String, using: |r| case r.nick when Some(v) then {nick} when None then \"none\" end\nend\n"
+        )
+    };
+    std::fs::write(
+        mig.join("0002_case.12pm"),
+        m2(
+            "row.name.to_lower",
+            "row.name.to_upper",
+            "row.name.trim",
+            "v.trim.to_lower",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        mig_trim.join("0002_case.12pm"),
+        m2("row.name", "row.name", "row.name.trim", "v.trim"),
+    )
+    .unwrap();
+
+    let values: Vec<String> = CASE_ROWS
+        .iter()
+        .map(|r| {
+            let name = sql_char_literal(r.name);
+            let nick = if r.has_nick {
+                name.clone()
+            } else {
+                "NULL".into()
+            };
+            format!("('{}', {name}, {nick})", r.id)
+        })
+        .collect();
+    let insert = format!(
+        "INSERT INTO item(id, name, nick) VALUES {};",
+        values.join(", ")
+    );
+    let noon = |args: &[&str]| Command::new(noon_bin()).args(args).output().unwrap();
+
+    // 1. `noon migrate up` over seeded rows equals `runtime/core.mjs` on the same strings.
+    let db = base.join("app.db");
+    let up_v1 = noon(&[
+        "migrate",
+        "up",
+        app_v1.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        mig_v1.to_str().unwrap(),
+    ]);
+    assert!(
+        up_v1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_v1.stderr)
+    );
+    v07_guard_node(&format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+db.exec({insert:?});
+db.close();
+"#,
+        db = db.to_str().unwrap()
+    ));
+    let up = noon(&[
+        "migrate",
+        "up",
+        app.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        mig.to_str().unwrap(),
+        "--no-backup",
+    ]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let expected_rows: Vec<String> = CASE_ROWS
+        .iter()
+        .map(|r| {
+            format!(
+                "{{ id: {:?}, name: {:?}, nick: {:?}, lo: {:?}, up: {:?}, tr: {:?} }}",
+                r.id, r.name, r.nick, r.lower, r.upper, r.trim
+            )
+        })
+        .collect();
+    run_node_script(
+        "v07_migration_case_mapping",
+        &format!(
+            r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {{ DatabaseSync }} from "node:sqlite";
+import {{ NoonCaseTable, strTrim }} from "./runtime/core.mjs";
+
+const source = fs.readFileSync("src/emit/case_table.js", "utf8");
+const table = new Function("NoonCaseTable", `${{source}}\nreturn __NOON_CASE;`)(NoonCaseTable);
+const db = new DatabaseSync({db:?}, {{ readOnly: true }});
+const rows = db.prepare("SELECT id, name, nick, lo, up, tr FROM item ORDER BY id").all().map((r) => ({{ ...r }}));
+db.close();
+assert.deepEqual(rows, [{expected}]);
+for (const r of rows) {{
+  assert.equal(r.lo, table.lower(r.name), r.id);
+  assert.equal(r.up, table.upper(r.name), r.id);
+  assert.equal(r.tr, strTrim(r.name), r.id);
+  if (r.nick !== "none") assert.equal(r.nick, table.lower(strTrim(r.name)), r.id);
+}}
+"#,
+            db = db.to_str().unwrap(),
+            expected = expected_rows.join(", ")
+        ),
+    );
+
+    // 2. `noon migrate plan` shows the functions as they appear in the SQL.
+    let plan = noon(&[
+        "migrate",
+        "plan",
+        app.to_str().unwrap(),
+        "--migrations",
+        mig.to_str().unwrap(),
+    ]);
+    let plan_out = String::from_utf8_lossy(&plan.stdout);
+    for needle in [
+        "noon_lower(name) FROM item;",
+        "noon_upper(name) FROM item;",
+        "noon_trim(name) FROM item;",
+        "noon_lower(noon_trim(",
+    ] {
+        assert!(plan_out.contains(needle), "missing `{needle}`:\n{plan_out}");
+    }
+
+    // 3. `noon drive`'s `migrate_to` stores the same strings, rendered by the view.
+    let script = base.join("case.drive");
+    std::fs::write(
+        &script,
+        format!(
+            "migrate_to 0001\nsql {insert}\nmigrate_to 0002\nclient a as public\nconnect a /\ndom a\n"
+        ),
+    )
+    .unwrap();
+    let drive = noon(&["drive", app.to_str().unwrap(), script.to_str().unwrap()]);
+    assert!(
+        drive.status.success(),
+        "{}",
+        String::from_utf8_lossy(&drive.stderr)
+    );
+    let drive_out = String::from_utf8_lossy(&drive.stdout);
+    let paragraphs: String = CASE_ROWS
+        .iter()
+        .map(|r| {
+            format!(
+                "    <p>[{}] [{}] [{}] [{}] {}</p>\n",
+                r.lower,
+                r.upper,
+                r.trim,
+                r.nick,
+                r.trim.chars().count()
+            )
+        })
+        .collect();
+    assert!(
+        drive_out.starts_with(
+            "migrate_to 0001 -> ok (1 applied)\nmigrate_to 0002 -> ok (1 applied)\nconnect a / -> ok\n"
+        ),
+        "{drive_out}"
+    );
+    assert!(drive_out.contains(&paragraphs), "{drive_out}");
+
+    // 4. The case table ships with the migrations only when one calls `.to_lower` or
+    //    `.to_upper`; `noon_trim` needs none.
+    let trim_drive = base.join("trim.drive");
+    std::fs::write(
+        &trim_drive,
+        format!("migrate_to 0001\nsql {insert}\nmigrate_up\n"),
+    )
+    .unwrap();
+    let out = noon(&[
+        "drive",
+        app_trim.to_str().unwrap(),
+        trim_drive.to_str().unwrap(),
+        "--migrations",
+        mig_trim.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "migrate_to 0001 -> ok (1 applied)\nmigrate_up -> ok (1 applied: 0002)\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for (prog, migs, tables, export) in [
+        (
+            &app,
+            &mig,
+            1,
+            "export const migrationCaseTable = __NOON_CASE;",
+        ),
+        (
+            &app_trim,
+            &mig_trim,
+            0,
+            "export const migrationCaseTable = null;",
+        ),
+    ] {
+        let dir = base.join(format!("build_{tables}"));
+        let b = noon(&[
+            "build",
+            prog.to_str().unwrap(),
+            "-o",
+            dir.to_str().unwrap(),
+            "--migrations",
+            migs.to_str().unwrap(),
+        ]);
+        assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+        let server = std::fs::read_to_string(dir.join("server.mjs")).unwrap();
+        assert_eq!(server.matches("const __NOON_CASE = ").count(), tables);
+        assert!(server.contains(export), "{}", prog.display());
+        let client = std::fs::read_to_string(dir.join("client.mjs")).unwrap();
+        assert!(!client.contains("__NOON_CASE"));
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for needle in ["toLowerCase", "toUpperCase", ".trim()"] {
+                assert!(
+                    !text.contains(needle),
+                    "`{}` contains `{needle}`",
+                    path.display()
+                );
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v07_modules_use_typed_equality() {
+    let bundle = build_screenplay_bundle("v07_modules_use_typed_equality");
+    for file in ["server.mjs", "client.mjs"] {
+        let text = std::fs::read_to_string(bundle.join(file)).expect("read module");
+        assert!(!text.contains("deepEq("), "{file} calls `deepEq`");
+        assert!(!text.contains("toS("), "{file} calls `toS`");
+        assert!(
+            !text.contains("function strCmp"),
+            "{file} defines its own `strCmp`"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+const OWNERSHIP_PROGRAM: &str = r#"def count_keys(m: Map<Int, Int>) -> Int
+  m.length
+end
+
+def build_map -> Int
+  m: Map<Int, Int> = Map.empty
+  i = 0
+  total = 0
+  while i < 1000
+    m.set(i, i * 2)
+    total += count_keys(m)
+    i += 1
+  end
+  total
+end
+
+def alias_set -> String
+  m1: Map<String, Int> = Map.empty
+  m1.set("a", 1)
+  m2 = m1
+  m2.set("b", 2)
+  "m1=#{m1.length}|m2=#{m2.length}|a=#{m1.has?("b")}"
+end
+
+def same_map(m: Map<String, Int>) -> Map<String, Int>
+  m
+end
+
+def alias_through_def -> String
+  m1: Map<String, Int> = Map.empty
+  m1.set("a", 1)
+  m2 = same_map(m1)
+  m2.remove("a")
+  "m1=#{m1.length}|m2=#{m2.length}"
+end
+
+def list_alias -> String
+  xs = [1, 2]
+  ys = xs
+  ys.push(3)
+  "xs=#{xs.length}|ys=#{ys.length}"
+end
+
+def push_param(xs: [Int]) -> Int
+  ys = xs
+  ys.push(9)
+  ys.length
+end
+
+def list_param -> String
+  xs = [1]
+  n = push_param(xs)
+  "xs=#{xs.length}|n=#{n}"
+end
+
+def push_while_iterating -> String
+  xs = [1, 2]
+  xs.each do |x|
+    xs.push(x * 10)
+  end
+  "xs=#{xs.length}|last=#{xs[3]}"
+end
+
+ALIAS = alias_set
+ALIAS_DEF = alias_through_def
+LIST_ALIAS = list_alias
+LIST_PARAM = list_param
+LIST_ITER = push_while_iterating
+"#;
+
+#[test]
+fn v07_ownership_copies() {
+    let dir = std::env::temp_dir().join(format!("noon_v07_ownership_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("ownership.12pm");
+    std::fs::write(&src, OWNERSHIP_PROGRAM).unwrap();
+    let bundle = dir.join("dist");
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run noon build");
+    assert!(
+        out.status.success(),
+        "noon build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The interpreter folds the constants: value semantics for aliased maps and lists.
+    let server = std::fs::read_to_string(bundle.join("server.mjs")).unwrap();
+    for line in [
+        "export const ALIAS = \"m1=1|m2=2|a=false\";",
+        "export const ALIAS_DEF = \"m1=1|m2=0\";",
+        "export const LIST_ALIAS = \"xs=2|ys=3\";",
+        "export const LIST_PARAM = \"xs=1|n=2\";",
+        "export const LIST_ITER = \"xs=4|last=20\";",
+    ] {
+        assert!(server.contains(line), "server.mjs lacks `{line}`");
+    }
+    // The emitted JS agrees and copies exactly where values are shared.
+    let mut exported = server;
+    exported.push_str(
+        "export { fn_build_map, fn_alias_set, fn_alias_through_def, fn_list_alias, fn_list_param, fn_push_while_iterating };\n",
+    );
+    std::fs::write(bundle.join("server.mjs"), exported).unwrap();
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ NoonMap }} from {core:?};
+import * as s from {server:?};
+
+NoonMap.resetCounters();
+assert.equal(s.fn_build_map(), 500500);
+assert.equal(NoonMap.copies, 0, "a map passed to a read-only def is not copied");
+
+NoonMap.resetCounters();
+assert.equal(s.fn_alias_set(), "m1=1|m2=2|a=false");
+assert.equal(NoonMap.copies, 1, "m2 = m1; m2.set(...) copies once");
+
+NoonMap.resetCounters();
+assert.equal(s.fn_alias_through_def(), "m1=1|m2=0");
+assert.equal(NoonMap.copies, 1, "a def returning its parameter shares it");
+
+assert.equal(s.fn_list_alias(), "xs=2|ys=3");
+assert.equal(s.fn_list_param(), "xs=1|n=2");
+assert.equal(s.fn_push_while_iterating(), "xs=4|last=20");
+"#,
+        core = bundle.join("core.mjs").to_str().unwrap(),
+        server = bundle.join("server.mjs").to_str().unwrap(),
+    );
+    run_node_script("v07_ownership_copies", &script);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const SORT_ELISION_PROGRAM: &str = r#"synced entity Item
+  label: String
+  rank: Int
+end
+
+policy Item
+  allow Action::Read, for: Public
+end
+
+def keep(s: String) -> Bool
+  s.length > 2
+end
+
+derive Kept
+  Item.where do |i| keep(i.label) end.order do |i| i.rank end
+end
+
+derive KeptDesc
+  Item.where do |i| keep(i.label) end.order(desc: true) do |i| i.label end.limit(3)
+end
+
+derive KeptLength
+  Item.where do |i| keep(i.label) end.order do |i| i.label.length end
+end
+"#;
+
+/// The text of `function NAME(...) { ... }` in `module`.
+fn js_function_text<'a>(module: &'a str, name: &str) -> &'a str {
+    let start = module
+        .find(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("no function `{name}`"));
+    let end = module[start..].find("\n}\n").expect("function end") + start;
+    &module[start..end]
+}
+
+#[test]
+fn v07_sort_elision() {
+    let dir = std::env::temp_dir().join(format!("noon_v07_sort_elision_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("elision.12pm");
+    std::fs::write(&src, SORT_ELISION_PROGRAM).unwrap();
+    let bundle = dir.join("dist");
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run noon build");
+    assert!(
+        out.status.success(),
+        "noon build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let server = std::fs::read_to_string(bundle.join("server.mjs")).unwrap();
+    // The statement's ORDER BY equals the chain's keys and tie-breaker: no sort.
+    let kept = js_function_text(&server, "srv_derive_Kept");
+    assert!(
+        kept.contains("ORDER BY t.rank ASC, t.id COLLATE BINARY ASC"),
+        "{kept}"
+    );
+    assert!(!kept.contains("sort"), "{kept}");
+    let desc = js_function_text(&server, "srv_derive_KeptDesc");
+    assert!(
+        desc.contains("ORDER BY t.label COLLATE BINARY DESC, t.id COLLATE BINARY ASC"),
+        "{desc}"
+    );
+    assert!(!desc.contains("sort"), "{desc}");
+    // A key SQL cannot order by is sorted by the evaluator.
+    let length = js_function_text(&server, "srv_derive_KeptLength");
+    assert!(!length.contains("ORDER BY"), "{length}");
+    assert!(length.contains("__sortMulti("), "{length}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

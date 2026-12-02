@@ -5,6 +5,7 @@ use crate::tir::Ty;
 use crate::vir::{CssLayer, class_for, element_args_to_css_decls};
 
 use super::js::JsEmitter;
+use super::nir_js::FxCtx;
 
 pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     let prev_vc = js.in_view_or_compute;
@@ -385,7 +386,7 @@ fn emit_ssr_stmt(
     let pad = " ".repeat(indent);
     match &stmt.kind {
         StmtKind::Assign { .. } => {
-            out.push_str(&js.emit_stmt(stmt, indent));
+            out.push_str(&js.emit_local_binding(stmt, indent));
             out.push('\n');
         }
         StmtKind::Element {
@@ -400,7 +401,7 @@ fn emit_ssr_stmt(
             ..
         } => {
             let coll = js.emit_expr(collection);
-            let elem_ty = match js.infer_expr_ty(collection) {
+            let elem_ty = match js.expr_ty(collection) {
                 Ty::List(inner) => *inner,
                 _ => Ty::Error,
             };
@@ -482,7 +483,7 @@ fn emit_ssr_stmt(
                 arms,
                 else_block,
             } => {
-                let subj_ty = js.infer_expr_ty(subject);
+                let subj_ty = js.expr_ty(subject);
                 let subj = js.emit_expr(subject);
                 out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
                 for (i, arm) in arms.iter().enumerate() {
@@ -684,7 +685,7 @@ fn emit_dom_stmt(
     let pad = " ".repeat(indent);
     match &stmt.kind {
         StmtKind::Assign { .. } => {
-            out.push_str(&js.emit_stmt(stmt, indent));
+            out.push_str(&js.emit_local_binding(stmt, indent));
             out.push('\n');
         }
         StmtKind::Element {
@@ -709,7 +710,7 @@ fn emit_dom_stmt(
             ..
         } => {
             let coll = js.emit_expr(collection);
-            let elem_ty = match js.infer_expr_ty(collection) {
+            let elem_ty = match js.expr_ty(collection) {
                 Ty::List(inner) => *inner,
                 _ => Ty::Error,
             };
@@ -799,7 +800,7 @@ fn emit_dom_stmt(
                 arms,
                 else_block,
             } => {
-                let subj_ty = js.infer_expr_ty(subject);
+                let subj_ty = js.expr_ty(subject);
                 let subj = js.emit_expr(subject);
                 out.push_str(&format!("{pad}{{\n{pad}  const __subj = {subj};\n"));
                 for (i, arm) in arms.iter().enumerate() {
@@ -1117,36 +1118,33 @@ fn emit_event_listener(
     out.push_str(&format!(
         "{pad}  await __runHandler(__ctx, async (__ctx) => {{\n"
     ));
-    match &handler.kind {
+    let body = match &handler.kind {
         ExprKind::HandlerBlock { param, body } => {
             js.push_vars();
             if let Some(p) = param {
                 js.bind_var(&p.name, Ty::String);
                 out.push_str(&format!("{pad}    const {} = __ev.target.value;\n", p.name));
             }
-            for stmt in &body.stmts {
-                out.push_str(&js.emit_stmt(stmt, indent + 4));
-                out.push('\n');
-            }
+            let b = js.emit_stmts_in(&body.stmts, FxCtx::Client, indent + 4);
             js.pop_vars();
+            b
         }
-        ExprKind::HandlerStmt(stmt) => {
-            out.push_str(&js.emit_stmt(stmt, indent + 4));
-            out.push('\n');
-        }
+        ExprKind::HandlerStmt(stmt) => js.emit_stmts_in(
+            std::slice::from_ref(stmt.as_ref()),
+            FxCtx::Client,
+            indent + 4,
+        ),
         _ => {
-            if js.tir.entity_ops.contains_key(&handler.span) {
-                let s = Stmt {
-                    kind: StmtKind::Expr(handler.clone()),
-                    span: handler.span,
-                };
-                out.push_str(&js.emit_stmt(&s, indent + 4));
-                out.push('\n');
-            } else {
-                let e = js.emit_expr(handler);
-                out.push_str(&format!("{pad}    {e};\n"));
-            }
+            let s = Stmt {
+                kind: StmtKind::Expr(handler.clone()),
+                span: handler.span,
+            };
+            js.emit_stmts_in(&[s], FxCtx::Client, indent + 4)
         }
+    };
+    if !body.is_empty() {
+        out.push_str(&body);
+        out.push('\n');
     }
     out.push_str(&format!("{pad}  }});\n"));
     out.push_str(&format!("{pad}}});\n"));

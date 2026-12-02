@@ -1,0 +1,5 @@
+error: constant `MAX_PAGES` traps with `DivByZero`
+ --> tests/fail/v07_const_trap.12pm:3:13
+  |
+3 | MAX_PAGES = 10 / 0
+  |             ^^^^^^ make the divisor nonzero

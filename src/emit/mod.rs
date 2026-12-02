@@ -1,6 +1,9 @@
 //! ESM bundle emitter and `noon build` / `noon run` / `noon drive` execution.
 
+#[cfg(test)]
+mod harness;
 mod js;
+mod nir_js;
 mod view;
 
 use std::path::{Path, PathBuf};
@@ -10,6 +13,7 @@ use crate::migrate::{
     CatalogSnapshot, CompiledMigration, CompiledMigrationSet, CompiledStep, SqlParamKind,
     SqlStatementPlan,
 };
+use crate::nir::NirProgram;
 use crate::rir::RirProgram;
 use crate::tir::TirProgram;
 use crate::vir::VirProgram;
@@ -26,6 +30,13 @@ const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
 /// Text primitives imported by `server.mjs` and `client.mjs`.
 const TEXT_IMPORTS: &str = "import { NoonCaseTable, strTrim, asciiLower } from \"./core.mjs\";\n";
 
+/// Core primitives imported by `server.mjs`, `client.mjs`, and the differential harness.
+const CORE_IMPORTS: &str = "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatAddNoNegZero, floatSubNoNegZero, floatMul, floatDiv, floatRem, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, checkLimit, checkOffset, NoonMap, NoonRegex, hydrateWireVal, OrderKey, newUuidV7, idOf, escapeHtml } from \"./core.mjs\";\n";
+
+/// Seed of the differential harness's random inputs.
+#[cfg(test)]
+const HARNESS_SEED: u64 = 0x0007_2026_1202;
+
 pub fn emit_backfill_js(
     synth_tir: &TirProgram,
     block: &crate::ast::Block,
@@ -38,14 +49,15 @@ pub fn emit_bundle(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     out_dir: &Path,
 ) -> Result<(), String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
 
-    let server_js = build_server_mjs(tir, rir, vir, migrations);
-    let client_js = build_client_mjs(tir, rir, vir);
+    let server_js = build_server_mjs(tir, rir, vir, nir, migrations);
+    let client_js = build_client_mjs(tir, rir, vir, nir);
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
     let seed_js = build_seed_entry_mjs();
@@ -68,6 +80,24 @@ pub fn emit_bundle(
     Ok(())
 }
 
+/// Writes `core.mjs` and the interpreter-vs-JS differential harness
+/// `harness.mjs` (`inputs` seeded cases per function) to `out_dir`.
+#[cfg(test)]
+pub fn emit_harness(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    nir: &NirProgram,
+    inputs: usize,
+    out_dir: &Path,
+) -> Result<(), String> {
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
+    let harness = harness::build_harness(tir, rir, vir, nir, inputs, HARNESS_SEED);
+    write_file(out_dir, "core.mjs", CORE_MJS)?;
+    write_file(out_dir, "harness.mjs", &harness)
+}
+
 fn write_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
     let path = dir.join(name);
     std::fs::write(&path, contents).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
@@ -77,13 +107,12 @@ fn build_server_mjs(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
 ) -> String {
-    let mut js = JsEmitter::new(tir, rir, vir, EmitSide::Server);
+    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Server);
     let mut out = String::new();
-    out.push_str(
-        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, listContains, checkLimit, checkOffset, NoonMap, NoonRegex, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
-    );
+    out.push_str(CORE_IMPORTS);
     out.push_str(TEXT_IMPORTS);
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n");
     out.push_str(
@@ -117,7 +146,16 @@ fn build_server_mjs(
     body.push_str(&js.emit_shared_header());
     body.push_str(&js.emit_server_logic());
     body.push_str(&emit_migrations_js(migrations));
+    let migrations_use_case_table =
+        migrations.is_some_and(|m| m.migrations.iter().any(|m| m.uses_case_table));
+    if migrations_use_case_table {
+        js.uses_case_table = true;
+        body.push_str("export const migrationCaseTable = __NOON_CASE;\n\n");
+    } else {
+        body.push_str("export const migrationCaseTable = null;\n\n");
+    }
     body.push_str(&view::emit_ssr_views(&mut js));
+    body.push_str(&js.emit_nir_helpers());
     out.push_str(js.emit_case_table());
     out.push_str(&body);
     out
@@ -275,12 +313,15 @@ fn serialize_migration_js(m: &CompiledMigration) -> String {
     )
 }
 
-fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> String {
-    let mut js = JsEmitter::new(tir, rir, vir, EmitSide::Client);
+fn build_client_mjs(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    nir: &NirProgram,
+) -> String {
+    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Client);
     let mut out = String::new();
-    out.push_str(
-        "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, listContains, checkLimit, checkOffset, NoonMap, NoonRegex, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
-    );
+    out.push_str(CORE_IMPORTS);
     out.push_str(TEXT_IMPORTS);
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
 
@@ -292,6 +333,7 @@ fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     body.push_str(&js.emit_shared_header());
     body.push_str(&js.emit_local_defs());
     body.push_str(&view::emit_client_views(&mut js));
+    body.push_str(&js.emit_nir_helpers());
     out.push_str(js.emit_case_table());
     out.push_str(&body);
     out
@@ -583,11 +625,12 @@ pub fn run_drive(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     script: Option<&Path>,
 ) -> u8 {
     let tmp = temp_bundle_dir("drive");
-    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -627,11 +670,12 @@ pub fn run_server(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     opts: &RunServerOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("run");
-    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -682,11 +726,12 @@ pub fn run_seed(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     opts: &RunSeedOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("seed");
-    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -733,11 +778,12 @@ pub fn run_migrate(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     opts: &RunMigrateOpts<'_>,
 ) -> u8 {
     let tmp = temp_bundle_dir("migrate");
-    if let Err(msg) = emit_bundle(tir, rir, vir, migrations, &tmp) {
+    if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
         eprintln!("noon: {msg}");
         return 1;
     }

@@ -62,9 +62,17 @@ policies, queries, and seeds.
   residual predicates). Routes reading a table solely via `.count` emit scalar
   `SELECT COUNT(*) AS count` slices (`wire: [count]`, transferring zero rows)
   and cache them in `ClientStore.aggregates` (cleared on `session_changed`).
-- `NoonMap` enforces copy-on-write value semantics, canonical sorted-key
-  iteration, duplicate-key wire validation, recursive `__projectVal` server-column
-  stripping, and recursive `hydrateWireVal` hydration. `NoonRegex` executes
+- `NoonMap` is a B-tree of order 32 ordered by the canonical key comparator:
+  `.get`, `.has?`, `.set`, and `.remove` cost O(log n) key comparisons, and
+  `.keys`, `.values`, `.entries`, `==`, and wire encoding walk the leaves in
+  key order without comparing keys. Emitted code updates maps only through
+  `setOwned` and `removeOwned` (in place) and `copy`: the compiler's ownership
+  pass copies a map once before updating it exactly when another live binding,
+  container, constant, effect, or the caller's argument may hold it, and
+  applies the same rule to `[T].push` (copying with `slice`). It counts copies and key comparisons in `NoonMap.copies` and
+  `NoonMap.comparisons` for tests, and implements duplicate-key wire
+  validation, recursive `__projectVal` server-column stripping, and recursive
+  `hydrateWireVal` hydration. `NoonRegex` executes
   compiler-emitted PikeVM bytecode (`__NOON_REGEXES`) over Unicode scalar code
   points in guaranteed linear time.
 - `NoonCaseTable` implements `.to_lower` / `.to_upper` over the Unicode 17.0
@@ -89,6 +97,12 @@ policies, queries, and seeds.
   (`sqlite_schema` `STRICT` + enum `CHECK`s, `PRAGMA table_info`, `PRAGMA
   index_list`/`index_info`, `PRAGMA foreign_key_list`) against the
   compiler-embedded expected catalog snapshot.
+- **SQL functions:** Before applying migrations, `migrateUp` registers the
+  deterministic, direct-only SQL functions that lowered `fill:` / `using:`
+  expressions call: `noon_trim(x)` (`strTrim`) and, when a migration calls
+  `.to_lower` or `.to_upper`, `noon_lower(x)` and `noon_upper(x)` over
+  `server.mjs`'s `migrationCaseTable` (the case table, embedded only then;
+  otherwise `null`). Each maps `NULL` to `NULL`.
 - **SQLite 12-step table rebuilds:** Migrations requiring table rebuilds
   disable `PRAGMA foreign_keys = OFF` outside `BEGIN IMMEDIATE` (asserting `0`),
   execute `CREATE TABLE __noon_new_<tbl> ... STRICT` → `INSERT INTO ... SELECT`

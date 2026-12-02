@@ -8,11 +8,7 @@ function structuralEq(a, b) {
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   if (a instanceof NoonMap || b instanceof NoonMap) {
     if (!(a instanceof NoonMap && b instanceof NoonMap)) return false;
-    if (a._map.size !== b._map.size) return false;
-    for (const [k, v] of a._map) {
-      if (!b._map.has(k) || !structuralEq(v, b._map.get(k))) return false;
-    }
-    return true;
+    return NoonMap.equal(a, b, structuralEq);
   }
   if (a instanceof NoonRegexMatch || b instanceof NoonRegexMatch) {
     if (!(a instanceof NoonRegexMatch && b instanceof NoonRegexMatch)) return false;

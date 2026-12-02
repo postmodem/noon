@@ -7,11 +7,21 @@ suites run via `cargo test` and `nix flake check`.
 
 - **Unit tests (`src/`):** Lexer casing/newline stack, parser grammar and
   foreign-idiom hints, diagnostic rendering, SHA-256, linear-time PikeVM regex
-  compilation, and full screenplay semantic checking.
+  compilation, full screenplay semantic checking, and NIR constant folding,
+  constant traps, and strict number parsing in the interpreter. Two unit tests
+  compare the compiler's Rust implementations with Node in one `node` run each:
+  number
+  text (`num_fmt`) against `String(x)` on the edge set (powers of ten from
+  1e-7 to 1e21 and their neighbors, subnormals, `Number.MAX_VALUE`,
+  `Number.MIN_VALUE`, 2^53 ± 1, and their negations) and 200,000 seeded random
+  finite values, passed as hex bit patterns; and `OrderKey` (`order_key`)
+  against `runtime/core.mjs` on the 100,000 seeded key pairs of
+  `v07_order_key`, comparing `after`, `before`, and `between` in both orders,
+  including trap names.
 - **`tests/fail/` (`NAME.12pm` + `NAME.err`):** Exact `noon check` diagnostic
   output for trust-boundary leaks, missing policies, mutation purity rules,
-  derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors, and
-  type errors. A `NAME/migrations/` directory, when present, is passed as
+  derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors,
+  constants that always trap, and type errors. A `NAME/migrations/` directory, when present, is passed as
   `--migrations`.
 - **`tests/plan/` & `examples/` (`NAME.12pm` + `NAME.plan`):** Exact `noon plan`
   output and byte-for-byte determinism checks.
@@ -28,6 +38,17 @@ suites run via `cargo test` and `nix flake check`.
   `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round`,
   Unicode scalar-value `.length`/`.slice`, `COLLATE BINARY` string comparison,
   and `OrderKey.between` invariants in Node 22+.
+- **`v07_primitive_fast_paths`:** Compares each fast path in
+  `runtime/core.mjs` with its general definition on 200,000 seeded random
+  inputs, results under `Object.is` and trap names included: `Int`
+  `+ - * / %` against exact `BigInt` arithmetic (`0 * -5` is `0`), `Float`
+  `+ - * / %` and their variants without `-0.0` canonicalization, `strCmp`
+  against code-point order, `strLen` / `strSlice` / `strIndexOf` against
+  scalar arrays, and `escapeHtml`. Strings mix ASCII, BMP, astral, and
+  private-use code points (and lone surrogates outside `strCmp`). It also
+  checks that in the built screenplay `core.mjs` the `Int` operations use no
+  `BigInt`, `strCmp` has no `Array.from`, and `escapeHtml` makes one
+  `replace` call.
 - **`v02_color_and_overlay_determinism`:** Verifies canonical `Color(...)` /
   `Color.hex(...)` deduplication and declaration-order independence of `theme`
   and `style` overlays.
@@ -60,7 +81,7 @@ suites run via `cargo test` and `nix flake check`.
   invariance, multi-file `noon migrate create`, exact entity+component column
   pruning, NULL-safe `SqlPred` pushdown, zero-residual-filter SQL lowering,
   scalar `.count` slices and $O(\Delta)$ client counters, `.offset(n)` /
-  `InvalidOffset`, canonical copy-on-write `Map<K, V>` wire round-tripping and
+  `InvalidOffset`, canonical value-semantics `Map<K, V>` wire round-tripping and
   `server`-column stripping, `[T].group_by` (including FK `.id`), pure stable
   `[T].sort_by`, Unicode-scalar `String` / `[T]` / `Int` / `Float` / lazy
   `Option.unwrap_or` stdlib, and linear-time PikeVM `Regex` / `RegexMatch`.
@@ -78,14 +99,62 @@ suites run via `cargo test` and `nix flake check`.
 - **`v07_order_key`:** Verifies the exact `OrderKey.first` / `.after` /
   `.before` / `.between` values, a 100,000-pair seeded property test over
   existing-format and new-format keys, and the append length bound.
+- **`v07_noonmap_btree`:** Inserts 100,000 keys in seeded random order within
+  `100,000 × 2 × ⌈log₂ 100,000⌉` key comparisons and checks that `.keys`,
+  `.values`, `.entries`, `==`, copying, and wire encoding compare no keys; runs
+  a seeded 200,000-operation model test (set, remove, get, has, copy, and
+  updates of a copy) over `Int`, `String`, and `Bool` keys against a sorted-array
+  reference, checking contents, order, and `==` after every operation; and
+  fills and drains B-trees of up to four levels in five orders, checking node
+  fill, separators, and leaf depth.
 - **`v07_case_table_matches_node_on_every_scalar`:** Compares the generated
   Unicode 17.0 case table with Node's `toLowerCase` / `toUpperCase` on every
   scalar value (alone and in `Final_Sigma` contexts) and checks the fixed
   `.trim` set; the `case_map` unit tests compare `src/case_tables.rs` with the
   runtime table the same way.
 - **`v07_case_table_emission`:** Verifies the case table is embedded only in
-  modules that call `.to_lower` / `.to_upper` and that no `noon build` output
-  file contains `toLowerCase`, `toUpperCase`, or `.trim()`.
+  modules that call `.to_lower` / `.to_upper` at run time (calls on constant
+  strings fold to literals) and that no `noon build` output file contains
+  `toLowerCase`, `toUpperCase`, or `.trim()`.
+- **`v07_migration_case_mapping`:** Runs a migration whose `fill:`s are
+  `row.name.to_lower`, `.to_upper`, and `.trim` and whose `using:` is
+  `v.trim.to_lower` over seeded rows containing `ǅ`, `ß`, `ΑΣ`, `ΑΣ.`, `İ`,
+  and leading/trailing U+3000, U+FEFF, and U+2028 around a kept U+0085,
+  through `noon migrate up` and `noon drive`'s `migrate_to`, and checks every
+  stored string against `runtime/core.mjs` and the expected literals. It also
+  checks the `noon_lower` / `noon_upper` / `noon_trim` calls in `noon migrate
+  plan`, that a migration calling only `.trim` ships no case table, and that
+  neither build contains `toLowerCase`, `toUpperCase`, or `.trim()`.
+- **`v07_number_text_literals`:** Builds `tests/drive/v07_number_text.12pm`
+  and checks that the constants `BIG`, `TINY`, `SMALL`, `MICRO`, and `SUM`
+  fold to the literals `"n=1e+21"`, `"1e-7"`, `"1.5e-7"`, `"0.000001"`, and
+  `0.30000000000000004` in both `server.mjs` and `client.mjs`.
+- **`v07_interp_vs_js`** (in-crate, `src/emit/harness.rs`): Compiles every
+  program in `examples/` and `tests/drive/` with the test-only harness
+  emission path and runs each harness in Node: every `def`,
+  `client def`, compute derive, style, relational derive evaluator (its
+  stages over seeded random source rows), and policy rule function (a rule's
+  condition over a random viewer, target row, and server action arguments) is
+  evaluated on 5,000 seeded random inputs by the NIR interpreter and by the
+  emitted JS, and results, trap names, and effect logs (store reads, predicate
+  calls, and server tag and component reads answered from a scripted world;
+  tag and resource writes, `run`, `call`, `navigate`) must agree. The harness is
+  emitted only by a test build of the compiler; `v07_no_emit_harness_command`
+  checks that the `noon` CLI rejects `emit-harness` as an unknown command.
+- **`v07_ownership_copies`:** Builds a program whose constants the
+  interpreter folds (`m2 = m1; m2.set(...)`, a map passed through a `def`
+  that returns it, `ys = xs; ys.push(...)`) and calls the same `def`s in the
+  emitted JS: both leave the original unchanged; building a 1,000-entry map
+  in a loop while passing it to a read-only `def` makes 0 copies
+  (`NoonMap.copies`), and each aliased update makes exactly 1.
+- **`v07_sort_elision`:** Builds derives whose residual `.where` runs in JS:
+  when the chain's `.order` lowers to SQL, the server statement carries the
+  `ORDER BY` (keys, collation, `NULLS` rule, and `id` tie-breaker) and the
+  evaluator emits no sort; a key SQL cannot order by is sorted by the
+  evaluator.
+- **`v07_modules_use_typed_equality`:** Builds the screenplay bundle and
+  checks that `server.mjs` and `client.mjs`, printed from NIR, call no
+  `deepEq` or `toS` (equality and text conversion are typed per operand).
 
 To regenerate expected golden files for review:
 

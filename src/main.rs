@@ -13,6 +13,12 @@ mod emit;
 mod lexer;
 mod loader;
 mod migrate;
+mod nir;
+mod nir_interp;
+mod nir_lower;
+mod nir_own;
+mod num_fmt;
+mod order_key;
 mod parser;
 mod plan;
 mod regex_vm;
@@ -396,6 +402,13 @@ fn dispatch(args: &Args) -> u8 {
             return FAILURE;
         }
     };
+    let nir = match nir_lower::lower(&tir, &vir::build(&tir)) {
+        Ok(nir) => nir,
+        Err(errors) => {
+            eprint!("{}", diag::render(&sources, &errors, color));
+            return FAILURE;
+        }
+    };
 
     if args.command == "migrate" && args.subcommand.as_deref() == Some("create") {
         let dir = args
@@ -485,7 +498,7 @@ fn dispatch(args: &Args) -> u8 {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
             let out_dir = args.out.clone().unwrap_or_else(|| PathBuf::from("dist"));
-            match emit::emit_bundle(&tir, &rir, &vir, migrations.as_ref(), &out_dir) {
+            match emit::emit_bundle(&tir, &rir, &vir, &nir, migrations.as_ref(), &out_dir) {
                 Ok(()) => 0,
                 Err(msg) => {
                     eprintln!("noon: {msg}");
@@ -523,6 +536,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                &nir,
                 migrations.as_ref(),
                 &emit::RunServerOpts {
                     port: args.port.unwrap_or(3000),
@@ -545,6 +559,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                &nir,
                 migrations.as_ref(),
                 &emit::RunSeedOpts {
                     seed_name: sname,
@@ -563,6 +578,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                &nir,
                 migrations.as_ref(),
                 &emit::RunMigrateOpts {
                     subcmd,
@@ -581,6 +597,7 @@ fn dispatch(args: &Args) -> u8 {
                 &tir,
                 &rir,
                 &vir,
+                &nir,
                 migrations.as_ref(),
                 args.script.as_deref(),
             )
