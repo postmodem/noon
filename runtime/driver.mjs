@@ -2,6 +2,7 @@
 
 import fs from "node:fs";
 import { createSeededRng } from "./core.mjs";
+import { strTrim } from "./core.mjs";
 import { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } from "./server_host.mjs";
 import { migrateUp, prepareRuntimeDb } from "./migrator.mjs";
 import {
@@ -11,16 +12,70 @@ import {
   serializeSimDOM,
 } from "./sim_dom.mjs";
 
+// A script failure reported as one `noon: <message>` line without a stack trace.
+export class DriveError extends Error {}
+
+const STEP_COUNTERS = ["statements", "requests", "wire_up", "wire_down", "dom_ops", "renders"];
+
+// Lines that read the previous step's counters instead of starting a new step.
+const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "tags", "derive_stats"]);
+
+function bodyBytes(body) {
+  if (body === undefined || body === null) return 0;
+  if (typeof body === "string") return Buffer.byteLength(body, "utf8");
+  return body.length;
+}
+
 export async function runDriveScript(app, clientMod, assets, scriptText) {
+  // Virtual time as set by `clock` and `advance`, read by drive setup steps.
+  let driveTime = 1700000000000;
   const host = createSqliteHost(":memory:", "", {
-    initialTime: 1700000000000,
+    initialTime: driveTime,
     seed: 1n,
     deterministicCrypto: true,
   });
+  // Counts `Host.sql` statements against the client whose request is being served.
+  let servingStep = null;
+  for (const method of ["get", "all", "run", "exec"]) {
+    const inner = host.sql[method];
+    host.sql[method] = (...args) => {
+      if (servingStep) servingStep.statements += 1;
+      return inner(...args);
+    };
+  }
   const server = createServerHandler(app, host, assets);
   const clients = new Map();
   const bindings = new Map();
   let dbInitialized = false;
+
+  function newStep() {
+    return { statements: 0, requests: 0, wire_up: 0, wire_down: 0 };
+  }
+
+  // Sends one HTTP request for `client`, counting it in the client's current step.
+  async function send(client, req) {
+    const step = client.step;
+    step.requests += 1;
+    step.wire_up += bodyBytes(req.body);
+    const outer = servingStep;
+    servingStep = step;
+    let res;
+    try {
+      res = await server.handleRequest(req);
+    } finally {
+      servingStep = outer;
+    }
+    step.wire_down += bodyBytes(res.body);
+    return res;
+  }
+
+  function stepCounters(client) {
+    return {
+      ...client.step,
+      dom_ops: client.doc.domOps,
+      renders: client.renders,
+    };
+  }
 
   async function ensureDbReady() {
     if (dbInitialized) return;
@@ -102,12 +157,12 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     for (const raw of list) {
       const segs = String(raw)
         .split(";")
-        .map((s) => s.trim());
+        .map((s) => strTrim(s));
       if (segs.length === 0) continue;
       const eq = segs[0].indexOf("=");
       if (eq <= 0) continue;
-      const name = segs[0].slice(0, eq).trim();
-      const val = segs[0].slice(eq + 1).trim();
+      const name = strTrim(segs[0].slice(0, eq));
+      const val = strTrim(segs[0].slice(eq + 1));
       let maxAgeZero = false;
       for (let i = 1; i < segs.length; i++) {
         const m = /^max-age\s*=\s*(-?\d+)$/i.exec(segs[i]);
@@ -125,7 +180,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     if (!userId || userId === "public") return;
     const token = `tok_${clientName}_${userId}`;
     const hash = host.crypto.sha256Hex(token);
-    const now = host.clock.now();
+    const now = driveTime;
     const expires = now + SESSION_IDLE_TTL_MS;
     host.sql.run(
       "INSERT OR REPLACE INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
@@ -136,7 +191,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
 
   async function refreshClient(client) {
     if (!client.path) return { status: client.lastStatus, redirects: [] };
-    const res = await server.handleRequest({
+    const res = await send(client, {
       method: "GET",
       url: client.path,
       headers: {
@@ -162,12 +217,25 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
 
   const lines = scriptText.split(/\r?\n/);
   for (let lineNo = 0; lineNo < lines.length; lineNo++) {
-    const raw = lines[lineNo].trim();
-    if (!raw || raw.startsWith("#") || raw.startsWith("//")) continue;
+    const raw = strTrim(lines[lineNo]);
+    if (!raw || raw.startsWith("#")) continue;
+    if (raw.startsWith("//")) {
+      throw new DriveError(
+        `line ${lineNo + 1}: \`//\` is not a comment: use \`#\` for line comments`
+      );
+    }
 
     const firstSpace = raw.search(/\s/);
     const cmd = firstSpace < 0 ? raw : raw.slice(0, firstSpace);
-    const rest = firstSpace < 0 ? "" : raw.slice(firstSpace + 1).trim();
+    const rest = firstSpace < 0 ? "" : strTrim(raw.slice(firstSpace + 1));
+
+    if (!INSPECTION_COMMANDS.has(cmd)) {
+      for (const c of clients.values()) {
+        c.step = newStep();
+        c.doc.domOps = 0;
+        c.renders = 0;
+      }
+    }
 
     if (cmd === "quit") {
       break;
@@ -175,36 +243,47 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       host.rng.reseed(BigInt(rest));
       for (const c of clients.values()) c.rng = createSeededRng(BigInt(rest));
     } else if (cmd === "clock") {
-      host.clock.set(Number(rest));
+      driveTime = Number(rest);
+      host.clock.set(driveTime);
     } else if (cmd === "advance") {
+      driveTime += Number(rest);
       host.clock.advance(Number(rest));
     } else if (cmd === "migrate_to") {
-      if (dbInitialized) {
-        throw new Error(
-          `line ${lineNo + 1}: \`migrate_to\` can only run before the database is initialized`
-        );
-      }
-      const ver = rest.trim();
+      const ver = strTrim(rest);
       if (!ver) {
         throw new Error(`line ${lineNo + 1}: expected \`migrate_to <version>\``);
       }
-      const res = await migrateUp(host, app, ":memory:", {
-        toVersion: ver,
-        allowDestructive: true,
-        noBackup: true,
-      });
+      let res = null;
+      try {
+        res = await migrateUp(host, app, ":memory:", {
+          toVersion: ver,
+          allowDestructive: true,
+          noBackup: true,
+        });
+      } catch (err) {
+        if (!err || !err.migrationTrap) throw err;
+        process.stdout.write(`migrate_to ${ver} -> aborted (${formatMigrationTrap(err)})\n`);
+      }
       dbInitialized = true;
-      process.stdout.write(`migrate_to ${ver} -> ok (${res.applied.length} applied)\n`);
+      if (res) {
+        process.stdout.write(`migrate_to ${ver} -> ok (${res.applied.length} applied)\n`);
+      }
     } else if (cmd === "migrate_up") {
       await ensureDbReady();
       const allowDestructive = rest.split(/\s+/).includes("--allow-destructive");
-      const res = await migrateUp(host, app, ":memory:", {
-        allowDestructive,
-        noBackup: true,
-      });
-      if (res.applied.length === 0) {
+      let res = null;
+      try {
+        res = await migrateUp(host, app, ":memory:", {
+          allowDestructive,
+          noBackup: true,
+        });
+      } catch (err) {
+        if (!err || !err.migrationTrap) throw err;
+        process.stdout.write(`migrate_up -> aborted (${formatMigrationTrap(err)})\n`);
+      }
+      if (res && res.applied.length === 0) {
         process.stdout.write("migrate_up -> ok (0 applied)\n");
-      } else {
+      } else if (res) {
         const vers = res.applied.map((a) => a.version).join(", ");
         process.stdout.write(`migrate_up -> ok (${res.applied.length} applied: ${vers})\n`);
       }
@@ -219,11 +298,11 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const asMatch = /\s+as\s+([a-z_][a-z0-9_]*)$/.exec(body);
       if (asMatch) {
         alias = asMatch[1];
-        body = body.slice(0, asMatch.index).trim();
+        body = strTrim(body.slice(0, asMatch.index));
       }
       const sp = body.search(/\s/);
       const seedName = sp < 0 ? body : body.slice(0, sp);
-      const rawJson = sp < 0 ? "" : body.slice(sp + 1).trim();
+      const rawJson = sp < 0 ? "" : strTrim(body.slice(sp + 1));
       if (!seedName) {
         throw new Error(
           `line ${lineNo + 1}: expected \`run_seed <SeedName> [<json_args>] [as <alias>]\``
@@ -264,6 +343,8 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         mounted: null,
         mountNotFound: () => {},
         hostObj: null,
+        step: newStep(),
+        renders: 0,
         rotateClientId() {
           client.clientSeq += 1;
           client.clientId = `client_${client.name}_${client.clientSeq}`;
@@ -276,7 +357,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
               ? overrides.mutation_id
               : client.nextMutationId++;
           const schemaVersion = overrides.schema_version ?? app.schemaVersion;
-          const res = await server.handleRequest({
+          const res = await send(client, {
             method: "POST",
             url: "/_noon/mutate",
             headers: {
@@ -304,7 +385,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           const startGen = client.hostObj ? client.hostObj.routeGeneration : 0;
           client.store.beginAction(actionName);
           try {
-            const res = await server.handleRequest({
+            const res = await send(client, {
               method: "POST",
               url: "/_noon/action",
               headers: {
@@ -341,7 +422,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           }
         },
         async dispatchActionRaw(actionName, args) {
-          const res = await server.handleRequest({
+          const res = await send(client, {
             method: "POST",
             url: "/_noon/action",
             headers: {
@@ -377,7 +458,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           let ssrRes = null;
           for (let hop = 0; hop < 8; hop++) {
             client.path = curPath;
-            ssrRes = await server.handleRequest({
+            ssrRes = await send(client, {
               method: "GET",
               url: curPath,
               headers: { cookie: cookieHeader(client) },
@@ -395,7 +476,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           );
           const init = initMatch
             ? JSON.parse(initMatch[1])
-            : { status: "not_found", slices: {}, viewer: null };
+            : { status: ssrRes.status === 400 ? "bad_request" : "not_found", slices: {}, viewer: null };
           client.lastStatus = init.status;
           client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
@@ -411,6 +492,9 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
             dispatchAction: (aName, args, inv) => client.dispatchAction(aName, args, inv),
             refreshRoute: () => refreshClient(client),
             navigate: (p) => client.navigate(p),
+            countRender: () => {
+              client.renders += 1;
+            },
           };
           client.hostObj = clientHost;
           client.mounted = clientMod.mountRoute(client.doc.body, client.store, clientHost, init);
@@ -439,7 +523,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const expanded = expandBindings(rest, false, lineNo);
       const sp = expanded.search(/\s/);
       const cname = expanded.slice(0, sp);
-      const sel = expanded.slice(sp + 1).trim();
+      const sel = strTrim(expanded.slice(sp + 1));
       const client = getClient(cname);
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: ${cmd} ${cname}: no element matches \`${sel}\``);
@@ -461,7 +545,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: input ${cname}: no element matches \`${sel}\``);
       client.store.resetStepStats();
-      el.value = text;
+      el.setValueAsUser(text);
       await el.dispatchEvent("input", { target: el });
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]
@@ -475,7 +559,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const client = getClient(cname);
       const args = JSON.parse(jsonStr);
       const overrides = {};
-      for (const tok of tail.trim().split(/\s+/).filter(Boolean)) {
+      for (const tok of strTrim(tail).split(/\s+/).filter(Boolean)) {
         const eq = tok.indexOf("=");
         if (eq > 0) {
           const k = tok.slice(0, eq);
@@ -528,6 +612,26 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       process.stdout.write(
         `derive_stats ${m[1]} ${m[2]}: recomputations=${st.recomputations} deltas=${st.deltas}\n`
       );
+    } else if (cmd === "stats") {
+      const m = /^(\S+)$/.exec(rest);
+      if (!m) throw new Error(`line ${lineNo + 1}: expected \`stats <name>\``);
+      const counters = stepCounters(getClient(m[1]));
+      const fields = STEP_COUNTERS.map((k) => `${k}=${counters[k]}`).join(" ");
+      process.stdout.write(`stats ${m[1]}: ${fields}\n`);
+    } else if (cmd === "assert" && !/^ssr_parity\s/.test(rest)) {
+      const m = /^(\S+)\s+(\S+)\s+(==|<=)\s+(\d+)$/.exec(rest);
+      if (!m || !STEP_COUNTERS.includes(m[1])) {
+        throw new Error(
+          `line ${lineNo + 1}: expected \`assert ssr_parity <name>\` or \`assert <counter> <name> == <n>\` or \`assert <counter> <name> <= <n>\``
+        );
+      }
+      const [, counter, cname, op, rawN] = m;
+      const actual = stepCounters(getClient(cname))[counter];
+      const expected = Number(rawN);
+      const label = `assert ${counter} ${cname} ${op} ${rawN}`;
+      const ok = op === "==" ? actual === expected : actual <= expected;
+      if (!ok) throw new DriveError(`${label} failed: ${counter}=${actual}`);
+      process.stdout.write(`${label} -> ok\n`);
     } else if (cmd === "assert") {
       const m = /^ssr_parity\s+(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`assert ssr_parity <name>\``);
@@ -552,6 +656,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   }
 
   host.sql.close();
+}
+
+function formatMigrationTrap(err) {
+  return `${err.trap} in ${err.clause}: for ${err.table}.${err.column}`;
 }
 
 export function readScriptFile(scriptPath) {

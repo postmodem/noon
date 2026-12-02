@@ -22,7 +22,7 @@ use crate::tir::{
 use super::{
     CatalogSnapshot, ColCatalogSnapshot, CompiledMigration, CompiledStep, FillExpr,
     FkCatalogSnapshot, IndexCatalogSnapshot, MigrationDecl, MigrationFileEntry, MigrationStepKind,
-    RiskClass, SqlParamKind, SqlStatementPlan, TableCatalogSnapshot,
+    RiskClass, SqlParamKind, SqlStatementPlan, TableCatalogSnapshot, TrapGuardPlan,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1498,6 +1498,7 @@ pub fn fold_migrations(
                     };
 
                     // Determine fill SQL and risk class.
+                    let mut fill_guard = None;
                     let (fill_sql, fill_params, fill_display, is_row_lambda, is_none_fill) =
                         match fill {
                             Some(f) => {
@@ -1512,13 +1513,17 @@ pub fn fold_migrations(
                                 match lower_sql_fill(
                                     &state,
                                     &pre_tbl,
+                                    &new_col.name,
                                     f,
                                     &new_col.ty,
                                     "fill",
                                     &indep_consts,
                                     &mut errors,
                                 ) {
-                                    Some(sql) => (sql.clone(), Vec::new(), sql, is_lam, is_none),
+                                    Some((sql, guard)) => {
+                                        fill_guard = guard;
+                                        (sql.clone(), Vec::new(), sql, is_lam, is_none)
+                                    }
                                     None => continue,
                                 }
                             }
@@ -1577,6 +1582,7 @@ pub fn fold_migrations(
                                     "UPDATE {sql_tbl} SET {} = {fill_display};",
                                     new_col.name
                                 ),
+                                guard: fill_guard,
                             });
                         }
                         steps_out.push(CompiledStep::Sql(stmts));
@@ -1585,7 +1591,9 @@ pub fn fold_migrations(
                         let mut col_exprs = BTreeMap::new();
                         col_exprs
                             .insert(new_col.name.clone(), (fill_sql, fill_params, fill_display));
-                        steps_out.push(build_table_rebuild_step(&state, &post_tbl, &col_exprs));
+                        steps_out.push(build_table_rebuild_step(
+                            &state, &post_tbl, &col_exprs, fill_guard,
+                        ));
                         rebuild_tables.insert(sql_tbl);
                         has_rebuild = true;
                     }
@@ -1652,6 +1660,7 @@ pub fn fold_migrations(
                             &state,
                             &post_tbl,
                             &BTreeMap::new(),
+                            None,
                         ));
                         rebuild_tables.insert(sql_tbl);
                         has_rebuild = true;
@@ -1802,22 +1811,23 @@ pub fn fold_migrations(
                     if !is_widening {
                         risk = risk.max(RiskClass::Risky);
                     }
-                    let using_sql = match using {
+                    let (using_sql, using_guard) = match using {
                         Some(u) => match lower_sql_fill(
                             &state,
                             &pre_tbl,
+                            &col.name,
                             u,
                             &resolved_new_ty,
                             "using",
                             &indep_consts,
                             &mut errors,
                         ) {
-                            Some(s) => s,
+                            Some(lowered) => lowered,
                             None => continue,
                         },
                         None => {
                             if is_widening {
-                                col.name.clone()
+                                (col.name.clone(), None)
                             } else {
                                 errors.push(
                                     Diagnostic::new(
@@ -1843,7 +1853,12 @@ pub fn fold_migrations(
                     let post_tbl = tbl_mut.clone();
                     let mut col_exprs = BTreeMap::new();
                     col_exprs.insert(col.name.clone(), (using_sql.clone(), Vec::new(), using_sql));
-                    steps_out.push(build_table_rebuild_step(&state, &post_tbl, &col_exprs));
+                    steps_out.push(build_table_rebuild_step(
+                        &state,
+                        &post_tbl,
+                        &col_exprs,
+                        using_guard,
+                    ));
                     rebuild_tables.insert(post_tbl.sql_name());
                     has_rebuild = true;
                 }
@@ -2130,6 +2145,7 @@ fn plain_sql(sql: String) -> SqlStatementPlan {
         display_sql: sql.clone(),
         sql,
         params: Vec::new(),
+        guard: None,
     }
 }
 
@@ -2162,7 +2178,7 @@ fn emit_enum_table_rebuilds(
                 }
             }
         }
-        steps_out.push(build_table_rebuild_step(state, tbl, &overrides));
+        steps_out.push(build_table_rebuild_step(state, tbl, &overrides, None));
         rebuild_tables.insert(sql_tbl);
         *has_rebuild = true;
     }
@@ -2172,6 +2188,7 @@ fn build_table_rebuild_step(
     state: &SchemaState,
     post_tbl: &TableSchema,
     col_expr_overrides: &BTreeMap<String, (String, Vec<SqlParamKind>, String)>,
+    guard: Option<Box<TrapGuardPlan>>,
 ) -> CompiledStep {
     let sql_tbl = post_tbl.sql_name();
     let new_tbl = format!("__noon_new_{sql_tbl}");
@@ -2234,6 +2251,7 @@ fn build_table_rebuild_step(
             sql: insert_sql,
             params,
             display_sql: insert_disp,
+            guard,
         },
         drop_old_sql: format!("DROP TABLE {sql_tbl};"),
         rename_new_sql: format!("ALTER TABLE {new_tbl} RENAME TO {sql_tbl};"),
@@ -2519,21 +2537,85 @@ fn validate_migration_const_default(
     }
 }
 
-/// Lowers an inline `fill:` or `using:` expression to a dialect-free SQL expression (§2.3).
+/// Trap conditions collected while lowering a `fill:` or `using:` expression, in Noon
+/// evaluation order (operands left to right, inner before outer). Each condition is
+/// conjoined with the branch conditions under which its operation is evaluated.
+#[derive(Default)]
+struct TrapGuards {
+    conds: Vec<(String, &'static str)>,
+    path: Vec<String>,
+}
+
+impl TrapGuards {
+    fn push(&mut self, cond: String, trap: &'static str) {
+        if self.path.is_empty() {
+            self.conds.push((cond, trap));
+        } else {
+            self.conds
+                .push((format!("({} AND {cond})", self.path.join(" AND ")), trap));
+        }
+    }
+
+    fn div_by_zero(&mut self, divisor: &str) {
+        self.push(format!("({divisor} = 0)"), "DivByZero");
+    }
+
+    fn int_overflow(&mut self, x: &str) {
+        self.push(
+            format!("({x} > 9007199254740991 OR {x} < -9007199254740991)"),
+            "IntOverflow",
+        );
+    }
+
+    fn non_finite(&mut self, x: &str) {
+        self.push(
+            format!(
+                "({x} IS NULL OR {x} > 1.7976931348623157e308 OR {x} < -1.7976931348623157e308)"
+            ),
+            "NonFiniteFloat",
+        );
+    }
+
+    /// Builds the guard query over `tbl`, or `None` when the expression cannot trap.
+    fn query(&self, tbl: &TableSchema) -> Option<String> {
+        if self.conds.is_empty() {
+            return None;
+        }
+        let id = tbl.pk_col_name();
+        let whens: Vec<String> = self
+            .conds
+            .iter()
+            .map(|(c, trap)| format!("WHEN {c} THEN '{trap}'"))
+            .collect();
+        let any: Vec<&str> = self.conds.iter().map(|(c, _)| c.as_str()).collect();
+        Some(format!(
+            "SELECT t.{id}, CASE {} END AS trap FROM {} AS t WHERE {} ORDER BY t.{id} COLLATE BINARY ASC LIMIT 1;",
+            whens.join(" "),
+            tbl.sql_name(),
+            any.join(" OR ")
+        ))
+    }
+}
+
+/// Lowers an inline `fill:` or `using:` expression to a dialect-free SQL expression (§2.3),
+/// with the guard query that reproduces its traps over the existing rows of `pre_tbl`.
+#[allow(clippy::too_many_arguments)]
 fn lower_sql_fill(
     state: &SchemaState,
     pre_tbl: &TableSchema,
+    target_col: &str,
     fill: &FillExpr,
     expected_ty: &ColTy,
-    clause: &str,
+    clause: &'static str,
     indep_consts: &HashMap<String, (ColTy, Expr)>,
     errors: &mut Vec<Diagnostic>,
-) -> Option<String> {
+) -> Option<(String, Option<Box<TrapGuardPlan>>)> {
     let (row_param, expr) = match fill {
         FillExpr::Pure(e) => (None, e),
         FillExpr::RowLambda { param, body, .. } => (Some(param.name.as_str()), body),
     };
     let mut env: HashMap<String, (ColTy, String)> = HashMap::new();
+    let mut guards = TrapGuards::default();
     let (got_ty, sql) = lower_sql_expr(
         state,
         pre_tbl,
@@ -2543,6 +2625,7 @@ fn lower_sql_fill(
         clause,
         indep_consts,
         &mut env,
+        &mut guards,
         errors,
     )?;
     if !sql_ty_compatible(&got_ty, expected_ty) {
@@ -2556,7 +2639,15 @@ fn lower_sql_fill(
         ));
         return None;
     }
-    Some(sql)
+    let guard = guards.query(pre_tbl).map(|sql| {
+        Box::new(TrapGuardPlan {
+            sql,
+            clause,
+            table: pre_tbl.name.clone(),
+            column: target_col.to_string(),
+        })
+    });
+    Some((sql, guard))
 }
 
 fn sql_ty_compatible(got: &ColTy, expected: &ColTy) -> bool {
@@ -2582,6 +2673,7 @@ fn lower_sql_expr(
     clause: &str,
     indep_consts: &HashMap<String, (ColTy, Expr)>,
     env: &mut HashMap<String, (ColTy, String)>,
+    g: &mut TrapGuards,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<(ColTy, String)> {
     let cannot_lower = |errors: &mut Vec<Diagnostic>, span: Span| -> Option<(ColTy, String)> {
@@ -2604,7 +2696,7 @@ fn lower_sql_expr(
             for p in parts {
                 match p {
                     StrPart::Lit(s) => pieces.push(sql_quote_str(s)),
-                    StrPart::Expr(e) => {
+                    StrPart::Expr(e, interp_span) => {
                         let (ty, sub_sql) = lower_sql_expr(
                             state,
                             pre_tbl,
@@ -2614,14 +2706,23 @@ fn lower_sql_expr(
                             clause,
                             indep_consts,
                             env,
+                            g,
                             errors,
                         )?;
                         let piece = match ty {
                             ColTy::String | ColTy::OrderKey | ColTy::Id(_) | ColTy::Enum(_) => {
                                 sub_sql
                             }
-                            ColTy::Int | ColTy::Float | ColTy::Instant => {
-                                format!("CAST({sub_sql} AS TEXT)")
+                            ColTy::Int | ColTy::Instant => format!("CAST({sub_sql} AS TEXT)"),
+                            ColTy::Float => {
+                                errors.push(
+                                    Diagnostic::new(
+                                        format!("expression in `{clause}:` cannot lower to SQL"),
+                                        *interp_span,
+                                    )
+                                    .label("`Float` text differs in SQL; compute it in a `backfill ... end` block"),
+                                );
+                                return None;
                             }
                             ColTy::Bool => {
                                 format!("(CASE WHEN {sub_sql} THEN 'true' ELSE 'false' END)")
@@ -2667,6 +2768,7 @@ fn lower_sql_expr(
                     clause,
                     indep_consts,
                     env,
+                    g,
                     errors,
                 )?;
                 return Some((ColTy::Option(Box::new(inner_ty)), sql));
@@ -2707,6 +2809,7 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             Some((got_ty, sql))
@@ -2762,11 +2865,16 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             match (t_ty, field.name.as_str()) {
                 (ColTy::Int, "to_f") => Some((ColTy::Float, format!("CAST({t_sql} AS REAL)"))),
-                (ColTy::Float, "to_i") => Some((ColTy::Int, format!("CAST({t_sql} AS INTEGER)"))),
+                (ColTy::Float, "to_i") => {
+                    let sql = format!("CAST({t_sql} AS INTEGER)");
+                    g.int_overflow(&sql);
+                    Some((ColTy::Int, sql))
+                }
                 (ColTy::String, "trim") => Some((ColTy::String, format!("trim({t_sql})"))),
                 (ColTy::String, "to_lower") => Some((ColTy::String, format!("lower({t_sql})"))),
                 _ => cannot_lower(errors, expr.span),
@@ -2782,12 +2890,19 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             match (op, ity) {
                 (UnaryOp::Not, ColTy::Bool) => Some((ColTy::Bool, format!("(NOT ({isql}))"))),
-                (UnaryOp::Neg, ColTy::Int) => Some((ColTy::Int, format!("(-({isql}))"))),
-                (UnaryOp::Neg, ColTy::Float) => Some((ColTy::Float, format!("(-({isql}))"))),
+                (UnaryOp::Neg, ColTy::Int) => {
+                    let sql = format!("(-({isql}))");
+                    g.int_overflow(&sql);
+                    Some((ColTy::Int, sql))
+                }
+                (UnaryOp::Neg, ColTy::Float) => {
+                    Some((ColTy::Float, format!("((-({isql})) + 0.0)")))
+                }
                 _ => cannot_lower(errors, expr.span),
             }
         }
@@ -2801,9 +2916,20 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
-            let (rt, rs) = lower_sql_expr(
+            // `&&` and `||` evaluate their right operand only when the left one allows it.
+            let short_circuit = match op {
+                BinaryOp::And => Some(format!("({ls})")),
+                BinaryOp::Or => Some(format!("(NOT ({ls}))")),
+                _ => None,
+            };
+            let pushed = short_circuit.is_some();
+            if let Some(p) = short_circuit {
+                g.path.push(p);
+            }
+            let right_res = lower_sql_expr(
                 state,
                 pre_tbl,
                 row_param,
@@ -2812,8 +2938,13 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
-            )?;
+            );
+            if pushed {
+                g.path.pop();
+            }
+            let (rt, rs) = right_res?;
             match op {
                 BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => {
                     if lt != rt || !matches!(lt, ColTy::Int | ColTy::Float) {
@@ -2826,7 +2957,18 @@ fn lower_sql_expr(
                         BinaryOp::Div => "/",
                         _ => unreachable!(),
                     };
-                    Some((lt, format!("(({ls}) {sym} ({rs}))")))
+                    let raw = format!("(({ls}) {sym} ({rs}))");
+                    if lt == ColTy::Int {
+                        if *op == BinaryOp::Div {
+                            g.div_by_zero(&format!("({rs})"));
+                        } else {
+                            g.int_overflow(&raw);
+                        }
+                        Some((lt, raw))
+                    } else {
+                        g.non_finite(&raw);
+                        Some((lt, format!("({raw} + 0.0)")))
+                    }
                 }
                 BinaryOp::Eq | BinaryOp::Ne => {
                     if !sql_ty_compatible(&lt, &rt) {
@@ -2881,12 +3023,14 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             if ct != ColTy::Bool {
                 return cannot_lower(errors, cond.span);
             }
-            let (tt, ts) = lower_sql_expr(
+            g.path.push(format!("({cs})"));
+            let then_res = lower_sql_expr(
                 state,
                 pre_tbl,
                 row_param,
@@ -2895,9 +3039,13 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
-            )?;
-            let (et, es) = lower_sql_expr(
+            );
+            g.path.pop();
+            let (tt, ts) = then_res?;
+            g.path.push(format!("(NOT ({cs}))"));
+            let else_res = lower_sql_expr(
                 state,
                 pre_tbl,
                 row_param,
@@ -2906,8 +3054,11 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
-            )?;
+            );
+            g.path.pop();
+            let (et, es) = else_res?;
             if !sql_ty_compatible(&tt, &et) {
                 return cannot_lower(errors, expr.span);
             }
@@ -2928,6 +3079,7 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             if ct != ColTy::Bool {
@@ -2943,7 +3095,8 @@ fn lower_sql_expr(
             let Some(else_e) = single_block_expr(eb) else {
                 return cannot_lower(errors, eb.span);
             };
-            let (tt, ts) = lower_sql_expr(
+            g.path.push(format!("({cond_sql})"));
+            let then_res = lower_sql_expr(
                 state,
                 pre_tbl,
                 row_param,
@@ -2952,9 +3105,13 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
-            )?;
-            let (et, es) = lower_sql_expr(
+            );
+            g.path.pop();
+            let (tt, ts) = then_res?;
+            g.path.push(format!("(NOT ({cond_sql}))"));
+            let else_res = lower_sql_expr(
                 state,
                 pre_tbl,
                 row_param,
@@ -2963,8 +3120,11 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
-            )?;
+            );
+            g.path.pop();
+            let (et, es) = else_res?;
             if !sql_ty_compatible(&tt, &et) {
                 return cannot_lower(errors, expr.span);
             }
@@ -2987,11 +3147,14 @@ fn lower_sql_expr(
                 clause,
                 indep_consts,
                 env,
+                g,
                 errors,
             )?;
             let mut out_ty: Option<ColTy> = expected.cloned();
             let mut when_clauses = Vec::new();
             let mut fallback_sql: Option<String> = None;
+            type ArmPlan<'e> = (&'e Expr, Vec<String>, bool, Option<(String, ColTy, String)>);
+            let mut arm_plans: Vec<ArmPlan<'_>> = Vec::new();
 
             for arm in arms {
                 let Some(body_e) = single_block_expr(&arm.body) else {
@@ -3057,12 +3220,33 @@ fn lower_sql_expr(
                         _ => return cannot_lower(errors, pat.span),
                     }
                 }
+                arm_plans.push((body_e, conds, is_wildcard, bound_var));
+            }
 
+            // Arm bodies are guarded by the SQL `CASE` that selects them.
+            let when_conds: Vec<String> = arm_plans
+                .iter()
+                .filter(|(_, _, is_wildcard, _)| !is_wildcard)
+                .map(|(_, conds, _, _)| conds.join(" OR "))
+                .collect();
+            let mut when_idx = 0usize;
+
+            for (body_e, conds, is_wildcard, bound_var) in arm_plans {
+                let path = if is_wildcard {
+                    case_branch_path(&when_conds, None)
+                } else {
+                    when_idx += 1;
+                    case_branch_path(&when_conds, Some(when_idx - 1))
+                };
                 let prev = if let Some((k, ty, sql)) = bound_var.as_ref() {
                     env.insert(k.clone(), (ty.clone(), sql.clone()))
                 } else {
                     None
                 };
+                let pushed = path.is_some();
+                if let Some(p) = path {
+                    g.path.push(p);
+                }
                 let body_res = lower_sql_expr(
                     state,
                     pre_tbl,
@@ -3072,8 +3256,12 @@ fn lower_sql_expr(
                     clause,
                     indep_consts,
                     env,
+                    g,
                     errors,
                 );
+                if pushed {
+                    g.path.pop();
+                }
                 if let Some((k, _, _)) = bound_var {
                     if let Some(old_v) = prev {
                         env.insert(k, old_v);
@@ -3101,7 +3289,12 @@ fn lower_sql_expr(
                 let Some(else_e) = single_block_expr(eb) else {
                     return cannot_lower(errors, eb.span);
                 };
-                let (et, es) = lower_sql_expr(
+                let path = case_branch_path(&when_conds, None);
+                let pushed = path.is_some();
+                if let Some(p) = path {
+                    g.path.push(p);
+                }
+                let else_res = lower_sql_expr(
                     state,
                     pre_tbl,
                     row_param,
@@ -3110,8 +3303,13 @@ fn lower_sql_expr(
                     clause,
                     indep_consts,
                     env,
+                    g,
                     errors,
-                )?;
+                );
+                if pushed {
+                    g.path.pop();
+                }
+                let (et, es) = else_res?;
                 if let Some(existing) = &out_ty {
                     if !sql_ty_compatible(&et, existing) {
                         return cannot_lower(errors, else_e.span);
@@ -3132,6 +3330,29 @@ fn lower_sql_expr(
             ))
         }
         _ => cannot_lower(errors, expr.span),
+    }
+}
+
+/// The SQL condition under which a `case` arm runs: arm `taken` of the non-wildcard arms
+/// `when_conds` (first match wins), or the fallback arm when `taken` is `None`.
+fn case_branch_path(when_conds: &[String], taken: Option<usize>) -> Option<String> {
+    match taken {
+        Some(k) => {
+            let mut parts: Vec<String> = when_conds[..k]
+                .iter()
+                .map(|w| format!("WHEN {w} THEN 0"))
+                .collect();
+            parts.push(format!("WHEN {} THEN 1", when_conds[k]));
+            Some(format!("(CASE {} ELSE 0 END)", parts.join(" ")))
+        }
+        None if when_conds.is_empty() => None,
+        None => {
+            let parts: Vec<String> = when_conds
+                .iter()
+                .map(|w| format!("WHEN {w} THEN 0"))
+                .collect();
+            Some(format!("(CASE {} ELSE 1 END)", parts.join(" ")))
+        }
     }
 }
 
@@ -3380,7 +3601,7 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
         }
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_schema(x, schema_types)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
-            StrPart::Expr(e) => expr_refs_schema(e, schema_types),
+            StrPart::Expr(e, _) => expr_refs_schema(e, schema_types),
             StrPart::Lit(_) => false,
         }),
         ExprKind::If {
@@ -3463,7 +3684,7 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
         ExprKind::List(xs) | ExprKind::Tuple(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_any_name(x, names)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
-            StrPart::Expr(e) => expr_refs_any_name(e, names),
+            StrPart::Expr(e, _) => expr_refs_any_name(e, names),
             StrPart::Lit(_) => false,
         }),
         ExprKind::If {

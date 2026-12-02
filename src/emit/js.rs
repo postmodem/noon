@@ -8,7 +8,7 @@ use crate::ast::{
     Pattern, PatternBinding, PatternKind, PolicyAction, PolicyAudience, PolicyDecl, PolicyEffect,
     Stmt, StmtKind, StorageTier, StyleEntry, TagTier, UnaryOp,
 };
-use crate::rir::{RirProgram, RouteSliceKind, SliceScopeBinding, sql_table_name};
+use crate::rir::{RirProgram, RouteSliceKind, SliceScopeBinding, find_derive_rq, sql_table_name};
 use crate::sql_pred::{
     SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, render_sql_pred,
     simplify_pred,
@@ -18,6 +18,100 @@ use crate::tir::{
     RelOrderKey, RelSourceKind, RelStage, RelationalQuery, TableRef, TirProgram, Ty,
 };
 use crate::vir::{CssLayer, VirProgram, class_for, prop_to_css_decls, style_state_layer_pseudo};
+
+/// Wire argument checks: `__checkVal` returns the canonical value (`-0` read as
+/// `0`) or `__BAD`; strings must be well-formed UTF-16 and objects must carry
+/// exactly their declared keys.
+const WIRE_CHECK_JS: &str = r#"const __BAD = Symbol("bad_request");
+function __exactKeys(v, n) { return v !== null && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length === n; }
+function __checkFields(v, fields, out) {
+  for (const [n, s] of fields) {
+    if (!Object.prototype.hasOwnProperty.call(v, n)) return false;
+    const c = __checkVal(v[n], s);
+    if (c === __BAD) return false;
+    out[n] = c;
+  }
+  return true;
+}
+function __checkVal(v, spec) {
+  if (!spec) return v;
+  switch (spec.k) {
+    case "int": case "instant": return __isSafeInt(v) ? (v === 0 ? 0 : v) : __BAD;
+    case "float": return typeof v === "number" && Number.isFinite(v) ? (v === 0 ? 0 : v) : __BAD;
+    case "bool": return typeof v === "boolean" ? v : __BAD;
+    case "string": case "id": case "table": return typeof v === "string" && v.isWellFormed() ? v : __BAD;
+    case "order_key": return typeof v === "string" && __ORDER_KEY_RE.test(v) ? v : __BAD;
+    case "unit": return v === null ? null : __BAD;
+    case "option": return v === null ? null : __checkVal(v, spec.inner);
+    case "result": {
+      if (!__exactKeys(v, 2) || (v.__tag !== "Ok" && v.__tag !== "Err")) return __BAD;
+      const c = __checkVal(v.value, v.__tag === "Ok" ? spec.ok : spec.err);
+      return c === __BAD ? __BAD : { __tag: v.__tag, value: c };
+    }
+    case "list": {
+      if (!Array.isArray(v)) return __BAD;
+      const out = [];
+      for (const x of v) {
+        const c = __checkVal(x, spec.inner);
+        if (c === __BAD) return __BAD;
+        out.push(c);
+      }
+      return out;
+    }
+    case "map": {
+      if (!Array.isArray(v)) return __BAD;
+      const out = [];
+      const seen = new Set();
+      for (const pair of v) {
+        if (!Array.isArray(pair) || pair.length !== 2) return __BAD;
+        const k = __checkVal(pair[0], spec.key);
+        const x = __checkVal(pair[1], spec.val);
+        if (k === __BAD || x === __BAD || seen.has(k)) return __BAD;
+        seen.add(k);
+        out.push([k, x]);
+      }
+      return out;
+    }
+    case "record": {
+      const out = {};
+      return __exactKeys(v, spec.fields.length) && __checkFields(v, spec.fields, out) ? out : __BAD;
+    }
+    case "unit_enum": return typeof v === "string" && spec.variants.includes(v) ? v : __BAD;
+    case "payload_enum": {
+      if (v === null || typeof v !== "object" || typeof v.__tag !== "string" || !Object.prototype.hasOwnProperty.call(spec.variants, v.__tag)) return __BAD;
+      const fields = spec.variants[v.__tag];
+      const out = { __tag: v.__tag };
+      return __exactKeys(v, fields.length + 1) && __checkFields(v, fields, out) ? out : __BAD;
+    }
+    default: return __BAD;
+  }
+}
+function __validateVal(v, spec) { return __checkVal(v, spec) !== __BAD; }
+function __checkArgs(args, params) {
+  if (!__exactKeys(args, params.length)) return __BAD;
+  const out = {};
+  return __checkFields(args, params, out) ? out : __BAD;
+}
+const __PATH_FORBIDDEN_RE = /[?#\u0000-\u001f\u007f-\u009f]/;
+function __checkPath(p) {
+  return p === null || (typeof p === "string" && p.startsWith("/") && p.isWellFormed() && !__PATH_FORBIDDEN_RE.test(p) && Buffer.byteLength(p, "utf8") <= 2048);
+}
+function __checkEnvelope(p, keys) {
+  if (p === null || typeof p !== "object" || Array.isArray(p)) return false;
+  let n = 0;
+  for (const k of Object.keys(p)) {
+    if (k === "path") {
+      if (!__checkPath(p.path)) return false;
+    } else if (keys.includes(k)) {
+      n += 1;
+    } else {
+      return false;
+    }
+  }
+  return n === keys.length;
+}
+
+"#;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EmitSide {
@@ -37,7 +131,12 @@ pub struct JsEmitter<'a> {
     pub unit_enums: HashSet<String>,
     /// Tracks local variable types in current scope for exact operator/method lowering.
     pub var_types: Vec<HashMap<String, Ty>>,
+    /// Set once emitted code calls `.to_lower` or `.to_upper` (reads `__NOON_CASE`).
+    pub uses_case_table: bool,
 }
+
+/// The `__NOON_CASE` table declaration embedded in modules that call `.to_lower` or `.to_upper`.
+pub const CASE_TABLE_JS: &str = include_str!("case_table.js");
 
 impl<'a> JsEmitter<'a> {
     pub fn new(
@@ -62,6 +161,16 @@ impl<'a> JsEmitter<'a> {
             in_view_or_compute: false,
             unit_enums,
             var_types: vec![HashMap::new()],
+            uses_case_table: false,
+        }
+    }
+
+    /// The case table declaration when emitted code reads it, otherwise nothing.
+    pub fn emit_case_table(&self) -> &'static str {
+        if self.uses_case_table {
+            CASE_TABLE_JS
+        } else {
+            ""
         }
     }
 
@@ -621,18 +730,34 @@ impl<'a> JsEmitter<'a> {
             }
         }
 
-        let needs_full = rq.stages.iter().any(|s| {
-            matches!(
-                s,
-                RelStage::Join { .. }
-                    | RelStage::Offset { .. }
-                    | RelStage::Limit { .. }
-                    | RelStage::Select { .. }
-                    | RelStage::First { .. }
-                    | RelStage::Any { .. }
-                    | RelStage::Count { .. }
-            )
-        });
+        let has_own_order = rq
+            .stages
+            .iter()
+            .any(|s| matches!(s, RelStage::Order { .. }));
+        // Comparator of the upstream derive's order, which a chain with no `.order` keeps.
+        let inherited_compare = match &rq.source.kind {
+            RelSourceKind::Derive { idx, args } if !has_own_order => {
+                let params = self.tir.derives[*idx].params.clone();
+                let arg_js = self.order_call_args(&params, args);
+                Some(self.derive_row_compare_js(*idx, &arg_js))
+            }
+            _ => None,
+        };
+
+        let needs_full = matches!(inherited_compare, Some(None))
+            || !self.upstream_emits_row_deltas(&rq.source.kind)
+            || rq.stages.iter().any(|s| {
+                matches!(
+                    s,
+                    RelStage::Join { .. }
+                        | RelStage::Offset { .. }
+                        | RelStage::Limit { .. }
+                        | RelStage::Select { .. }
+                        | RelStage::First { .. }
+                        | RelStage::Any { .. }
+                        | RelStage::Count { .. }
+                )
+            });
 
         if !needs_full {
             // Fast O(delta) path for single-table filter/sort derives.
@@ -662,6 +787,12 @@ impl<'a> JsEmitter<'a> {
                 filter_conds.join(" && ")
             };
 
+            if let Some(Some(compare_js)) = inherited_compare {
+                return format!(
+                    "{{\n    sourceTable: {source_table_js},\n    sourceDeriveKey: {source_derive_key_js},\n    usesLocal: {uses_local},\n    usesViewer: {uses_viewer},\n    fullRecompute: false,\n    noIdRows: false,\n    matches(__row, __store) {{ return {match_expr}; }},\n    compare: {compare_js},\n    computeFull(__store) {{\n      const __src = {fetch_rows_js};\n      return __src.filter((__row) => {match_expr});\n    }},\n  }}"
+                );
+            }
+
             let compare_js = if cmp_lines.is_empty() {
                 "(__a, __b) => strCmp(__a.id, __b.id)".to_string()
             } else {
@@ -688,7 +819,12 @@ impl<'a> JsEmitter<'a> {
             .iter()
             .any(|s| matches!(s, RelStage::Select { .. }));
         let has_join = rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }));
-        let no_id_rows = rq.is_first || rq.is_any || rq.is_count || has_select || has_join;
+        let no_id_rows = rq.is_first
+            || rq.is_any
+            || rq.is_count
+            || has_select
+            || has_join
+            || !self.upstream_emits_row_deltas(&rq.source.kind);
         let compute_body =
             self.emit_relational_pipeline_body(rq, &fetch_rows_js, &source_filters, &row_ty, false);
 
@@ -702,28 +838,86 @@ impl<'a> JsEmitter<'a> {
         match kind {
             RelSourceKind::Entity(_) | RelSourceKind::Scope(_) => true,
             RelSourceKind::Derive { idx, .. } => {
-                let dname = &self.tir.derives[*idx].name;
-                for item in &self.tir.ast.items {
-                    if let ast::ItemKind::Derive(d) = &item.kind
-                        && &d.name.name == dname
-                        && let Some(Stmt {
-                            kind: StmtKind::Expr(expr),
-                            ..
-                        }) = d.body.stmts.first()
-                        && let Some(up_rq) = self.tir.relational_queries.get(&expr.span)
-                    {
-                        let up_has_no_id = up_rq.is_first
-                            || up_rq.is_any
-                            || up_rq.is_count
-                            || up_rq.stages.iter().any(|s| {
-                                matches!(s, RelStage::Join { .. } | RelStage::Select { .. })
-                            });
-                        return !up_has_no_id;
-                    }
-                }
-                false
+                let Some(up_rq) = find_derive_rq(self.tir, *idx) else {
+                    return false;
+                };
+                let up_has_no_id = up_rq.is_first
+                    || up_rq.is_any
+                    || up_rq.is_count
+                    || up_rq
+                        .stages
+                        .iter()
+                        .any(|s| matches!(s, RelStage::Join { .. } | RelStage::Select { .. }));
+                !up_has_no_id && self.upstream_emits_row_deltas(&up_rq.source.kind)
             }
         }
+    }
+
+    /// Comparator JS for the total row order of relational derive `d_idx` called with `arg_js`,
+    /// or `None` when its rows are not ordered by a single-row comparator.
+    fn derive_row_compare_js(&mut self, d_idx: usize, arg_js: &[String]) -> Option<String> {
+        let rq = find_derive_rq(self.tir, d_idx)?.clone();
+        if rq.is_first
+            || rq.is_any
+            || rq.is_count
+            || rq
+                .stages
+                .iter()
+                .any(|s| matches!(s, RelStage::Join { .. } | RelStage::Select { .. }))
+        {
+            return None;
+        }
+        let params = self.tir.derives[d_idx].params.clone();
+        self.push_vars();
+        for (pn, pt) in &params {
+            self.bind_var(pn, pt.clone());
+        }
+        let inner = self.rel_chain_compare_js(&rq);
+        self.pop_vars();
+        let inner = inner?;
+        if params.is_empty() {
+            return Some(inner);
+        }
+        let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+        Some(format!(
+            "(({}) => {inner})({})",
+            names.join(", "),
+            arg_js.join(", ")
+        ))
+    }
+
+    /// Comparator JS for a single-row relational chain: its `.order` keys then `id`, or the
+    /// order of the derive it is rooted in.
+    fn rel_chain_compare_js(&mut self, rq: &RelationalQuery) -> Option<String> {
+        let row_ty = match &rq.source.kind {
+            RelSourceKind::Entity(e_idx) => Ty::Entity(*e_idx),
+            RelSourceKind::Scope(s_idx) => Ty::Scope(*s_idx),
+            RelSourceKind::Derive { idx, args } => {
+                let has_order = rq
+                    .stages
+                    .iter()
+                    .any(|s| matches!(s, RelStage::Order { .. }));
+                if !has_order {
+                    let params = self.tir.derives[*idx].params.clone();
+                    let arg_js = self.order_call_args(&params, args);
+                    return self.derive_row_compare_js(*idx, &arg_js);
+                }
+                match &self.tir.derives[*idx].ret {
+                    Ty::List(inner) => (**inner).clone(),
+                    other => other.clone(),
+                }
+            }
+        };
+        for st in &rq.stages {
+            if let RelStage::Order { keys, .. } = st {
+                let cmp_lines = self.emit_single_row_order_lines(keys, &row_ty);
+                return Some(format!(
+                    "(__a, __b) => {{\n{}\n    return 0;\n  }}",
+                    cmp_lines.join("\n")
+                ));
+            }
+        }
+        Some("(__a, __b) => strCmp(__a.id, __b.id)".to_string())
     }
 
     fn emit_client_relational_count_spec(
@@ -909,7 +1103,8 @@ impl<'a> JsEmitter<'a> {
         ));
 
         let mut active_tys = vec![row_ty.clone()];
-        let mut sorted = false;
+        // Rows of an upstream relational derive arrive in that derive's total order.
+        let mut sorted = matches!(rq.source.kind, RelSourceKind::Derive { .. });
         let mut projected = false;
 
         let tie_break_sort = "      __rows.sort((__ta, __tb) => { for (let __i = 0; __i < __ta.length; __i++) { const __c = strCmp(__ta[__i].id, __tb[__i].id); if (__c !== 0) return __c; } return 0; });\n";
@@ -954,11 +1149,17 @@ impl<'a> JsEmitter<'a> {
                     } else {
                         format!("__store.getRows({target_name:?})")
                     };
+                    // An ordered left input stays ordered when each left tuple meets the right
+                    // rows in `id` order; an unordered one is sorted by tuple ids afterwards.
+                    let right_sort = if sorted {
+                        "\n        __right.sort((__a, __b) => strCmp(__a.id, __b.id));"
+                    } else {
+                        ""
+                    };
                     out.push_str(&format!(
-                        "      {{\n        const __right = {fetch_right};\n        const __next = [];\n        for (const __t of __rows) {{\n          for (const __r of __right) {{\n            const __cand = [...__t, __r];\n            const [{}] = __cand;\n            if ({on_js}) __next.push(__cand);\n          }}\n        }}\n        __rows = __next;\n      }}\n",
+                        "      {{\n        const __right = {fetch_right};{right_sort}\n        const __next = [];\n        for (const __t of __rows) {{\n          for (const __r of __right) {{\n            const __cand = [...__t, __r];\n            const [{}] = __cand;\n            if ({on_js}) __next.push(__cand);\n          }}\n        }}\n        __rows = __next;\n      }}\n",
                         pnames.join(", ")
                     ));
-                    sorted = false;
                 }
                 RelStage::Order { keys, .. } => {
                     let cmp_lines = self.emit_tuple_order_lines(keys, &active_tys);
@@ -1925,7 +2126,12 @@ impl<'a> JsEmitter<'a> {
         for m in mut_decls {
             let idx = self.tir.mutation_by_name[&m.name.name];
             let info = self.tir.mutations[idx].clone();
-            mut_names.push(m.name.name.clone());
+            let param_specs: Vec<String> = info
+                .params
+                .iter()
+                .map(|(pname, pty)| format!("[{pname:?}, {}]", self.emit_ty_spec(pty)))
+                .collect();
+            mut_names.push((m.name.name.clone(), param_specs.join(", ")));
 
             self.push_vars();
             out.push_str(&format!(
@@ -1953,7 +2159,7 @@ impl<'a> JsEmitter<'a> {
                         if self.ty_contains_map(pty) {
                             let spec = self.emit_ty_spec(pty);
                             out.push_str(&format!(
-                                "  if (!__validateVal(__args[{pname:?}], {spec})) throw new Error(\"InvalidMapArg\");\n  const {pname} = hydrateWireVal(__args[{pname:?}], {spec});\n"
+                                "  const {pname} = hydrateWireVal(__args[{pname:?}], {spec});\n"
                             ));
                         } else {
                             out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
@@ -1970,28 +2176,29 @@ impl<'a> JsEmitter<'a> {
 
         // Envelope executor with schema_version, noon_clients idempotency, OutOfOrder, SAVEPOINT m_body.
         out.push_str("const __MUTATIONS = {\n");
-        for name in &mut_names {
-            out.push_str(&format!("  {name}: mut_{name},\n"));
+        for (name, params) in &mut_names {
+            out.push_str(&format!(
+                "  {name}: {{ fn: mut_{name}, params: [{params}] }},\n"
+            ));
         }
         out.push_str("};\n\n");
 
         out.push_str(
             r#"export function executeMutation(__host, __viewer, payload) {
-  const { client_id, mutation_id, schema_version, mutation, args } = payload || {};
-  if (!client_id || !Number.isInteger(mutation_id) || mutation_id < 1) {
-    return { httpStatus: 400, body: { status: "error", message: "invalid envelope" } };
+  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
+    return { httpStatus: 400, body: { status: "bad_request" } };
   }
-  const fn = __MUTATIONS[mutation];
-  if (!fn) {
-    return { httpStatus: 404, body: { status: "not_found" } };
+  const { client_id, mutation_id, schema_version, mutation, args } = payload;
+  if (schema_version !== SCHEMA_VERSION) {
+    return { httpStatus: 409, body: { status: "schema_mismatch" } };
+  }
+  const desc = Object.prototype.hasOwnProperty.call(__MUTATIONS, mutation) ? __MUTATIONS[mutation] : null;
+  if (!desc) {
+    return { httpStatus: 400, body: { status: "bad_request" } };
   }
 
   __host.sql.exec("BEGIN IMMEDIATE");
   try {
-    if (schema_version !== SCHEMA_VERSION) {
-      __host.sql.exec("ROLLBACK");
-      return { httpStatus: 409, body: { status: "schema_mismatch" } };
-    }
     const clientRow = __host.sql.get(
       "SELECT last_mutation_id, last_response_json FROM noon_clients WHERE client_id = ?",
       [client_id]
@@ -2011,27 +2218,30 @@ impl<'a> JsEmitter<'a> {
       return { httpStatus: 409, body: { status: "out_of_order" } };
     }
 
-    __host.sql.exec("SAVEPOINT m_body");
+    const checkedArgs = __checkArgs(args, desc.params);
     let result;
-    try {
-      const val = fn(__host, __viewer, args || {});
-      __host.sql.exec("RELEASE m_body");
-      result = { httpStatus: 200, body: val === undefined ? { status: "ok" } : { status: "ok", result: val } };
-    } catch (err) {
-      __host.sql.exec("ROLLBACK TO m_body");
-      __host.sql.exec("RELEASE m_body");
-      if (err instanceof __NoonNotFound) {
-        result = { httpStatus: 404, body: { status: "not_found" } };
-      } else if (err instanceof __NoonDenied) {
-        result = { httpStatus: 403, body: { status: "denied" } };
-      } else if (err && err.message === "InvalidMapArg") {
-        result = { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
-      } else if (err && (err.errcode === 2067 || err.errcode === 1555)) {
-        result = { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
-      } else if (err && err.errcode === 787) {
-        result = { httpStatus: 409, body: { status: "conflict", reason: "foreign_key_violation" } };
-      } else {
-        throw err;
+    if (checkedArgs === __BAD) {
+      result = { httpStatus: 400, body: { status: "bad_request" } };
+    } else {
+      __host.sql.exec("SAVEPOINT m_body");
+      try {
+        const val = desc.fn(__host, __viewer, checkedArgs);
+        __host.sql.exec("RELEASE m_body");
+        result = { httpStatus: 200, body: val === undefined ? { status: "ok" } : { status: "ok", result: val } };
+      } catch (err) {
+        __host.sql.exec("ROLLBACK TO m_body");
+        __host.sql.exec("RELEASE m_body");
+        if (err instanceof __NoonNotFound) {
+          result = { httpStatus: 404, body: { status: "not_found" } };
+        } else if (err instanceof __NoonDenied) {
+          result = { httpStatus: 403, body: { status: "denied" } };
+        } else if (err && (err.errcode === 2067 || err.errcode === 1555)) {
+          result = { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
+        } else if (err && err.errcode === 787) {
+          result = { httpStatus: 409, body: { status: "conflict", reason: "foreign_key_violation" } };
+        } else {
+          throw err;
+        }
       }
     }
 
@@ -2178,45 +2388,7 @@ impl<'a> JsEmitter<'a> {
         // Enum/Struct metadata for recursive wire validation and projection.
         out.push_str("const __ORDER_KEY_RE = /^[0-9A-Za-z]+$/;\n");
         out.push_str("function __isSafeInt(v) { return typeof v === \"number\" && Number.isInteger(v) && v >= -9007199254740991 && v <= 9007199254740991; }\n");
-        out.push_str("function __validateVal(v, spec) {\n");
-        out.push_str("  if (!spec) return true;\n");
-        out.push_str("  switch (spec.k) {\n");
-        out.push_str("    case \"int\": case \"instant\": return __isSafeInt(v);\n");
-        out.push_str("    case \"float\": return typeof v === \"number\" && Number.isFinite(v);\n");
-        out.push_str("    case \"bool\": return typeof v === \"boolean\";\n");
-        out.push_str(
-            "    case \"string\": case \"id\": case \"table\": return typeof v === \"string\";\n",
-        );
-        out.push_str(
-            "    case \"order_key\": return typeof v === \"string\" && __ORDER_KEY_RE.test(v);\n",
-        );
-        out.push_str("    case \"unit\": return v === null;\n");
-        out.push_str("    case \"option\": return v === null || __validateVal(v, spec.inner);\n");
-        out.push_str("    case \"result\": return v !== null && typeof v === \"object\" && ((v.__tag === \"Ok\" && __validateVal(v.value, spec.ok)) || (v.__tag === \"Err\" && __validateVal(v.value, spec.err)));\n");
-        out.push_str("    case \"list\": return Array.isArray(v) && v.every((x) => __validateVal(x, spec.inner));\n");
-        out.push_str("    case \"map\": {\n");
-        out.push_str("      if (!Array.isArray(v)) return false;\n");
-        out.push_str("      const __seen = new Set();\n");
-        out.push_str("      for (const pair of v) {\n");
-        out.push_str("        if (!Array.isArray(pair) || pair.length !== 2) return false;\n");
-        out.push_str("        if (!__validateVal(pair[0], spec.key) || !__validateVal(pair[1], spec.val)) return false;\n");
-        out.push_str("        if (__seen.has(pair[0])) return false;\n");
-        out.push_str("        __seen.add(pair[0]);\n");
-        out.push_str("      }\n");
-        out.push_str("      return true;\n");
-        out.push_str("    }\n");
-        out.push_str("    case \"record\": return v !== null && typeof v === \"object\" && !Array.isArray(v) && spec.fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
-        out.push_str(
-            "    case \"unit_enum\": return typeof v === \"string\" && spec.variants.includes(v);\n",
-        );
-        out.push_str("    case \"payload_enum\": {\n");
-        out.push_str("      if (v === null || typeof v !== \"object\" || typeof v.__tag !== \"string\") return false;\n");
-        out.push_str("      const fields = spec.variants[v.__tag];\n");
-        out.push_str("      if (!fields) return false;\n");
-        out.push_str("      return fields.every(([n, s]) => Object.prototype.hasOwnProperty.call(v, n) && __validateVal(v[n], s));\n");
-        out.push_str("    }\n");
-        out.push_str("    default: return false;\n");
-        out.push_str("  }\n}\n\n");
+        out.push_str(WIRE_CHECK_JS);
 
         out.push_str("function __projectVal(v, spec) {\n");
         out.push_str("  if (v === null || v === undefined || !spec) return v ?? null;\n");
@@ -2592,22 +2764,20 @@ impl<'a> JsEmitter<'a> {
 
         out.push_str(
             r#"export async function executeServerAction(__host, __viewer, payload, reqOpts = {}) {
-  const { schema_version, action, args } = payload || {};
+  if (!__checkEnvelope(payload, ["schema_version", "action", "args"]) || typeof payload.action !== "string") {
+    return { httpStatus: 400, body: { status: "bad_request" } };
+  }
+  const { schema_version, action, args } = payload;
   if (schema_version !== SCHEMA_VERSION) {
     return { httpStatus: 409, body: { status: "schema_mismatch" } };
   }
-  const desc = typeof action === "string" ? __SERVER_ACTIONS[action] : null;
+  const desc = Object.prototype.hasOwnProperty.call(__SERVER_ACTIONS, action) ? __SERVER_ACTIONS[action] : null;
   if (!desc) {
-    return { httpStatus: 400, body: { status: "error", message: "unknown action" } };
+    return { httpStatus: 400, body: { status: "bad_request" } };
   }
-  const rawArgs = args === undefined ? {} : args;
-  if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-    return { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
-  }
-  for (const [pname, pspec] of desc.params) {
-    if (!Object.prototype.hasOwnProperty.call(rawArgs, pname) || !__validateVal(rawArgs[pname], pspec)) {
-      return { httpStatus: 400, body: { status: "error", message: "invalid argument" } };
-    }
+  const rawArgs = __checkArgs(args, desc.params);
+  if (rawArgs === __BAD) {
+    return { httpStatus: 400, body: { status: "bad_request" } };
   }
 
   // Hydrate validated wire arguments (e.g. NoonMap) and resolve synced entity/scope parameters BEFORE policy ActionName.
@@ -2633,13 +2803,27 @@ impl<'a> JsEmitter<'a> {
   let sessionEffect = null;
   let sessionChanged = false;
   let activeTokenHash = __viewer ? __viewer.tokenHash : null;
+  let instant = __host.instant;
+  let instantPending = false;
+
+  // Returns the action instant: the request instant until the action suspends,
+  // then one fresh clock reading taken at the first use after the suspension
+  // (at the latest when the write transaction opens).
+  function txInstant() {
+    if (instantPending) {
+      instant = __host.clock.now();
+      instantPending = false;
+    }
+    return instant;
+  }
+  const actHost = Object.create(__host, { instant: { get: txInstant } });
 
   function ensureTx() {
     if (txOpen) return;
     __host.sql.exec("BEGIN IMMEDIATE");
     txOpen = true;
+    const now = txInstant();
     if (didAwait && __viewer && __viewer.tokenHash) {
-      const now = __host.clock.now();
       const srow = __host.sql.get(
         "SELECT token_hash, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
         [__viewer.tokenHash]
@@ -2654,6 +2838,7 @@ impl<'a> JsEmitter<'a> {
 
   function markAwait() {
     didAwait = true;
+    if (!txOpen) instantPending = true;
   }
 
   function sessionCreate(user) {
@@ -2664,7 +2849,7 @@ impl<'a> JsEmitter<'a> {
     }
     const token = __host.crypto.randomBytes(32).toString("base64url");
     const tokenHash = __host.crypto.sha256Hex(token);
-    const now = __host.clock.now();
+    const now = txInstant();
     const expiresAt = now + SESSION_IDLE_TTL_MS;
     __host.sql.run(
       "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
@@ -2707,7 +2892,7 @@ impl<'a> JsEmitter<'a> {
 
   const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll };
   try {
-    const rawVal = await desc.fn(__host, __viewer, resolvedArgs, rt);
+    const rawVal = await desc.fn(actHost, __viewer, resolvedArgs, rt);
     if (txOpen) {
       __host.sql.exec("COMMIT");
       txOpen = false;
@@ -2820,6 +3005,7 @@ impl<'a> JsEmitter<'a> {
 
         out.push_str(
             r#"export async function executeSeed(__host, seedName, rawArgs = {}, opts = {}) {
+  __host = Object.create(__host, { instant: { value: __host.clock.now() } });
   const desc = typeof seedName === "string" ? seeds[seedName] : null;
   if (!desc) {
     throw new Error(`unknown seed \`${seedName}\``);
@@ -2974,7 +3160,7 @@ impl<'a> JsEmitter<'a> {
         let id_expr = if let Some(var) = arg_vars.get("id") {
             format!("idOf({var})")
         } else {
-            "newUuidV7(__host)".to_string()
+            "newUuidV7(__host, __host.instant)".to_string()
         };
         stmts.push(format!("const __ins_id = {id_expr};"));
 
@@ -2990,7 +3176,7 @@ impl<'a> JsEmitter<'a> {
         }
         for col in &cols {
             let sql_js = if col.modifier == ColumnModifier::Stamped {
-                "__host.clock.now()".to_string()
+                "__host.instant".to_string()
             } else if let Some(var) = arg_vars.get(&col.name) {
                 Self::sql_bind_expr(&col.ty, var)
             } else if let Some(def_e) = self.find_column_default(tname, &col.name) {
@@ -3158,6 +3344,7 @@ impl<'a> JsEmitter<'a> {
         js.push_vars();
         let body = js.emit_block_returning(block, false);
         js.pop_vars();
+        out.push_str(js.emit_case_table());
         out.push_str(&body);
         out.push_str("\n}\n");
         out
@@ -3185,8 +3372,12 @@ impl<'a> JsEmitter<'a> {
     fn emit_route_loaders(&mut self) -> String {
         let mut out = String::new();
 
-        // matchRoute(pathname)
-        out.push_str("export function matchRoute(pathname) {\n");
+        // matchRoute(pathname): decodes parameters and returns `{ badRequest: true }`
+        // for a malformed escape, invalid UTF-8, or a lone surrogate.
+        out.push_str("const __BAD_ROUTE_PARAM = Symbol(\"bad_route_param\");\n");
+        out.push_str("function __routeParam(seg) {\n  let d;\n  try { d = decodeURIComponent(seg); } catch { throw __BAD_ROUTE_PARAM; }\n  if (!d.isWellFormed()) throw __BAD_ROUTE_PARAM;\n  return d;\n}\n\n");
+        out.push_str("export function matchRoute(pathname) {\n  try {\n    return __matchRoute(pathname);\n  } catch (err) {\n    if (err === __BAD_ROUTE_PARAM) return { badRequest: true };\n    throw err;\n  }\n}\n\n");
+        out.push_str("function __matchRoute(pathname) {\n");
         for route in &self.tir.routes {
             let vname = &self.tir.views[route.view_idx].name;
             let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
@@ -3194,7 +3385,7 @@ impl<'a> JsEmitter<'a> {
             let mut param_extracts = Vec::new();
             for (i, seg) in segs.iter().enumerate() {
                 if let Some(pname) = seg.strip_prefix(':') {
-                    param_extracts.push(format!("{pname}: decodeURIComponent(__segs[{i}])"));
+                    param_extracts.push(format!("{pname}: __routeParam(__segs[{i}])"));
                 } else {
                     checks.push(format!("__segs[{i}] === {seg:?}"));
                 }
@@ -4266,10 +4457,7 @@ impl<'a> JsEmitter<'a> {
 
         for col in &cols {
             let (raw_js, sql_js) = if col.modifier == ColumnModifier::Stamped {
-                (
-                    "__host.clock.now()".to_string(),
-                    "__host.clock.now()".to_string(),
-                )
+                ("__host.instant".to_string(), "__host.instant".to_string())
             } else if let Some(v) = arg_map.get(&col.name) {
                 (v.clone(), Self::sql_bind_expr(&col.ty, v))
             } else if let Some(def_e) = self.find_column_default(tname, &col.name) {
@@ -4340,12 +4528,12 @@ impl<'a> JsEmitter<'a> {
                 patch_fields.push(format!("{}: {raw_v}", k.name));
             }
         }
-        // Automatically update any `stamped` columns on the table from `host.clock.now()`.
+        // Sets every `stamped` column on the table to the transaction instant.
         for col in &cols {
             if col.modifier == ColumnModifier::Stamped {
                 set_clauses.push(format!("{} = ?", col.name));
-                set_vals.push("__host.clock.now()".into());
-                patch_fields.push(format!("{}: __host.clock.now()", col.name));
+                set_vals.push("__host.instant".into());
+                patch_fields.push(format!("{}: __host.instant", col.name));
             }
         }
 
@@ -4421,10 +4609,7 @@ impl<'a> JsEmitter<'a> {
         let mut upserts = Vec::new();
         for col in &cols {
             let (raw_js, sql_js) = if col.modifier == ColumnModifier::Stamped {
-                (
-                    "__host.clock.now()".to_string(),
-                    "__host.clock.now()".to_string(),
-                )
+                ("__host.instant".to_string(), "__host.instant".to_string())
             } else if let Some(v) = arg_map.get(&col.name) {
                 (v.clone(), Self::sql_bind_expr(&col.ty, v))
             } else if let Some(def_e) = self.find_column_default(&comp_name, &col.name) {
@@ -4591,7 +4776,7 @@ impl<'a> JsEmitter<'a> {
                     .iter()
                     .map(|p| match p {
                         ast::StrPart::Lit(s) => format!("{s:?}"),
-                        ast::StrPart::Expr(e) => self.emit_to_s_expr(e),
+                        ast::StrPart::Expr(e, _) => self.emit_to_s_expr(e),
                     })
                     .collect();
                 format!("({})", pieces.join(" + "))
@@ -4780,16 +4965,16 @@ impl<'a> JsEmitter<'a> {
                     match (type_name.as_str(), field.name.as_str()) {
                         ("Id", "new") => {
                             return if self.in_server_action {
-                                "newUuidV7(__host)".to_string()
+                                "newUuidV7(__host, __host.instant)".to_string()
                             } else {
-                                "newUuidV7(__ctx.host)".to_string()
+                                "newUuidV7(__ctx.host, __ctx.instant)".to_string()
                             };
                         }
                         ("Instant", "now") => {
                             return if self.in_server_action {
-                                "__host.clock.now()".to_string()
+                                "__host.instant".to_string()
                             } else {
-                                "__ctx.host.clock.now()".to_string()
+                                "__ctx.instant".to_string()
                             };
                         }
                         ("OrderKey", "first") => return "OrderKey.first()".to_string(),
@@ -4855,9 +5040,15 @@ impl<'a> JsEmitter<'a> {
                             _ => format!("({t_js}).length"),
                         };
                     }
-                    "trim" => return format!("({t_js}).trim()"),
-                    "to_lower" => return format!("({t_js}).toLowerCase()"),
-                    "to_upper" => return format!("({t_js}).toUpperCase()"),
+                    "trim" => return format!("strTrim({t_js})"),
+                    "to_lower" => {
+                        self.uses_case_table = true;
+                        return format!("__NOON_CASE.lower({t_js})");
+                    }
+                    "to_upper" => {
+                        self.uses_case_table = true;
+                        return format!("__NOON_CASE.upper({t_js})");
+                    }
                     "parse_int" => return format!("parseIntStrict({t_js})"),
                     "parse_float" => return format!("parseFloatStrict({t_js})"),
                     "first" if matches!(t_ty, Ty::List(_)) => return format!("listFirst({t_js})"),
@@ -5123,9 +5314,9 @@ impl<'a> JsEmitter<'a> {
             match (type_name.as_str(), method.name.as_str()) {
                 ("Id", "new") => {
                     return if self.in_server_action {
-                        "newUuidV7(__host)".to_string()
+                        "newUuidV7(__host, __host.instant)".to_string()
                     } else {
-                        "newUuidV7(__ctx.host)".to_string()
+                        "newUuidV7(__ctx.host, __ctx.instant)".to_string()
                     };
                 }
                 ("Id", "named") => {
@@ -5140,9 +5331,9 @@ impl<'a> JsEmitter<'a> {
                 }
                 ("Instant", "now") => {
                     return if self.in_server_action {
-                        "__host.clock.now()".to_string()
+                        "__host.instant".to_string()
                     } else {
-                        "__ctx.host.clock.now()".to_string()
+                        "__ctx.instant".to_string()
                     };
                 }
                 ("OrderKey", "first") => return "OrderKey.first()".to_string(),
@@ -5233,9 +5424,15 @@ impl<'a> JsEmitter<'a> {
         let t_ty = self.infer_expr_ty(target);
         let t_js = self.emit_expr(target);
         match method.name.as_str() {
-            "trim" => format!("({t_js}).trim()"),
-            "to_lower" => format!("({t_js}).toLowerCase()"),
-            "to_upper" => format!("({t_js}).toUpperCase()"),
+            "trim" => format!("strTrim({t_js})"),
+            "to_lower" => {
+                self.uses_case_table = true;
+                format!("__NOON_CASE.lower({t_js})")
+            }
+            "to_upper" => {
+                self.uses_case_table = true;
+                format!("__NOON_CASE.upper({t_js})")
+            }
             "parse_int" => format!("parseIntStrict({t_js})"),
             "parse_float" => format!("parseFloatStrict({t_js})"),
             "contains" => {
@@ -6262,7 +6459,7 @@ impl<'a> JsEmitter<'a> {
                 self.expr_contains_await(target) || self.expr_contains_await(index)
             }
             ExprKind::Str(parts) => parts.iter().any(|p| match p {
-                ast::StrPart::Expr(e) => self.expr_contains_await(e),
+                ast::StrPart::Expr(e, _) => self.expr_contains_await(e),
                 ast::StrPart::Lit(_) => false,
             }),
             _ => false,

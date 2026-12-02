@@ -1,0 +1,61 @@
+# Join order: left input order, then the right row's `id`.
+
+scope Board
+  name: String
+end
+
+policy Board
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+synced entity Card, in: Board
+  order_key: OrderKey
+  title: String
+end
+
+synced entity Sticker, in: Board
+  card: Card
+  code: String
+end
+
+derive CardStickers(b: Board)
+  Card.in(b)
+    .order do |c| c.order_key end
+    .join(Sticker) do |c, l| l.card == c.id end
+    .select do |c, l| (title: c.title, code: l.code) end
+end
+
+derive StickeredCards(b: Board)
+  Card.in(b)
+    .join(Sticker) do |c, l| l.card == c.id end
+    .select do |c, l| (title: c.title, code: l.code) end
+end
+
+mutation AddSticker(card: Card, id: Id<Sticker>, code: String)
+  spawn Sticker(id: id, card: card, code: code, scope: card.scope)
+end
+
+route "/boards/:board" -> BoardView(board: Board)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view BoardView(board: Board)
+  Main(Layout::Column) do
+    H1(board.name)
+    Section(Layout::Column) do
+      CardStickers(board).each(key: |r| "#{r.title}/#{r.code}") do |r|
+        P("ordered:#{r.title}=#{r.code}")
+      end
+    end
+    Section(Layout::Column) do
+      StickeredCards(board).each(key: |r| "#{r.title}/#{r.code}") do |r|
+        P("by-id:#{r.title}=#{r.code}")
+      end
+    end
+  end
+end

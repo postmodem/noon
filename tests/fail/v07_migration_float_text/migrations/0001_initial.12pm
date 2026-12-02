@@ -1,0 +1,6 @@
+migration 0001, name: "initial"
+  create_entity synced Item
+    a: Int
+    b: Int
+  end
+end

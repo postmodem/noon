@@ -1,0 +1,29 @@
+connect alice / -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <p>ǆ ας σ ας. ασα 𖺻</p>
+    <p>SS Ǆ</p>
+    <p>11 -> 3 [hi]</p>
+    <p>label [no] 4</p>
+    <button type="button">Relabel</button>
+  </main>
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <p>ǆ ας σ ας. ασα 𖺻</p>
+    <p>SS Ǆ</p>
+    <p>11 -> 3 [hi]</p>
+    <p>label [HI] 3</p>
+    <button type="button">Relabel</button>
+  </main>
+connect bob / -> ok
+assert ssr_parity bob -> ok
+dom bob:
+  <main>
+    <p>ǆ ας σ ας. ασα 𖺻</p>
+    <p>SS Ǆ</p>
+    <p>11 -> 3 [hi]</p>
+    <p>label [HI] 3</p>
+    <button type="button">Relabel</button>
+  </main>

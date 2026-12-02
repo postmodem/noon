@@ -1,0 +1,19 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+# A lone surrogate in a mutation argument is rejected; the next mutation id is accepted.
+mutate alice UpdateBlockText {"block":"$demo.b2","text":"\ud800"}
+mutate alice UpdateBlockText {"block":"$demo.b2","text":"ok"}
+
+# A lone surrogate in a server action argument is rejected.
+action anon SignUp {"email":"\udc00@x.com","display_name":"x","password":"long-enough"}
+
+# Undecodable route parameters are rejected before the auth gate.
+connect anon /scripts/%ED%A0%80
+connect anon /scripts/%zz

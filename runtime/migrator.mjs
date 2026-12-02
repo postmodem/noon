@@ -9,11 +9,12 @@ import {
   isEmptyDb,
   setDbMeta,
 } from "./server_host.mjs";
+import { asciiUpper, strTrim } from "./core.mjs";
 
 const IGNORED_CATALOG_TABLES = new Set(["noon_meta", "noon_migrations"]);
 
 function unquoteIdent(name) {
-  const s = String(name ?? "").trim();
+  const s = strTrim(String(name ?? ""));
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("`") && s.endsWith("`"))) {
     return s.slice(1, -1);
   }
@@ -44,7 +45,7 @@ function parseTableEnumChecks(createSql) {
 
 function isStrictTableSql(createSql) {
   if (!createSql) return false;
-  const trimmed = createSql.trim().replace(/;+\s*$/, "");
+  const trimmed = strTrim(createSql).replace(/;+\s*$/, "");
   return /\bSTRICT\s*$/i.test(trimmed);
 }
 
@@ -88,7 +89,7 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
     const liveCols = new Map();
     for (const c of sql.all(`PRAGMA table_info("${tname}")`)) {
       liveCols.set(c.name, {
-        type: String(c.type || "").toUpperCase(),
+        type: asciiUpper(String(c.type || "")),
         notnull: Number(c.notnull) !== 0,
         pk: Number(c.pk) !== 0,
       });
@@ -179,12 +180,12 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
     // 3. Foreign keys (set of unquoted `(from, target, to, on_delete)` tuples).
     const liveFks = new Set();
     for (const fk of sql.all(`PRAGMA foreign_key_list("${tname}")`)) {
-      const key = `${unquoteIdent(fk.from)}|${unquoteIdent(fk.table)}|${unquoteIdent(fk.to)}|${String(fk.on_delete || "").toUpperCase()}`;
+      const key = `${unquoteIdent(fk.from)}|${unquoteIdent(fk.table)}|${unquoteIdent(fk.to)}|${asciiUpper(String(fk.on_delete || ""))}`;
       liveFks.add(key);
     }
     const expFks = new Set();
     for (const fk of exp.fks) {
-      const key = `${fk.from_col}|${fk.target_table}|${fk.to_col}|${String(fk.on_delete).toUpperCase()}`;
+      const key = `${fk.from_col}|${fk.target_table}|${fk.to_col}|${asciiUpper(String(fk.on_delete))}`;
       expFks.add(key);
     }
     for (const k of expFks) {
@@ -332,13 +333,13 @@ function formatUtcStamp(ms) {
 function resolveParams(host, paramKinds) {
   if (!paramKinds || paramKinds.length === 0) return [];
   return paramKinds.map((k) => {
-    if (k === "clock_now") return host.clock.now();
+    if (k === "clock_now") return host.instant;
     return null;
   });
 }
 
 function createPreMigrationBackup(host, dbPath, firstPendingVersion) {
-  const stamp = formatUtcStamp(host.clock.now());
+  const stamp = formatUtcStamp(host.instant);
   const basePath = `${dbPath}.pre-${firstPendingVersion}-${stamp}.bak.db`;
   let candidate = basePath;
   let suffix = 1;
@@ -351,7 +352,7 @@ function createPreMigrationBackup(host, dbPath, firstPendingVersion) {
 }
 
 async function applySingleMigration(host, mig, envValue) {
-  const now = host.clock.now();
+  const now = host.instant;
 
   if (mig.hasPasswordBackfill) {
     // Sole-step async Password.hash backfill: hash before opening BEGIN IMMEDIATE.
@@ -461,9 +462,35 @@ async function applySingleMigration(host, mig, envValue) {
   }
 }
 
+/**
+ * Thrown when a `fill:` or `using:` guard query finds a row whose evaluation traps.
+ * `migrateUp` completes the message with the migration name.
+ */
+export class MigrationTrapError extends Error {
+  constructor(guard, rowId, trap) {
+    super(`\`${trap}\` in \`${guard.clause}:\` for \`${guard.table}.${guard.column}\` (row \`${rowId}\`)`);
+    this.migrationTrap = true;
+    this.trap = trap;
+    this.clause = guard.clause;
+    this.table = guard.table;
+    this.column = guard.column;
+    this.rowId = rowId;
+    this.migration = null;
+  }
+}
+
+function runTrapGuard(host, guard) {
+  if (!guard) return;
+  const row = host.sql.get(guard.sql);
+  if (!row) return;
+  const [rowId, trap] = Object.values(row);
+  throw new MigrationTrapError(guard, rowId, trap);
+}
+
 async function executeStepInTx(host, step) {
   if (step.kind === "sql") {
     for (const stmt of step.statements) {
+      runTrapGuard(host, stmt.guard);
       const params = resolveParams(host, stmt.params);
       if (params.length > 0) {
         host.sql.run(stmt.sql, params);
@@ -473,6 +500,7 @@ async function executeStepInTx(host, step) {
     }
   } else if (step.kind === "rebuild") {
     host.sql.exec(step.createNewSql);
+    runTrapGuard(host, step.insertSelect.guard);
     const insParams = resolveParams(host, step.insertSelect.params);
     if (insParams.length > 0) {
       host.sql.run(step.insertSelect.sql, insParams);
@@ -494,11 +522,13 @@ export function formatMigrationSqlLines(mig) {
   for (const step of mig.steps) {
     if (step.kind === "sql") {
       for (const stmt of step.statements) {
+        if (stmt.guard) lines.push(stmt.guard.sql);
         lines.push(stmt.displaySql);
       }
     } else if (step.kind === "rebuild") {
       lines.push(`-- 12-step rebuild: ${step.sqlTable}`);
       lines.push(step.createNewSql);
+      if (step.insertSelect.guard) lines.push(step.insertSelect.guard.sql);
       lines.push(step.insertSelect.displaySql);
       lines.push(step.dropOldSql);
       lines.push(step.renameNewSql);
@@ -550,6 +580,9 @@ export async function migrateUp(host, app, dbPath, opts = {}) {
     };
   }
 
+  // One instant for the whole run: backups, `applied_at`, and backfills.
+  host = Object.create(host, { instant: { value: host.clock.now() } });
+
   // Destructive gate on populated databases (never blocks brand-new empty DBs).
   if (!state.empty && !opts.allowDestructive) {
     const destructive = pending.filter((m) => m.risk === "destructive");
@@ -584,7 +617,15 @@ export async function migrateUp(host, app, dbPath, opts = {}) {
 
   const applied = [];
   for (const mig of pending) {
-    await applySingleMigration(host, mig, envToWrite);
+    try {
+      await applySingleMigration(host, mig, envToWrite);
+    } catch (err) {
+      if (err instanceof MigrationTrapError) {
+        err.migration = `${mig.version}_${mig.name}`;
+        err.message = `migration \`${err.migration}\` aborted: ${err.message}`;
+      }
+      throw err;
+    }
     applied.push({
       version: mig.version,
       name: mig.name,
@@ -675,7 +716,7 @@ export async function prepareRuntimeDb(host, app, opts = {}) {
       });
     } else {
       bootstrapSystemTables(host.sql);
-      if (app.ddl && app.ddl.trim().length > 0) {
+      if (app.ddl && strTrim(app.ddl).length > 0) {
         host.sql.exec(app.ddl);
       }
       setDbMeta(host.sql, "env", envVal);

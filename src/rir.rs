@@ -111,7 +111,7 @@ fn find_derive_decl(tir: &TirProgram, d_idx: usize) -> Option<&ast::DeriveDecl> 
     None
 }
 
-fn find_derive_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
+pub fn find_derive_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
     let d = find_derive_decl(tir, d_idx)?;
     if let Some(ast::Stmt {
         kind: ast::StmtKind::Expr(expr),
@@ -1332,7 +1332,7 @@ impl<'a> RouteCollector<'a> {
             }
             ast::ExprKind::Str(parts) => {
                 for p in parts {
-                    if let ast::StrPart::Expr(e) = p {
+                    if let ast::StrPart::Expr(e, _) = p {
                         self.visit_expr(e, env);
                     }
                 }
@@ -1472,11 +1472,22 @@ fn strip_policy_without_preds(tir: &TirProgram, pred: SqlPred) -> (SqlPred, bool
     }
 }
 
+/// Column sort keys of a relational chain over `tref`: its own `.order`, or, when the chain has
+/// none and is rooted in another relational derive, that derive's order. `None` means `id`.
 fn extract_rq_order_by(
     tir: &TirProgram,
     rq: &RelationalQuery,
     tref: TableRef,
 ) -> Option<Vec<OrderByKey>> {
+    if !rq
+        .stages
+        .iter()
+        .any(|s| matches!(s, RelStage::Order { .. }))
+        && let RelSourceKind::Derive { idx, .. } = &rq.source.kind
+    {
+        let up_rq = find_derive_rq(tir, *idx)?;
+        return extract_rq_order_by(tir, up_rq, tref);
+    }
     let cols = tir.table_columns(tref);
     for st in &rq.stages {
         if let RelStage::Order { keys, .. } = st {
@@ -1837,6 +1848,10 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
 
     index_warnings.sort();
     index_warnings.dedup();
+
+    for slice in &slices {
+        read_rev_deps.extend(slice_read_policy_deps(tir, slice));
+    }
 
     RoutePlan {
         route_idx,
@@ -2576,6 +2591,77 @@ fn match_order_by_index(
         return OrderMatch::Ordered;
     }
     OrderMatch::TieBreakSort
+}
+
+/// Tables read when evaluating the read policy of `tref`, including the parent scope check of a
+/// scoped entity and the target check of a tag or component.
+fn table_read_policy_deps(tir: &TirProgram, tref: TableRef) -> BTreeSet<String> {
+    let (_, mut deps, _) = extract_policy_deps(tir, tref);
+    let parent = match tref {
+        TableRef::Scope(_) => None,
+        TableRef::Entity(e_idx) => tir.entities[e_idx].scope.map(TableRef::Scope),
+        TableRef::Tag(t_idx) => Some(tir.tags[t_idx].target),
+        TableRef::Component(c_idx) => Some(tir.components[c_idx].target),
+    };
+    if let Some(parent) = parent {
+        deps.insert(tir.table_name(parent).to_string());
+        deps.extend(table_read_policy_deps(tir, parent));
+    }
+    deps
+}
+
+/// Tables read by the read-policy checks a route slice runs, other than the slice's own table.
+fn slice_read_policy_deps(tir: &TirProgram, slice: &RouteSlice) -> BTreeSet<String> {
+    let mut deps = BTreeSet::new();
+    if slice.pk_param.is_none()
+        && let Some(SliceScopeBinding::Val { scope_idx, .. }) = &slice.scope_binding
+    {
+        let sc = TableRef::Scope(*scope_idx);
+        deps.insert(tir.table_name(sc).to_string());
+        deps.extend(table_read_policy_deps(tir, sc));
+    }
+    let checks_table_policy = match &slice.kind {
+        RouteSliceKind::Rows => match slice.table {
+            TableRef::Scope(_) => slice.pk_param.is_none(),
+            TableRef::Entity(e_idx) => {
+                slice.pk_param.is_none()
+                    && (slice.scope_binding.is_none() || tir.entities[e_idx].has_policy)
+            }
+            _ => false,
+        },
+        RouteSliceKind::Count {
+            policy_filtered,
+            residual_filtered,
+            ..
+        } => {
+            *policy_filtered
+                || (!*residual_filtered
+                    && match slice.table {
+                        TableRef::Scope(_) => true,
+                        TableRef::Entity(e_idx) => {
+                            tir.entities[e_idx].has_policy || tir.entities[e_idx].scope.is_none()
+                        }
+                        _ => false,
+                    })
+        }
+    };
+    if checks_table_policy {
+        deps.extend(table_read_policy_deps(tir, slice.table));
+    }
+    for tag_name in &slice.joined_tags {
+        let t_idx = tir.tag_by_name[tag_name];
+        if tir.tags[t_idx].has_policy {
+            deps.extend(table_read_policy_deps(tir, TableRef::Tag(t_idx)));
+        }
+    }
+    for (comp_name, _) in &slice.joined_components {
+        let c_idx = tir.component_by_name[comp_name];
+        if tir.components[c_idx].has_policy {
+            deps.extend(table_read_policy_deps(tir, TableRef::Component(c_idx)));
+        }
+    }
+    deps.remove(tir.table_name(slice.table));
+    deps
 }
 
 fn extract_policy_deps(

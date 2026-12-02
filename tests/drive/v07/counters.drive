@@ -1,0 +1,50 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+# A step that serves no requests leaves every counter at zero.
+stats alice
+
+# A route load counts the SSR request, its statements, the HTML bytes, and the mounted views.
+connect alice /scripts/$demo.script
+stats alice
+stats bob
+assert statements alice == 8
+assert requests alice == 1
+assert wire_up alice == 0
+assert wire_down alice == 2441
+assert dom_ops alice == 96
+assert renders alice == 6
+
+# A keystroke sends the mutation and then refreshes the route snapshot.
+input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
+stats alice
+assert statements alice <= 29
+assert requests alice == 2
+assert wire_up alice == 201
+assert wire_down alice <= 722
+assert dom_ops alice <= 97
+assert renders alice <= 6
+
+# `dom`, `assert`, and `stats` lines read the previous step without starting a new one.
+dom alice
+assert ssr_parity alice
+stats alice
+
+# A click on the first block's Split button.
+click alice section article:nth-of-type(1) button
+stats alice
+assert statements alice == 33
+assert requests alice == 2
+assert renders alice == 7
+
+# A followed redirect counts as its own request.
+connect anon /scripts/$demo.script
+stats anon
+assert requests anon == 2
+stats alice

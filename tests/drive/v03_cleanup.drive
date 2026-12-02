@@ -1,7 +1,7 @@
 seed 7
 clock 1700000000000
 
-sql INSERT INTO client(id, client, order_key, draft, updated_at) VALUES ('c1', 'alpha', 'W', 0, 1700000000000)
+sql INSERT INTO client(id, client, order_key, draft, updated_at) VALUES ('c1', 'alpha', 'b', 0, 1700000000000)
 sql INSERT INTO flag(entity_id, active) VALUES ('c1', 1)
 
 client alice as public

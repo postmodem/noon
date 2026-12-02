@@ -10,6 +10,7 @@ import {
 } from "node:crypto";
 import http from "node:http";
 import { createSeededRng, escapeInitJson } from "./core.mjs";
+import { asciiLower, asciiUpper, strTrim } from "./core.mjs";
 
 export const SESSION_IDLE_TTL_MS = 30 * 86_400_000;
 export const SESSION_ABSOLUTE_TTL_MS = 90 * 86_400_000;
@@ -222,7 +223,7 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
   }
-  if (ddl && ddl.trim().length > 0) {
+  if (ddl && strTrim(ddl).length > 0) {
     db.exec(ddl);
   }
 
@@ -360,8 +361,8 @@ function parseCookies(header) {
   for (const part of header.split(";")) {
     const idx = part.indexOf("=");
     if (idx > 0) {
-      const k = part.slice(0, idx).trim();
-      const v = part.slice(idx + 1).trim();
+      const k = strTrim(part.slice(0, idx));
+      const v = strTrim(part.slice(idx + 1));
       out[k] = v;
     }
   }
@@ -378,7 +379,7 @@ export function resolveSessionViewer(app, host, cookieHeader, opts = {}) {
     "SELECT token_hash, user_id, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
     [hash]
   );
-  const now = host.clock.now();
+  const now = host.instant;
   if (
     !row ||
     row.expires_at <= now ||
@@ -421,7 +422,7 @@ export function resolveSessionViewer(app, host, cookieHeader, opts = {}) {
 }
 
 function checkCsrf(headers) {
-  const ct = (headers["content-type"] || "").toLowerCase();
+  const ct = asciiLower(headers["content-type"] || "");
   if (!ct.startsWith("application/json") || headers["x-noon-request"] !== "1") {
     return {
       status: 403,
@@ -461,17 +462,47 @@ function checkCsrf(headers) {
   return null;
 }
 
-export function createServerHandler(app, host, assets, opts = {}) {
+const BAD_REQUEST_JSON = JSON.stringify({ status: "bad_request" });
+
+function badRequestJson(contentType = "application/json; charset=utf-8") {
+  return {
+    status: 400,
+    headers: { "content-type": contentType, ...DYNAMIC_HEADERS },
+    body: BAD_REQUEST_JSON,
+  };
+}
+
+// Parses a JSON request body; byte bodies are decoded as UTF-8 fatally.
+// Returns `undefined` for a body that is not valid UTF-8 or not valid JSON.
+function parseJsonBody(body) {
+  let text = body;
+  if (body instanceof Uint8Array) {
+    try {
+      text = new TextDecoder("utf-8", { fatal: true }).decode(body);
+    } catch {
+      return undefined;
+    }
+  }
+  if (typeof text !== "string") return text;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+export function createServerHandler(app, appHost, assets, opts = {}) {
   const secureCookies = opts.secureCookies === true;
 
   async function handleRequest(req) {
-    const method = (req.method || "GET").toUpperCase();
+    const host = Object.create(appHost, { instant: { value: appHost.clock.now() } });
+    const method = asciiUpper(req.method || "GET");
     const rawUrl = req.url || "/";
     const urlObj = new URL(rawUrl, "http://127.0.0.1");
     const pathname = urlObj.pathname;
     const headers = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
-      headers[k.toLowerCase()] = Array.isArray(v) ? v.join("; ") : String(v);
+      headers[asciiLower(k)] = Array.isArray(v) ? v.join("; ") : String(v);
     }
 
     if (method === "GET" && pathname === "/_noon/app.css") {
@@ -497,19 +528,8 @@ export function createServerHandler(app, host, assets, opts = {}) {
       const csrfErr = checkCsrf(headers);
       if (csrfErr) return csrfErr;
 
-      let payload;
-      try {
-        payload = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-      } catch {
-        return {
-          status: 400,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            ...DYNAMIC_HEADERS,
-          },
-          body: JSON.stringify({ status: "error", message: "invalid json" }),
-        };
-      }
+      const payload = parseJsonBody(req.body);
+      if (payload === undefined) return badRequestJson();
 
       const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
       const res = app.executeMutation(host, viewer, payload);
@@ -531,25 +551,14 @@ export function createServerHandler(app, host, assets, opts = {}) {
       const csrfErr = checkCsrf(headers);
       if (csrfErr) return csrfErr;
 
-      let payload;
-      try {
-        payload = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
-      } catch {
-        return {
-          status: 400,
-          headers: {
-            "content-type": "application/json; charset=utf-8",
-            ...DYNAMIC_HEADERS,
-          },
-          body: JSON.stringify({ status: "error", message: "invalid json" }),
-        };
-      }
+      const payload = parseJsonBody(req.body);
+      if (payload === undefined) return badRequestJson();
 
       const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
       const res =
         typeof app.executeServerAction === "function"
           ? await app.executeServerAction(host, viewer, payload, { secureCookies })
-          : { httpStatus: 400, body: { status: "error", message: "unknown action" } };
+          : { httpStatus: 400, body: { status: "bad_request" } };
 
       const outHeaders = {
         "content-type": "application/json; charset=utf-8",
@@ -581,12 +590,22 @@ export function createServerHandler(app, host, assets, opts = {}) {
           body: "Not Found",
         };
       }
+      const accept = headers["accept"] || "";
+      if (matched.badRequest) {
+        if (accept.includes("application/vnd.noon+json")) {
+          return badRequestJson("application/vnd.noon+json; charset=utf-8");
+        }
+        return {
+          status: 400,
+          headers: { "content-type": "text/plain; charset=utf-8", ...DYNAMIC_HEADERS },
+          body: "Bad Request",
+        };
+      }
       const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
       const baseHeaders = { ...DYNAMIC_HEADERS };
       if (viewer && viewer.renewedCookie) {
         baseHeaders["set-cookie"] = viewer.renewedCookie;
       }
-      const accept = headers["accept"] || "";
 
       if (typeof app.checkRouteAuthGate === "function") {
         const redirectPath = app.checkRouteAuthGate(matched, viewer);
@@ -676,7 +695,7 @@ export function startHttpServer(app, host, assets, port = 3000, opts = {}) {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
-      const body = Buffer.concat(chunks).toString("utf8");
+      const body = Buffer.concat(chunks);
       try {
         const out = await handleRequest({
           method: req.method,

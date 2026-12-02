@@ -12,7 +12,7 @@ server actions (5):
 route / -> WorkspaceHome
   auth gate: unauthenticated -> /login
   hoisted guards (0):
-  read-revocation deps: none
+  read-revocation deps: Membership
   write-policy deps: none
   slices (1):
     1. Screenplay

@@ -1,0 +1,22 @@
+seed 7
+clock 1700000000000
+
+# Card ids sort opposite to their order keys; each card's sticker ids sort opposite to insertion.
+sql INSERT INTO board(id, name) VALUES ('b1', 'Launch')
+sql INSERT INTO card(id, _scope, order_key, title) VALUES ('c1', 'b1', 'W', 'Ship')
+sql INSERT INTO card(id, _scope, order_key, title) VALUES ('c2', 'b1', 'V', 'Plan')
+sql INSERT INTO sticker(id, _scope, card, code) VALUES ('l4', 'b1', 'c1', 'red')
+sql INSERT INTO sticker(id, _scope, card, code) VALUES ('l3', 'b1', 'c1', 'blue')
+sql INSERT INTO sticker(id, _scope, card, code) VALUES ('l2', 'b1', 'c2', 'green')
+sql INSERT INTO sticker(id, _scope, card, code) VALUES ('l1', 'b1', 'c2', 'gold')
+
+client ann as public
+connect ann /boards/b1
+dom ann
+assert ssr_parity ann
+
+# A third sticker whose id sorts between the card's existing stickers.
+mutate ann AddSticker {"card":"c1","id":"l35","code":"teal"}
+dom ann
+assert ssr_parity ann
+quit

@@ -59,10 +59,14 @@ fn fail_programs() {
     assert!(!entries.is_empty(), "tests/fail must contain .12pm tests");
 
     for path in entries {
-        let out = Command::new(noon_bin())
-            .args(["check", path.to_str().unwrap()])
-            .output()
-            .expect("run noon check");
+        let mut cmd = Command::new(noon_bin());
+        cmd.args(["check", path.to_str().unwrap()]);
+        // `tests/fail/NAME/migrations/` holds the migrations of `NAME.12pm`, when present.
+        let mig_dir = path.with_extension("").join("migrations");
+        if mig_dir.is_dir() {
+            cmd.arg("--migrations").arg(&mig_dir);
+        }
+        let out = cmd.output().expect("run noon check");
         assert!(
             !out.status.success(),
             "expected `{}` to fail `noon check`, but it succeeded",
@@ -134,7 +138,7 @@ fn sim_programs() {
 
         for path in entries {
             let drive_path = path.with_extension("drive");
-            if !drive_path.exists() {
+            if !drive_path.exists() || path.with_extension("err").exists() {
                 continue;
             }
             count += 1;
@@ -175,6 +179,82 @@ fn sim_programs() {
         }
     }
     assert!(count > 0, "expected at least one drive test");
+}
+
+#[test]
+fn sim_programs_expected_failures() {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir("tests/drive")
+        .expect("read drive dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("err"))
+        .collect();
+    entries.sort();
+    assert!(
+        !entries.is_empty(),
+        "expected at least one failing drive test"
+    );
+
+    for err_path in entries {
+        let program = err_path.with_extension("12pm");
+        let drive_path = err_path.with_extension("drive");
+        let out = Command::new(noon_bin())
+            .args([
+                "drive",
+                program.to_str().unwrap(),
+                drive_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run noon drive");
+        assert!(
+            !out.status.success(),
+            "noon drive `{}` should fail:\nstdout:\n{}",
+            program.display(),
+            String::from_utf8_lossy(&out.stdout)
+        );
+        assert_golden(&err_path, &String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+#[test]
+fn v07_screenplay_drives() {
+    let program = PathBuf::from("examples/screenplay.12pm");
+    let mut scripts: Vec<PathBuf> = std::fs::read_dir("tests/drive/v07")
+        .expect("read tests/drive/v07")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("drive"))
+        .collect();
+    scripts.sort();
+    assert!(
+        !scripts.is_empty(),
+        "expected at least one v07 drive script"
+    );
+
+    for script in scripts {
+        let run = || {
+            Command::new(noon_bin())
+                .args(["drive", program.to_str().unwrap(), script.to_str().unwrap()])
+                .output()
+                .expect("run noon drive")
+        };
+        let out = run();
+        assert!(
+            out.status.success(),
+            "noon drive `{}` failed:\nstdout:\n{}\nstderr:\n{}",
+            script.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_golden(
+            &script.with_extension("out"),
+            &String::from_utf8_lossy(&out.stdout),
+        );
+        assert_eq!(
+            out.stdout,
+            run().stdout,
+            "noon drive `{}` must be byte-for-byte deterministic",
+            script.display()
+        );
+    }
 }
 
 #[test]
@@ -4217,5 +4297,893 @@ quit
         "__NOON_REGEXES emission in client.mjs must be require-order invariant"
     );
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Returns the text of top-level `function NAME(` in `src` up to its closing `}` line.
+fn js_function_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let start = src
+        .find(&format!("function {name}("))
+        .unwrap_or_else(|| panic!("missing `function {name}(`"));
+    let end = src[start..]
+        .find("\n}\n")
+        .map(|i| start + i + 3)
+        .unwrap_or(src.len());
+    &src[start..end]
+}
+
+#[test]
+fn v07_slice1_derive_order_bundle() {
+    let base = std::env::temp_dir().join(format!("noon_v07_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            "examples/screenplay.12pm",
+            "-o",
+            base.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run noon build");
+    assert!(
+        out.status.success(),
+        "noon build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let client = std::fs::read_to_string(base.join("client.mjs")).unwrap();
+    let server = std::fs::read_to_string(base.join("server.mjs")).unwrap();
+    for (file, src, name) in [
+        ("client.mjs", &client, "derive_Scenes"),
+        ("server.mjs", &server, "derive_Scenes"),
+        ("server.mjs", &server, "srv_derive_Scenes"),
+    ] {
+        let body = js_function_body(src, name);
+        assert!(
+            !body.contains(".sort("),
+            "`{name}` in `{file}` must keep the inherited `OrderedBlocks` order without sorting:\n{body}"
+        );
+        if name == "derive_Scenes" {
+            assert!(
+                body.contains("order_key"),
+                "`{name}` in `{file}` must compare by the inherited `order_key`:\n{body}"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Paths of a migration-guard project: `app_v1.12pm` with only `0001` (in `mig_v1/`), and
+/// `app.12pm` with `0002_add_ratio` adding `Item.ratio` via `fill:` (in `migrations/`).
+struct GuardProject {
+    app_v1: PathBuf,
+    app: PathBuf,
+    mig_v1: PathBuf,
+    mig: PathBuf,
+    dir: PathBuf,
+}
+
+fn v07_guard_project(base: &Path, tag: &str, ratio_ty: &str, fill: &str) -> GuardProject {
+    let dir = base.join(tag);
+    let mig_v1 = dir.join("mig_v1");
+    let mig = dir.join("migrations");
+    std::fs::create_dir_all(&mig_v1).unwrap();
+    std::fs::create_dir_all(&mig).unwrap();
+    let app_src = |extra: &str| {
+        format!(
+            r#"synced entity Item
+  a: Int
+  b: Int
+  x: Float
+  y: Float
+{extra}end
+
+policy Item
+  allow Action::Read, for: Public
+end
+
+route "/" -> Home
+  loading
+    P("loading")
+  end
+  not_found
+    P("not found")
+  end
+end
+
+view Home
+  P("ok")
+end
+"#
+        )
+    };
+    let app_v1 = dir.join("app_v1.12pm");
+    let app = dir.join("app.12pm");
+    std::fs::write(&app_v1, app_src("")).unwrap();
+    std::fs::write(&app, app_src(&format!("  ratio: {ratio_ty}\n"))).unwrap();
+    let m1 = r#"migration 0001, name: "initial"
+  create_entity synced Item
+    a: Int
+    b: Int
+    x: Float
+    y: Float
+  end
+end
+"#;
+    std::fs::write(mig_v1.join("0001_initial.12pm"), m1).unwrap();
+    std::fs::write(mig.join("0001_initial.12pm"), m1).unwrap();
+    std::fs::write(
+        mig.join("0002_add_ratio.12pm"),
+        format!(
+            "migration 0002, name: \"add_ratio\"\n  add_column Item.ratio: {ratio_ty}, fill: |row| {fill}\nend\n"
+        ),
+    )
+    .unwrap();
+    GuardProject {
+        app_v1,
+        app,
+        mig_v1,
+        mig,
+        dir,
+    }
+}
+
+fn v07_guard_drive(p: &GuardProject, script: &str) -> String {
+    let script_path = p.dir.join("guard.drive");
+    std::fs::write(&script_path, script).unwrap();
+    let out = Command::new(noon_bin())
+        .args([
+            "drive",
+            p.app.to_str().unwrap(),
+            script_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "drive failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn v07_guard_node(js: &str) -> String {
+    let out = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            js,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "node failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn v07_slice1_migration_guards() {
+    let base = std::env::temp_dir().join(format!("noon_v07_guards_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let noon = |args: &[&str]| Command::new(noon_bin()).args(args).output().unwrap();
+
+    // 1. `DivByZero` through `noon migrate up`: exit 1, exact error, version pending, table unchanged.
+    let div = v07_guard_project(&base, "div", "Int", "row.a / row.b");
+    let db = div.dir.join("app.db");
+    let up_v1 = noon(&[
+        "migrate",
+        "up",
+        div.app_v1.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        div.mig_v1.to_str().unwrap(),
+    ]);
+    assert!(
+        up_v1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up_v1.stderr)
+    );
+    let dump_js = format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+if (process.argv.includes("--seed")) {{
+  db.exec("INSERT INTO item(id, a, b, x, y) VALUES ('i1', 10, 2, 0.0, 1.0), ('i3', 5, 0, 0.0, 1.0), ('i2', 7, 0, 0.0, 1.0);");
+}}
+console.log(JSON.stringify(db.prepare("SELECT * FROM item ORDER BY id").all()));
+db.close();
+"#,
+        db = db.to_str().unwrap()
+    );
+    let seed_out = Command::new(node_bin())
+        .args([
+            "--disable-warning=ExperimentalWarning",
+            "--input-type=module",
+            "-e",
+            &dump_js,
+            "--",
+            "--seed",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        seed_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&seed_out.stderr)
+    );
+    let before = String::from_utf8_lossy(&seed_out.stdout).into_owned();
+    let up = noon(&[
+        "migrate",
+        "up",
+        div.app.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        div.mig.to_str().unwrap(),
+        "--no-backup",
+    ]);
+    assert_eq!(up.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&up.stderr),
+        "error: migration `0002_add_ratio` aborted: `DivByZero` in `fill:` for `Item.ratio` (row `i2`)\n"
+    );
+    let status = noon(&[
+        "migrate",
+        "status",
+        div.app.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        div.mig.to_str().unwrap(),
+    ]);
+    let status_out = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_out.contains("applied (1): 0001_initial\npending (1): 0002_add_ratio\n"),
+        "{status_out}"
+    );
+    assert_eq!(v07_guard_node(&dump_js), before, "table must be unchanged");
+
+    // `noon migrate plan` prints the guard query before the statement it protects.
+    let plan = noon(&[
+        "migrate",
+        "plan",
+        div.app.to_str().unwrap(),
+        "--migrations",
+        div.mig.to_str().unwrap(),
+    ]);
+    let plan_out = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        plan_out.contains(
+            "SELECT t.id, CASE WHEN ((b) = 0) THEN 'DivByZero' END AS trap FROM item AS t WHERE ((b) = 0) ORDER BY t.id COLLATE BINARY ASC LIMIT 1;\nINSERT INTO __noon_new_item (id, a, b, x, y, ratio) SELECT id, a, b, x, y, ((a) / (b)) FROM item;\n"
+        ),
+        "{plan_out}"
+    );
+
+    // `noon drive`: `migrate_to 0002` aborts and the script continues.
+    let drive = v07_guard_drive(
+        &div,
+        "migrate_to 0001\n\
+         sql INSERT INTO item(id, a, b, x, y) VALUES ('i1', 10, 2, 0.0, 1.0), ('i2', 7, 0, 0.0, 1.0);\n\
+         migrate_to 0002\n\
+         sql UPDATE item SET b = 1 WHERE b = 0;\n\
+         migrate_up\n",
+    );
+    assert_eq!(
+        drive,
+        "migrate_to 0001 -> ok (1 applied)\n\
+         migrate_to 0002 -> aborted (DivByZero in fill: for Item.ratio)\n\
+         migrate_up -> ok (1 applied: 0002)\n"
+    );
+
+    // 2. `IntOverflow`, `NonFiniteFloat`, and untaken branches.
+    let cases = [
+        (
+            "mul_max",
+            "Int",
+            "row.a * row.a",
+            "9007199254740991, 1, 0.0, 1.0",
+            "migrate_up -> aborted (IntOverflow in fill: for Item.ratio)",
+        ),
+        (
+            "mul_min64",
+            "Int",
+            "row.a * row.b",
+            "4503599627370496, -2048, 0.0, 1.0",
+            "migrate_up -> aborted (IntOverflow in fill: for Item.ratio)",
+        ),
+        (
+            "float_mul",
+            "Float",
+            "row.x * row.y",
+            "1, 1, 1e300, 1e10",
+            "migrate_up -> aborted (NonFiniteFloat in fill: for Item.ratio)",
+        ),
+        (
+            "float_div",
+            "Float",
+            "row.x / row.y",
+            "1, 1, 1.0, 0.0",
+            "migrate_up -> aborted (NonFiniteFloat in fill: for Item.ratio)",
+        ),
+        (
+            "branch",
+            "Int",
+            "row.b == 0 ? 0 : row.a / row.b",
+            "7, 0, 0.0, 1.0",
+            "migrate_up -> ok (1 applied: 0002)",
+        ),
+    ];
+    for (tag, ty, fill, values, expected) in cases {
+        let p = v07_guard_project(&base, tag, ty, fill);
+        let out = v07_guard_drive(
+            &p,
+            &format!(
+                "migrate_to 0001\nsql INSERT INTO item(id, a, b, x, y) VALUES ('i1', {values});\nmigrate_up\n"
+            ),
+        );
+        assert_eq!(
+            out,
+            format!("migrate_to 0001 -> ok (1 applied)\n{expected}\n"),
+            "case `{tag}`"
+        );
+    }
+
+    // 3. `Float` results store `0.0`, never `-0.0`.
+    let negz = v07_guard_project(&base, "negz", "Float", "row.x * -1.0");
+    let db = negz.dir.join("app.db");
+    let up_v1 = noon(&[
+        "migrate",
+        "up",
+        negz.app_v1.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        negz.mig_v1.to_str().unwrap(),
+    ]);
+    assert!(up_v1.status.success());
+    v07_guard_node(&format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?});
+db.exec("INSERT INTO item(id, a, b, x, y) VALUES ('i1', 1, 1, 0.0, 0.0);");
+db.close();
+"#,
+        db = db.to_str().unwrap()
+    ));
+    let up = noon(&[
+        "migrate",
+        "up",
+        negz.app.to_str().unwrap(),
+        "--db",
+        db.to_str().unwrap(),
+        "--migrations",
+        negz.mig.to_str().unwrap(),
+        "--no-backup",
+    ]);
+    assert!(
+        up.status.success(),
+        "{}",
+        String::from_utf8_lossy(&up.stderr)
+    );
+    let stored = v07_guard_node(&format!(
+        r#"
+import {{ DatabaseSync }} from "node:sqlite";
+const db = new DatabaseSync({db:?}, {{ readOnly: true }});
+const r = db.prepare("SELECT ratio FROM item WHERE id = 'i1'").get();
+console.log(Object.is(r.ratio, -0) ? "negative zero" : String(r.ratio));
+db.close();
+"#,
+        db = db.to_str().unwrap()
+    ));
+    assert_eq!(stored, "0\n");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Builds `examples/screenplay.12pm` into a fresh temporary directory.
+fn build_screenplay_bundle(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("noon_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            "examples/screenplay.12pm",
+            "-o",
+            dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run noon build");
+    assert!(
+        out.status.success(),
+        "noon build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    dir
+}
+
+/// Runs an ESM script in Node; its last argument names a built bundle directory.
+fn run_bundle_script(name: &str, bundle: &Path, script: &str) {
+    let out = Command::new(node_bin())
+        .args([
+            "--input-type=module",
+            "-e",
+            script,
+            bundle.to_str().unwrap(),
+        ])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .unwrap_or_else(|_| panic!("run {name} in node"));
+    assert!(
+        out.status.success(),
+        "{name} failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Shared setup for in-process screenplay requests: a deterministic in-memory host
+/// whose clock advances 1 ms on every read (`clockReads` records each reading),
+/// the `DemoScreenplay` seed as `demo`, a signed-in `aliceCookie`, and
+/// `request(method, url, body, cookie)` through the server handler.
+const SCREENPLAY_HOST_JS: &str = r#"
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, startHttpServer, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", { initialTime: 1700000000000, seed: 12n, deterministicCrypto: true });
+let clockNow = 1700000000000;
+const clockReads = [];
+host.clock = {
+  now() { clockNow += 1; clockReads.push(clockNow); return clockNow; },
+  set(ms) { clockNow = ms; },
+  advance(ms) { clockNow += ms; },
+};
+await prepareRuntimeDb(host, app, { env: "dev" });
+const demo = (await app.executeSeed(host, "DemoScreenplay", {})).result;
+
+const aliceToken = "tok_alice";
+host.sql.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+  [host.crypto.sha256Hex(aliceToken), demo.alice, clockNow, clockNow + SESSION_IDLE_TTL_MS]
+);
+const aliceCookie = `noon_session=${aliceToken}`;
+const server = createServerHandler(app, host, { css: "", modules: {} });
+async function request(method, url, body, cookie) {
+  const headers = { "content-type": "application/json", "x-noon-request": "1" };
+  if (cookie) headers.cookie = cookie;
+  return server.handleRequest({ method, url, headers, body });
+}
+"#;
+
+#[test]
+fn v07_slice1_instants() {
+    let bundle = build_screenplay_bundle("v07_instants");
+
+    let script = format!(
+        "{SCREENPLAY_HOST_JS}{}",
+        r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const uuidMs = (id) => parseInt(id.replaceAll("-", "").slice(0, 12), 16);
+const blockRow = (id) => ({ ...host.sql.get("SELECT text, updated_at FROM block WHERE id = ?", [id]) });
+let mutationId = 0;
+async function mutate(mutation, args) {
+  mutationId += 1;
+  clockReads.length = 0;
+  const res = await request("POST", "/_noon/mutate", JSON.stringify({
+    client_id: "c_instants", mutation_id: mutationId, schema_version: app.schemaVersion, mutation, args,
+  }), aliceCookie);
+  assert.equal(res.status, 200, res.body);
+  assert.equal(JSON.parse(res.body).status, "ok", res.body);
+  return [...clockReads];
+}
+
+// UpdateBlockText: one clock reading; the stored and policy-checked `updated_at` is it.
+const updateReads = await mutate("UpdateBlockText", { block: demo.b2, text: "Thunder." });
+assert.equal(updateReads.length, 1, `UpdateBlockText clock reads: ${updateReads}`);
+assert.deepEqual(blockRow(demo.b2), { text: "Thunder.", updated_at: updateReads[0] });
+
+// SplitBlock: one clock reading shared by the update and the insert.
+const newId = "01890000-0000-7000-8000-000000000001";
+const splitReads = await mutate("SplitBlock", { block: demo.b2, offset: 3, new_id: newId, new_order_key: "a0V" });
+assert.equal(splitReads.length, 1, `SplitBlock clock reads: ${splitReads}`);
+assert.deepEqual(blockRow(demo.b2), { text: "Thu", updated_at: splitReads[0] });
+assert.deepEqual(blockRow(newId), { text: "nder.", updated_at: splitReads[0] });
+
+// SignUp suspends for Password.hash: the second reading is the transaction instant.
+clockReads.length = 0;
+const signUp = await request("POST", "/_noon/action", JSON.stringify({
+  schema_version: app.schemaVersion, action: "SignUp",
+  args: { email: "carol@example.com", display_name: "Carol", password: "long-enough" },
+}));
+assert.equal(signUp.status, 200, signUp.body);
+const signUpBody = JSON.parse(signUp.body);
+assert.equal(signUpBody.value.__tag, "Ok", signUp.body);
+assert.equal(clockReads.length, 2, `SignUp clock reads: ${clockReads}`);
+const txInstant = clockReads[1];
+const userId = signUpBody.value.value.id;
+assert.equal(uuidMs(userId), txInstant);
+const session = host.sql.get("SELECT created_at FROM noon_sessions WHERE user_id = ?", [userId]);
+assert.equal(session.created_at, txInstant);
+const audit = host.sql.get("SELECT id, created_at FROM audit_log WHERE actor = ? AND event = 'signup'", [userId]);
+assert.equal(audit.created_at, txInstant);
+assert.equal(uuidMs(audit.id), txInstant);
+
+// `clock.now(` occurs only inside the request, transaction, handler, seed, and migration entry points.
+const allowed = {
+  "server_host.mjs": ["handleRequest"],
+  "server.mjs": ["executeServerAction", "executeSeed"],
+  "client.mjs": ["__runHandler"],
+  "migrator.mjs": ["migrateUp", "migrateBaseline"],
+};
+function functionSpans(src, name) {
+  const lines = src.split("\n");
+  const spans = [];
+  const declRe = new RegExp(`^(\\s*)(export )?(async )?function ${name}\\(`);
+  for (let i = 0; i < lines.length; i++) {
+    const m = declRe.exec(lines[i]);
+    if (!m) continue;
+    let j = i + 1;
+    while (j < lines.length && lines[j] !== `${m[1]}}`) j++;
+    spans.push([i, j]);
+  }
+  return spans;
+}
+let reads = 0;
+for (const file of fs.readdirSync(bundle).filter((f) => f.endsWith(".mjs"))) {
+  const src = fs.readFileSync(path.join(bundle, file), "utf8");
+  const spans = (allowed[file] || []).flatMap((n) => functionSpans(src, n));
+  src.split("\n").forEach((line, i) => {
+    if (!line.includes("clock.now(")) return;
+    reads += 1;
+    assert.ok(
+      spans.some(([a, b]) => i > a && i < b),
+      `${file}:${i + 1} reads the clock outside an entry point: ${line.trim()}`
+    );
+  });
+}
+assert.ok(reads >= 5, `expected clock reads in the entry points, found ${reads}`);
+"#
+    );
+    run_bundle_script("v07_slice1_instants", &bundle, &script);
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+#[test]
+fn v07_slice1_boundary() {
+    let bundle = build_screenplay_bundle("v07_boundary");
+
+    let script = format!(
+        "{SCREENPLAY_HOST_JS}{}",
+        r#"
+import assert from "node:assert/strict";
+
+const httpServer = startHttpServer(app, host, { css: "", modules: {} }, 0);
+await new Promise((resolve) => (httpServer.listening ? resolve() : httpServer.once("listening", resolve)));
+const base = `http://127.0.0.1:${httpServer.address().port}`;
+
+const lastMutationId = () => {
+  const row = host.sql.get("SELECT last_mutation_id FROM noon_clients WHERE client_id = 'c_boundary'");
+  return row ? row.last_mutation_id : 0;
+};
+const b2Text = () => host.sql.get("SELECT text FROM block WHERE id = ?", [demo.b2]).text;
+const envelope = (mutationId, mutation, args, extra = {}) => JSON.stringify({
+  client_id: "c_boundary", mutation_id: mutationId, schema_version: app.schemaVersion, mutation, args, ...extra,
+});
+async function post(url, body) {
+  const res = await fetch(base + url, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-noon-request": "1", cookie: aliceCookie },
+    body,
+  });
+  return { status: res.status, type: res.headers.get("content-type"), body: await res.text() };
+}
+async function expectBadRequest(label, url, body) {
+  const res = await post(url, body);
+  assert.equal(res.status, 400, `${label}: ${res.status} ${res.body}`);
+  assert.equal(res.body, '{"status":"bad_request"}', label);
+  assert.ok(res.type.startsWith("application/json"), `${label}: ${res.type}`);
+}
+
+// Raw bytes ED A0 80 (an encoded lone surrogate) inside a JSON string: rejected, nothing changes.
+const textBefore = b2Text();
+const [rawHead, rawTail] = envelope(1, "UpdateBlockText", { block: demo.b2, text: "@@" }).split("@@");
+const rawBody = Buffer.concat([Buffer.from(rawHead), Buffer.from([0xed, 0xa0, 0x80]), Buffer.from(rawTail)]);
+await expectBadRequest("raw ED A0 80", "/_noon/mutate", rawBody);
+assert.equal(lastMutationId(), 0);
+assert.equal(b2Text(), textBefore);
+
+// Ill-typed, extra, and missing argument keys: rejected without running the body,
+// and the mutation id still advances like a denied mutation.
+await expectBadRequest("string offset", "/_noon/mutate", envelope(1, "SplitBlock",
+  { block: demo.b2, offset: "3", new_id: "01890000-0000-7000-8000-000000000002", new_order_key: "a0V" }));
+assert.equal(lastMutationId(), 1);
+await expectBadRequest("extra key", "/_noon/mutate", envelope(2, "UpdateBlockText", { block: demo.b2, text: "x", extra: 1 }));
+assert.equal(lastMutationId(), 2);
+await expectBadRequest("missing key", "/_noon/mutate", envelope(3, "UpdateBlockText", { block: demo.b2 }));
+assert.equal(lastMutationId(), 3);
+assert.equal(b2Text(), textBefore);
+assert.equal(host.sql.get("SELECT COUNT(*) AS n FROM block").n, 2);
+
+// A malformed `path` envelope field: rejected and nothing changes.
+await expectBadRequest("path", "/_noon/mutate", envelope(4, "UpdateBlockText", { block: demo.b2, text: "x" }, { path: "scripts" }));
+assert.equal(lastMutationId(), 3);
+await expectBadRequest("action path", "/_noon/action", JSON.stringify({
+  schema_version: app.schemaVersion, action: "Logout", args: {}, path: "scripts",
+}));
+
+// Invalid JSON gets the same body.
+await expectBadRequest("invalid json", "/_noon/mutate", '{"client_id":');
+await expectBadRequest("invalid json action", "/_noon/action", "not json");
+
+// The next mutation id is accepted.
+const ok = await post("/_noon/mutate", envelope(4, "UpdateBlockText", { block: demo.b2, text: "ok" }));
+assert.equal(ok.status, 200, ok.body);
+assert.equal(b2Text(), "ok");
+
+// Snapshot and HTML route requests with undecodable parameters are 400 for signed-in viewers too.
+for (const p of ["/scripts/%ED%A0%80", "/scripts/%zz"]) {
+  const snap = await fetch(base + p, { headers: { accept: "application/vnd.noon+json", cookie: aliceCookie } });
+  assert.equal(snap.status, 400, p);
+  assert.equal(await snap.text(), '{"status":"bad_request"}');
+  const html = await fetch(base + p, { headers: { cookie: aliceCookie }, redirect: "manual" });
+  assert.equal(html.status, 400, p);
+  assert.ok(html.headers.get("content-type").startsWith("text/plain"));
+  assert.equal(await html.text(), "Bad Request");
+}
+
+httpServer.close();
+"#
+    );
+    run_bundle_script("v07_slice1_boundary", &bundle, &script);
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+fn run_node_script(name: &str, script: &str) {
+    let out = Command::new(node_bin())
+        .args(["--input-type=module", "-e", script])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .unwrap_or_else(|e| panic!("run {name} in node: {e}"));
+    assert!(
+        out.status.success(),
+        "{name} failed:\n{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn v07_order_key() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { OrderKey, NoonTrap } from "./runtime/core.mjs";
+
+const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const isRange = (e) => e instanceof NoonTrap && e.code === "InvalidOrderKeyRange";
+const isInvalid = (e) => e instanceof NoonTrap && e.code === "InvalidOrderKey";
+const zeros = (n) => "0".repeat(n);
+const zs = (n) => "z".repeat(n);
+
+let k = OrderKey.first();
+assert.equal(k, "a0");
+for (let i = 1; i <= 61; i++) {
+  k = OrderKey.after(k);
+  assert.equal(k, "a" + B62[i]);
+}
+assert.equal(OrderKey.after(k), "b00");
+k = OrderKey.first();
+for (let i = 0; i < 2400; i++) {
+  const next = OrderKey.after(k);
+  assert.ok(k < next, `${k} < ${next}`);
+  k = next;
+}
+assert.equal(k.length, 3);
+
+assert.equal(OrderKey.after("Zz"), "a0");
+assert.equal(OrderKey.after("Yzz"), "Z0");
+assert.equal(OrderKey.after("9"), "A" + zeros(26));
+assert.equal(OrderKey.after("az"), "b00");
+assert.equal(OrderKey.before("a0"), "Zz");
+assert.equal(OrderKey.before("Z0"), "Yzz");
+assert.equal(OrderKey.before("A" + zeros(26)), "9");
+assert.equal(OrderKey.before("b00"), "az");
+assert.equal(OrderKey.before("a0V"), "a0");
+assert.throws(() => OrderKey.before("0"), isRange);
+assert.equal(OrderKey.after("z" + zs(26)), "z" + zs(26) + "V");
+assert.equal(OrderKey.between("a0", "a1"), "a0V");
+assert.equal(OrderKey.between("a0", "a2"), "a1");
+assert.equal(OrderKey.between("a0V", "a1"), "a0k");
+assert.throws(() => OrderKey.between("a1", "a0"), isRange);
+assert.throws(() => OrderKey.between("a0", "a0"), isRange);
+assert.throws(() => OrderKey.between("a0", "a000"), isRange);
+assert.throws(() => OrderKey.after(""), isInvalid);
+assert.throws(() => OrderKey.after("a-"), isInvalid);
+
+// Seeded property test over existing-format and new-format keys.
+let state = 0x9e3779b9;
+function rnd(n) {
+  state ^= state << 13;
+  state >>>= 0;
+  state ^= state >>> 17;
+  state ^= state << 5;
+  state >>>= 0;
+  return state % n;
+}
+function digits(n) {
+  let out = "";
+  for (let i = 0; i < n; i++) out += B62[rnd(62)];
+  return out;
+}
+function intLen(key) {
+  const h = B62.indexOf(key[0]);
+  return 1 + (h <= 9 ? 0 : h <= 35 ? 36 - h : h - 35);
+}
+// Any non-empty base-62 string, as earlier key formats produced and stored.
+function existingKey() {
+  return digits(1 + rnd(6));
+}
+function newKey() {
+  let key = B62[rnd(62)];
+  key += digits(intLen(key) - 1);
+  if (rnd(3) === 0) {
+    let f = digits(1 + rnd(4));
+    while (f.endsWith("0")) f = f.slice(0, -1);
+    key += f;
+  }
+  return key;
+}
+function near(a) {
+  switch (rnd(6)) {
+    case 0: return a + zeros(1 + rnd(3));
+    case 1: return a + B62[rnd(62)];
+    case 2: return OrderKey.after(a);
+    case 3: return a === "0" ? "1" : OrderKey.before(a);
+    case 4: return a.slice(0, -1) + B62[Math.min(61, B62.indexOf(a[a.length - 1]) + 1)];
+    default: return a;
+  }
+}
+let inside = 0;
+for (let i = 0; i < 100000; i++) {
+  const a = rnd(2) === 0 ? existingKey() : newKey();
+  const b = rnd(2) === 0 ? (rnd(2) === 0 ? existingKey() : newKey()) : near(a);
+  for (const key of [a, b]) {
+    assert.ok(OrderKey.after(key) > key, `after(${key})`);
+    if (key === "0") assert.throws(() => OrderKey.before(key), isRange);
+    else assert.ok(OrderKey.before(key) < key, `before(${key})`);
+  }
+  for (const [x, y] of [[a, b], [b, a]]) {
+    const noRoom = !(x < y) || (y.startsWith(x) && /^0+$/.test(y.slice(x.length)));
+    if (noRoom) {
+      assert.throws(() => OrderKey.between(x, y), isRange, `between(${x}, ${y}) must trap`);
+      continue;
+    }
+    const m = OrderKey.between(x, y);
+    assert.ok(/^[0-9A-Za-z]+$/.test(m), `between(${x}, ${y}) = ${m}`);
+    assert.ok(x < m && m < y, `between(${x}, ${y}) = ${m}`);
+    assert.ok(m.length <= intLen(m) || !m.endsWith("0"), `between(${x}, ${y}) = ${m} ends in 0`);
+    inside++;
+  }
+}
+assert.ok(inside > 50000, `only ${inside} pairs had room`);
+
+// `n` appends from `first` stay within length 2 + ceil(log62(n / 62 + 1)).
+k = OrderKey.first();
+let pow = 62;
+let m = 0;
+for (let n = 1; n <= 250000; n++) {
+  k = OrderKey.after(k);
+  while (pow < n + 62) {
+    pow *= 62;
+    m++;
+  }
+  assert.ok(k.length <= 2 + m, `after #${n} = ${k}`);
+}
+"#;
+    run_node_script("v07_order_key", script);
+}
+
+#[test]
+fn v07_case_table_matches_node_on_every_scalar() {
+    let script = r#"
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { NoonCaseTable, strTrim } from "./runtime/core.mjs";
+
+assert.equal(process.versions.unicode, "17.0", "the pinned Node must implement Unicode 17.0");
+const source = fs.readFileSync("src/emit/case_table.js", "utf8");
+const table = new Function("NoonCaseTable", `${source}\nreturn __NOON_CASE;`)(NoonCaseTable);
+
+for (let cp = 0; cp <= 0x10ffff; cp++) {
+  if (cp >= 0xd800 && cp <= 0xdfff) continue;
+  const x = String.fromCodePoint(cp);
+  assert.equal(table.lower(x), x.toLowerCase(), `lower U+${cp.toString(16)}`);
+  assert.equal(table.upper(x), x.toUpperCase(), `upper U+${cp.toString(16)}`);
+  for (const s of [x + "Σ", "AΣ" + x, "A" + x + "Σ", "AΣ" + x + "A", "Σ" + x]) {
+    assert.equal(table.lower(s), s.toLowerCase(), `Final_Sigma context ${JSON.stringify(s)}`);
+  }
+}
+
+assert.equal(table.lower("ǅ"), "ǆ");
+assert.equal(table.upper("ß"), "SS");
+assert.equal(table.lower("ΑΣ"), "ας");
+assert.equal(table.lower("Σ"), "σ");
+assert.equal(table.lower("ΑΣ."), "ας.");
+assert.equal(table.lower("ΑΣΑ"), "ασα");
+assert.equal(table.lower("\u{16EA0}"), "\u{16EBB}");
+
+const ws = "\t\n\v\f\r                  　﻿";
+assert.equal(strTrim(ws + "a b" + ws), "a b");
+assert.equal(strTrim("\u0085a᠎"), "\u0085a᠎");
+for (let cp = 0; cp <= 0xffff; cp++) {
+  const c = String.fromCharCode(cp);
+  assert.equal(strTrim(c + "x" + c) === "x", ws.includes(c), `trim U+${cp.toString(16)}`);
+}
+"#;
+    run_node_script("v07_case_table_matches_node_on_every_scalar", script);
+}
+
+#[test]
+fn v07_case_table_emission() {
+    let base = std::env::temp_dir().join(format!("noon_case_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let build = |prog: &str, dir: &Path| {
+        let out = Command::new(noon_bin())
+            .args(["build", prog, "-o", dir.to_str().unwrap()])
+            .output()
+            .expect("run noon build");
+        assert!(
+            out.status.success(),
+            "noon build `{prog}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let read = |dir: &Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
+
+    let screenplay = base.join("screenplay");
+    build("examples/screenplay.12pm", &screenplay);
+    assert!(read(&screenplay, "server.mjs").contains("const __NOON_CASE = new NoonCaseTable("));
+    assert!(!read(&screenplay, "client.mjs").contains("__NOON_CASE"));
+
+    let plain = base.join("plain");
+    build("tests/drive/v06_def_component_reads.12pm", &plain);
+    for file in ["server.mjs", "client.mjs"] {
+        assert!(!read(&plain, file).contains("__NOON_CASE"), "{file}");
+    }
+
+    let both = base.join("both");
+    build("tests/drive/v07_case_and_trim.12pm", &both);
+    for file in ["server.mjs", "client.mjs"] {
+        assert_eq!(
+            read(&both, file).matches("const __NOON_CASE = ").count(),
+            1,
+            "{file}"
+        );
+    }
+
+    for dir in [&screenplay, &plain, &both] {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let text = std::fs::read_to_string(&path).unwrap();
+            for needle in ["toLowerCase", "toUpperCase", ".trim()"] {
+                assert!(
+                    !text.contains(needle),
+                    "`{}` contains `{needle}`",
+                    path.display()
+                );
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

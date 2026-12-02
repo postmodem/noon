@@ -1,0 +1,18 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+# Three scene headings whose ids sort in the reverse of their order keys.
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('scene-c', '$demo.script', 'x1', 'SceneHeading', 'EXT. ROOFTOP - NIGHT', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('scene-b', '$demo.script', 'x2', 'SceneHeading', 'INT. STAIRWELL - NIGHT', 1700000000000)
+sql INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES ('scene-a', '$demo.script', 'x3', 'SceneHeading', 'EXT. STREET - DAWN', 1700000000000)
+
+# The scene outline lists scenes by order key, then id, in SSR and on the client.
+connect alice /scripts/$demo.script
+dom alice
+assert ssr_parity alice

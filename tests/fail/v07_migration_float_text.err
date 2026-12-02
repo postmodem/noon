@@ -1,0 +1,5 @@
+error: expression in `fill:` cannot lower to SQL
+ --> tests/fail/v07_migration_float_text/migrations/0003_add_label.12pm:3:18
+  |
+3 |     fill: |row| "#{row.ratio}"
+  |                  ^^^^^^^^^^^^ `Float` text differs in SQL; compute it in a `backfill ... end` block

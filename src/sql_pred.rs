@@ -236,7 +236,7 @@ pub fn eval_sql_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr) -> Optio
             for p in parts {
                 match p {
                     StrPart::Lit(lit) => s.push_str(lit),
-                    StrPart::Expr(_) => return None,
+                    StrPart::Expr(..) => return None,
                 }
             }
             Some(SqlVal::Str(s))

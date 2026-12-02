@@ -81,7 +81,8 @@ impl Kw {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPiece {
     Lit(String),
-    Interp(Vec<Token>),
+    /// Interpolated tokens and the span of the whole `#{...}`.
+    Interp(Vec<Token>, Span),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -953,7 +954,10 @@ impl<'a> Scanner<'a> {
                         last.kind = TokenKind::InterpEnd;
                         last.span = self.span(close_brace, close_brace + 1);
                     }
-                    pieces.push(StrPiece::Interp(filter_newlines(sub_tokens)));
+                    pieces.push(StrPiece::Interp(
+                        filter_newlines(sub_tokens),
+                        self.span(open_interp, close_brace + 1),
+                    ));
                 }
                 _ => {
                     let ch = self.text[self.pos..].chars().next().unwrap();
@@ -1263,7 +1267,7 @@ mod tests {
         };
         assert_eq!(pieces.len(), 2);
         assert_eq!(pieces[0], StrPiece::Lit("#f6f4ef {raw} #{esc} ".into()));
-        assert!(matches!(pieces[1], StrPiece::Interp(_)));
+        assert!(matches!(pieces[1], StrPiece::Interp(..)));
     }
 
     #[test]

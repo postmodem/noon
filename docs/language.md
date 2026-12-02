@@ -74,10 +74,10 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 | `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_f` |
 | `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero) |
 | `Bool` | `true` or `false` |
-| `String` | Valid UTF-8; `.length`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim`, `.to_lower`, `.to_upper`, `.contains(sub)`, `.starts_with(prefix)`, `.ends_with(suffix)`, `.parse_int -> Option<Int>` (strict 53-bit), `.parse_float -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`) |
+| `String` | Valid UTF-8; `.length`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim`, `.to_lower`, `.to_upper`, `.contains(sub)`, `.starts_with(prefix)`, `.ends_with(suffix)`, `.parse_int -> Option<Int>` (strict 53-bit), `.parse_float -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`); `.to_lower`, `.to_upper`, and `.trim` as defined below |
 | `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
 | `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers and `server action`s) |
-| `OrderKey` | Pure lexicographic base-62 ASCII key: `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` (traps `InvalidOrderKeyRange` if `a >= b`) |
+| `OrderKey` | Non-empty base-62 ASCII key (`0-9A-Za-z`) compared by code point (`COLLATE BINARY`): `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` as defined below |
 | `Option<T>` | `Some(T) \| None`; nested `Option<Option<T>>` and `Option<Unit>` are compile errors; lazy `.unwrap_or(default)` |
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
 | `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
@@ -90,6 +90,35 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 
 - `+` is numeric-only (`Int + Int` or `Float + Float`); use `"#{a}#{b}"` for
   string composition.
+- `.to_lower` and `.to_upper` are Unicode 17.0 default full case conversion:
+  the simple mappings of `UnicodeData.txt`, the unconditional mappings of
+  `SpecialCasing.txt` (`"ß".to_upper == "SS"`), and the `Final_Sigma` rule
+  (`"ΑΣ".to_lower == "ας"`, `"Σ".to_lower == "σ"`), with no locale tailoring.
+  `.trim` removes leading and trailing characters from the fixed set U+0009–
+  U+000D, U+0020, U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029, U+202F,
+  U+205F, U+3000, and U+FEFF (it keeps U+0085).
+- An `OrderKey` reads as an integer part followed by a fraction. The integer
+  part is a head character and the digits it announces: `a`..`z` announce
+  1..26 digits (`a5`, `b07`), `Z`..`A` announce 1..26 digits below every
+  positive head, and `0`..`9` stand alone below every letter head. The
+  fraction is any remaining digits. A key shorter than its head announces
+  reads as its integer part padded with `0` and an empty fraction, so every
+  non-empty base-62 string is a valid key.
+  - `OrderKey.first` is `a0`. `OrderKey.after(k)` is the next integer part
+    with no fraction (`a0`, `a1`, … `az`, `b00`, …; `Zz` → `a0`, `Yzz` → `Z0`,
+    `9` → `A` followed by 26 `0`); after `z` followed by 26 `z` it appends
+    `V`. `n` appends from `first` stay within `2 + ⌈log₆₂(n / 62 + 1)⌉`
+    characters.
+  - `OrderKey.before(k)` is `k`'s integer part when `k` has a fraction and is
+    not short, and the previous integer part otherwise (`a0` → `Zz`); it
+    traps `InvalidOrderKeyRange` for `0`.
+  - `OrderKey.between(a, b)` traps `InvalidOrderKeyRange` when `a >= b` or
+    when `b` is `a` followed by one or more `0`. Otherwise it returns the next
+    integer part after `a`'s when that is below `b`, else `a`'s integer part
+    followed by the shortest fraction above `a`'s (`between("a0", "a1")` is
+    `a0V`), or, when both share an integer part, the shortest fraction
+    strictly between theirs. Fractions are formed digit by digit at the
+    midpoint and never end in `0`.
 - Entity and scope handles compare by identity (`a.id == b.id`, symmetrically
   with `Id<T>`); all value types compare structurally.
 - Local variables are declared by bare assignment `x = expr` (or `x: [Int] = []`
@@ -162,8 +191,17 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     negative `Int`), `.limit(m)`, `.select do |...| (k: v, ...) end`, and
     terminal `.first`, `.count -> Int` (scalar `SELECT COUNT(*)` route slices
     and $O(\Delta)$ client counters), or `.any?` (in `policy`, `predicate`, and
-    relational `.where`). Unordered table-backed queries sort deterministically
-    by `id COLLATE BINARY ASC`.
+    relational `.where`).
+  - **Row order:** A relational chain's order is static and the same in route
+    slice SQL, server evaluation, SSR, and the client. A chain rooted in a
+    table with no `.order` is ordered by `id COLLATE BINARY ASC`; a chain
+    rooted in another relational derive keeps that derive's order. `.where`,
+    `.offset`, `.limit`, `.select`, and `.first` keep their input's order;
+    `.join` orders by its left input's order, then by the right row's `id`.
+    `.order` replaces the order and `.then_order` extends it. Every order ends
+    with `id` tie-breakers that make it total: the row's `id`, or, for a
+    joined tuple, each joined row's `id` in join order. List combinators
+    (`.filter`, `.map`, `.sort_by`, and the rest) keep their list semantics.
   - **Compute derive:** Pure expressions over other derives, `client tag`s, and
     `client resource`s.
   - The derive graph must be a DAG (cycles are compile errors).
@@ -332,11 +370,28 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   `fill:`), `drop_column`, `rename_column`, `alter_column ... using:`,
   `change_column_modifier`, `add_index`, `add_unique_index`, `drop_index`,
   `set_auth`, `clear_auth`, and `backfill ... end`.
-- Inline `fill:` / `using:` expressions lower directly to SQL; server-authority
-  `backfill ... end` blocks are typechecked and emitted against the
-  intermediate schema $S_i$ at that step (forbidding schema-dependent `def`s,
-  forbidding `.despawn` inside rebuild migrations, and requiring `Password.hash`
-  backfills to be the sole step in their migration).
+- Inline `fill:` / `using:` expressions lower directly to SQL and trap like
+  Noon. Before each statement that evaluates one over existing rows, the
+  migrator runs a guard query that returns the first row (by `id`) whose
+  evaluation would trap, checking in Noon evaluation order (operands left to
+  right, inner before outer, only in the branches that row takes): a zero
+  divisor for `Int` `/` (`DivByZero`), an `Int` `+`, `-`, `*`, unary `-`, or
+  `.to_i` result outside ±9007199254740991 (`IntOverflow`), and a `Float`
+  `+`, `-`, `*`, or `/` result that is `NULL` or outside
+  ±1.7976931348623157e308 (`NonFiniteFloat`). A returned row aborts the
+  migration, rolls it back, and leaves it pending: `noon migrate up` exits 1
+  with ``error: migration `0002_add_ratio` aborted: `DivByZero` in `fill:` for
+  `Item.ratio` (row `<id>`)``, and `noon drive` prints `migrate_to <v> ->
+  aborted (DivByZero in fill: for Item.ratio)` (or `migrate_up -> aborted
+  (…)`) and continues. `noon migrate plan` prints each guard query before the
+  statement it protects. `Float` results are stored as `(<expr> + 0.0)`, so
+  `-0.0` becomes `0.0`. Interpolating a `Float` into a string is a compile
+  error, because SQL's text for reals differs from Noon's; compute such text
+  in a `backfill ... end` block.
+- Server-authority `backfill ... end` blocks are typechecked and emitted
+  against the intermediate schema $S_i$ at that step (forbidding
+  schema-dependent `def`s, forbidding `.despawn` inside rebuild migrations, and
+  requiring `Password.hash` backfills to be the sole step in their migration).
 - Every migration is classified as `safe`, `risky`, or `destructive`.
 
 ## 8. CLI commands

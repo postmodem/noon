@@ -113,7 +113,7 @@ pub fn resolve_color_css(expr: &Expr) -> Option<String> {
                 for p in parts {
                     match p {
                         ast::StrPart::Lit(l) => s.push_str(l),
-                        ast::StrPart::Expr(_) => return None,
+                        ast::StrPart::Expr(..) => return None,
                     }
                 }
                 return parse_hex_color(&s).ok();
@@ -1534,7 +1534,7 @@ pub fn eval_color_expr(
             for p in parts {
                 match p {
                     ast::StrPart::Lit(s) => raw.push_str(s),
-                    ast::StrPart::Expr(_) => {
+                    ast::StrPart::Expr(..) => {
                         errors.push(
                             Diagnostic::new(
                                 "interpolation is not allowed inside `Color.hex(...)`",

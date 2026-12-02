@@ -8,6 +8,7 @@ use std::process::Stdio;
 
 use crate::migrate::{
     CatalogSnapshot, CompiledMigration, CompiledMigrationSet, CompiledStep, SqlParamKind,
+    SqlStatementPlan,
 };
 use crate::rir::RirProgram;
 use crate::tir::TirProgram;
@@ -21,6 +22,9 @@ const CLIENT_STORE_MJS: &str = include_str!("../../runtime/client_store.mjs");
 const SERVER_HOST_MJS: &str = include_str!("../../runtime/server_host.mjs");
 const MIGRATOR_MJS: &str = include_str!("../../runtime/migrator.mjs");
 const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
+
+/// Text primitives imported by `server.mjs` and `client.mjs`.
+const TEXT_IMPORTS: &str = "import { NoonCaseTable, strTrim, asciiLower } from \"./core.mjs\";\n";
 
 pub fn emit_backfill_js(
     synth_tir: &TirProgram,
@@ -80,6 +84,7 @@ fn build_server_mjs(
     out.push_str(
         "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, listContains, checkLimit, checkOffset, NoonMap, NoonRegex, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
     );
+    out.push_str(TEXT_IMPORTS);
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n");
     out.push_str(
         "import { SESSION_IDLE_TTL_MS, SESSION_ABSOLUTE_TTL_MS, formatSessionCookie, formatClearSessionCookie } from \"./server_host.mjs\";\n\n",
@@ -104,14 +109,17 @@ fn build_server_mjs(
         serialize_catalog_js(&direct_catalog)
     ));
 
-    out.push_str(&js.emit_regexes());
-    out.push_str(&js.emit_consts());
-    out.push_str(&js.emit_initial_resources());
-    out.push('\n');
-    out.push_str(&js.emit_shared_header());
-    out.push_str(&js.emit_server_logic());
-    out.push_str(&emit_migrations_js(migrations));
-    out.push_str(&view::emit_ssr_views(&mut js));
+    let mut body = String::new();
+    body.push_str(&js.emit_regexes());
+    body.push_str(&js.emit_consts());
+    body.push_str(&js.emit_initial_resources());
+    body.push('\n');
+    body.push_str(&js.emit_shared_header());
+    body.push_str(&js.emit_server_logic());
+    body.push_str(&emit_migrations_js(migrations));
+    body.push_str(&view::emit_ssr_views(&mut js));
+    out.push_str(js.emit_case_table());
+    out.push_str(&body);
     out
 }
 
@@ -193,23 +201,29 @@ fn serialize_sql_params(params: &[SqlParamKind]) -> String {
     format!("[{}]", ps.join(", "))
 }
 
+fn serialize_sql_statement_js(s: &SqlStatementPlan) -> String {
+    let guard = match &s.guard {
+        Some(gd) => format!(
+            ", guard: {{ sql: {:?}, clause: {:?}, table: {:?}, column: {:?} }}",
+            gd.sql, gd.clause, gd.table, gd.column
+        ),
+        None => String::new(),
+    };
+    format!(
+        "{{ sql: {:?}, displaySql: {:?}, params: {}{guard} }}",
+        s.sql,
+        s.display_sql,
+        serialize_sql_params(&s.params)
+    )
+}
+
 fn serialize_migration_js(m: &CompiledMigration) -> String {
     let rebuilds: Vec<String> = m.rebuild_tables.iter().map(|t| format!("{t:?}")).collect();
     let mut step_js = Vec::new();
     for step in &m.steps {
         match step {
             CompiledStep::Sql(stmts) => {
-                let s_list: Vec<String> = stmts
-                    .iter()
-                    .map(|s| {
-                        format!(
-                            "{{ sql: {:?}, displaySql: {:?}, params: {} }}",
-                            s.sql,
-                            s.display_sql,
-                            serialize_sql_params(&s.params)
-                        )
-                    })
-                    .collect();
+                let s_list: Vec<String> = stmts.iter().map(serialize_sql_statement_js).collect();
                 step_js.push(format!(
                     "{{ kind: \"sql\", statements: [{}] }}",
                     s_list.join(", ")
@@ -228,10 +242,8 @@ fn serialize_migration_js(m: &CompiledMigration) -> String {
                     .map(|s| format!("{s:?}"))
                     .collect();
                 step_js.push(format!(
-                    "{{ kind: \"rebuild\", sqlTable: {sql_table:?}, createNewSql: {create_new_sql:?}, insertSelect: {{ sql: {:?}, displaySql: {:?}, params: {} }}, dropOldSql: {drop_old_sql:?}, renameNewSql: {rename_new_sql:?}, recreateIndexesSql: [{}] }}",
-                    insert_select.sql,
-                    insert_select.display_sql,
-                    serialize_sql_params(&insert_select.params),
+                    "{{ kind: \"rebuild\", sqlTable: {sql_table:?}, createNewSql: {create_new_sql:?}, insertSelect: {}, dropOldSql: {drop_old_sql:?}, renameNewSql: {rename_new_sql:?}, recreateIndexesSql: [{}] }}",
+                    serialize_sql_statement_js(insert_select),
                     idxs.join(", ")
                 ));
             }
@@ -269,15 +281,19 @@ fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, vir: &VirProgram) -> Str
     out.push_str(
         "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, listContains, checkLimit, checkOffset, NoonMap, NoonRegex, shareMap, groupBy, sortBy, hydrateWireVal, OrderKey, newUuidV7, idOf, deepEq, toS, escapeHtml } from \"./core.mjs\";\n",
     );
+    out.push_str(TEXT_IMPORTS);
     out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
 
-    out.push_str(&js.emit_regexes());
-    out.push_str(&js.emit_consts());
-    out.push_str(&js.emit_initial_resources());
-    out.push('\n');
-    out.push_str(&js.emit_shared_header());
-    out.push_str(&js.emit_local_defs());
-    out.push_str(&view::emit_client_views(&mut js));
+    let mut body = String::new();
+    body.push_str(&js.emit_regexes());
+    body.push_str(&js.emit_consts());
+    body.push_str(&js.emit_initial_resources());
+    body.push('\n');
+    body.push_str(&js.emit_shared_header());
+    body.push_str(&js.emit_local_defs());
+    body.push_str(&view::emit_client_views(&mut js));
+    out.push_str(js.emit_case_table());
+    out.push_str(&body);
     out
 }
 
@@ -520,7 +536,8 @@ try {
     throw new Error(`unknown migrate subcommand \`${subcmd}\``);
   }
 } catch (err) {
-  process.stderr.write(`noon: ${err && err.message ? err.message : String(err)}\n`);
+  const prefix = err && err.migrationTrap ? "error" : "noon";
+  process.stderr.write(`${prefix}: ${err && err.message ? err.message : String(err)}\n`);
   process.exit(1);
 } finally {
   if (host) host.sql.close();
@@ -535,7 +552,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as app from "./server.mjs";
 import * as clientMod from "./client.mjs";
-import { runDriveScript, readScriptFile } from "./driver.mjs";
+import { runDriveScript, readScriptFile, DriveError } from "./driver.mjs";
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const scriptArg = process.argv[2] ?? "-";
@@ -551,7 +568,13 @@ const assets = {
 };
 
 const scriptText = readScriptFile(scriptArg);
-await runDriveScript(app, clientMod, assets, scriptText);
+try {
+  await runDriveScript(app, clientMod, assets, scriptText);
+} catch (err) {
+  if (!(err instanceof DriveError)) throw err;
+  process.stderr.write(`noon: ${err.message}\n`);
+  process.exit(1);
+}
 "#
     .to_string()
 }

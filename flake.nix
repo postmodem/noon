@@ -188,7 +188,11 @@
               ''
                 export HOME=$TMPDIR
                 cd ${src}
-                ${suiteTestsFor pkgs [ "sim_programs" ]}
+                ${suiteTestsFor pkgs [
+                  "sim_programs"
+                  "sim_programs_expected_failures"
+                  "v07_screenplay_drives"
+                ]}
                 touch $out
               '';
         }

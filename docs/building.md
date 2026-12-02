@@ -60,3 +60,23 @@ nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
 
 `noon` resolves the Node 22+ runtime from `NOON_NODE` (defaulting to `node` on
 `PATH`) and strips `LD_LIBRARY_PATH` before spawning child processes.
+
+## Regenerating the Unicode case tables
+
+`src/case_tables.rs` and `src/emit/case_table.js` are generated from the
+Unicode 17.0 Character Database by `tools/gen_case_tables.rs`, a standalone
+program with no crates that is run by hand; its output is committed. Download
+`UnicodeData.txt`, `SpecialCasing.txt`, and `DerivedCoreProperties.txt` from
+<https://www.unicode.org/Public/17.0.0/ucd/> into a directory outside the
+repository, then from the repository root:
+
+```sh
+nix develop -c rustc --edition 2024 -O -o target/gen_case_tables tools/gen_case_tables.rs
+nix develop -c target/gen_case_tables <ucd-dir>
+```
+
+Each generated file records the source URLs and the SHA-256 of each input in
+its header. The `v07_case_table_matches_node_on_every_scalar` suite test and
+the `case_map` unit tests check the result against Node's `toLowerCase` /
+`toUpperCase` (which must report `process.versions.unicode` `17.0`) on every
+Unicode scalar value.

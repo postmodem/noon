@@ -2988,13 +2988,13 @@ impl<'a> Parser<'a> {
         for piece in pieces {
             match piece {
                 StrPiece::Lit(text) => parts.push(StrPart::Lit(text.clone())),
-                StrPiece::Interp(tokens) => {
+                StrPiece::Interp(tokens, span) => {
                     let mut sub = Parser::new(self.file, tokens);
                     let expr = sub.parse_expr()?;
                     if !sub.at(&TokenKind::InterpEnd) {
                         return Err(sub.unexpected("expected `}` after interpolated expression"));
                     }
-                    parts.push(StrPart::Expr(expr));
+                    parts.push(StrPart::Expr(expr, *span));
                 }
             }
         }
@@ -3638,7 +3638,7 @@ fn extract_static_string(pieces: &[StrPiece], span: Span) -> Parse<String> {
     for piece in pieces {
         match piece {
             StrPiece::Lit(s) => out.push_str(s),
-            StrPiece::Interp(_) => {
+            StrPiece::Interp(..) => {
                 return Err(Diagnostic::new(
                     "interpolation is not allowed in this string literal",
                     span,

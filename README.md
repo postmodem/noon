@@ -208,7 +208,8 @@ Every Noon program runs headless in a single deterministic process with
 `noon drive`. A command script seeds the virtual clock and PRNG, runs compiled
 migrations (`migrate_to`, `migrate_up`) and seeds (`run_seed ... as alias`),
 connects authenticated and anonymous browser clients, dispatches DOM clicks and
-inputs, inspects incremental `derive_stats`, verifies zero-mismatch SSR parity
+inputs, inspects incremental `derive_stats`, checks per-step cost counters
+(`stats`, `assert statements alice <= 9`), verifies zero-mismatch SSR parity
 (`assert ssr_parity`), and prints canonical DOM snapshots — producing
 byte-for-byte identical output on every run.
 

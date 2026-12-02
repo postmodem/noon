@@ -3,6 +3,10 @@
 #![forbid(unsafe_code)]
 
 mod ast;
+#[cfg_attr(not(test), allow(dead_code))]
+mod case_map;
+#[cfg_attr(not(test), allow(dead_code))]
+mod case_tables;
 mod check;
 mod diag;
 mod emit;

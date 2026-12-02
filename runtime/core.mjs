@@ -422,65 +422,267 @@ const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const B62_LEN = B62.length;
 
 function b62Index(ch) {
-  const idx = B62.indexOf(ch);
-  if (idx < 0) throw new NoonTrap("InvalidOrderKey");
-  return idx;
+  const c = ch === undefined ? -1 : ch.charCodeAt(0);
+  if (c >= 48 && c <= 57) return c - 48;
+  if (c >= 65 && c <= 90) return c - 55;
+  if (c >= 97 && c <= 122) return c - 61;
+  throw new NoonTrap("InvalidOrderKey");
+}
+
+function okValidate(k) {
+  if (typeof k !== "string" || k.length === 0) throw new NoonTrap("InvalidOrderKey");
+  for (let i = 0; i < k.length; i++) b62Index(k[i]);
+}
+
+// Digits a head announces: `0`..`9` none, `A`..`Z` 26..1, `a`..`z` 1..26.
+function okHeadDigits(h) {
+  if (h <= 9) return 0;
+  if (h <= 35) return 36 - h;
+  return h - 35;
+}
+
+// Splits a key into its integer part (right-padded with `0` when the key is short) and fraction.
+function okSplit(k) {
+  const len = 1 + okHeadDigits(b62Index(k[0]));
+  if (k.length < len) return { int: k + "0".repeat(len - k.length), frac: "", padded: true };
+  return { int: k.slice(0, len), frac: k.slice(len), padded: false };
+}
+
+// Next integer part, or null after `z` followed by 26 `z`.
+function okSucc(int) {
+  const h = b62Index(int[0]);
+  if (h <= 9) return h < 9 ? B62[h + 1] : "A" + "0".repeat(26);
+  let i = int.length - 1;
+  while (i >= 1 && int[i] === "z") i--;
+  if (i >= 1) return int.slice(0, i) + B62[b62Index(int[i]) + 1] + "0".repeat(int.length - 1 - i);
+  if (h >= 36) return h === 61 ? null : B62[h + 1] + "0".repeat(int.length);
+  return h === 35 ? "a0" : B62[h + 1] + "0".repeat(int.length - 2);
+}
+
+// Previous integer part, or null below `0`.
+function okPred(int) {
+  const h = b62Index(int[0]);
+  if (h <= 9) return h > 0 ? B62[h - 1] : null;
+  let i = int.length - 1;
+  while (i >= 1 && int[i] === "0") i--;
+  if (i >= 1) return int.slice(0, i) + B62[b62Index(int[i]) - 1] + "z".repeat(int.length - 1 - i);
+  if (h <= 35) return h === 10 ? "9" : B62[h - 1] + "z".repeat(int.length);
+  return h === 36 ? "Zz" : B62[h - 1] + "z".repeat(int.length - 2);
+}
+
+// Shortest digit string strictly between `lo` and `hi` (`null` is unbounded), formed digit by
+// digit at the midpoint and never ending in `0`. Requires `lo < hi` and `hi` not `lo` + `0`s.
+function okMidFrac(lo, hi) {
+  let out = "";
+  for (let i = 0; ; i++) {
+    const dl = i < lo.length ? b62Index(lo[i]) : 0;
+    const dh = hi === null ? B62_LEN : b62Index(hi[i]);
+    if (dh - dl > 1) return out + B62[(dl + dh) >> 1];
+    if (dh === dl) {
+      out += B62[dl];
+      continue;
+    }
+    if (hi !== null && i + 1 < hi.length) return out + B62[dh];
+    return out + B62[dl] + okMidFrac(i < lo.length ? lo.slice(i + 1) : "", null);
+  }
+}
+
+function okAllZeros(s) {
+  for (let i = 0; i < s.length; i++) if (s[i] !== "0") return false;
+  return true;
 }
 
 export const OrderKey = {
   first() {
-    return "V";
+    return "a0";
   },
   after(a) {
-    if (typeof a !== "string" || a.length === 0) {
-      throw new NoonTrap("InvalidOrderKey");
-    }
-    const last = b62Index(a[a.length - 1]);
-    if (last + 1 < B62_LEN) {
-      return a.slice(0, -1) + B62[Math.min(B62_LEN - 1, last + Math.max(1, Math.floor((B62_LEN - 1 - last) / 2)))];
-    }
-    return a + "V";
+    okValidate(a);
+    const next = okSucc(okSplit(a).int);
+    return next === null ? a + "V" : next;
   },
   before(b) {
-    if (typeof b !== "string" || b.length === 0) {
-      throw new NoonTrap("InvalidOrderKey");
+    okValidate(b);
+    const pb = okSplit(b);
+    if (pb.frac.length > 0 && !pb.padded) return pb.int;
+    const prev = okPred(pb.int);
+    if (prev === null) {
+      throw new NoonTrap("InvalidOrderKeyRange", `OrderKey.before has no key below ${b}`);
     }
-    for (let i = b.length - 1; i >= 0; i--) {
-      const d = b62Index(b[i]);
-      if (d > 0) {
-        const mid = Math.floor(d / 2);
-        const prefix = b.slice(0, i) + B62[mid];
-        if (strCmp(prefix, b) < 0) return prefix;
-      }
-    }
-    throw new NoonTrap("InvalidOrderKeyRange");
+    return prev;
   },
   between(a, b) {
-    if (typeof a !== "string" || typeof b !== "string" || strCmp(a, b) >= 0) {
+    okValidate(a);
+    okValidate(b);
+    if (!(a < b)) {
       throw new NoonTrap("InvalidOrderKeyRange", `OrderKey.between requires a < b (${a} >= ${b})`);
     }
-    let prefix = "";
-    let i = 0;
-    while (true) {
-      const da = i < a.length ? b62Index(a[i]) : 0;
-      const db = i < b.length ? b62Index(b[i]) : B62_LEN;
-      if (db - da > 1) {
-        const mid = da + Math.floor((db - da) / 2);
-        const cand = prefix + B62[mid];
-        if (strCmp(a, cand) < 0 && strCmp(cand, b) < 0) {
-          return cand;
-        }
-      }
-      if (i < a.length) {
-        prefix += a[i];
-      } else {
-        prefix += B62[0];
-      }
-      i += 1;
-      if (i > 1024) throw new NoonTrap("InvalidOrderKeyRange");
+    if (b.startsWith(a) && okAllZeros(b.slice(a.length))) {
+      throw new NoonTrap("InvalidOrderKeyRange", `OrderKey.between has no key between ${a} and ${b}`);
     }
+    const pa = okSplit(a);
+    const pb = okSplit(b);
+    if (pa.int !== pb.int) {
+      const next = okSucc(pa.int);
+      if (next !== null && next < b) return next;
+      return pa.int + okMidFrac(pa.frac, null);
+    }
+    return pa.int + okMidFrac(pa.frac, pb.frac);
   },
 };
+
+function isTrimSpace(c) {
+  return (
+    (c >= 0x09 && c <= 0x0d) ||
+    c === 0x20 ||
+    c === 0xa0 ||
+    c === 0x1680 ||
+    (c >= 0x2000 && c <= 0x200a) ||
+    c === 0x2028 ||
+    c === 0x2029 ||
+    c === 0x202f ||
+    c === 0x205f ||
+    c === 0x3000 ||
+    c === 0xfeff
+  );
+}
+
+// Removes leading and trailing characters of the fixed `.trim` set.
+export function strTrim(s) {
+  let start = 0;
+  let end = s.length;
+  while (start < end && isTrimSpace(s.charCodeAt(start))) start++;
+  while (end > start && isTrimSpace(s.charCodeAt(end - 1))) end--;
+  return start === 0 && end === s.length ? s : s.slice(start, end);
+}
+
+// Maps `A`..`Z` to `a`..`z` and leaves every other character unchanged.
+export function asciiLower(s) {
+  return s.replace(/[A-Z]/g, (c) => String.fromCharCode(c.charCodeAt(0) + 32));
+}
+
+// Maps `a`..`z` to `A`..`Z` and leaves every other character unchanged.
+export function asciiUpper(s) {
+  return s.replace(/[a-z]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 32));
+}
+
+function caseDeltaRanges(flat) {
+  const n = flat.length / 4;
+  const r = { start: new Int32Array(n), end: new Int32Array(n), stride: new Int32Array(n), delta: new Int32Array(n) };
+  let start = 0;
+  for (let i = 0; i < n; i++) {
+    start += flat[4 * i];
+    r.start[i] = start;
+    r.end[i] = start + (flat[4 * i + 1] - 1) * flat[4 * i + 2];
+    r.stride[i] = flat[4 * i + 2];
+    r.delta[i] = flat[4 * i + 3];
+  }
+  return r;
+}
+
+function casePropRanges(flat) {
+  const n = flat.length / 2;
+  const r = { start: new Int32Array(n), end: new Int32Array(n) };
+  let next = 0;
+  for (let i = 0; i < n; i++) {
+    r.start[i] = next + flat[2 * i];
+    r.end[i] = r.start[i] + flat[2 * i + 1] - 1;
+    next = r.end[i] + 1;
+  }
+  return r;
+}
+
+// Index of the last range whose start is at most `cp`, or -1.
+function caseFind(starts, cp) {
+  let lo = 0;
+  let hi = starts.length - 1;
+  let found = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (starts[mid] <= cp) {
+      found = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return found;
+}
+
+function caseMapCp(r, cp) {
+  const i = caseFind(r.start, cp);
+  if (i < 0 || cp > r.end[i] || (cp - r.start[i]) % r.stride[i] !== 0) return cp;
+  return cp + r.delta[i];
+}
+
+function caseHas(r, cp) {
+  const i = caseFind(r.start, cp);
+  return i >= 0 && cp <= r.end[i];
+}
+
+// Unicode default full case conversion (no locale tailoring) over a generated case table.
+export class NoonCaseTable {
+  constructor(t) {
+    this.lowerRanges = caseDeltaRanges(t.lower);
+    this.upperRanges = caseDeltaRanges(t.upper);
+    this.lowerSpecial = new Map(t.lowerSpecial);
+    this.upperSpecial = new Map(t.upperSpecial);
+    this.cased = casePropRanges(t.cased);
+    this.ignorable = casePropRanges(t.ignorable);
+  }
+
+  lower(s) {
+    return this.convert(s, this.lowerRanges, this.lowerSpecial, true);
+  }
+
+  upper(s) {
+    return this.convert(s, this.upperRanges, this.upperSpecial, false);
+  }
+
+  convert(s, ranges, special, lower) {
+    let out = "";
+    for (let i = 0; i < s.length; ) {
+      const cp = s.codePointAt(i);
+      const next = i + (cp > 0xffff ? 2 : 1);
+      if (lower && cp === 0x3a3) {
+        out += this.finalSigma(s, i, next) ? "ς" : "σ";
+      } else {
+        const sp = special.get(cp);
+        out += sp !== undefined ? sp : String.fromCodePoint(caseMapCp(ranges, cp));
+      }
+      i = next;
+    }
+    return out;
+  }
+
+  // `Final_Sigma`: a cased letter before `s[start, end)` and none after, skipping case-ignorable characters.
+  finalSigma(s, start, end) {
+    let i = start;
+    let before = false;
+    while (i > 0) {
+      let cp = s.charCodeAt(i - 1);
+      i -= 1;
+      if (cp >= 0xdc00 && cp <= 0xdfff && i > 0) {
+        const hi = s.charCodeAt(i - 1);
+        if (hi >= 0xd800 && hi <= 0xdbff) {
+          cp = (hi - 0xd800) * 0x400 + (cp - 0xdc00) + 0x10000;
+          i -= 1;
+        }
+      }
+      if (caseHas(this.ignorable, cp)) continue;
+      before = caseHas(this.cased, cp);
+      break;
+    }
+    if (!before) return false;
+    for (let j = end; j < s.length; ) {
+      const cp = s.codePointAt(j);
+      j += cp > 0xffff ? 2 : 1;
+      if (caseHas(this.ignorable, cp)) continue;
+      return !caseHas(this.cased, cp);
+    }
+    return true;
+  }
+}
 
 export function createSeededRng(seedBigInt) {
   let state = BigInt.asUintN(64, BigInt(seedBigInt) || 1n);
@@ -497,8 +699,9 @@ export function createSeededRng(seedBigInt) {
   };
 }
 
-export function newUuidV7(host) {
-  const ms = BigInt(host.clock.now());
+// UUIDv7 from the caller's instant (epoch ms) and the host RNG.
+export function newUuidV7(host, instant) {
+  const ms = BigInt(instant);
   const r1 = host.rng.nextU32();
   const r2 = host.rng.nextU32();
   const r3 = host.rng.nextU32();

@@ -1,0 +1,20 @@
+seed 1
+clock 1700000000000
+# U+FEFF U+3000 U+2028 " hi" U+0085 " " U+2028 U+3000 U+FEFF
+sql INSERT INTO note(id, text, label) VALUES ('n1', char(65279, 12288, 8232) || ' hi' || char(133) || ' ' || char(8232, 12288, 65279), 'none')
+
+client alice as public
+connect alice /
+assert ssr_parity alice
+dom alice
+
+# The mutation trims and uppercases on the client and on the server.
+click alice button:nth-of-type(1)
+assert ssr_parity alice
+dom alice
+
+client bob as public
+connect bob /
+assert ssr_parity bob
+dom bob
+quit

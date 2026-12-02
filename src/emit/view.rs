@@ -125,7 +125,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
             pnames.push(pn.clone());
         }
         out.push_str(&format!(
-            "function mount_{}({}) {{\n  const __store = __ctx.store;\n",
+            "function mount_{}({}) {{\n  const __store = __ctx.store;\n  __ctx.host.countRender?.();\n",
             v.name.name,
             pnames.join(", ")
         ));
@@ -144,7 +144,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     navigated: false,
     routeGen: __ctx.host.routeGeneration ?? 0,
   };
-  const hCtx = { ...__ctx, inv };
+  const hCtx = { ...__ctx, inv, instant: __ctx.host.clock.now() };
   try {
     await fn(hCtx);
   } catch (err) {
@@ -174,10 +174,10 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str("    const __ae = __ctx.doc && __ctx.doc.activeElement;\n");
     out.push_str("    if (__ae && (__ae.tagName === \"INPUT\" || __ae.tagName === \"TEXTAREA\") && typeof __root.contains === \"function\" && __root.contains(__ae)) {\n");
     out.push_str("      const __lbl = __ae.getAttribute(\"aria-label\") || \"\";\n");
-    out.push_str("      const __cands = Array.from(__root.querySelectorAll(__ae.tagName.toLowerCase())).filter((n) => (n.getAttribute(\"aria-label\") || \"\") === __lbl);\n");
+    out.push_str("      const __cands = Array.from(__root.querySelectorAll(asciiLower(__ae.tagName))).filter((n) => (n.getAttribute(\"aria-label\") || \"\") === __lbl);\n");
     out.push_str("      let __selStart = null, __selEnd = null, __selDir = null;\n");
     out.push_str("      try { __selStart = __ae.selectionStart; __selEnd = __ae.selectionEnd; __selDir = __ae.selectionDirection; } catch {}\n");
-    out.push_str("      __focusInfo = { tag: __ae.tagName.toLowerCase(), label: __lbl, index: __cands.indexOf(__ae), selStart: __selStart, selEnd: __selEnd, selDir: __selDir };\n");
+    out.push_str("      __focusInfo = { tag: asciiLower(__ae.tagName), label: __lbl, index: __cands.indexOf(__ae), selStart: __selStart, selEnd: __selEnd, selDir: __selDir };\n");
     out.push_str("    }\n");
     out.push_str("    const __frag = __ctx.doc.createDocumentFragment();\n");
     let mut routes: Vec<ast::RouteDecl> = js

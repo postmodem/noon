@@ -1596,7 +1596,7 @@ fn collect_const_refs_in_expr(
         }
         ast::ExprKind::Str(parts) => {
             for p in parts {
-                if let ast::StrPart::Expr(e) = p {
+                if let ast::StrPart::Expr(e, _) = p {
                     collect_const_refs_in_expr(e, map, out);
                 }
             }
@@ -2473,7 +2473,7 @@ fn collect_derive_refs_in_expr(
         }
         ast::ExprKind::Str(parts) => {
             for p in parts {
-                if let ast::StrPart::Expr(e) = p {
+                if let ast::StrPart::Expr(e, _) = p {
                     collect_derive_refs_in_expr(e, map, out);
                 }
             }
@@ -3256,7 +3256,7 @@ fn check_crypto_before_write_expr(
         ast::ExprKind::Str(parts) => {
             let mut w = wrote;
             for p in parts {
-                if let ast::StrPart::Expr(e) = p {
+                if let ast::StrPart::Expr(e, _) = p {
                     w = check_crypto_before_write_expr(tir, e, w, is_seed, errors).0;
                 }
             }

@@ -15,6 +15,21 @@ byte-for-byte identically for SSR views, compute derives, and the client, plus a
 server variant that reads through `Host.sql` for mutations, server actions,
 policies, queries, and seeds.
 
+## Instants
+
+- Each server request reads `Host.clock` once, on entry. Session expiry and
+  renewal, `Instant.now`, `stamped` column values (on insert, on update, and
+  in the image a policy checks), `Id.new` timestamps, and session creation and
+  expiry in that request all use this request instant.
+- A server action that suspends (`Password.hash`, `Password.verify`) before
+  opening its write transaction reads `Host.clock` a second time, at its first
+  use of the instant after the suspension and at the latest when the
+  transaction opens; that reading is the transaction instant from then on.
+- Each client event-handler dispatch reads `Host.clock` once, on entry; every
+  `Instant.now` and `Id.new` in that run and in the `client def`s it calls use
+  it.
+- Seeds, backfills, and migrations read the clock once per run.
+
 ## SQLite lowering (`src/rir.rs`)
 
 - All tables use `CREATE TABLE IF NOT EXISTS ... STRICT;` with explicit `CHECK`
@@ -52,6 +67,14 @@ policies, queries, and seeds.
   stripping, and recursive `hydrateWireVal` hydration. `NoonRegex` executes
   compiler-emitted PikeVM bytecode (`__NOON_REGEXES`) over Unicode scalar code
   points in guaranteed linear time.
+- `NoonCaseTable` implements `.to_lower` / `.to_upper` over the Unicode 17.0
+  case table (`__NOON_CASE`, generated into `src/emit/case_table.js`) that the
+  emitter embeds only in modules that call them; `strTrim` removes the fixed
+  `.trim` set. No emitted or shipped runtime module calls `toLowerCase`,
+  `toUpperCase`, or `trim`.
+- `OrderKey.first` / `.after` / `.before` / `.between` in `core.mjs` implement
+  the logarithmic-growth key arithmetic of `docs/language.md`; every non-empty
+  base-62 string stays a valid input.
 - `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
   declaration-order-independent canonical schema descriptor (sorted tables,
   columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,
@@ -116,6 +139,36 @@ policies, queries, and seeds.
   same-origin` (when present), and exact `Origin`/`Host` matching (when
   `Origin` is present).
 
+## Trust boundary
+
+- Request bodies are decoded as UTF-8 fatally (never repaired); a body that is
+  not valid UTF-8 or not valid JSON is malformed.
+- Mutation and server action arguments are checked by type: `Int` and
+  `Instant` take an integer within ±9007199254740991, `Float` any finite
+  number (`-0` is read as `0` for all three), `Bool` `true` or `false`,
+  `String` and `Id<T>`, entity, and scope parameters a well-formed string,
+  `OrderKey` a non-empty string of `0-9A-Za-z`, unit enums a declared variant
+  name, `Option<T>` `null` or a valid `T`, and lists, maps, structs, and
+  payload enums their wire encodings, recursively valid. Every string, at any
+  depth, must be well-formed UTF-16 (no unpaired surrogate). Objects (the
+  `args` object, structs, payload enum variants) carry exactly their declared
+  keys.
+- The mutation envelope carries exactly `client_id` (a non-empty string),
+  `mutation_id` (a positive integer), `schema_version`, `mutation` (a declared
+  mutation name), and `args`; the server action envelope carries exactly
+  `schema_version`, `action` (a declared action name), and `args`. Either may
+  also carry `path`: `null` or a string that starts with `/`, contains no
+  `?`, `#`, or control characters, and is at most 2,048 bytes.
+- Route matching decodes parameters before the auth gate; a malformed
+  percent-escape, a decoding that is not valid UTF-8, or a lone surrogate is
+  malformed for public and signed-in requests alike.
+- Every malformed request answers HTTP `400`: `{"status":"bad_request"}` for
+  `POST /_noon/mutate`, `POST /_noon/action`, and snapshot requests, and
+  `Bad Request` as `text/plain` for HTML route requests. A malformed envelope
+  changes nothing; a mutation rejected for its arguments runs no body but
+  advances `last_mutation_id` and stores its `bad_request` reply, like a
+  `denied` mutation.
+
 ## Authentication, sessions & password hashing
 
 - `noon_sessions(token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL,
@@ -137,8 +190,8 @@ policies, queries, and seeds.
 
 Every `server action` request carries `(schema_version, action, args)`:
 
-1. Mismatched `schema_version` returns HTTP `409` (`schema_mismatch`); invalid
-   wire arguments return HTTP `400` (`bad_request`).
+1. A malformed envelope or argument returns HTTP `400` (`bad_request`);
+   mismatched `schema_version` returns HTTP `409` (`schema_mismatch`).
 2. Synced entity/scope parameters resolve with `Action::Read` (`404`
    `not_found` on missing or denied) before checking `policy ActionName`
    (`403` `denied`).
@@ -162,16 +215,18 @@ Every `server action` request carries `(schema_version, action, args)`:
 Every mutation request carries `(client_id, mutation_id, schema_version)` and
 executes inside `BEGIN IMMEDIATE`:
 
-1. Mismatched `schema_version` rolls back with HTTP `409` (`schema_mismatch`).
+1. A malformed envelope returns HTTP `400` (`bad_request`) and mismatched
+   `schema_version` HTTP `409` (`schema_mismatch`), both without changes.
 2. `mutation_id == last_mutation_id` returns the cached response from
    `noon_clients` idempotently without re-executing.
 3. `mutation_id < last_mutation_id` returns `{ status: "ok", already_applied: true }`.
 4. `mutation_id > last_mutation_id + 1` rolls back with HTTP `409` (`out_of_order`).
-5. `mutation_id == last_mutation_id + 1` runs inside `SAVEPOINT m_body`. If a
-   `read` check fails (`not_found`, `404`) or a write policy denies the change
-   (`denied`, `403`), `ROLLBACK TO m_body` reverts domain tables while
-   advancing `last_mutation_id` in `noon_clients` so subsequent mutations never
-   stall.
+5. `mutation_id == last_mutation_id + 1` checks the arguments, then runs the
+   body inside `SAVEPOINT m_body`. If the arguments are rejected
+   (`bad_request`, `400`, no body runs), a `read` check fails (`not_found`,
+   `404`), or a write policy denies the change (`denied`, `403`), domain
+   tables stay unchanged (`ROLLBACK TO m_body`) while `last_mutation_id` in
+   `noon_clients` advances so subsequent mutations never stall.
 
 ## Client reactivity & `SimDOM`
 
@@ -179,4 +234,6 @@ executes inside `BEGIN IMMEDIATE`:
 row-level deltas to incremental `derive` nodes (unaffected downstream derives do
 zero recomputations and emit zero deltas). `SimDOM` implements the same DOM
 surface headlessly for `noon drive` and verifies `assert ssr_parity` against
-fresh SSR HTML.
+fresh SSR HTML. Each client's `SimDOM` document counts the mutations the client
+runtime makes, and the driver counts each client's requests, body bytes,
+`Host.sql` statements, and view mounts per step (`stats`, `assert <counter>`).

@@ -2684,7 +2684,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             ExprKind::Str(parts) => {
                 for p in parts {
-                    if let ast::StrPart::Expr(sub) = p {
+                    if let ast::StrPart::Expr(sub, _) = p {
                         let ty = self.check_expr(sub, None);
                         if !ty.is_error() && !supports_to_s(self.tir, &ty) {
                             self.error(
@@ -4788,7 +4788,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             for p in parts {
                 match p {
                     ast::StrPart::Lit(lit) => s.push_str(lit),
-                    ast::StrPart::Expr(_) => {
+                    ast::StrPart::Expr(..) => {
                         has_interp = true;
                         break;
                     }

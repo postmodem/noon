@@ -1,10 +1,28 @@
 // Deterministic SimDOM implementation for headless simulation and SSR parity verification.
 
+import { asciiLower, strTrim } from "./core.mjs";
+
+// Counts one mutation against the node's owning document (nodes parsed for SSR parity have none).
+function countOp(node) {
+  const doc = node.ownerDocument;
+  if (doc) doc.domOps += 1;
+}
+
+// Assigns the owning document to a newly created node and counts its creation.
+function adopt(node, doc) {
+  if (doc) {
+    node.ownerDocument = doc;
+    doc.domOps += 1;
+  }
+  return node;
+}
+
 export class SimNode {
   constructor(nodeType) {
     this.nodeType = nodeType;
     this.parentNode = null;
     this.childNodes = [];
+    this.ownerDocument = null;
   }
 
   get firstChild() {
@@ -32,8 +50,9 @@ export class SimNode {
       return child;
     }
     if (child.parentNode) {
-      child.parentNode.removeChild(child);
+      child.parentNode.detachChild(child);
     }
+    countOp(this);
     child.parentNode = this;
     if (ref === null || ref === undefined) {
       this.childNodes.push(child);
@@ -46,6 +65,11 @@ export class SimNode {
   }
 
   removeChild(child) {
+    countOp(this);
+    return this.detachChild(child);
+  }
+
+  detachChild(child) {
     const idx = this.childNodes.indexOf(child);
     if (idx >= 0) {
       this.childNodes.splice(idx, 1);
@@ -70,7 +94,7 @@ export class SimNode {
 export class SimElement extends SimNode {
   constructor(tagName) {
     super(1);
-    this.tagName = tagName.toLowerCase();
+    this.tagName = asciiLower(tagName);
     this.attributes = new Map();
     this.listeners = new Map();
     this._value = "";
@@ -78,6 +102,7 @@ export class SimElement extends SimNode {
   }
 
   setAttribute(name, value) {
+    countOp(this);
     const val = String(value);
     if (name === "value") {
       this._value = val;
@@ -91,6 +116,7 @@ export class SimElement extends SimNode {
   }
 
   removeAttribute(name) {
+    countOp(this);
     if (name === "disabled") this._disabled = false;
     this.attributes.delete(name);
   }
@@ -108,6 +134,12 @@ export class SimElement extends SimNode {
   }
 
   set value(v) {
+    countOp(this);
+    this.setValueAsUser(v);
+  }
+
+  // Sets `.value` the way typing does, without counting a mutation.
+  setValueAsUser(v) {
     const s = String(v);
     this._value = s;
     if (
@@ -123,6 +155,7 @@ export class SimElement extends SimNode {
   }
 
   set disabled(v) {
+    countOp(this);
     this._disabled = Boolean(v);
     if (this._disabled) this.attributes.set("disabled", "");
     else this.attributes.delete("disabled");
@@ -133,6 +166,7 @@ export class SimElement extends SimNode {
   }
 
   set className(v) {
+    countOp(this);
     if (v) this.attributes.set("class", String(v));
     else this.attributes.delete("class");
   }
@@ -147,6 +181,7 @@ export class SimElement extends SimNode {
   }
 
   set textContent(v) {
+    countOp(this);
     const s = String(v);
     if (this.tagName === "textarea") {
       this._value = s;
@@ -157,6 +192,7 @@ export class SimElement extends SimNode {
     this.childNodes = [];
     if (s.length > 0) {
       const t = new SimText(s);
+      t.ownerDocument = this.ownerDocument;
       t.parentNode = this;
       this.childNodes.push(t);
     }
@@ -202,13 +238,15 @@ export class SimElement extends SimNode {
   }
 
   cloneNode(deep = false) {
-    const copy = new SimElement(this.tagName);
+    const copy = adopt(new SimElement(this.tagName), this.ownerDocument);
     for (const [k, v] of this.attributes) copy.attributes.set(k, v);
     copy._value = this._value;
     copy._disabled = this._disabled;
     if (deep) {
       for (const c of this.childNodes) {
-        copy.appendChild(c.cloneNode(true));
+        const cc = c.cloneNode(true);
+        cc.parentNode = copy;
+        copy.childNodes.push(cc);
       }
     }
     return copy;
@@ -218,30 +256,48 @@ export class SimElement extends SimNode {
 export class SimText extends SimNode {
   constructor(data = "") {
     super(3);
-    this.data = String(data);
+    this._data = String(data);
+  }
+
+  get data() {
+    return this._data;
+  }
+
+  set data(v) {
+    countOp(this);
+    this._data = String(v);
   }
 
   get textContent() {
-    return this.data;
+    return this._data;
   }
 
   set textContent(v) {
-    this.data = String(v);
+    this.data = v;
   }
 
   cloneNode() {
-    return new SimText(this.data);
+    return adopt(new SimText(this._data), this.ownerDocument);
   }
 }
 
 export class SimComment extends SimNode {
   constructor(data = "") {
     super(8);
-    this.data = String(data);
+    this._data = String(data);
+  }
+
+  get data() {
+    return this._data;
+  }
+
+  set data(v) {
+    countOp(this);
+    this._data = String(v);
   }
 
   cloneNode() {
-    return new SimComment(this.data);
+    return adopt(new SimComment(this._data), this.ownerDocument);
   }
 }
 
@@ -252,33 +308,44 @@ export class SimFragment extends SimNode {
 
   cloneNode(deep = false) {
     const f = new SimFragment();
+    f.ownerDocument = this.ownerDocument;
     if (deep) {
-      for (const c of this.childNodes) f.appendChild(c.cloneNode(true));
+      for (const c of this.childNodes) {
+        const cc = c.cloneNode(true);
+        cc.parentNode = f;
+        f.childNodes.push(cc);
+      }
     }
     return f;
   }
 }
 
+// Creates a client document; `domOps` counts every mutation made to the nodes it owns.
 export function createSimDocument() {
   const body = new SimElement("body");
-  return {
+  const doc = {
     body,
+    domOps: 0,
     createElement(tag) {
-      return new SimElement(tag);
+      return adopt(new SimElement(tag), doc);
     },
     createTextNode(text) {
-      return new SimText(text);
+      return adopt(new SimText(text), doc);
     },
     createComment(text) {
-      return new SimComment(text);
+      return adopt(new SimComment(text), doc);
     },
     createDocumentFragment() {
-      return new SimFragment();
+      const f = new SimFragment();
+      f.ownerDocument = doc;
+      return f;
     },
     createTemplate(html) {
-      return parseHtmlFragment(html);
+      return parseHtmlFragment(html, doc);
     },
   };
+  body.ownerDocument = doc;
+  return doc;
 }
 
 function decodeHtmlEntities(s) {
@@ -292,8 +359,9 @@ function decodeHtmlEntities(s) {
 
 const VOID_TAGS = new Set(["input", "br", "hr", "img", "meta", "link"]);
 
-export function parseHtmlFragment(html) {
+export function parseHtmlFragment(html, doc = null) {
   const root = new SimFragment();
+  root.ownerDocument = doc;
   const stack = [root];
   let i = 0;
   const n = html.length;
@@ -302,23 +370,25 @@ export function parseHtmlFragment(html) {
     const lt = html.indexOf("<", i);
     if (lt < 0) {
       const txt = decodeHtmlEntities(html.slice(i));
-      if (txt.length > 0) stack[stack.length - 1].appendChild(new SimText(txt));
+      if (txt.length > 0) stack[stack.length - 1].appendChild(adopt(new SimText(txt), doc));
       break;
     }
     if (lt > i) {
       const txt = decodeHtmlEntities(html.slice(i, lt));
-      if (txt.length > 0) stack[stack.length - 1].appendChild(new SimText(txt));
+      if (txt.length > 0) stack[stack.length - 1].appendChild(adopt(new SimText(txt), doc));
     }
     if (html.startsWith("<!--", lt)) {
       const end = html.indexOf("-->", lt + 4);
       const commentEnd = end < 0 ? n : end;
-      stack[stack.length - 1].appendChild(new SimComment(html.slice(lt + 4, commentEnd)));
+      stack[stack.length - 1].appendChild(
+        adopt(new SimComment(html.slice(lt + 4, commentEnd)), doc)
+      );
       i = end < 0 ? n : end + 3;
       continue;
     }
     if (html.startsWith("</", lt)) {
       const gt = html.indexOf(">", lt + 2);
-      const closeTag = html.slice(lt + 2, gt < 0 ? n : gt).trim().toLowerCase();
+      const closeTag = asciiLower(strTrim(html.slice(lt + 2, gt < 0 ? n : gt)));
       while (stack.length > 1) {
         const top = stack.pop();
         if (top.tagName === closeTag) break;
@@ -340,14 +410,14 @@ export function parseHtmlFragment(html) {
       }
       j++;
     }
-    const rawTag = html.slice(lt + 1, j).trim();
+    const rawTag = strTrim(html.slice(lt + 1, j));
     const selfClosing = rawTag.endsWith("/");
-    const cleanTag = selfClosing ? rawTag.slice(0, -1).trim() : rawTag;
+    const cleanTag = selfClosing ? strTrim(rawTag.slice(0, -1)) : rawTag;
     const spaceIdx = cleanTag.search(/\s/);
-    const tagName = (spaceIdx < 0 ? cleanTag : cleanTag.slice(0, spaceIdx)).toLowerCase();
+    const tagName = asciiLower(spaceIdx < 0 ? cleanTag : cleanTag.slice(0, spaceIdx));
     const attrStr = spaceIdx < 0 ? "" : cleanTag.slice(spaceIdx + 1);
 
-    const el = new SimElement(tagName);
+    const el = adopt(new SimElement(tagName), doc);
     const attrRe = /([a-zA-Z0-9_-]+)(?:="([^"]*)")?/g;
     let m;
     while ((m = attrRe.exec(attrStr)) !== null) {
@@ -441,7 +511,7 @@ export function serializeSimDOM(root, indent = 0) {
 
 // Selector subset: tag, [attr], [attr="val"], descendant (`a b`), direct child (`a > b`), :nth-of-type(N).
 function parseSimpleSelector(part) {
-  let rest = part.trim();
+  let rest = strTrim(part);
   let tag = null;
   let nth = null;
   const attrs = [];
@@ -454,14 +524,14 @@ function parseSimpleSelector(part) {
   const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g;
   let firstBracket = rest.indexOf("[");
   if (firstBracket >= 0) {
-    tag = rest.slice(0, firstBracket).trim().toLowerCase() || null;
+    tag = asciiLower(strTrim(rest.slice(0, firstBracket))) || null;
     const bracketPart = rest.slice(firstBracket);
     let m;
     while ((m = attrRe.exec(bracketPart)) !== null) {
       attrs.push({ name: m[1], value: m[2] ?? null });
     }
   } else {
-    tag = rest.toLowerCase() || null;
+    tag = asciiLower(rest) || null;
   }
   return { tag, attrs, nth };
 }
@@ -495,11 +565,11 @@ function parseSelectorChain(selector) {
     const ch = selector[i];
     if (ch === '"') inQuotes = !inQuotes;
     if (!inQuotes && ch === ">") {
-      if (cur.trim()) tokens.push({ type: "sel", value: parseSimpleSelector(cur) });
+      if (strTrim(cur)) tokens.push({ type: "sel", value: parseSimpleSelector(cur) });
       tokens.push({ type: "comb", value: ">" });
       cur = "";
     } else if (!inQuotes && /\s/.test(ch)) {
-      if (cur.trim()) {
+      if (strTrim(cur)) {
         tokens.push({ type: "sel", value: parseSimpleSelector(cur) });
         cur = "";
       }
@@ -507,7 +577,7 @@ function parseSelectorChain(selector) {
       cur += ch;
     }
   }
-  if (cur.trim()) tokens.push({ type: "sel", value: parseSimpleSelector(cur) });
+  if (strTrim(cur)) tokens.push({ type: "sel", value: parseSimpleSelector(cur) });
 
   const steps = [];
   let pendingComb = null;

@@ -152,6 +152,17 @@ pub struct SqlStatementPlan {
     pub sql: String,
     pub params: Vec<SqlParamKind>,
     pub display_sql: String,
+    pub guard: Option<Box<TrapGuardPlan>>,
+}
+
+/// A query run before a statement that evaluates a `fill:` or `using:` expression over
+/// existing rows; a returned row names the first row (by id) whose evaluation traps.
+#[derive(Clone, Debug)]
+pub struct TrapGuardPlan {
+    pub sql: String,
+    pub clause: &'static str,
+    pub table: String,
+    pub column: String,
 }
 
 #[derive(Clone, Debug)]

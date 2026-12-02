@@ -11,12 +11,19 @@ suites run via `cargo test` and `nix flake check`.
 - **`tests/fail/` (`NAME.12pm` + `NAME.err`):** Exact `noon check` diagnostic
   output for trust-boundary leaks, missing policies, mutation purity rules,
   derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors, and
-  type errors.
+  type errors. A `NAME/migrations/` directory, when present, is passed as
+  `--migrations`.
 - **`tests/plan/` & `examples/` (`NAME.12pm` + `NAME.plan`):** Exact `noon plan`
   output and byte-for-byte determinism checks.
 - **`tests/drive/` & `examples/` (`NAME.12pm` + `NAME.drive` + `NAME.out`):**
   Deterministic single-process multi-client simulations (also run by
-  `checks.sim` inside the Nix build sandbox).
+  `checks.sim` inside the Nix build sandbox). A program with a `NAME.err`
+  instead of a `NAME.out` is an expected failure: `noon drive` must exit
+  nonzero with exactly that stderr.
+- **`v07_screenplay_drives` (`tests/drive/v07/NAME.drive` + `NAME.out`):**
+  Runs every script in `tests/drive/v07/` against `examples/screenplay.12pm`
+  and compares stdout to its `NAME.out`. Each script starts with the setup
+  lines of `examples/screenplay.drive`.
 - **`primitive_exactness`:** Verifies 53-bit `Int` overflow/division/remainder,
   `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round`,
   Unicode scalar-value `.length`/`.slice`, `COLLATE BINARY` string comparison,
@@ -57,6 +64,28 @@ suites run via `cargo test` and `nix flake check`.
   `server`-column stripping, `[T].group_by` (including FK `.id`), pure stable
   `[T].sort_by`, Unicode-scalar `String` / `[T]` / `Int` / `Float` / lazy
   `Option.unwrap_or` stdlib, and linear-time PikeVM `Regex` / `RegexMatch`.
+- **`v07_slice1_instants`:** Runs `UpdateBlockText`, `SplitBlock`, and
+  `SignUp` against a host whose clock advances 1 ms on every read and checks
+  one clock reading per request (two for `SignUp`, which suspends for
+  `Password.hash`), equal `stamped`, session, and `Id.new` timestamps, and
+  that the built screenplay bundle reads the clock only in its entry points.
+- **`v07_slice1_boundary`:** Sends malformed requests over HTTP (raw invalid
+  UTF-8, an ill-typed, extra, or missing argument, a malformed `path`, invalid
+  JSON, undecodable route parameters) and checks each `400`
+  `{"status":"bad_request"}` (or `text/plain` `Bad Request` for HTML routes),
+  that argument rejections advance `last_mutation_id`, and that envelope
+  rejections change nothing.
+- **`v07_order_key`:** Verifies the exact `OrderKey.first` / `.after` /
+  `.before` / `.between` values, a 100,000-pair seeded property test over
+  existing-format and new-format keys, and the append length bound.
+- **`v07_case_table_matches_node_on_every_scalar`:** Compares the generated
+  Unicode 17.0 case table with Node's `toLowerCase` / `toUpperCase` on every
+  scalar value (alone and in `Final_Sigma` contexts) and checks the fixed
+  `.trim` set; the `case_map` unit tests compare `src/case_tables.rs` with the
+  runtime table the same way.
+- **`v07_case_table_emission`:** Verifies the case table is embedded only in
+  modules that call `.to_lower` / `.to_upper` and that no `noon build` output
+  file contains `toLowerCase`, `toUpperCase`, or `.trim()`.
 
 To regenerate expected golden files for review:
 
@@ -70,24 +99,44 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 |---|---|
 | `seed <u64>` | Seed virtual PRNG |
 | `clock <ms>` / `advance <ms>` | Set or advance virtual clock (epoch ms) |
-| `migrate_to <version>` | Initialize DB lazily and apply migrations `0001..=<version>` |
-| `migrate_up [--allow-destructive]` | Apply remaining pending migrations |
+| `migrate_to <version>` | Initialize DB lazily and apply pending migrations up to `<version>` (prints `-> aborted (...)` on a `fill:`/`using:` trap) |
+| `migrate_up [--allow-destructive]` | Apply remaining pending migrations (prints `-> aborted (...)` on a `fill:`/`using:` trap) |
 | `run_seed <SeedName> [<json>] [as <alias>]` | Run compiled seed through `Host`, optionally binding primitive `$alias.field` values (`$$` escapes literal `$`) |
 | `sql <SQL>` | Execute raw SQL against the in-memory SQLite DB |
 | `client <name> as <user_id \| public>` | Create a simulated browser client with per-client cookie jar and session |
-| `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), hydrate `SimDOM`, print chain |
+| `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), hydrate `SimDOM`, print chain (`bad_request` for a `400`) |
 | `click <name> <selector>` | Dispatch `click` on first matching element (submits enclosing `Form` for enabled `submit` buttons) |
 | `input <name> <selector> "<text>"` | Set `.value` and dispatch `input` |
 | `focus <name> <selector>` | Dispatch `focus` |
 | `submit <name> <selector>` | Dispatch `submit` |
 | `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Call `/_noon/mutate` directly |
 | `action <name> <ActionName> [<json>]` | Call `/_noon/action` directly, updating cookies and refreshing on `session_changed` |
-| `refresh <name>` | Fetch fresh route snapshot (following redirects) and apply delta diff |
+| `refresh <name>` | Fetch fresh route snapshot (following redirects) and apply delta diff (`bad_request` for a `400`) |
 | `dom <name>` | Print canonical `SimDOM` snapshot |
 | `tags <name> <ClientTag>` | Print sorted entity IDs holding `<ClientTag>` |
 | `derive_stats <name> <Derive>` | Print `recomputations=<N> deltas=<M>` from last step |
 | `assert ssr_parity <name>` | Verify fresh SSR HTML matches live `SimDOM` |
+| `stats <name>` | Print `stats <name>: statements=<n> requests=<n> wire_up=<n> wire_down=<n> dom_ops=<n> renders=<n>` for the previous step |
+| `assert <counter> <name> == <n>` / `assert <counter> <name> <= <n>` | Check a counter of the previous step; print `assert dom_ops alice == 0 -> ok`, or fail the script with `assert dom_ops alice == 0 failed: dom_ops=3` |
 | `quit` | End simulation |
+
+A line whose first non-blank character is `#` is a comment; `#` is the only
+comment form. A line starting with `//` fails the script with
+``line 3: `//` is not a comment: use `#` for line comments``.
+
+Each script line is a step, and the driver counts per client and per step:
+
+| Counter | Counts |
+|---|---|
+| `statements` | statements executed through `Host.sql` while serving the client's requests, including transaction control and the viewer statement |
+| `requests` | HTTP requests the client sent, including followed redirects |
+| `wire_up` / `wire_down` | UTF-8 bytes of request and response bodies |
+| `dom_ops` | `SimDOM` mutations by the client runtime: element, text, and comment creation; insertion and moves; removal; attribute set and removal (including `className` and `disabled`); `.value` sets; text `data` sets. The `.value` that `input` sets is not counted |
+| `renders` | view and component instances mounted |
+
+`stats` and `assert` read the counters of the most recent step that was not
+itself a `stats`, `assert`, `dom`, `tags`, or `derive_stats` line. The request
+that `assert ssr_parity` makes counts in no step.
 
 Supported `SimDOM` selectors: tag (`button`), attribute presence/equality
 (`[disabled]`, `[aria-label="..."]`, `[href="..."]`), descendant (`aside

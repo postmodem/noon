@@ -1,0 +1,38 @@
+connect ann /boards/b1 -> ok
+dom ann:
+  <main class="n1">
+    <h1>Launch</h1>
+    <section class="n1 n0">
+      <p>ordered:Plan=gold</p>
+      <p>ordered:Plan=green</p>
+      <p>ordered:Ship=blue</p>
+      <p>ordered:Ship=red</p>
+    </section>
+    <section class="n1 n0">
+      <p>by-id:Ship=blue</p>
+      <p>by-id:Ship=red</p>
+      <p>by-id:Plan=gold</p>
+      <p>by-id:Plan=green</p>
+    </section>
+  </main>
+assert ssr_parity ann -> ok
+mutate ann AddSticker -> ok
+dom ann:
+  <main class="n1">
+    <h1>Launch</h1>
+    <section class="n1 n0">
+      <p>ordered:Plan=gold</p>
+      <p>ordered:Plan=green</p>
+      <p>ordered:Ship=blue</p>
+      <p>ordered:Ship=teal</p>
+      <p>ordered:Ship=red</p>
+    </section>
+    <section class="n1 n0">
+      <p>by-id:Ship=blue</p>
+      <p>by-id:Ship=teal</p>
+      <p>by-id:Ship=red</p>
+      <p>by-id:Plan=gold</p>
+      <p>by-id:Plan=green</p>
+    </section>
+  </main>
+assert ssr_parity ann -> ok

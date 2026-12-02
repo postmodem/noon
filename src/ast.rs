@@ -714,7 +714,8 @@ pub enum ExprKind {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StrPart {
     Lit(String),
-    Expr(Expr),
+    /// An interpolated expression and the span of the whole `#{...}`.
+    Expr(Expr, Span),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
