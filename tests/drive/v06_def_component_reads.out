@@ -1,0 +1,26 @@
+connect alice / -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main class="n0">
+    <p>First: hello</p>
+    <button type="button">Copy</button>
+    <p>Second: </p>
+    <button type="button">Copy</button>
+  </main>
+assert ssr_parity alice -> ok
+dom alice:
+  <main class="n0">
+    <p>hello*: hello</p>
+    <button type="button">Copy</button>
+    <p>Second: </p>
+    <button type="button">Copy</button>
+  </main>
+connect bob / -> ok
+assert ssr_parity bob -> ok
+dom bob:
+  <main class="n0">
+    <p>hello*: hello</p>
+    <button type="button">Copy</button>
+    <p>Second: </p>
+    <button type="button">Copy</button>
+  </main>

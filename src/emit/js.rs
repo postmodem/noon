@@ -125,7 +125,10 @@ impl<'a> JsEmitter<'a> {
     pub fn emit_shared_header(&mut self) -> String {
         let mut out = String::new();
 
-        // Pure `def` functions (shared on server and client), sorted canonically by name.
+        // Pure `def` functions, sorted canonically by name. `fn_<name>` reads hydrated
+        // rows and is byte-identical on server (SSR, compute derives) and client; the
+        // server also gets `srvfn_<name>(__host, ...)`, which reads through the host for
+        // actions, mutations, policies, queries, and seeds.
         let mut shared_defs: Vec<&ast::DefDecl> = self
             .tir
             .ast
@@ -138,8 +141,18 @@ impl<'a> JsEmitter<'a> {
             .collect();
         shared_defs.sort_by(|a, b| a.name.name.cmp(&b.name.name));
         for d in shared_defs {
-            out.push_str(&self.emit_def(d));
+            let prev_side = self.side;
+            let prev_vc = self.in_view_or_compute;
+            self.side = EmitSide::Client;
+            self.in_view_or_compute = false;
+            out.push_str(&self.emit_def(d, false));
+            self.side = prev_side;
             out.push('\n');
+            if self.side == EmitSide::Server {
+                out.push_str(&self.emit_def(d, true));
+                out.push('\n');
+            }
+            self.in_view_or_compute = prev_vc;
         }
 
         // Route URL builders (`Routes.<ViewName>(args)`), sorted canonically by view name.
@@ -193,7 +206,7 @@ impl<'a> JsEmitter<'a> {
             .collect();
         client_defs.sort_by(|a, b| a.name.name.cmp(&b.name.name));
         for d in client_defs {
-            out.push_str(&self.emit_def(d));
+            out.push_str(&self.emit_def(d, false));
             out.push('\n');
         }
         out
@@ -233,13 +246,16 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    fn emit_def(&mut self, d: &ast::DefDecl) -> String {
+    fn emit_def(&mut self, d: &ast::DefDecl, host: bool) -> String {
         let idx = self.tir.def_by_name[&d.name.name];
         let info = self.tir.defs[idx].clone();
         self.push_vars();
         let mut params = Vec::new();
         if d.client {
             params.push("__ctx".to_string());
+        }
+        if host {
+            params.push("__host".to_string());
         }
         for (pname, pty) in &info.params {
             self.bind_var(pname, pty.clone());
@@ -253,8 +269,9 @@ impl<'a> JsEmitter<'a> {
         } else {
             ""
         };
+        let prefix = if host { "srvfn_" } else { "fn_" };
         format!(
-            "{async_kw}function fn_{}({}) {{\n{store_bind}{body}\n}}\n",
+            "{async_kw}function {prefix}{}({}) {{\n{store_bind}{body}\n}}\n",
             js_ident(&d.name.name),
             params.join(", ")
         )
@@ -4595,6 +4612,8 @@ impl<'a> JsEmitter<'a> {
                     let jn = js_ident(name);
                     if self.tir.defs[d_idx].client {
                         format!("(await fn_{jn}(__ctx))")
+                    } else if self.side == EmitSide::Server && !self.in_view_or_compute {
+                        format!("srvfn_{jn}(__host)")
                     } else {
                         format!("fn_{jn}()")
                     }
@@ -5425,11 +5444,17 @@ impl<'a> JsEmitter<'a> {
                 if let Some(&d_idx) = self.tir.def_by_name.get(name) {
                     let info = self.tir.defs[d_idx].clone();
                     let mut ordered = Vec::new();
+                    let host =
+                        !info.client && self.side == EmitSide::Server && !self.in_view_or_compute;
                     if info.client {
                         ordered.push("__ctx".to_string());
                     }
+                    if host {
+                        ordered.push("__host".to_string());
+                    }
                     ordered.extend(self.order_call_args(&info.params, args));
-                    let call = format!("fn_{}({})", js_ident(name), ordered.join(", "));
+                    let prefix = if host { "srvfn_" } else { "fn_" };
+                    let call = format!("{prefix}{}({})", js_ident(name), ordered.join(", "));
                     return if info.client {
                         format!("(await {call})")
                     } else {

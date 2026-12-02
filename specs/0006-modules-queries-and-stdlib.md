@@ -1145,3 +1145,8 @@ Implemented across four commits for `0.6.0`:
   keyword member `.end`; and zero-crate compile-time PikeVM `Regex.compile` with
   4,096-instruction budget, canonical `__NOON_REGEXES` emission, and linear-time
   `NoonRegex` / `NoonRegexMatch` runtime.
+- **`0.6.1` — component reads in `def`s (`src/emit/js.rs`):**
+  Pure `def`s emit a hydrated-row `fn_<name>` shared by SSR, compute derives,
+  and the client, plus a server `srvfn_<name>(__host, ...)` for mutations,
+  server actions, policies, queries, and seeds, so a `def` that reads a
+  component renders under SSR (`tests/drive/v06_def_component_reads`).

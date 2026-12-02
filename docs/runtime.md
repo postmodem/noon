@@ -10,6 +10,11 @@ Both production (`noon run`) and deterministic simulation (`noon drive`) execute
 the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
 `sql`, `clock`, `rng`, `net`, `crypto`, and `dom`.
 
+Each pure `def` compiles to one function over hydrated rows, emitted
+byte-for-byte identically for SSR views, compute derives, and the client, plus a
+server variant that reads through `Host.sql` for mutations, server actions,
+policies, queries, and seeds.
+
 ## SQLite lowering (`src/rir.rs`)
 
 - All tables use `CREATE TABLE IF NOT EXISTS ... STRICT;` with explicit `CHECK`

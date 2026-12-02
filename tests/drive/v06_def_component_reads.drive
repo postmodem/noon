@@ -1,0 +1,22 @@
+seed 1
+clock 1700000000000
+sql INSERT INTO item(id, title) VALUES ('i1', 'First')
+sql INSERT INTO note(entity_id, body) VALUES ('i1', 'hello')
+sql INSERT INTO item(id, title) VALUES ('i2', 'Second')
+
+client alice as public
+connect alice /
+assert ssr_parity alice
+dom alice
+
+# The mutation calls the same `def`s on the server through the host.
+click alice button:nth-of-type(1)
+assert ssr_parity alice
+dom alice
+
+# A fresh client renders the server-committed title.
+client bob as public
+connect bob /
+assert ssr_parity bob
+dom bob
+quit

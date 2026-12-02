@@ -1,0 +1,56 @@
+# Pure `def`s that read components, called from SSR views, client views, and
+# server-side mutations.
+
+synced entity Item
+  title: String
+end
+
+policy Item
+  allow Action::Read, for: Public
+  allow Action::Update, for: Public
+end
+
+synced component Note, on: Item
+  body: String
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+def marker -> String
+  "*"
+end
+
+def note_body(i: Item) -> String
+  case i.get(Note)
+  when Some(n) then n.body
+  when None then ""
+  end
+end
+
+def headline(i: Item) -> String
+  "#{i.title}: #{note_body(i)}"
+end
+
+mutation CopyNote(item: Item)
+  item.update(title: "#{note_body(item)}#{marker}")
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  Main do
+    every Item do |i|
+      P(headline(i))
+      Button("Copy", on_click: run CopyNote(i))
+    end
+  end
+end
