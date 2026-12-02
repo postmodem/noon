@@ -231,22 +231,53 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
   let seededRng = opts.seed !== undefined ? createSeededRng(opts.seed) : null;
   const scryptParams = opts.deterministicCrypto === true ? SCRYPT_SIM : SCRYPT_PROD;
 
+  // The program's statement table: each statement is prepared on its first
+  // use and its handle kept for the life of the connection.
+  const stmts = opts.stmts ?? [];
+  const handles = new Array(stmts.length).fill(null);
+  function handle(id) {
+    let h = handles[id];
+    if (h === null) {
+      h = db.prepare(stmts[id]);
+      h.setReturnArrays(true);
+      handles[id] = h;
+    }
+    return h;
+  }
+
   const sql = {
-    get(query, params = []) {
-      const stmt = db.prepare(query);
-      const row = stmt.get(...params);
+    // Rows as positional arrays in the statement's column order.
+    all(id, binds = []) {
+      return handle(id).all(...binds);
+    },
+    get(id, binds = []) {
+      const row = handle(id).get(...binds);
       return row === undefined ? null : row;
     },
-    all(query, params = []) {
-      const stmt = db.prepare(query);
-      return stmt.all(...params);
+    run(id, binds = []) {
+      const res = handle(id).run(...binds);
+      return { changes: Number(res.changes) };
     },
-    run(query, params = []) {
-      const stmt = db.prepare(query);
-      return stmt.run(...params);
+    // Transaction control.
+    exec(id) {
+      handle(id).run();
     },
-    exec(script) {
-      db.exec(script);
+    // Text statements for migrations, the migrator's guard queries, and
+    // `noon drive` internals; rows are objects by column name.
+    raw: {
+      get(query, params = []) {
+        const row = db.prepare(query).get(...params);
+        return row === undefined ? null : row;
+      },
+      all(query, params = []) {
+        return db.prepare(query).all(...params);
+      },
+      run(query, params = []) {
+        return db.prepare(query).run(...params);
+      },
+      exec(script) {
+        db.exec(script);
+      },
     },
     close() {
       db.close();
@@ -369,56 +400,25 @@ function parseCookies(header) {
   return out;
 }
 
-export function resolveSessionViewer(app, host, cookieHeader, opts = {}) {
+// The request's session cookie as `{ token, tokenHash }`, or `null`.
+export function readSessionCookie(app, host, cookieHeader) {
   if (!app.hasAuth) return null;
-  const cookies = parseCookies(cookieHeader);
-  const token = cookies["noon_session"];
+  const token = parseCookies(cookieHeader)["noon_session"];
   if (!token) return null;
-  const hash = host.crypto.sha256Hex(token);
-  const row = host.sql.get(
-    "SELECT token_hash, user_id, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
-    [hash]
-  );
-  const now = host.instant;
-  if (
-    !row ||
-    row.expires_at <= now ||
-    row.created_at + SESSION_ABSOLUTE_TTL_MS <= now
-  ) {
-    return null;
-  }
-  const user =
-    typeof app.loadAuthUser === "function"
-      ? app.loadAuthUser(host, row.user_id)
-      : { id: row.user_id };
-  if (!user) return null;
+  return { token, tokenHash: host.crypto.sha256Hex(token) };
+}
 
-  let renewedCookie = null;
-  if (row.expires_at - now < SESSION_RENEW_THRESHOLD_MS) {
-    const nextExpires = Math.min(
-      now + SESSION_IDLE_TTL_MS,
-      row.created_at + SESSION_ABSOLUTE_TTL_MS
-    );
-    if (nextExpires > row.expires_at) {
-      host.sql.run("UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?", [
-        nextExpires,
-        row.token_hash,
-      ]);
-      renewedCookie = formatSessionCookie(
-        token,
-        nextExpires,
-        now,
-        opts.secureCookies === true
-      );
-    }
-  }
+// The renewed session cookie for a viewer whose sliding expiry moved, or `null`.
+export function renewedSessionCookie(session, viewer, now, secureCookies) {
+  if (!session || !viewer || viewer.renewedExpires === null) return null;
+  return formatSessionCookie(session.token, viewer.renewedExpires, now, secureCookies === true);
+}
 
-  return {
-    id: user.id,
-    tokenHash: row.token_hash,
-    user,
-    renewedCookie,
-  };
+// The next sliding expiry of a session row, or `null` when no renewal is due.
+export function sessionRenewal(createdAt, expiresAt, now) {
+  if (expiresAt - now >= SESSION_RENEW_THRESHOLD_MS) return null;
+  const next = Math.min(now + SESSION_IDLE_TTL_MS, createdAt + SESSION_ABSOLUTE_TTL_MS);
+  return next > expiresAt ? next : null;
 }
 
 function checkCsrf(headers) {
@@ -531,14 +531,15 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
       const payload = parseJsonBody(req.body);
       if (payload === undefined) return badRequestJson();
 
-      const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
-      const res = app.executeMutation(host, viewer, payload);
+      const session = readSessionCookie(app, host, headers["cookie"]);
+      const res = app.executeMutation(host, session, payload);
       const outHeaders = {
         "content-type": "application/json; charset=utf-8",
         ...DYNAMIC_HEADERS,
       };
-      if (viewer && viewer.renewedCookie) {
-        outHeaders["set-cookie"] = viewer.renewedCookie;
+      const renewed = renewedSessionCookie(session, res.viewer ?? null, host.instant, secureCookies);
+      if (renewed) {
+        outHeaders["set-cookie"] = renewed;
       }
       return {
         status: res.httpStatus,
@@ -554,7 +555,8 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
       const payload = parseJsonBody(req.body);
       if (payload === undefined) return badRequestJson();
 
-      const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
+      const session = readSessionCookie(app, host, headers["cookie"]);
+      const viewer = app.resolveViewer(host, session);
       const res =
         typeof app.executeServerAction === "function"
           ? await app.executeServerAction(host, viewer, payload, { secureCookies })
@@ -571,8 +573,9 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
         if (res.sessionEffect.clearSiteData && secureCookies) {
           outHeaders["clear-site-data"] = '"cache", "storage"';
         }
-      } else if (viewer && viewer.renewedCookie) {
-        outHeaders["set-cookie"] = viewer.renewedCookie;
+      } else {
+        const renewed = renewedSessionCookie(session, viewer, host.instant, secureCookies);
+        if (renewed) outHeaders["set-cookie"] = renewed;
       }
       return {
         status: res.httpStatus,
@@ -601,10 +604,12 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
           body: "Bad Request",
         };
       }
-      const viewer = resolveSessionViewer(app, host, headers["cookie"], { secureCookies });
+      const session = readSessionCookie(app, host, headers["cookie"]);
+      const viewer = app.resolveViewer(host, session);
       const baseHeaders = { ...DYNAMIC_HEADERS };
-      if (viewer && viewer.renewedCookie) {
-        baseHeaders["set-cookie"] = viewer.renewedCookie;
+      const renewed = renewedSessionCookie(session, viewer, host.instant, secureCookies);
+      if (renewed) {
+        baseHeaders["set-cookie"] = renewed;
       }
 
       if (typeof app.checkRouteAuthGate === "function") {

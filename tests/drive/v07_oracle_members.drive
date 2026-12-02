@@ -1,0 +1,23 @@
+seed 6
+clock 1700000000000
+
+run_seed Demo as demo
+
+client alice as $demo.alice
+client writer as $demo.alice
+client bob as $demo.bob
+
+sql INSERT INTO secret(entity_id, word) VALUES ('$demo.a', 'open'), ('$demo.b', 'hidden')
+sql INSERT INTO pinned(entity_id) VALUES ('$demo.b')
+
+# Each note's tag and component presence is decided in the slice statement
+# by their own read policies: Bob's pin is not Alice's to see, and the
+# hidden word is not shown.
+connect alice /
+dom alice
+
+# The tag write checks `Pinned.insert` and `Pinned.delete` on the held note.
+mutate writer Pin {"note": "$demo.a"}
+mutate writer Unpin {"note": "$demo.b"}
+connect bob /
+dom bob

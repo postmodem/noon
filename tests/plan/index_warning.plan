@@ -1,7 +1,9 @@
 schema_version: 29e75d47aa5b1ebf
 tables: 0 scopes, 1 entities, 0 components, 0 tags
+statement table: 17 statements
 
 route /tasks -> TaskList
+  statements: 3 (transaction 2, slices 1)
   hoisted guards (0):
   read-revocation deps: none
   write-policy deps: none

@@ -1171,6 +1171,91 @@ export function escapeHtml(str) {
   return s.replace(HTML_SPECIAL_GLOBAL_RE, htmlEntity);
 }
 
+const TEXTAREA_SPECIAL_RE = /[&<>"'\r]/;
+const TEXTAREA_SPECIAL_GLOBAL_RE = /[&<>"'\r]/g;
+
+function textareaEntity(ch) {
+  return ch === "\r" ? "&#13;" : HTML_ENTITIES[ch];
+}
+
+// A `textarea` value as markup: escaped, every CR as `&#13;`, and one extra
+// line feed first when the value starts with one, so the HTML parser yields
+// exactly the value.
+export function escapeTextarea(str) {
+  const s = str.charCodeAt(0) === 10 ? "\n" + str : str;
+  if (!TEXTAREA_SPECIAL_RE.test(s)) return s;
+  return s.replace(TEXTAREA_SPECIAL_GLOBAL_RE, textareaEntity);
+}
+
+// Read access to a route load's slice rows for server rendering: rows by
+// table in slice order, rows by id, the viewer, server-computed counts, and
+// client resources at their defaults. Client tags are empty and no action is
+// pending. `memo` evaluates each derive instance once per render.
+export class SliceReader {
+  constructor(snap, resources) {
+    const ok = snap.status === "ok";
+    this.slices = ok ? snap.slices ?? {} : {};
+    this.aggregates = ok ? snap.aggregates ?? {} : {};
+    this.viewer = ok ? snap.viewer ?? null : null;
+    this.resources = resources;
+    this.byId = new Map();
+    this.memos = new Map();
+  }
+
+  getRows(table) {
+    return this.slices[table] ?? [];
+  }
+
+  getRow(table, id) {
+    let index = this.byId.get(table);
+    if (!index) {
+      index = new Map();
+      for (const row of this.getRows(table)) index.set(row.id, row);
+      this.byId.set(table, index);
+    }
+    return index.get(id) ?? null;
+  }
+
+  getViewer() {
+    return this.viewer;
+  }
+
+  hasLocalTag() {
+    return false;
+  }
+
+  isActionPending() {
+    return false;
+  }
+
+  hasAggregate(key) {
+    return Object.hasOwn(this.aggregates, key);
+  }
+
+  getAggregate(key) {
+    return this.aggregates[key] ?? 0;
+  }
+
+  memo(key, compute) {
+    if (this.memos.has(key)) return this.memos.get(key);
+    const value = compute();
+    this.memos.set(key, value);
+    return value;
+  }
+}
+
+// The minimum Node version: `StatementSync.setReturnArrays` arrived in 22.16.
+// Returns the refusal line for an older `version` (`process.versions.node`,
+// with or without a leading `v`), or `null`.
+export function nodeVersionError(version) {
+  const v = String(version).startsWith("v") ? String(version).slice(1) : String(version);
+  const m = /^(\d+)\.(\d+)/.exec(v);
+  const major = m ? Number(m[1]) : 0;
+  const minor = m ? Number(m[2]) : 0;
+  if (major > 22 || (major === 22 && minor >= 16)) return null;
+  return `error: Node 22.16 or newer is required (found \`v${v}\`); set \`NOON_NODE\` to a newer \`node\``;
+}
+
 export function escapeInitJson(obj) {
   return JSON.stringify(obj)
     .replaceAll("<", "\\u003c")

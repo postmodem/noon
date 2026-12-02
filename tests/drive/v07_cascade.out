@@ -1,0 +1,19 @@
+run_seed Demo ok as demo
+connect reader /cards -> ok
+assert statements reader == 3 -> ok
+dom reader:
+  <main class="n0">
+    <p>two: c</p>
+    <p>one: c</p>
+    <p>one: b</p>
+    <p>two: a</p>
+    <p>one: a</p>
+    <p>two: b</p>
+  </main>
+mutate direct DeleteBoard -> ok
+assert statements direct == 9 -> ok
+connect writer /cards -> ok
+mutate writer DeleteBoard -> ok
+stats writer: statements=12 requests=2 wire_up=162 wire_down=145 dom_ops=5 renders=1
+dom writer:
+  <main class="n0" />

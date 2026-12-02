@@ -14,17 +14,17 @@ stats alice
 connect alice /scripts/$demo.script
 stats alice
 stats bob
-assert statements alice == 8
+assert statements alice == 6
 assert requests alice == 1
 assert wire_up alice == 0
-assert wire_down alice == 2441
+assert wire_down alice == 2490
 assert dom_ops alice == 96
 assert renders alice == 6
 
 # A keystroke sends the mutation and then refreshes the route snapshot.
 input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
 stats alice
-assert statements alice <= 29
+assert statements alice <= 15
 assert requests alice == 2
 assert wire_up alice == 201
 assert wire_down alice <= 722
@@ -39,7 +39,7 @@ stats alice
 # A click on the first block's Split button.
 click alice section article:nth-of-type(1) button
 stats alice
-assert statements alice == 33
+assert statements alice == 16
 assert requests alice == 2
 assert renders alice == 7
 

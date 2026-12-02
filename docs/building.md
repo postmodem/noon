@@ -1,6 +1,6 @@
 # Building & Developing Noon
 
-Noon is a zero-crate Rust compiler targeting Node 22+ ESM and SQLite (`STRICT`,
+Noon is a zero-crate Rust compiler targeting Node 22.16+ ESM and SQLite (`STRICT`,
 WAL mode), packaged with a pinned Nix flake.
 
 ## Prerequisites
@@ -58,8 +58,10 @@ nix run . -- run examples/screenplay.12pm --port 3000 --db app.db
 nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
 ```
 
-`noon` resolves the Node 22+ runtime from `NOON_NODE` (defaulting to `node` on
-`PATH`) and strips `LD_LIBRARY_PATH` before spawning child processes.
+`noon` resolves the Node runtime from `NOON_NODE` (defaulting to `node` on
+`PATH`) and strips `LD_LIBRARY_PATH` before spawning child processes. Bundles
+need Node 22.16 or newer (`StatementSync.setReturnArrays`); every bundle entry
+module checks the version first and refuses older ones.
 
 ## Regenerating the Unicode case tables
 

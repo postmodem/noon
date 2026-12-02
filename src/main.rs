@@ -17,10 +17,12 @@ mod nir;
 mod nir_interp;
 mod nir_lower;
 mod nir_own;
+mod nir_view;
 mod num_fmt;
 mod order_key;
 mod parser;
 mod plan;
+mod policy_sql;
 mod regex_vm;
 mod rir;
 mod sha256;
@@ -51,7 +53,7 @@ Usage:
   noon --version | --help
 
 Environment:
-  NOON_NODE    path to the Node 22+ executable (default: node)
+  NOON_NODE    path to the Node 22.16+ executable (default: node)
 ";
 
 const FAILURE: u8 = 1;
@@ -465,12 +467,16 @@ fn dispatch(args: &Args) -> u8 {
         "plan" => {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
+            let mut server = emit::server_plan(&tir, &rir, &vir, &nir);
+            server.locate(&sources);
             print!(
                 "{}",
                 plan::format_plan(
                     &tir,
                     &rir,
                     &vir,
+                    &nir,
+                    &server,
                     migrations.as_ref(),
                     sources.loaded_rel_paths()
                 )

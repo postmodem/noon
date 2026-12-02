@@ -1,8 +1,11 @@
 schema_version: 8e5b5eac13fdb056
 tables: 0 scopes, 4 entities, 3 components, 0 tags
 auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 30 statements
 
 route /dashboard -> Dashboard
+  statements: 6 (viewer 1, transaction 2, slices 3)
   hoisted guards (0):
   read-revocation deps: none
   write-policy deps: none
@@ -13,7 +16,7 @@ route /dashboard -> Dashboard
        wire: [id, title, status, priority]
        index: INDEX idx_task_by_status (seek only; temp sort on priority, id)
     2. PrivateNote (count: MyNoteCount)
-       sql: SELECT t.id FROM private_note AS t
+       sql: SELECT COUNT(*) AS count FROM private_note AS t WHERE ? IS NOT NULL AND t.owner = ?
        wire: [count]
        index: PRIMARY KEY (private_note.id) (policy-filtered count)
     3. Task (count: ClosedCount)
@@ -23,8 +26,10 @@ route /dashboard -> Dashboard
   index warnings: 0
 
 route /projects/:p -> ProjectDetail
+  statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
     - Project.read (p) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM project AS t WHERE t.id = ?) AS ok
   read-revocation deps: Project
   write-policy deps: Project
   pruned unused components: UnusedComp

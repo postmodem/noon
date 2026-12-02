@@ -1,16 +1,16 @@
 run_seed DemoScreenplay ok as demo
 stats alice: statements=0 requests=0 wire_up=0 wire_down=0 dom_ops=0 renders=0
 connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
-stats alice: statements=8 requests=1 wire_up=0 wire_down=2441 dom_ops=96 renders=6
+stats alice: statements=6 requests=1 wire_up=0 wire_down=2490 dom_ops=96 renders=6
 stats bob: statements=0 requests=0 wire_up=0 wire_down=0 dom_ops=0 renders=0
-assert statements alice == 8 -> ok
+assert statements alice == 6 -> ok
 assert requests alice == 1 -> ok
 assert wire_up alice == 0 -> ok
-assert wire_down alice == 2441 -> ok
+assert wire_down alice == 2490 -> ok
 assert dom_ops alice == 96 -> ok
 assert renders alice == 6 -> ok
-stats alice: statements=29 requests=2 wire_up=201 wire_down=722 dom_ops=97 renders=6
-assert statements alice <= 29 -> ok
+stats alice: statements=15 requests=2 wire_up=201 wire_down=722 dom_ops=97 renders=6
+assert statements alice <= 15 -> ok
 assert requests alice == 2 -> ok
 assert wire_up alice == 201 -> ok
 assert wire_down alice <= 722 -> ok
@@ -50,12 +50,12 @@ dom alice:
     </div>
   </main>
 assert ssr_parity alice -> ok
-stats alice: statements=29 requests=2 wire_up=201 wire_down=722 dom_ops=97 renders=6
-stats alice: statements=33 requests=2 wire_up=242 wire_down=835 dom_ops=111 renders=7
-assert statements alice == 33 -> ok
+stats alice: statements=15 requests=2 wire_up=201 wire_down=722 dom_ops=97 renders=6
+stats alice: statements=16 requests=2 wire_up=242 wire_down=835 dom_ops=111 renders=7
+assert statements alice == 16 -> ok
 assert requests alice == 2 -> ok
 assert renders alice == 7 -> ok
 connect anon /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> redirect /login -> ok
-stats anon: statements=2 requests=2 wire_up=0 wire_down=852 dom_ops=39 renders=1
+stats anon: statements=0 requests=2 wire_up=0 wire_down=859 dom_ops=39 renders=1
 assert requests anon == 2 -> ok
 stats alice: statements=0 requests=0 wire_up=0 wire_down=0 dom_ops=0 renders=0

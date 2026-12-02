@@ -1,0 +1,38 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client writer as $demo.alice
+client anon as public
+
+# Route loads: the viewer statement, BEGIN DEFERRED, the guard point check,
+# one statement per slice, COMMIT.
+connect alice /scripts/$demo.script
+assert statements alice == 6
+connect alice /
+assert statements alice == 4
+
+# A signed-in request to an `authenticated:` route runs the viewer statement,
+# then redirects; a request without a session cookie runs none.
+connect alice /login
+stats alice
+connect anon /login
+assert statements anon == 0
+
+# Mutations: BEGIN IMMEDIATE, the viewer statement, the client row,
+# SAVEPOINT, the body, RELEASE, the client row upsert, COMMIT.
+# `writer` is on no route, so no snapshot follows the reply.
+mutate writer UpdateBlockText {"block": "$demo.b2", "text": "Sunlight hits the counter."}
+assert statements writer == 9
+mutate writer SplitBlock {"block": "$demo.b1", "offset": 4, "new_id": "0190f000-0000-7000-8000-0000000000a1", "new_order_key": "a0V"}
+assert statements writer == 10
+mutate writer ArchiveScreenplay {"script": "$demo.script"}
+assert statements writer == 9
+
+# Past the renewal threshold the viewer statement is followed by the
+# sliding-expiry UPDATE, outside the read transaction.
+advance 1296000001
+connect alice /
+assert statements alice == 5

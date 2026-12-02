@@ -492,13 +492,16 @@ pub enum Stmt {
         arms: Vec<Arm>,
         default: Option<Vec<Stmt>>,
     },
-    /// Bounded loop over a list's elements.
+    /// Bounded loop over a list's elements; `span` is the source loop or
+    /// combinator call it lowers, when there is one.
     For {
         var: LocalId,
         list: Expr,
         body: Vec<Stmt>,
+        span: Option<Span>,
     },
-    While(Expr, Vec<Stmt>),
+    /// A `while` loop and its source span.
+    While(Expr, Vec<Stmt>, Option<Span>),
     Break,
     Next,
     Return(Option<Expr>),
@@ -594,8 +597,214 @@ pub struct StyleEntry {
     pub classes: StyleClasses,
 }
 
+pub type SlotId = usize;
+
+/// A view lowered to a template: static markup and dynamic holes in document
+/// order, plus one slot per dynamic part with the state it reads.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct ViewTemplate {
+    pub name: String,
+    pub params: Vec<(String, Type)>,
+    pub nodes: Vec<TNode>,
+    pub slots: Vec<Slot>,
+}
+
+/// A dynamic part of a template.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct Slot {
+    pub kind: SlotKind,
+    /// What the slot reads, by source, in canonical order.
+    pub deps: Vec<Dep>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlotKind {
+    Text,
+    Attr(&'static str),
+    Class,
+    Value,
+    Disabled,
+    Region,
+    List,
+    Child,
+    Local,
+}
+
+/// One source a slot reads and the columns or fields it reads from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dep {
+    pub source: DepSource,
+    /// Columns or fields read; empty with `whole` when the value is used whole.
+    pub cols: Vec<String>,
+    pub whole: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DepSource {
+    Table(TableRef),
+    Derive(usize),
+    Query(usize),
+    ClientTag(usize),
+    Resource(usize),
+    Viewer,
+    ActionPending(usize),
+    /// A view parameter.
+    Param(String),
+    /// A view-body binding, loop variable, or pattern binding.
+    Local(String),
+}
+
+/// A template node. Dynamic values are fragment functions whose parameters
+/// are the names in scope where they appear.
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TNode {
+    /// Markup known at compile time, already escaped.
+    Static(String),
+    /// A text node's value.
+    Text {
+        slot: SlotId,
+        value: Function,
+    },
+    /// A view-body binding `name = value`.
+    Local {
+        slot: SlotId,
+        name: String,
+        mutable: bool,
+        value: Function,
+    },
+    Element(Box<TElement>),
+    /// A conditional range; `marker` when its end is marked with an empty
+    /// comment in SSR markup.
+    Region {
+        slot: SlotId,
+        region: Region,
+        marker: bool,
+    },
+    /// A repeated range, always ending with an empty comment in SSR markup.
+    List {
+        slot: SlotId,
+        list: Box<TList>,
+    },
+    /// A child view instance; arguments in parameter order.
+    Child {
+        slot: SlotId,
+        view: String,
+        args: Vec<Option<Function>>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub enum Region {
+    If {
+        cond: Function,
+        negate: bool,
+        then_nodes: Vec<TNode>,
+        else_nodes: Vec<TNode>,
+    },
+    Case {
+        subject: Function,
+        arms: Vec<TArm>,
+        default: Option<Vec<TNode>>,
+        /// Whether the arms' patterns cover every value of the subject.
+        exhaustive: bool,
+    },
+}
+
+/// A `case` arm: its patterns, the names its single pattern binds (name,
+/// type, and the projection of the subject), and its nodes.
+#[derive(Clone, Debug)]
+pub struct TArm {
+    pub pats: Vec<Pat>,
+    pub bindings: Vec<(String, Type, Op)>,
+    pub nodes: Vec<TNode>,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TList {
+    /// `.each`: `var` is `None` for `_`.
+    Each {
+        list: Function,
+        var: Option<String>,
+        key: Option<(String, Function)>,
+        body: Vec<TNode>,
+    },
+    /// `every Entity, Components..., in:, with:, without:, order:`.
+    Every {
+        entity: usize,
+        components: Vec<usize>,
+        scope: Option<Function>,
+        with: Vec<TableRef>,
+        without: Vec<TableRef>,
+        order: Option<(String, Function)>,
+        bindings: Vec<Option<String>>,
+        body: Vec<TNode>,
+    },
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub struct TElement {
+    pub tag: &'static str,
+    pub class: TClass,
+    /// Attributes after `class`, in markup order.
+    pub attrs: Vec<TAttr>,
+    /// Event types with handlers.
+    pub events: Vec<&'static str>,
+    pub content: TContent,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TClass {
+    None,
+    /// A folded class string.
+    Static(String),
+    /// `prefix` classes plus a parameterized style's class.
+    Style {
+        slot: SlotId,
+        prefix: String,
+        style: usize,
+        args: Vec<Function>,
+    },
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TAttr {
+    /// An attribute with a value known at compile time (unescaped).
+    Static(&'static str, String),
+    Dynamic {
+        slot: SlotId,
+        name: &'static str,
+        value: Function,
+    },
+    /// `disabled` when `cond` holds.
+    Disabled { slot: SlotId, cond: Function },
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum TContent {
+    /// A void element (`input`).
+    Void,
+    Children(Vec<TNode>),
+    /// A `textarea` and its value slot.
+    TextArea {
+        slot: SlotId,
+        value: Option<Function>,
+    },
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct NirProgram {
+    /// View templates by view name.
+    pub views: Vec<ViewTemplate>,
+    /// Templates of route `not_found` blocks, by route index.
+    pub not_found: HashMap<usize, ViewTemplate>,
     pub functions: Vec<Function>,
     pub consts: Vec<ConstEntry>,
     pub styles: Vec<StyleEntry>,
@@ -611,4 +820,542 @@ pub struct NirProgram {
     pub rel_derive_fns: HashMap<usize, FnId>,
     /// What each `def` result shares with its parameters (ownership pass).
     pub ret_shares: HashMap<FnId, crate::nir_own::RetShare>,
+    /// Each policy rule's condition over the viewer, the target row, and a
+    /// server action's arguments, by `(policy target, rule index)`.
+    pub rule_fns: HashMap<(crate::tir::PolicyTarget, usize), FnId>,
+}
+
+/// The kind of declaration that owns server statements, in statement-table
+/// order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum OwnerKind {
+    /// Transaction control, the viewer statement, session and client rows.
+    System,
+    Route,
+    Mutation,
+    ServerAction,
+    Query,
+    Derive,
+    Predicate,
+    Def,
+    Policy,
+    Seed,
+}
+
+/// Where an unbounded loop is: its source span, and the function it is in
+/// for a loop the compiler made without one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoopAt {
+    pub span: Option<Span>,
+    pub func: String,
+}
+
+/// The statements a piece of server code runs, as a tree over its control
+/// flow. `Stmt` names a statement-table id.
+#[derive(Clone, Debug, PartialEq)]
+pub enum CountNode {
+    Stmt(usize),
+    Seq(Vec<CountNode>),
+    /// Exactly one of the branches runs.
+    Alt(Vec<CountNode>),
+    /// The body runs once per element of a list parameter.
+    LoopParam(String, Box<CountNode>),
+    /// The body runs an unknown number of times; the location is printed.
+    LoopUnbounded(LoopAt, Box<CountNode>),
+    /// The statements of another owner's code.
+    Call(OwnerKind, String),
+    /// The rest of the enclosing function body does not run (a `return` or
+    /// a trap).
+    Exit,
+    /// A function body: an `Exit` in it ends the body, not the code around it.
+    Body(Box<CountNode>),
+    /// A server action needs its write transaction: `BEGIN IMMEDIATE` and
+    /// `COMMIT` the first time on a path, plus the session check when the
+    /// action suspended before.
+    TxOpen,
+    /// A server action suspends (`Password.*`).
+    Await,
+    /// A `Session.*` call: its `noon_sessions` statements (a request starts
+    /// signed in). `true` when the user `Session.revoke_all` names is the
+    /// viewer.
+    Session(SessionOp, bool),
+}
+
+/// Which statements a count includes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CountPart {
+    Total,
+    /// The statements a server action's write transaction adds.
+    Transaction,
+    /// Every other statement.
+    Body,
+}
+
+/// A server action's write-transaction state on a path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TxState {
+    open: bool,
+    awaited: bool,
+    /// The request's session token was deleted.
+    no_token: bool,
+}
+
+/// The paths through a count-tree node: those that go on and those that end
+/// the body, by transaction state.
+#[derive(Clone, Debug, Default)]
+struct Paths {
+    cont: Vec<(TxState, CountForm)>,
+    exit: Vec<(TxState, CountForm)>,
+}
+
+impl Paths {
+    fn go(st: TxState, f: CountForm) -> Paths {
+        Paths {
+            cont: vec![(st, f)],
+            exit: Vec::new(),
+        }
+    }
+
+    /// The same paths entered in state `st` (for a node that keeps the state).
+    fn with_state(&self, st: TxState) -> Paths {
+        let mut out = Paths::default();
+        for (_, f) in &self.cont {
+            add(&mut out.cont, st, f.clone());
+        }
+        for (_, f) in &self.exit {
+            add(&mut out.exit, st, f.clone());
+        }
+        out
+    }
+}
+
+/// Adds a path in state `st`, joining it with the paths already in that state.
+fn add(paths: &mut Vec<(TxState, CountForm)>, st: TxState, f: CountForm) {
+    match paths.iter_mut().find(|(s, _)| *s == st) {
+        Some(e) => e.1 = join(vec![e.1.clone(), f]),
+        None => paths.push((st, f)),
+    }
+}
+
+/// The count of exactly one of several paths.
+fn join(forms: Vec<CountForm>) -> CountForm {
+    let mut out = CountForm::stmts(0);
+    out.base = forms.iter().map(|f| f.base).max().unwrap_or(0);
+    out.exact = forms.iter().all(|f| f.exact && f.base == out.base);
+    for f in &forms {
+        for (p, k) in &f.per_param {
+            match out.per_param.iter_mut().find(|(q, _)| q == p) {
+                Some(e) => e.1 = e.1.max(*k),
+                None => out.per_param.push((p.clone(), *k)),
+            }
+        }
+        if out.unbounded.is_none() {
+            out.unbounded = f.unbounded.clone();
+        }
+    }
+    out
+}
+
+impl CountNode {
+    /// The same tree with statement indices mapped through `id_of`.
+    pub fn renumber(&self, id_of: &[usize]) -> CountNode {
+        match self {
+            CountNode::Stmt(k) => CountNode::Stmt(id_of[*k]),
+            CountNode::Seq(xs) => CountNode::Seq(xs.iter().map(|x| x.renumber(id_of)).collect()),
+            CountNode::Alt(xs) => CountNode::Alt(xs.iter().map(|x| x.renumber(id_of)).collect()),
+            CountNode::LoopParam(p, b) => {
+                CountNode::LoopParam(p.clone(), Box::new(b.renumber(id_of)))
+            }
+            CountNode::LoopUnbounded(l, b) => {
+                CountNode::LoopUnbounded(l.clone(), Box::new(b.renumber(id_of)))
+            }
+            CountNode::Call(k, n) => CountNode::Call(*k, n.clone()),
+            CountNode::Body(b) => CountNode::Body(Box::new(b.renumber(id_of))),
+            other => other.clone(),
+        }
+    }
+
+    /// Whether the node holds transaction bookkeeping of a server action.
+    fn has_tx(&self) -> bool {
+        match self {
+            CountNode::TxOpen | CountNode::Await | CountNode::Session(..) => true,
+            CountNode::Seq(xs) | CountNode::Alt(xs) => xs.iter().any(CountNode::has_tx),
+            CountNode::LoopParam(_, b) | CountNode::LoopUnbounded(_, b) | CountNode::Body(b) => {
+                b.has_tx()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The plan-driven server: the statement table in id order and the count
+/// tree of every statement owner (route loads, mutations, server actions,
+/// and the queries, derives, predicates, and defs they call).
+#[derive(Clone, Debug, Default)]
+pub struct ServerPlan {
+    pub stmts: Vec<String>,
+    pub trees: Vec<((OwnerKind, String), CountNode)>,
+    /// The auth table columns the viewer statement selects, `id` first.
+    pub viewer_cols: Vec<String>,
+    /// The viewer columns sent to the client (`viewer_cols` without
+    /// `server` columns).
+    pub viewer_wire: Vec<String>,
+    /// Loop spans printed as `file:line:col` (filled by `locate`).
+    pub locs: Vec<(Span, String)>,
+}
+
+/// A statement count: exact, an upper bound, a bound in the length of list
+/// parameters, or unbounded.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CountForm {
+    /// Statements every path runs (`exact`) or the most any path runs.
+    pub base: usize,
+    pub exact: bool,
+    /// `k * len(param)` terms in order of first appearance.
+    pub per_param: Vec<(String, usize)>,
+    /// The loop that makes the count unbounded.
+    pub unbounded: Option<String>,
+}
+
+impl CountForm {
+    pub fn stmts(n: usize) -> CountForm {
+        CountForm {
+            base: n,
+            exact: true,
+            ..CountForm::default()
+        }
+    }
+
+    pub fn then(mut self, o: CountForm) -> CountForm {
+        self.base += o.base;
+        self.exact &= o.exact;
+        for (p, k) in o.per_param {
+            match self.per_param.iter_mut().find(|(q, _)| *q == p) {
+                Some(e) => e.1 += k,
+                None => self.per_param.push((p, k)),
+            }
+        }
+        self.unbounded = self.unbounded.or(o.unbounded);
+        self
+    }
+
+    /// Adds `n` statements every path runs (the viewer, the envelope).
+    #[cfg(test)]
+    pub fn plus(self, n: usize) -> CountForm {
+        self.then(CountForm::stmts(n))
+    }
+}
+
+impl std::fmt::Display for CountForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(l) = &self.unbounded {
+            return write!(f, "unbounded (loop at {l})");
+        }
+        let mut terms = Vec::new();
+        if self.base > 0 || self.per_param.is_empty() {
+            terms.push(self.base.to_string());
+        }
+        for (p, k) in &self.per_param {
+            terms.push(format!("{k}*len({p})"));
+        }
+        let s = terms.join(" + ");
+        if self.exact && self.per_param.is_empty() {
+            write!(f, "{s}")
+        } else {
+            write!(f, "at most {s}")
+        }
+    }
+}
+
+impl ServerPlan {
+    /// Names every loop span of the count trees as `file:line:col`, with the
+    /// file named as diagnostics name it.
+    pub fn locate(&mut self, sources: &crate::source::SourceMap) {
+        fn spans(n: &CountNode, out: &mut Vec<Span>) {
+            match n {
+                CountNode::Stmt(_)
+                | CountNode::Call(..)
+                | CountNode::Exit
+                | CountNode::TxOpen
+                | CountNode::Await
+                | CountNode::Session(..) => {}
+                CountNode::Seq(xs) | CountNode::Alt(xs) => {
+                    for x in xs {
+                        spans(x, out);
+                    }
+                }
+                CountNode::LoopParam(_, b) | CountNode::Body(b) => spans(b, out),
+                CountNode::LoopUnbounded(l, b) => {
+                    if let Some(s) = l.span {
+                        out.push(s);
+                    }
+                    spans(b, out);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        for (_, t) in &self.trees {
+            spans(t, &mut all);
+        }
+        for s in all {
+            if self.locs.iter().any(|(x, _)| *x == s) {
+                continue;
+            }
+            let file = sources.file(s.file);
+            let (line, col) = file.line_col(s.start);
+            self.locs.push((s, format!("{}:{line}:{col}", file.name)));
+        }
+    }
+
+    /// A loop's location: `file:line:col` once located, else its function.
+    fn loop_location(&self, l: &LoopAt) -> String {
+        l.span
+            .and_then(|s| self.locs.iter().find(|(x, _)| *x == s))
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| l.func.clone())
+    }
+
+    pub fn tree(&self, kind: OwnerKind, name: &str) -> Option<&CountNode> {
+        self.trees
+            .iter()
+            .find(|((k, n), _)| *k == kind && n == name)
+            .map(|(_, t)| t)
+    }
+
+    /// The statements `kind name` runs, with the code it calls: the most any
+    /// path runs (a path ends at a `return`).
+    pub fn count(&self, kind: OwnerKind, name: &str) -> CountForm {
+        self.count_part(kind, name, CountPart::Total)
+    }
+
+    /// One part of `count`: every statement, only the statements a server
+    /// action's write transaction adds (`BEGIN IMMEDIATE`, `COMMIT`, the
+    /// session check, and `noon_sessions` statements), or only the others.
+    pub fn count_part(&self, kind: OwnerKind, name: &str, part: CountPart) -> CountForm {
+        match self.tree(kind, name) {
+            Some(t) => self.total(t, part, &mut Vec::new()),
+            None => CountForm::stmts(0),
+        }
+    }
+
+    /// The statements a count tree runs.
+    pub fn count_tree(&self, n: &CountNode) -> CountForm {
+        self.total(n, CountPart::Total, &mut Vec::new())
+    }
+
+    fn total(
+        &self,
+        n: &CountNode,
+        part: CountPart,
+        stack: &mut Vec<(OwnerKind, String)>,
+    ) -> CountForm {
+        let p = self.paths(n, TxState::default(), part, stack);
+        join(
+            p.cont
+                .iter()
+                .chain(&p.exit)
+                .map(|(_, f)| f.clone())
+                .collect(),
+        )
+    }
+
+    /// The paths through `n` entered in transaction state `st`: those that
+    /// go on to the next node and those that end the body, each with its
+    /// state and count.
+    fn paths(
+        &self,
+        n: &CountNode,
+        st: TxState,
+        part: CountPart,
+        stack: &mut Vec<(OwnerKind, String)>,
+    ) -> Paths {
+        let body = part != CountPart::Transaction;
+        let tx = part != CountPart::Body;
+        let go = |n: usize| Paths::go(st, CountForm::stmts(n));
+        match n {
+            CountNode::Stmt(_) => go(usize::from(body)),
+            CountNode::TxOpen => {
+                if st.open {
+                    return go(0);
+                }
+                let k = if tx { 2 + usize::from(st.awaited) } else { 0 };
+                Paths::go(TxState { open: true, ..st }, CountForm::stmts(k))
+            }
+            CountNode::Await => Paths::go(
+                TxState {
+                    awaited: st.awaited || !st.open,
+                    ..st
+                },
+                CountForm::stmts(0),
+            ),
+            CountNode::Session(op, viewer) => {
+                // Statements, and whether the request still has a session token after.
+                let (k, no_token) = match op {
+                    SessionOp::Create => (1 + usize::from(!st.no_token), false),
+                    SessionOp::Revoke => (usize::from(!st.no_token), true),
+                    SessionOp::RevokeAll => (1, st.no_token || *viewer),
+                };
+                Paths::go(
+                    TxState { no_token, ..st },
+                    CountForm::stmts(if tx { k } else { 0 }),
+                )
+            }
+            CountNode::Exit => Paths {
+                cont: Vec::new(),
+                exit: vec![(st, CountForm::stmts(0))],
+            },
+            CountNode::Body(b) => {
+                let p = self.paths(b, st, part, stack);
+                let mut out = Paths::default();
+                for (s, f) in p.cont.into_iter().chain(p.exit) {
+                    add(&mut out.cont, s, f);
+                }
+                out
+            }
+            CountNode::Seq(xs) => {
+                let mut cur = vec![(st, CountForm::stmts(0))];
+                let mut exit: Vec<(TxState, CountForm)> = Vec::new();
+                for x in xs {
+                    // A node without transaction bookkeeping counts the same in every state.
+                    let plain =
+                        (!x.has_tx()).then(|| self.paths(x, TxState::default(), part, stack));
+                    let mut next = Vec::new();
+                    for (s, f) in &cur {
+                        let p = match &plain {
+                            Some(p) => p.with_state(*s),
+                            None => self.paths(x, *s, part, stack),
+                        };
+                        for (s2, f2) in p.exit {
+                            add(&mut exit, s2, f.clone().then(f2));
+                        }
+                        for (s2, f2) in p.cont {
+                            add(&mut next, s2, f.clone().then(f2));
+                        }
+                    }
+                    cur = next;
+                    if cur.is_empty() {
+                        break;
+                    }
+                }
+                Paths { cont: cur, exit }
+            }
+            CountNode::Alt(xs) => {
+                let mut out = Paths::default();
+                for x in xs {
+                    let p = self.paths(x, st, part, stack);
+                    for (s, f) in p.cont {
+                        add(&mut out.cont, s, f);
+                    }
+                    for (s, f) in p.exit {
+                        add(&mut out.exit, s, f);
+                    }
+                }
+                out
+            }
+            CountNode::LoopParam(_, b) | CountNode::LoopUnbounded(_, b) => {
+                let p = self.paths(b, st, part, stack);
+                let ib = join(
+                    p.cont
+                        .iter()
+                        .chain(&p.exit)
+                        .map(|(_, f)| f.clone())
+                        .collect(),
+                );
+                let form = if ib.base == 0 && ib.per_param.is_empty() && ib.unbounded.is_none() {
+                    CountForm::stmts(0)
+                } else {
+                    match n {
+                        CountNode::LoopParam(name, _) if ib.per_param.is_empty() => CountForm {
+                            base: 0,
+                            exact: ib.exact,
+                            per_param: vec![(name.clone(), ib.base)],
+                            unbounded: ib.unbounded,
+                        },
+                        CountNode::LoopParam(name, _) => CountForm {
+                            unbounded: Some(name.clone()),
+                            ..CountForm::default()
+                        },
+                        CountNode::LoopUnbounded(l, _) => CountForm {
+                            unbounded: Some(self.loop_location(l)),
+                            ..CountForm::default()
+                        },
+                        _ => unreachable!(),
+                    }
+                };
+                // Zero or more iterations: the entry state or one an iteration leaves.
+                let mut out = Paths::go(st, form.clone());
+                for (s, _) in &p.cont {
+                    add(&mut out.cont, *s, form.clone());
+                }
+                for (s, _) in &p.exit {
+                    add(&mut out.exit, *s, form.clone());
+                }
+                out
+            }
+            CountNode::Call(k, name) => {
+                let key = (*k, name.clone());
+                if stack.contains(&key) {
+                    return Paths::go(
+                        st,
+                        CountForm {
+                            unbounded: Some(name.clone()),
+                            ..CountForm::default()
+                        },
+                    );
+                }
+                let Some(t) = self.tree(*k, name) else {
+                    return go(0);
+                };
+                stack.push(key);
+                let f = self.total(t, part, stack);
+                stack.pop();
+                Paths::go(st, f)
+            }
+        }
+    }
+
+    /// The statement-table ids `kind name` runs, in order of first
+    /// appearance, including the code it calls.
+    pub fn statements(&self, kind: OwnerKind, name: &str) -> Vec<usize> {
+        fn walk(
+            p: &ServerPlan,
+            n: &CountNode,
+            out: &mut Vec<usize>,
+            stack: &mut Vec<(OwnerKind, String)>,
+        ) {
+            match n {
+                CountNode::Stmt(i) => {
+                    if !out.contains(i) {
+                        out.push(*i);
+                    }
+                }
+                CountNode::Seq(xs) | CountNode::Alt(xs) => {
+                    for x in xs {
+                        walk(p, x, out, stack);
+                    }
+                }
+                CountNode::LoopParam(_, b)
+                | CountNode::LoopUnbounded(_, b)
+                | CountNode::Body(b) => walk(p, b, out, stack),
+                CountNode::Exit | CountNode::TxOpen | CountNode::Await | CountNode::Session(..) => {
+                }
+                CountNode::Call(k, name) => {
+                    let key = (*k, name.clone());
+                    if stack.contains(&key) {
+                        return;
+                    }
+                    if let Some(t) = p.tree(*k, name) {
+                        stack.push(key);
+                        walk(p, t, out, stack);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(t) = self.tree(kind, name) {
+            walk(self, t, &mut out, &mut Vec::new());
+        }
+        out
+    }
 }

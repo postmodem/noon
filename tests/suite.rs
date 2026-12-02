@@ -1066,12 +1066,12 @@ import assert from "node:assert/strict";
 import {{ createSqliteHost, bootstrapSystemTables }} from {host_js:?};
 
 const host = createSqliteHost({db_path:?}, "");
-bootstrapSystemTables(host.sql);
-assert.equal(Number(host.sql.get("PRAGMA foreign_keys;").foreign_keys), 1);
-assert.equal(Number(host.sql.get("PRAGMA busy_timeout;").timeout), 5000);
-assert.equal(String(host.sql.get("PRAGMA journal_mode;").journal_mode).toLowerCase(), "wal");
-assert.equal(Number(host.sql.get("PRAGMA synchronous;").synchronous), 1);
-const tables = host.sql.all("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;").map((r) => r.name);
+bootstrapSystemTables(host.sql.raw);
+assert.equal(Number(host.sql.raw.get("PRAGMA foreign_keys;").foreign_keys), 1);
+assert.equal(Number(host.sql.raw.get("PRAGMA busy_timeout;").timeout), 5000);
+assert.equal(String(host.sql.raw.get("PRAGMA journal_mode;").journal_mode).toLowerCase(), "wal");
+assert.equal(Number(host.sql.raw.get("PRAGMA synchronous;").synchronous), 1);
+const tables = host.sql.raw.all("SELECT name FROM sqlite_schema WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name;").map((r) => r.name);
 assert.deepEqual(tables, ["noon_clients", "noon_meta", "noon_migrations"]);
 host.sql.close();
 "#,
@@ -3617,7 +3617,7 @@ import {{ createSqliteHost }} from {host_url:?};
 import * as app from {srv_url:?};
 
 const schemaSql = readFileSync({sql_path:?}, "utf8");
-const host = createSqliteHost(":memory:", schemaSql, {{ seed: 7, startTimeMs: 1764500000000 }});
+const host = createSqliteHost(":memory:", schemaSql, {{ stmts: app.__STMTS, seed: 7, startTimeMs: 1764500000000 }});
 await app.executeSeed(host, "Demo", {{}});
 
 const r1 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 1, take: 2 }}, schema_version: app.schemaVersion }});
@@ -3937,7 +3937,7 @@ import {{ createSqliteHost }} from {host_url:?};
 import * as app from {srv_url:?};
 
 const schemaSql = readFileSync({sql_path:?}, "utf8");
-const host = createSqliteHost(":memory:", schemaSql, {{ seed: 7, startTimeMs: 1764500000000 }});
+const host = createSqliteHost(":memory:", schemaSql, {{ stmts: app.__STMTS, seed: 7, startTimeMs: 1764500000000 }});
 const seedRes = await app.executeSeed(host, "Demo", {{}});
 assert.deepEqual(seedRes.result.counts, [["x", 1]]);
 
@@ -4340,7 +4340,7 @@ fn v07_slice1_derive_order_bundle() {
     let server = std::fs::read_to_string(base.join("server.mjs")).unwrap();
     for (file, src, name) in [
         ("client.mjs", &client, "derive_Scenes"),
-        ("server.mjs", &server, "derive_Scenes"),
+        ("server.mjs", &server, "ssr_derive_Scenes"),
         ("server.mjs", &server, "srv_derive_Scenes"),
     ] {
         let body = js_function_body(src, name);
@@ -4746,7 +4746,7 @@ const app = await load("server.mjs");
 const { createSqliteHost, createServerHandler, startHttpServer, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
 const { prepareRuntimeDb } = await load("migrator.mjs");
 
-const host = createSqliteHost(":memory:", "", { initialTime: 1700000000000, seed: 12n, deterministicCrypto: true });
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 12n, deterministicCrypto: true });
 let clockNow = 1700000000000;
 const clockReads = [];
 host.clock = {
@@ -4758,7 +4758,7 @@ await prepareRuntimeDb(host, app, { env: "dev" });
 const demo = (await app.executeSeed(host, "DemoScreenplay", {})).result;
 
 const aliceToken = "tok_alice";
-host.sql.run(
+host.sql.raw.run(
   "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
   [host.crypto.sha256Hex(aliceToken), demo.alice, clockNow, clockNow + SESSION_IDLE_TTL_MS]
 );
@@ -4782,7 +4782,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 
 const uuidMs = (id) => parseInt(id.replaceAll("-", "").slice(0, 12), 16);
-const blockRow = (id) => ({ ...host.sql.get("SELECT text, updated_at FROM block WHERE id = ?", [id]) });
+const blockRow = (id) => ({ ...host.sql.raw.get("SELECT text, updated_at FROM block WHERE id = ?", [id]) });
 let mutationId = 0;
 async function mutate(mutation, args) {
   mutationId += 1;
@@ -4820,9 +4820,9 @@ assert.equal(clockReads.length, 2, `SignUp clock reads: ${clockReads}`);
 const txInstant = clockReads[1];
 const userId = signUpBody.value.value.id;
 assert.equal(uuidMs(userId), txInstant);
-const session = host.sql.get("SELECT created_at FROM noon_sessions WHERE user_id = ?", [userId]);
+const session = host.sql.raw.get("SELECT created_at FROM noon_sessions WHERE user_id = ?", [userId]);
 assert.equal(session.created_at, txInstant);
-const audit = host.sql.get("SELECT id, created_at FROM audit_log WHERE actor = ? AND event = 'signup'", [userId]);
+const audit = host.sql.raw.get("SELECT id, created_at FROM audit_log WHERE actor = ? AND event = 'signup'", [userId]);
 assert.equal(audit.created_at, txInstant);
 assert.equal(uuidMs(audit.id), txInstant);
 
@@ -4880,10 +4880,10 @@ await new Promise((resolve) => (httpServer.listening ? resolve() : httpServer.on
 const base = `http://127.0.0.1:${httpServer.address().port}`;
 
 const lastMutationId = () => {
-  const row = host.sql.get("SELECT last_mutation_id FROM noon_clients WHERE client_id = 'c_boundary'");
+  const row = host.sql.raw.get("SELECT last_mutation_id FROM noon_clients WHERE client_id = 'c_boundary'");
   return row ? row.last_mutation_id : 0;
 };
-const b2Text = () => host.sql.get("SELECT text FROM block WHERE id = ?", [demo.b2]).text;
+const b2Text = () => host.sql.raw.get("SELECT text FROM block WHERE id = ?", [demo.b2]).text;
 const envelope = (mutationId, mutation, args, extra = {}) => JSON.stringify({
   client_id: "c_boundary", mutation_id: mutationId, schema_version: app.schemaVersion, mutation, args, ...extra,
 });
@@ -4920,7 +4920,7 @@ assert.equal(lastMutationId(), 2);
 await expectBadRequest("missing key", "/_noon/mutate", envelope(3, "UpdateBlockText", { block: demo.b2 }));
 assert.equal(lastMutationId(), 3);
 assert.equal(b2Text(), textBefore);
-assert.equal(host.sql.get("SELECT COUNT(*) AS n FROM block").n, 2);
+assert.equal(host.sql.raw.get("SELECT COUNT(*) AS n FROM block").n, 2);
 
 // A malformed `path` envelope field: rejected and nothing changes.
 await expectBadRequest("path", "/_noon/mutate", envelope(4, "UpdateBlockText", { block: demo.b2, text: "x" }, { path: "scripts" }));
@@ -6477,6 +6477,24 @@ end
 "#;
 
 /// The text of `function NAME(...) { ... }` in `module`.
+/// A function of `server.mjs` with each statement id replaced by its text.
+fn js_function_with_stmts(module: &str, name: &str) -> String {
+    let head = "export const __STMTS = [\n";
+    let start = module.find(head).expect("statement table") + head.len();
+    let end = module[start..].find("];").unwrap() + start;
+    let stmts: Vec<String> = module[start..end]
+        .lines()
+        .map(|l| l.trim().trim_end_matches(',').to_string())
+        .collect();
+    let mut text = js_function_text(module, name).to_string();
+    for m in ["all", "get", "run"] {
+        for (i, s) in stmts.iter().enumerate().rev() {
+            text = text.replace(&format!("sql.{m}({i}, "), &format!("sql.{m}({s}, "));
+        }
+    }
+    text
+}
+
 fn js_function_text<'a>(module: &'a str, name: &str) -> &'a str {
     let start = module
         .find(&format!("function {name}("))
@@ -6509,21 +6527,416 @@ fn v07_sort_elision() {
     );
     let server = std::fs::read_to_string(bundle.join("server.mjs")).unwrap();
     // The statement's ORDER BY equals the chain's keys and tie-breaker: no sort.
-    let kept = js_function_text(&server, "srv_derive_Kept");
+    let kept = js_function_with_stmts(&server, "srv_derive_Kept");
     assert!(
         kept.contains("ORDER BY t.rank ASC, t.id COLLATE BINARY ASC"),
         "{kept}"
     );
     assert!(!kept.contains("sort"), "{kept}");
-    let desc = js_function_text(&server, "srv_derive_KeptDesc");
+    let desc = js_function_with_stmts(&server, "srv_derive_KeptDesc");
     assert!(
         desc.contains("ORDER BY t.label COLLATE BINARY DESC, t.id COLLATE BINARY ASC"),
         "{desc}"
     );
     assert!(!desc.contains("sort"), "{desc}");
     // A key SQL cannot order by is sorted by the evaluator.
-    let length = js_function_text(&server, "srv_derive_KeptLength");
+    let length = js_function_with_stmts(&server, "srv_derive_KeptLength");
     assert!(!length.contains("ORDER BY"), "{length}");
     assert!(length.contains("__sortMulti("), "{length}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v07_ssr_templates() {
+    let bundle = build_screenplay_bundle("v07_ssr_templates");
+    let server = std::fs::read_to_string(bundle.join("server.mjs")).unwrap();
+    // SSR reads the route load's slice rows; it builds no client store.
+    assert!(!server.contains("ClientStore"));
+    assert!(!server.contains("evalRelationalDerive"));
+    let render = js_function_body(&server, "renderRouteSSR");
+    assert!(
+        render.contains("new SliceReader(snap, INITIAL_RESOURCES)"),
+        "{render}"
+    );
+    // Slice rows already arrive in the derive's order: the evaluators do not sort.
+    for name in ["ssr_derive_OrderedBlocks", "ssr_derive_AllScreenplays"] {
+        let body = js_function_body(&server, name);
+        assert!(!body.contains("sort"), "{body}");
+    }
+
+    let views = [
+        "BlockRow",
+        "LoginPage",
+        "SceneOutline",
+        "ScriptEditor",
+        "ScriptStats",
+        "ScriptWorkspace",
+        "SignUpPage",
+        "WorkspaceHome",
+    ];
+    for v in views {
+        let body = js_function_body(&server, &format!("ssr_{v}"));
+        // Runs of static markup are one string literal: never two literals in
+        // one concatenation, nor two all-static appends in a row.
+        assert!(!body.contains("\" + \""), "{body}");
+        let lines: Vec<&str> = body.lines().map(str::trim).collect();
+        let all_static =
+            |l: &str| l.starts_with("__out += \"") && l.ends_with("\";") && !l.contains("\" + ");
+        for w in lines.windows(2) {
+            assert!(!(all_static(w[0]) && all_static(w[1])), "{body}");
+        }
+        // Non-string holes and class lookups are never escaped.
+        for needle in [
+            "escapeHtml(String(",
+            "escapeHtml(__style_",
+            "escapeHtml((stats)",
+        ] {
+            assert!(!body.contains(needle), "{body}");
+        }
+    }
+
+    let stats = js_function_body(&server, "ssr_ScriptStats");
+    assert!(!stats.contains("escapeHtml"), "{stats}");
+    assert!(
+        stats.contains(
+            "\"<span class=\\\"n31 n19\\\">\" + (stats).scenes + \" scenes, \" + (stats).blocks + \" blocks</span>\""
+        ),
+        "{stats}"
+    );
+    let row = js_function_body(&server, "ssr_BlockRow");
+    assert!(row.contains("escapeTextarea((block).text)"), "{row}");
+    assert!(
+        row.contains("__style_ScriptBlock[(__ENUM_INDEX_BlockKind["),
+        "{row}"
+    );
+    // Regions and lists end with an empty comment.
+    assert!(row.contains("<!----></article>"), "{row}");
+    let editor = js_function_body(&server, "ssr_ScriptEditor");
+    assert!(editor.contains("<!----></div></section>"), "{editor}");
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+#[test]
+fn v07_node_version_check() {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/core.mjs");
+    let script = format!(
+        r#"
+import assert from "node:assert/strict";
+import {{ nodeVersionError }} from {core:?};
+assert.equal(
+  nodeVersionError("v22.12.0"),
+  "error: Node 22.16 or newer is required (found `v22.12.0`); set `NOON_NODE` to a newer `node`"
+);
+assert.equal(nodeVersionError("v22.16.0"), null);
+assert.equal(nodeVersionError("22.16.0"), null);
+assert.equal(nodeVersionError("v24.1.0"), null);
+assert.equal(nodeVersionError("v20.18.1"), "error: Node 22.16 or newer is required (found `v20.18.1`); set `NOON_NODE` to a newer `node`");
+"#,
+        core = core.to_str().unwrap()
+    );
+    let out = Command::new(node_bin())
+        .args(["--input-type=module", "-e", &script])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Each entry module checks the version before it loads anything else.
+    let bundle = build_screenplay_bundle("v07_node_check");
+    for entry in [
+        "run.mjs",
+        "drive_entry.mjs",
+        "seed_entry.mjs",
+        "migrate_entry.mjs",
+    ] {
+        let text = std::fs::read_to_string(bundle.join(entry)).unwrap();
+        assert!(
+            text.starts_with(
+                "import { nodeVersionError } from \"./core.mjs\";\n\nconst __nodeError = nodeVersionError(process.versions.node);\nif (__nodeError !== null) {"
+            ),
+            "{entry}: {text}"
+        );
+        let static_imports = text.lines().filter(|l| l.starts_with("import ")).count();
+        assert_eq!(static_imports, 1, "{entry}");
+    }
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+#[test]
+fn v07_statement_table_and_prepared_host() {
+    let bundle = build_screenplay_bundle("v07_prepared");
+    let server = std::fs::read_to_string(bundle.join("server.mjs")).unwrap();
+    assert!(server.contains("export const __STMTS = [\n"));
+    assert!(!server.contains("sql.raw"));
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const prepared = new Map();
+const prepare = DatabaseSync.prototype.prepare;
+DatabaseSync.prototype.prepare = function (text) {
+  prepared.set(text, (prepared.get(text) ?? 0) + 1);
+  return prepare.call(this, text);
+};
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+const program = new Set(app.__STMTS);
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 3n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+const demo = (await app.executeSeed(host, "DemoScreenplay", {})).result;
+host.sql.raw.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+  [host.crypto.sha256Hex("tok"), demo.alice, 1700000000000, 1700000000000 + SESSION_IDLE_TTL_MS]
+);
+const log = [];
+for (const m of ["get", "all", "run", "exec"]) {
+  const inner = host.sql[m];
+  host.sql[m] = (id, ...rest) => { log.push(app.__STMTS[id]); return inner(id, ...rest); };
+}
+const server = createServerHandler(app, host, { css: "", modules: {} });
+const headers = { "content-type": "application/json", "x-noon-request": "1", cookie: "noon_session=tok" };
+const mutate = (id, text) => server.handleRequest({ method: "POST", url: "/_noon/mutate", headers, body: JSON.stringify({
+  client_id: "c1", mutation_id: id, schema_version: app.schemaVersion, mutation: "UpdateBlockText", args: { block: demo.b2, text },
+}) });
+
+// One UpdateBlockText request: BEGIN IMMEDIATE, then the viewer statement under the write lock.
+log.length = 0;
+const res = await mutate(1, "Sunlight hits the counter.");
+assert.equal(JSON.parse(res.body).status, "ok", res.body);
+assert.equal(log[0], "BEGIN IMMEDIATE");
+assert.ok(log[1].startsWith("SELECT u.id, u.email, u.display_name"), log[1]);
+assert.ok(log[1].includes("FROM noon_sessions AS s JOIN user AS u"), log[1]);
+assert.equal(log.length, 9, log.join("\n"));
+assert.equal(log.at(-1), "COMMIT");
+
+// Each statement is prepared once, on its first use, however often it runs.
+await mutate(2, "Again.");
+for (let i = 0; i < 2; i++) {
+  await server.handleRequest({ method: "GET", url: `/scripts/${demo.script}`, headers: { cookie: "noon_session=tok" } });
+  await server.handleRequest({ method: "GET", url: "/", headers: { cookie: "noon_session=tok" } });
+}
+for (const [text, n] of prepared) {
+  if (program.has(text)) assert.equal(n, 1, `prepared ${n} times: ${text}`);
+}
+for (const text of new Set(log)) assert.equal(prepared.get(text), 1, `not prepared once: ${text}`);
+host.sql.close();
+"#;
+    run_bundle_script("v07_statement_table_and_prepared_host", &bundle, script);
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
+const PREPARED_MIGRATIONS_PROGRAM: &str = r##"synced entity Note
+  title: String
+  tag: String
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  Main do
+    every Note do |n|
+      P("#{n.title} #{n.tag}")
+    end
+  end
+end
+"##;
+
+#[test]
+fn v07_prepared_after_intermediate_migration() {
+    let dir = std::env::temp_dir().join(format!("noon_v07_prepared_mig_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mig = dir.join("migrations");
+    std::fs::create_dir_all(&mig).unwrap();
+    let src = dir.join("app.12pm");
+    std::fs::write(&src, PREPARED_MIGRATIONS_PROGRAM).unwrap();
+    std::fs::write(
+        mig.join("0001_initial.12pm"),
+        "migration 0001, name: \"initial\"\n  create_entity synced Note\n    title: String\n  end\nend\n",
+    )
+    .unwrap();
+    std::fs::write(
+        mig.join("0002_add_tag.12pm"),
+        "migration 0002, name: \"add_tag\"\n  add_column Note.tag: String, fill: |row| \"new\"\nend\n",
+    )
+    .unwrap();
+    let bundle = dir.join("dist");
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            src.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+            "--migrations",
+            mig.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const prepared = new Map();
+const prepare = DatabaseSync.prototype.prepare;
+DatabaseSync.prototype.prepare = function (text) {
+  prepared.set(text, (prepared.get(text) ?? 0) + 1);
+  return prepare.call(this, text);
+};
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { migrateUp } = await load("migrator.mjs");
+const program = new Set(app.__STMTS);
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000 });
+await migrateUp(host, app, ":memory:", { toVersion: "0001", allowDestructive: true, noBackup: true });
+host.sql.raw.exec("INSERT INTO note(id, title) VALUES ('n1', 'First')");
+// The intermediate schema has no `tag`: no program statement is prepared yet.
+assert.equal([...prepared.keys()].filter((t) => program.has(t)).length, 0);
+await migrateUp(host, app, ":memory:", { allowDestructive: true, noBackup: true });
+const server = createServerHandler(app, host, { css: "", modules: {} });
+for (let i = 0; i < 3; i++) {
+  const res = await server.handleRequest({ method: "GET", url: "/", headers: {} });
+  assert.equal(res.status, 200, res.body);
+  assert.ok(res.body.includes("First new"), res.body);
+}
+const mine = [...prepared].filter(([t]) => program.has(t));
+assert.ok(mine.length > 0);
+for (const [text, n] of mine) assert.equal(n, 1, `prepared ${n} times: ${text}`);
+host.sql.close();
+"#;
+    run_bundle_script("v07_prepared_after_intermediate_migration", &bundle, script);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v07_no_oracle_in_cli() {
+    let out = Command::new(noon_bin())
+        .args([
+            "drive",
+            "examples/screenplay.12pm",
+            "examples/screenplay.drive",
+            "--oracle",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .starts_with("noon: unknown option `--oracle` for `drive`"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // The CLI binary has no oracle emission path.
+    let bin = std::fs::read(noon_bin()).unwrap();
+    for needle in [&b"oracle.mjs"[..], b"__ORACLE", b"disagrees for row"] {
+        assert!(
+            !bin.windows(needle.len()).any(|w| w == needle),
+            "noon binary contains {}",
+            String::from_utf8_lossy(needle)
+        );
+    }
+}
+
+/// `noon plan` lists a despawn's cascade `SELECT` among the mutation's body
+/// statements, and its server action statement bounds hold for driven
+/// requests.
+#[test]
+fn v07_plan_statements() {
+    let out = Command::new(noon_bin())
+        .args(["plan", "tests/drive/v07_cascade.12pm"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let plan = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "  mutation DeleteBoard(board: Board)\n    statements: 9 (envelope 6, body 3)\n",
+        "      2. SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?\n      3. DELETE FROM board WHERE id = ?\n    args wire: [board: Id<Board>]\n    writes: Board (delete), Card (cascade delete)\n",
+    ] {
+        assert!(plan.contains(needle), "missing {needle:?} in:\n{plan}");
+    }
+
+    let out = Command::new(noon_bin())
+        .args(["plan", "examples/screenplay.12pm"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let plan = String::from_utf8_lossy(&out.stdout).to_string();
+    let bound = |action: &str| -> usize {
+        let at = plan
+            .find(&format!("  - {action}"))
+            .unwrap_or_else(|| panic!("no action {action}"));
+        let line = plan[at..]
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("statements: "))
+            .unwrap();
+        let n = line.trim_start_matches("at most ");
+        n[..n.find(' ').unwrap_or(n.len())].parse().unwrap()
+    };
+    let script = "seed 12\nclock 1700000000000\nrun_seed DemoScreenplay as demo\nclient alice as $demo.alice\n\
+action alice SignUp {\"email\":\"new@x.com\",\"display_name\":\"New\",\"password\":\"long-enough\"}\nstats alice\n\
+action alice Login {\"email\":\"alice@example.com\",\"password\":\"alice-dev-pass\"}\nstats alice\n\
+action alice Login {\"email\":\"alice@example.com\",\"password\":\"wrong-pass\"}\nstats alice\n\
+action alice CreateScreenplay {\"title\":\"T\"}\nstats alice\n\
+action alice ChangePassword {\"current_password\":\"alice-dev-pass\",\"new_password\":\"another-pass\"}\nstats alice\n\
+action alice Logout {}\nstats alice\n";
+    let dir = std::env::temp_dir().join(format!("noon_v07_plan_statements_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script_path = dir.join("actions.drive");
+    std::fs::write(&script_path, script).unwrap();
+    let out = Command::new(noon_bin())
+        .args([
+            "drive",
+            "examples/screenplay.12pm",
+            script_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&script_path);
+    let _ = std::fs::remove_dir(&dir);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut action = String::new();
+    let mut checked = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("action alice ") {
+            action = rest.split(' ').next().unwrap().to_string();
+        } else if let Some(rest) = line.strip_prefix("stats alice: statements=") {
+            let n: usize = rest.split(' ').next().unwrap().parse().unwrap();
+            assert!(
+                n <= bound(&action),
+                "{action} ran {n} statements, plan bound {}",
+                bound(&action)
+            );
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 6, "{text}");
 }

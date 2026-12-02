@@ -1,0 +1,96 @@
+synced entity User
+  email: String
+  name: String
+
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+auth User
+
+scope Project
+  title: String
+  code: String
+end
+
+policy Project
+  allow Action::Read, for: Viewer do |user, p|
+    is_member(user, p) && shown(p.code)
+  end
+  allow Action::Update, for: Viewer do |user, p|
+    is_member(user, p) && short(p.title)
+  end
+end
+
+synced entity Member
+  project: Project
+  user: User
+
+  unique index by_project_user(project, user)
+  index by_user(user)
+end
+
+policy Member
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id
+  end
+end
+
+predicate is_member(user: Viewer, project: Project) -> Bool
+  Member.all
+    .where do |m| m.project == project && m.user == user.id end
+    .any?
+end
+
+def shown(code: String) -> Bool
+  !code.starts_with("x-")
+end
+
+def short(title: String) -> Bool
+  title.length < 12
+end
+
+derive AllProjects
+  Project.all
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  projects = AllProjects
+  Main do
+    projects.each do |p|
+      P(p.title)
+    end
+  end
+end
+
+mutation SetCode(project: Project, code: String)
+  project.update(code: code)
+end
+
+seed Demo -> (alice: User, bob: User, alpha: Project, beta: Project, long: Project)
+  alice = ensure User(by: by_email, email: "alice@example.com", name: "Alice")
+  bob = ensure User(by: by_email, email: "bob@example.com", name: "Bob")
+  a = ensure Project(by: id, id: Id.named("a"), title: "Alpha", code: "a-1")
+  b = ensure Project(by: id, id: Id.named("b"), title: "Beta", code: "x-2")
+  c = ensure Project(by: id, id: Id.named("c"), title: "Gamma", code: "c-3")
+  l = ensure Project(by: id, id: Id.named("l"), title: "A rather long title", code: "l-4")
+  ensure Member(by: by_project_user, project: a, user: alice)
+  ensure Member(by: by_project_user, project: b, user: alice)
+  ensure Member(by: by_project_user, project: l, user: alice)
+  ensure Member(by: by_project_user, project: c, user: bob)
+  (alice: alice, bob: bob, alpha: a, beta: b, long: l)
+end

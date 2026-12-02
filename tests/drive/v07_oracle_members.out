@@ -1,0 +1,18 @@
+run_seed Demo ok as demo
+connect alice / -> ok
+dom alice:
+  <main class="n0">
+    <p>Bob's note</p>
+    <p>Alice's note</p>
+    <p>open</p>
+  </main>
+mutate writer Pin -> ok
+mutate writer Unpin -> denied
+connect bob / -> ok
+dom bob:
+  <main class="n0">
+    <p>Bob's note</p>
+    <p>pinned</p>
+    <p>Alice's note</p>
+    <p>open</p>
+  </main>

@@ -1,0 +1,19 @@
+run_seed Demo ok as demo
+connect alice / -> ok
+assert statements alice == 4 -> ok
+dom alice:
+  <main class="n0">
+    <p>Alpha</p>
+    <p>Beta</p>
+  </main>
+connect alice / -> ok
+assert statements alice == 4 -> ok
+dom alice:
+  <main class="n0">
+    <p>Alpha</p>
+    <p>Beta</p>
+  </main>
+connect anon / -> ok
+assert statements anon == 3 -> ok
+dom anon:
+  <main class="n0" />

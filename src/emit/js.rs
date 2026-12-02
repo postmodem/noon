@@ -11,14 +11,14 @@ use crate::ast::{
 };
 use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
-use crate::rir::{RirProgram, RouteSliceKind, SliceScopeBinding, find_derive_rq, sql_table_name};
+use crate::rir::{RirProgram, RouteSliceKind, find_derive_rq, sql_table_name};
 use crate::sql_pred::{
     SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, render_sql_pred,
     simplify_pred,
 };
 use crate::tir::{
-    CheckedStyle, ColumnInfo, DeriveKind, PolicyTarget, RelOrderKey, RelSourceKind, RelStage,
-    RelationalQuery, TableRef, TirProgram, Ty,
+    CheckedStyle, DeriveKind, PolicyTarget, RelOrderKey, RelSourceKind, RelStage, RelationalQuery,
+    TableRef, TirProgram, Ty,
 };
 use crate::vir::VirProgram;
 
@@ -139,6 +139,18 @@ pub struct JsEmitter<'a> {
     pub nir: &'a NirProgram,
     /// Module-local helper functions (comparators, sort and group helpers) by name.
     pub nir_helpers: HashMap<String, String>,
+    /// Whether store reads print for server rendering over a `SliceReader`.
+    pub ssr: bool,
+    /// The statement table being collected while `server.mjs` prints; `None`
+    /// prints statement text (migration backfills, the harness, the oracle).
+    pub stmts: Option<super::stmts::StmtRegistry>,
+    /// Transaction memory of the mutation, action, or seed body printing.
+    pub tx: Option<super::server::TxState>,
+    /// Server relational chains fetch whole tables and filter in JavaScript.
+    pub no_pushdown: bool,
+    /// Prints the policy oracle's checks after each SQL policy decision.
+    #[cfg(test)]
+    pub oracle: bool,
 }
 
 /// The `__NOON_CASE` table declaration embedded in modules that call `.to_lower` or `.to_upper`.
@@ -171,6 +183,12 @@ impl<'a> JsEmitter<'a> {
             uses_case_table: false,
             nir,
             nir_helpers: HashMap::new(),
+            ssr: false,
+            stmts: None,
+            tx: None,
+            no_pushdown: false,
+            #[cfg(test)]
+            oracle: false,
         }
     }
 
@@ -240,7 +258,10 @@ impl<'a> JsEmitter<'a> {
             self.side = prev_side;
             out.push('\n');
             if self.side == EmitSide::Server {
-                out.push_str(&self.emit_def(d, true));
+                self.begin_owner(crate::nir::OwnerKind::Def, &d.name.name);
+                let def = self.emit_def(d, true);
+                self.end_owner();
+                out.push_str(&def);
                 out.push('\n');
             }
             self.in_view_or_compute = prev_vc;
@@ -256,8 +277,12 @@ impl<'a> JsEmitter<'a> {
             out.push('\n');
         }
 
-        // Incremental client derives (used by both SSR store and client store).
-        out.push_str(&self.emit_client_derives());
+        // Incremental client derives, or on the server the derives SSR reads.
+        if self.side == EmitSide::Server {
+            out.push_str(&self.emit_ssr_derives());
+        } else {
+            out.push_str(&self.emit_client_derives());
+        }
 
         out
     }
@@ -501,6 +526,157 @@ impl<'a> JsEmitter<'a> {
 
         self.in_view_or_compute = prev_vc;
         out
+    }
+
+    /// Server-rendering derives and queries over a `SliceReader`: relational
+    /// derives evaluate their chain over the slice rows, compute derives run
+    /// their body; each derive instance is evaluated once per render.
+    fn emit_ssr_derives(&mut self) -> String {
+        let mut out = String::new();
+        let prev_vc = self.in_view_or_compute;
+        let prev_ssr = self.ssr;
+        self.in_view_or_compute = true;
+        self.ssr = true;
+
+        for &d_idx in &self.tir.derive_order.clone() {
+            let info = self.tir.derives[d_idx].clone();
+            self.push_vars();
+            let mut param_names = vec!["__store".to_string()];
+            let mut key_parts = vec![format!("{:?}", info.name)];
+            for (pname, pty) in &info.params {
+                self.bind_var(pname, pty.clone());
+                param_names.push(pname.clone());
+                key_parts.push(format!("idOf({pname})"));
+            }
+            let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
+            let head = format!(
+                "function ssr_derive_{}({}) {{\n  const __key = {key_expr};\n",
+                info.name,
+                param_names.join(", ")
+            );
+            if info.kind == DeriveKind::Relational {
+                if let Some(rq) = find_derive_rq(self.tir, d_idx).cloned() {
+                    let agg = if rq.is_count {
+                        "  if (__store.hasAggregate(__key)) return __store.getAggregate(__key);\n"
+                    } else {
+                        ""
+                    };
+                    let presorted = self.ssr_presorted(&rq);
+                    let q = self.emit_relational_query(&rq, presorted);
+                    out.push_str(&format!(
+                        "{head}{agg}  return __store.memo(__key, () => {q});\n}}\n\n"
+                    ));
+                }
+            } else {
+                let body = self.nir_body(self.nir.derive_fns[&d_idx], FxCtx::Store, 4);
+                out.push_str(&format!(
+                    "{head}  return __store.memo(__key, () => {{\n{body}\n  }});\n}}\n\n"
+                ));
+            }
+            self.pop_vars();
+        }
+
+        for item in &self.tir.ast.items {
+            if let ast::ItemKind::Query(q) = &item.kind {
+                let q_idx = self.tir.query_by_name[&q.name.name];
+                let info = self.tir.queries[q_idx].clone();
+                self.push_vars();
+                let mut param_names = vec!["__store".to_string()];
+                for (pname, pty) in &info.params {
+                    self.bind_var(pname, pty.clone());
+                    param_names.push(pname.clone());
+                }
+                let body = self.nir_body(self.nir.query_fns[&q_idx], FxCtx::Store, 2);
+                self.pop_vars();
+                out.push_str(&format!(
+                    "function ssr_query_{}({}) {{\n{body}\n}}\n\n",
+                    info.name,
+                    param_names.join(", ")
+                ));
+            }
+        }
+
+        self.ssr = prev_ssr;
+        self.in_view_or_compute = prev_vc;
+        out
+    }
+
+    /// Whether every route's row slice of `rq`'s source table arrives in the
+    /// order `rq` sorts by (its single `.order`, preceded only by `.where`,
+    /// then `id`), so its evaluator over slice rows need not sort.
+    fn ssr_presorted(&self, rq: &RelationalQuery) -> bool {
+        let tref = match rq.source.kind {
+            RelSourceKind::Entity(i) => TableRef::Entity(i),
+            RelSourceKind::Scope(i) => TableRef::Scope(i),
+            RelSourceKind::Derive { .. } => return false,
+        };
+        if rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. })) {
+            return false;
+        }
+        let orders: Vec<usize> = rq
+            .stages
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s, RelStage::Order { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        if orders.len() > 1 {
+            return false;
+        }
+        let cols = self.tir.table_columns(tref);
+        let mut expected: Vec<crate::rir::OrderByKey> = Vec::new();
+        if let Some(&at) = orders.first() {
+            if !rq.stages[..at]
+                .iter()
+                .all(|s| matches!(s, RelStage::Where { .. }))
+            {
+                return false;
+            }
+            let RelStage::Order { keys, .. } = &rq.stages[at] else {
+                unreachable!()
+            };
+            for k in keys {
+                let ExprKind::Field { target, field } = &k.expr.kind else {
+                    return false;
+                };
+                let ExprKind::Var(p) = &target.kind else {
+                    return false;
+                };
+                if k.params.first() != Some(p) {
+                    return false;
+                }
+                let nullable = if field.name == "id" {
+                    false
+                } else {
+                    match cols.iter().find(|c| c.name == field.name) {
+                        Some(c) => matches!(c.ty, Ty::Option(_)),
+                        None => return false,
+                    }
+                };
+                let dir = if k.desc {
+                    ast::SortDir::Desc
+                } else {
+                    ast::SortDir::Asc
+                };
+                let nulls = k.nulls.or(if nullable {
+                    Some(NullsOrder::Last)
+                } else {
+                    None
+                });
+                expected.push((field.name.clone(), dir, nulls));
+            }
+        }
+        if expected.last().is_none_or(|(c, _, _)| c != "id") {
+            expected.push(("id".to_string(), ast::SortDir::Asc, None));
+        }
+        self.rir.routes.iter().all(|r| {
+            r.slices.iter().all(|s| {
+                s.table != tref
+                    || !matches!(s.kind, RouteSliceKind::Rows)
+                    || s.pk_param.is_some()
+                    || s.order_by == expected
+            })
+        })
     }
 
     fn emit_client_relational_derive_spec(
@@ -955,10 +1131,7 @@ impl<'a> JsEmitter<'a> {
             if let RelStage::Join { target, .. } = st {
                 let name = self.tir.table_name(*target).to_string();
                 let fetch = if is_server {
-                    format!(
-                        "__srvAllRows(__host, {:?}, {name:?})",
-                        sql_table_name(&name)
-                    )
+                    self.all_rows_js(*target)
                 } else {
                     format!("__store.getRows({name:?})")
                 };
@@ -978,7 +1151,7 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    fn emit_sql_val_raw_js(&self, sv: &SqlVal) -> String {
+    pub(super) fn emit_sql_val_raw_js(&self, sv: &SqlVal) -> String {
         match sv {
             SqlVal::Int(n) => n.to_string(),
             SqlVal::Float(f) => format!("floatCanon({f:?})"),
@@ -998,7 +1171,7 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
-    fn emit_sql_val_bind_js(&self, sv: &SqlVal) -> String {
+    pub(super) fn emit_sql_val_bind_js(&self, sv: &SqlVal) -> String {
         let raw = self.emit_sql_val_raw_js(sv);
         let ty = match sv {
             SqlVal::Int(_) => return raw,
@@ -1025,10 +1198,17 @@ impl<'a> JsEmitter<'a> {
     }
 
     pub(super) fn emit_server_relational_query(&mut self, rq: &RelationalQuery) -> String {
+        self.emit_relational_query(rq, false)
+    }
+
+    /// Prints relational chain `rq` for the current side. With `presorted`,
+    /// store rows of the chain's source table already arrive in its order.
+    fn emit_relational_query(&mut self, rq: &RelationalQuery, presorted: bool) -> String {
         let is_server = self.side == EmitSide::Server && !self.in_view_or_compute;
 
         // Server-side SQL pushdown for direct Scope/Entity relational queries.
         if is_server
+            && !self.no_pushdown
             && matches!(
                 rq.source.kind,
                 RelSourceKind::Entity(_) | RelSourceKind::Scope(_)
@@ -1040,10 +1220,9 @@ impl<'a> JsEmitter<'a> {
         let (fetch_rows_js, row_ty) = match &rq.source.kind {
             RelSourceKind::Entity(e_idx) => {
                 let ename = self.tir.entities[*e_idx].name.clone();
-                let esql = sql_table_name(&ename);
                 if is_server {
                     (
-                        format!("__srvAllRows(__host, {esql:?}, {ename:?})"),
+                        self.all_rows_js(TableRef::Entity(*e_idx)),
                         Ty::Entity(*e_idx),
                     )
                 } else {
@@ -1052,12 +1231,8 @@ impl<'a> JsEmitter<'a> {
             }
             RelSourceKind::Scope(s_idx) => {
                 let sname = self.tir.scopes[*s_idx].name.clone();
-                let ssql = sql_table_name(&sname);
                 if is_server {
-                    (
-                        format!("__srvAllRows(__host, {ssql:?}, {sname:?})"),
-                        Ty::Scope(*s_idx),
-                    )
+                    (self.all_rows_js(TableRef::Scope(*s_idx)), Ty::Scope(*s_idx))
                 } else {
                     (format!("__store.getRows({sname:?})"), Ty::Scope(*s_idx))
                 }
@@ -1079,8 +1254,9 @@ impl<'a> JsEmitter<'a> {
                 } else {
                     let mut call_args = vec!["__store".to_string()];
                     call_args.extend(self.order_call_args(&params, args));
+                    let prefix = if self.ssr { "ssr_" } else { "" };
                     (
-                        format!("derive_{dname}({})", call_args.join(", ")),
+                        format!("{prefix}derive_{dname}({})", call_args.join(", ")),
                         inner_ty,
                     )
                 }
@@ -1105,8 +1281,8 @@ impl<'a> JsEmitter<'a> {
                     if self.tir.tags[t_idx].tier == TagTier::Client {
                         source_filters.push(format!("__store.hasLocalTag({tname:?}, __row.id)"));
                     } else if is_server {
-                        let tsql = sql_table_name(tname);
-                        source_filters.push(format!("__srvHasTag(__host, {tsql:?}, __row.id)"));
+                        let c = self.has_tag_js(t_idx, "__row.id");
+                        source_filters.push(c);
                     } else {
                         source_filters.push(format!("Boolean(__row.has_{tname})"));
                     }
@@ -1114,10 +1290,8 @@ impl<'a> JsEmitter<'a> {
                 TableRef::Component(c_idx) => {
                     let cname = &self.tir.components[c_idx].name;
                     if is_server {
-                        let csql = sql_table_name(cname);
-                        source_filters.push(format!(
-                            "(__srvGetComp(__host, {csql:?}, {cname:?}, __row.id) !== null)"
-                        ));
+                        let c = self.get_comp_js(c_idx, "__row.id");
+                        source_filters.push(format!("({c} !== null)"));
                     } else {
                         source_filters.push(format!("__row.__comp_{cname} != null"));
                     }
@@ -1132,8 +1306,8 @@ impl<'a> JsEmitter<'a> {
                     if self.tir.tags[t_idx].tier == TagTier::Client {
                         source_filters.push(format!("!__store.hasLocalTag({tname:?}, __row.id)"));
                     } else if is_server {
-                        let tsql = sql_table_name(tname);
-                        source_filters.push(format!("!__srvHasTag(__host, {tsql:?}, __row.id)"));
+                        let c = self.has_tag_js(t_idx, "__row.id");
+                        source_filters.push(format!("!{c}"));
                     } else {
                         source_filters.push(format!("!__row.has_{tname}"));
                     }
@@ -1141,10 +1315,8 @@ impl<'a> JsEmitter<'a> {
                 TableRef::Component(c_idx) => {
                     let cname = &self.tir.components[c_idx].name;
                     if is_server {
-                        let csql = sql_table_name(cname);
-                        source_filters.push(format!(
-                            "(__srvGetComp(__host, {csql:?}, {cname:?}, __row.id) === null)"
-                        ));
+                        let c = self.get_comp_js(c_idx, "__row.id");
+                        source_filters.push(format!("({c} === null)"));
                     } else {
                         source_filters.push(format!("__row.__comp_{cname} == null"));
                     }
@@ -1159,13 +1331,13 @@ impl<'a> JsEmitter<'a> {
             &source_filters,
             &row_ty,
             is_server,
-            false,
+            presorted && !is_server,
         );
         format!("(() => {{\n{body}\n    }})()")
     }
 
     fn emit_server_sql_lowered_query(&mut self, rq: &RelationalQuery) -> String {
-        let (tref, table_name, sql_tbl, row_ty) = match rq.source.kind {
+        let (tref, _table_name, sql_tbl, row_ty) = match rq.source.kind {
             RelSourceKind::Entity(e_idx) => {
                 let name = self.tir.entities[e_idx].name.clone();
                 let sql = sql_table_name(&name);
@@ -1286,6 +1458,13 @@ impl<'a> JsEmitter<'a> {
         if rq.is_count && exact_all_filters && !has_join {
             let sql =
                 format!("SELECT COUNT(*) AS count FROM {sql_tbl} AS t{joins_sql}{where_clause}");
+            if self.table_mode() {
+                let s = self.stmt(&sql);
+                return format!(
+                    "(() => {{ const __c = __host.sql.get({s}, [{}]); return __c ? __c[0] : 0; }})()",
+                    bind_exprs.join(", ")
+                );
+            }
             return format!(
                 "(() => {{ const __c = __host.sql.get({sql:?}, [{}]); return __c ? Number(__c.count) : 0; }})()",
                 bind_exprs.join(", ")
@@ -1395,10 +1574,8 @@ impl<'a> JsEmitter<'a> {
                         format!(" WHERE {}", all_where.join(" AND "))
                     };
                     let sql = format!("SELECT 1 AS ok FROM {sql_tbl} AS t{joins_sql}{w} LIMIT 1");
-                    return format!(
-                        "(__host.sql.get({sql:?}, [{}]) !== null)",
-                        all_binds.join(", ")
-                    );
+                    let get = self.sql_get_js(&sql, &all_binds);
+                    return format!("({get} !== null)");
                 }
             }
 
@@ -1439,13 +1616,10 @@ impl<'a> JsEmitter<'a> {
 
             let mut all_binds = bind_exprs;
             all_binds.extend(slice_binds);
-            let sql = format!(
-                "SELECT t.* FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}{limit_clause}"
-            );
-            let query_call = format!(
-                "__srvQueryRows(__host, {sql:?}, [{}], {table_name:?})",
-                all_binds.join(", ")
-            );
+            let tail =
+                format!("FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}{limit_clause}");
+            let query_call =
+                self.query_rows_js(tref, &|sel| format!("SELECT {sel} {tail}"), &all_binds);
 
             if let Some((params, fields)) = select_stage {
                 let p = params.first().map(String::as_str).unwrap_or("__r");
@@ -1503,12 +1677,9 @@ impl<'a> JsEmitter<'a> {
             }
             order_clause = format!(" ORDER BY {}", parts.join(", "));
         }
-        let fetch_sql =
-            format!("SELECT t.* FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}");
-        let fetch_rows_js = format!(
-            "__srvQueryRows(__host, {fetch_sql:?}, [{}], {table_name:?})",
-            bind_exprs.join(", ")
-        );
+        let tail = format!("FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}");
+        let fetch_rows_js =
+            self.query_rows_js(tref, &|sel| format!("SELECT {sel} {tail}"), &bind_exprs);
         // Keep residual source filters only if needed (e.g. client tag or unpushed with/without).
         let mut source_filters = Vec::new();
         for &wf in &rq.source.with_filters {
@@ -1534,38 +1705,8 @@ impl<'a> JsEmitter<'a> {
     pub fn emit_server_logic(&mut self) -> String {
         let mut out = String::new();
 
-        // 0. Bool column metadata so SQLite 0/1 columns become JS booleans on server reads.
-        out.push_str("const __BOOL_COLS = {\n");
-        let mut bool_entries: Vec<(u8, String, Vec<String>)> = Vec::new();
-        for sc in &self.tir.scopes {
-            let bcols = bool_col_names(&sc.columns);
-            if !bcols.is_empty() {
-                bool_entries.push((0, sc.name.clone(), bcols));
-            }
-        }
-        for ent in &self.tir.entities {
-            let bcols = bool_col_names(&ent.columns);
-            if !bcols.is_empty() {
-                bool_entries.push((1, ent.name.clone(), bcols));
-            }
-        }
-        for comp in &self.tir.components {
-            let bcols = bool_col_names(&comp.columns);
-            if !bcols.is_empty() {
-                bool_entries.push((2, comp.name.clone(), bcols));
-            }
-        }
-        bool_entries.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-        for (_, name, bcols) in bool_entries {
-            out.push_str(&format!("  {name}: [{}],\n", bcols.join(", ")));
-        }
-        out.push_str("};\n");
-        out.push_str("function __normBools(tableName, row) {\n");
-        out.push_str("  if (!row) return null;\n");
-        out.push_str("  const cols = __BOOL_COLS[tableName];\n");
-        out.push_str("  if (cols) { for (const c of cols) { if (row[c] !== null && row[c] !== undefined) row[c] = Boolean(row[c]); } }\n");
-        out.push_str("  return row;\n");
-        out.push_str("}\n\n");
+        // 0. Per-table row constructors over positional statement rows.
+        out.push_str(&self.emit_row_ctors());
 
         // 1. Predicates (sorted canonically by name)
         let mut preds: Vec<&ast::PredicateDecl> = self
@@ -1588,7 +1729,9 @@ impl<'a> JsEmitter<'a> {
                 self.bind_var(pn, pt.clone());
                 pnames.push(pn.clone());
             }
+            self.begin_owner(crate::nir::OwnerKind::Predicate, &p.name.name);
             let body = self.nir_body(self.nir.predicate_fns[&idx], FxCtx::Host, 2);
+            self.end_owner();
             self.pop_vars();
             out.push_str(&format!(
                 "function pred_{}({}) {{\n{body}\n}}\n\n",
@@ -1597,47 +1740,21 @@ impl<'a> JsEmitter<'a> {
             ));
         }
 
-        // 2. Server-side tag, component & row lookup helpers
-        out.push_str("function __srvHasTag(__host, tagTable, entityId) {\n");
-        out.push_str("  return __host.sql.get(`SELECT 1 AS ok FROM ${tagTable} WHERE entity_id = ?`, [idOf(entityId)]) !== null;\n");
-        out.push_str("}\n");
-        out.push_str("function __srvGetComp(__host, compTable, compName, entityId) {\n");
-        out.push_str("  const row = __host.sql.get(`SELECT * FROM ${compTable} WHERE entity_id = ?`, [idOf(entityId)]);\n");
-        out.push_str("  return __normBools(compName, row);\n");
-        out.push_str("}\n");
-        out.push_str("function __srvGetRow(__host, sqlTable, tableName, id) {\n");
-        out.push_str(
-            "  const row = __host.sql.get(`SELECT * FROM ${sqlTable} WHERE id = ?`, [idOf(id)]);\n",
-        );
-        out.push_str("  if (!row) return null;\n");
-        out.push_str("  row.__noon_table = tableName;\n");
-        out.push_str("  return __normBools(tableName, row);\n");
-        out.push_str("}\n");
-        out.push_str("function __srvAllRows(__host, sqlTable, tableName) {\n");
-        out.push_str("  return __host.sql.all(`SELECT * FROM ${sqlTable}`).map((row) => {\n");
-        out.push_str("    row.__noon_table = tableName;\n");
-        out.push_str("    return __normBools(tableName, row);\n");
-        out.push_str("  });\n");
-        out.push_str("}\n");
-        out.push_str("function __srvQueryRows(__host, sql, params, tableName) {\n");
-        out.push_str("  return __host.sql.all(sql, params).map((row) => {\n");
-        out.push_str("    row.__noon_table = tableName;\n");
-        out.push_str("    return __normBools(tableName, row);\n");
-        out.push_str("  });\n");
-        out.push_str("}\n\n");
-
         // 3. Policy evaluation functions for every scope, synced entity, synced component, synced tag.
-        out.push_str(&self.emit_policies());
+        self.begin_owner(crate::nir::OwnerKind::Policy, "");
+        let policies = self.emit_policies();
+        self.end_owner();
+        out.push_str(&policies);
 
         // 4. Server-side pure-synced relational derives, queries, auth loader, wire projection/validation, server actions, and seeds.
         out.push_str(&self.emit_server_queries_and_derives());
-        out.push_str(&self.emit_load_auth_user());
+        out.push_str(&self.emit_viewer());
         out.push_str(&self.emit_wire_helpers());
         out.push_str(&self.emit_server_actions());
         out.push_str(&self.emit_seeds());
 
         // 5. Mutation functions + idempotent envelope executor.
-        out.push_str(&self.emit_mutations());
+        out.push_str(&self.emit_mutations_table());
 
         // 6. Route matching, auth gates, & snapshot loaders.
         out.push_str(&self.emit_route_auth_gates());
@@ -1804,10 +1921,15 @@ impl<'a> JsEmitter<'a> {
         parent_scope: Option<(String, String)>,
     ) -> String {
         let mut out = format!("function {fn_name}(__host, __viewer, action, __target) {{\n");
-        if let Some((sc_name, sc_sql)) = parent_scope {
-            out.push_str(&format!(
-                "  const __scopeRow = __srvGetRow(__host, {sc_sql:?}, {sc_name:?}, __target._scope);\n"
-            ));
+        if let Some((sc_name, _sc_sql)) = parent_scope {
+            let s_idx = self
+                .tir
+                .scopes
+                .iter()
+                .position(|s| s.name == sc_name)
+                .unwrap();
+            let get = self.get_row_js(TableRef::Scope(s_idx), "__target._scope");
+            out.push_str(&format!("  const __scopeRow = {get};\n"));
             out.push_str("  if (!__scopeRow) return false;\n");
             out.push_str(&format!(
                 "  const __parentAction = action === \"read\" ? \"read\" : \"update\";\n  if (!policy_{sc_name}(__host, __viewer, __parentAction, __scopeRow)) return false;\n"
@@ -1837,8 +1959,26 @@ impl<'a> JsEmitter<'a> {
     ) -> String {
         let mut out =
             format!("function {fn_name}(__host, __viewer, action, targetId, __target) {{\n");
+        let _ = target_sql;
+        let t_ref = [
+            self.tir
+                .scopes
+                .iter()
+                .position(|s| s.name == target_name)
+                .map(TableRef::Scope),
+            self.tir
+                .entities
+                .iter()
+                .position(|e| e.name == target_name)
+                .map(TableRef::Entity),
+        ]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap();
+        let get = self.get_row_js(t_ref, "targetId");
         out.push_str(&format!(
-            "  const __targetRow = __srvGetRow(__host, {target_sql:?}, {target_name:?}, targetId);\n  if (!__targetRow) return false;\n  const __parentAction = action === \"read\" ? \"read\" : \"update\";\n  if (!policy_{target_name}(__host, __viewer, __parentAction, __targetRow)) return false;\n"
+            "  const __targetRow = {get};\n  if (!__targetRow) return false;\n  const __parentAction = action === \"read\" ? \"read\" : \"update\";\n  if (!policy_{target_name}(__host, __viewer, __parentAction, __targetRow)) return false;\n"
         ));
         if let Some(pol) = policy {
             self.emit_policy_rules_js(pol, &bind_ty, &mut out);
@@ -1846,166 +1986,6 @@ impl<'a> JsEmitter<'a> {
         } else {
             out.push_str("  return true;\n}\n\n");
         }
-        out
-    }
-
-    fn emit_mutations(&mut self) -> String {
-        let mut out = String::new();
-        out.push_str(
-            "class __NoonNotFound extends Error {}\nclass __NoonDenied extends Error {}\n\n",
-        );
-
-        let prev_mut = self.in_mutation;
-        self.in_mutation = true;
-
-        let mut mut_names = Vec::new();
-        let mut mut_decls: Vec<&ast::MutationDecl> = self
-            .tir
-            .ast
-            .items
-            .iter()
-            .filter_map(|item| match &item.kind {
-                ast::ItemKind::Mutation(m) => Some(m),
-                _ => None,
-            })
-            .collect();
-        mut_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
-        for m in mut_decls {
-            let idx = self.tir.mutation_by_name[&m.name.name];
-            let info = self.tir.mutations[idx].clone();
-            let param_specs: Vec<String> = info
-                .params
-                .iter()
-                .map(|(pname, pty)| format!("[{pname:?}, {}]", self.emit_ty_spec(pty)))
-                .collect();
-            mut_names.push((m.name.name.clone(), param_specs.join(", ")));
-
-            self.push_vars();
-            out.push_str(&format!(
-                "function mut_{}(__host, __viewer, __args) {{\n",
-                m.name.name
-            ));
-            for (pname, pty) in &info.params {
-                self.bind_var(pname, pty.clone());
-                match pty {
-                    Ty::Scope(s_idx) => {
-                        let sname = &self.tir.scopes[*s_idx].name;
-                        let ssql = sql_table_name(sname);
-                        out.push_str(&format!(
-                                "  const {pname} = __srvGetRow(__host, {ssql:?}, {sname:?}, __args[{pname:?}]);\n  if (!{pname} || !policy_{sname}(__host, __viewer, \"read\", {pname})) throw new __NoonNotFound();\n"
-                            ));
-                    }
-                    Ty::Entity(e_idx) => {
-                        let ename = &self.tir.entities[*e_idx].name;
-                        let esql = sql_table_name(ename);
-                        out.push_str(&format!(
-                                "  const {pname} = __srvGetRow(__host, {esql:?}, {ename:?}, __args[{pname:?}]);\n  if (!{pname} || !policy_{ename}(__host, __viewer, \"read\", {pname})) throw new __NoonNotFound();\n"
-                            ));
-                    }
-                    _ => {
-                        if self.ty_contains_map(pty) {
-                            let spec = self.emit_ty_spec(pty);
-                            out.push_str(&format!(
-                                "  const {pname} = hydrateWireVal(__args[{pname:?}], {spec});\n"
-                            ));
-                        } else {
-                            out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
-                        }
-                    }
-                }
-            }
-            let body = self.nir_body(self.nir.mutation_fns[&idx], FxCtx::Mutation, 2);
-            out.push_str(&body);
-            out.push_str("\n}\n\n");
-            self.pop_vars();
-        }
-        self.in_mutation = prev_mut;
-
-        // Envelope executor with schema_version, noon_clients idempotency, OutOfOrder, SAVEPOINT m_body.
-        out.push_str("const __MUTATIONS = {\n");
-        for (name, params) in &mut_names {
-            out.push_str(&format!(
-                "  {name}: {{ fn: mut_{name}, params: [{params}] }},\n"
-            ));
-        }
-        out.push_str("};\n\n");
-
-        out.push_str(
-            r#"export function executeMutation(__host, __viewer, payload) {
-  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
-    return { httpStatus: 400, body: { status: "bad_request" } };
-  }
-  const { client_id, mutation_id, schema_version, mutation, args } = payload;
-  if (schema_version !== SCHEMA_VERSION) {
-    return { httpStatus: 409, body: { status: "schema_mismatch" } };
-  }
-  const desc = Object.prototype.hasOwnProperty.call(__MUTATIONS, mutation) ? __MUTATIONS[mutation] : null;
-  if (!desc) {
-    return { httpStatus: 400, body: { status: "bad_request" } };
-  }
-
-  __host.sql.exec("BEGIN IMMEDIATE");
-  try {
-    const clientRow = __host.sql.get(
-      "SELECT last_mutation_id, last_response_json FROM noon_clients WHERE client_id = ?",
-      [client_id]
-    );
-    const lastId = clientRow ? clientRow.last_mutation_id : 0;
-    if (mutation_id === lastId) {
-      const cached = JSON.parse(clientRow.last_response_json);
-      __host.sql.exec("ROLLBACK");
-      return { httpStatus: cached.httpStatus ?? 200, body: { ...cached.body, idempotent: true } };
-    }
-    if (mutation_id < lastId) {
-      __host.sql.exec("ROLLBACK");
-      return { httpStatus: 200, body: { status: "ok", already_applied: true } };
-    }
-    if (mutation_id > lastId + 1) {
-      __host.sql.exec("ROLLBACK");
-      return { httpStatus: 409, body: { status: "out_of_order" } };
-    }
-
-    const checkedArgs = __checkArgs(args, desc.params);
-    let result;
-    if (checkedArgs === __BAD) {
-      result = { httpStatus: 400, body: { status: "bad_request" } };
-    } else {
-      __host.sql.exec("SAVEPOINT m_body");
-      try {
-        const val = desc.fn(__host, __viewer, checkedArgs);
-        __host.sql.exec("RELEASE m_body");
-        result = { httpStatus: 200, body: val === undefined ? { status: "ok" } : { status: "ok", result: val } };
-      } catch (err) {
-        __host.sql.exec("ROLLBACK TO m_body");
-        __host.sql.exec("RELEASE m_body");
-        if (err instanceof __NoonNotFound) {
-          result = { httpStatus: 404, body: { status: "not_found" } };
-        } else if (err instanceof __NoonDenied) {
-          result = { httpStatus: 403, body: { status: "denied" } };
-        } else if (err && (err.errcode === 2067 || err.errcode === 1555)) {
-          result = { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
-        } else if (err && err.errcode === 787) {
-          result = { httpStatus: 409, body: { status: "conflict", reason: "foreign_key_violation" } };
-        } else {
-          throw err;
-        }
-      }
-    }
-
-    __host.sql.run(
-      "INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id, last_response_json = excluded.last_response_json",
-      [client_id, mutation_id, JSON.stringify(result)]
-    );
-    __host.sql.exec("COMMIT");
-    return result;
-  } catch (err) {
-    try { __host.sql.exec("ROLLBACK"); } catch {}
-    throw err;
-  }
-}
-"#,
-        );
-
         out
     }
 
@@ -2023,7 +2003,9 @@ impl<'a> JsEmitter<'a> {
             for (pn, _) in &info.params {
                 pnames.push(pn.clone());
             }
+            self.begin_owner(crate::nir::OwnerKind::Derive, &info.name);
             let body = self.nir_body(self.nir.rel_derive_fns[&d_idx], FxCtx::Host, 2);
+            self.end_owner();
             out.push_str(&format!(
                 "function srv_derive_{}({}) {{\n{body}\n}}\n\n",
                 info.name,
@@ -2051,7 +2033,9 @@ impl<'a> JsEmitter<'a> {
                 self.bind_var(pn, pt.clone());
                 pnames.push(pn.clone());
             }
+            self.begin_owner(crate::nir::OwnerKind::Query, &info.name);
             let body = self.nir_body(self.nir.query_fns[&q_idx], FxCtx::Host, 2);
+            self.end_owner();
             self.pop_vars();
             out.push_str(&format!(
                 "function srv_query_{}({}) {{\n{body}\n}}\n\n",
@@ -2064,19 +2048,7 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    fn emit_load_auth_user(&self) -> String {
-        if let Some(u_idx) = self.tir.auth_user {
-            let uname = &self.tir.entities[u_idx].name;
-            let usql = sql_table_name(uname);
-            format!(
-                "export function loadAuthUser(__host, userId) {{\n  return __srvGetRow(__host, {usql:?}, {uname:?}, userId);\n}}\n\n"
-            )
-        } else {
-            "export function loadAuthUser() { return null; }\n\n".to_string()
-        }
-    }
-
-    fn emit_wire_helpers(&self) -> String {
+    fn emit_wire_helpers(&mut self) -> String {
         let mut out = String::new();
         // Fail-closed per-table non-server column allowlist projectors (sorted canonically).
         out.push_str("const __TABLE_PROJECTORS = {\n");
@@ -2185,28 +2157,27 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    default: return v;\n");
         out.push_str("  }\n}\n\n");
 
-        out.push_str("const __TABLE_SQL = {\n");
-        let mut scope_sql_idxs: Vec<usize> = (0..self.tir.scopes.len()).collect();
-        scope_sql_idxs.sort_by(|a, b| self.tir.scopes[*a].name.cmp(&self.tir.scopes[*b].name));
-        for s_idx in scope_sql_idxs {
-            let s = &self.tir.scopes[s_idx];
-            out.push_str(&format!("  {}: {:?},\n", s.name, sql_table_name(&s.name)));
-        }
-        let mut ent_sql_idxs: Vec<usize> = (0..self.tir.entities.len()).collect();
-        ent_sql_idxs.sort_by(|a, b| self.tir.entities[*a].name.cmp(&self.tir.entities[*b].name));
-        for e_idx in ent_sql_idxs {
-            let e = &self.tir.entities[e_idx];
-            out.push_str(&format!("  {}: {:?},\n", e.name, sql_table_name(&e.name)));
+        self.begin_owner(crate::nir::OwnerKind::Seed, "");
+        out.push_str("const __GET_ROW = {\n");
+        let mut tables: Vec<TableRef> = (0..self.tir.scopes.len()).map(TableRef::Scope).collect();
+        tables.extend((0..self.tir.entities.len()).map(TableRef::Entity));
+        tables.sort_by(|a, b| self.tir.table_name(*a).cmp(self.tir.table_name(*b)));
+        for t in tables {
+            let get = self.get_row_js(t, "id");
+            out.push_str(&format!(
+                "  {}: (__host, id) => {get},\n",
+                self.tir.table_name(t)
+            ));
         }
         out.push_str("};\n\n");
+        self.end_owner();
 
         out.push_str("function __resolveSeedVal(__host, v, spec, seedName, pname) {\n");
         out.push_str("  if (v === null || v === undefined || !spec) return v ?? null;\n");
         out.push_str("  switch (spec.k) {\n");
         out.push_str("    case \"table\": {\n");
         out.push_str("      if (typeof v === \"object\" && v !== null && typeof v.id === \"string\") return v;\n");
-        out.push_str("      const sqlTbl = __TABLE_SQL[spec.name];\n");
-        out.push_str("      const row = __srvGetRow(__host, sqlTbl, spec.name, v);\n");
+        out.push_str("      const row = __GET_ROW[spec.name](__host, v);\n");
         out.push_str("      if (!row) throw new Error(`seed \\`${seedName}\\` parameter \\`${pname}\\`: ${spec.name} \\`${v}\\` not found`);\n");
         out.push_str("      return row;\n");
         out.push_str("    }\n");
@@ -2373,6 +2344,7 @@ impl<'a> JsEmitter<'a> {
             let a_idx = self.tir.server_action_by_name[&a.name.name];
             let info = self.tir.server_actions[a_idx].clone();
 
+            self.begin_owner(crate::nir::OwnerKind::ServerAction, &info.name);
             // Emit policy function for this server action.
             out.push_str(&format!(
                 "function policy_action_{}(__host, __viewer, action, __args) {{\n",
@@ -2435,11 +2407,17 @@ impl<'a> JsEmitter<'a> {
                 info.name
             ));
             out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
+            out.push_str("  const __tx = __rt.tx;\n");
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
                 out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
             }
-            let body = self.nir_body(self.nir.action_fns[&a_idx], FxCtx::Action, 2);
+            let fid = self.nir.action_fns[&a_idx];
+            self.begin_tx_body(fid, false);
+            let body = self.nir_body(fid, FxCtx::Action, 2);
+            let decls = self.take_decls();
+            self.tx = None;
+            out.push_str(&decls);
             out.push_str(&body);
             out.push_str("\n}\n\n");
             self.pop_vars();
@@ -2451,22 +2429,17 @@ impl<'a> JsEmitter<'a> {
                 param_specs.push(format!("[{pname:?}, {}]", self.emit_ty_spec(pty)));
                 match pty {
                     Ty::Scope(s_idx) => {
-                        let sname = &self.tir.scopes[*s_idx].name;
-                        let ssql = sql_table_name(sname);
-                        table_resolvers.push(format!(
-                                "{{ name: {pname:?}, table: {sname:?}, sql: {ssql:?}, policy: policy_{sname} }}"
-                            ));
+                        let r = self.resolver_js(TableRef::Scope(*s_idx));
+                        table_resolvers.push(format!("{{ name: {pname:?}, resolve: {r} }}"));
                     }
                     Ty::Entity(e_idx) => {
-                        let ename = &self.tir.entities[*e_idx].name;
-                        let esql = sql_table_name(ename);
-                        table_resolvers.push(format!(
-                                "{{ name: {pname:?}, table: {ename:?}, sql: {esql:?}, policy: policy_{ename} }}"
-                            ));
+                        let r = self.resolver_js(TableRef::Entity(*e_idx));
+                        table_resolvers.push(format!("{{ name: {pname:?}, resolve: {r} }}"));
                     }
                     _ => {}
                 }
             }
+            self.end_owner();
             let ret_spec = self.emit_ty_spec(&info.ret);
             action_entries.push(format!(
                 "  {0}: {{ fn: act_{0}, policy: policy_action_{0}, params: [{1}], resolvers: [{2}], ret: {ret_spec} }},",
@@ -2484,7 +2457,8 @@ impl<'a> JsEmitter<'a> {
         }
         out.push_str("};\n\n");
 
-        out.push_str(
+        self.begin_owner(crate::nir::OwnerKind::System, "");
+        let envelope = self.subst_sql(
             r#"export async function executeServerAction(__host, __viewer, payload, reqOpts = {}) {
   if (!__checkEnvelope(payload, ["schema_version", "action", "args"]) || typeof payload.action !== "string") {
     return { httpStatus: 400, body: { status: "bad_request" } };
@@ -2508,8 +2482,8 @@ impl<'a> JsEmitter<'a> {
     resolvedArgs[pname] = hydrateWireVal(rawArgs[pname], pspec);
   }
   for (const r of desc.resolvers) {
-    const row = __srvGetRow(__host, r.sql, r.table, rawArgs[r.name]);
-    if (!row || !r.policy(__host, __viewer, "read", row)) {
+    const row = r.resolve(__host, __viewer, rawArgs[r.name]);
+    if (row === null) {
       return { httpStatus: 404, body: { status: "not_found" } };
     }
     resolvedArgs[r.name] = row;
@@ -2550,7 +2524,7 @@ impl<'a> JsEmitter<'a> {
         "SELECT token_hash, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
         [__viewer.tokenHash]
       );
-      if (!srow || srow.expires_at <= now || srow.created_at + SESSION_ABSOLUTE_TTL_MS <= now) {
+      if (!srow || srow[2] <= now || srow[1] + SESSION_ABSOLUTE_TTL_MS <= now) {
         if (!desc.policy(__host, null, "call", resolvedArgs)) {
           throw new __NoonDenied();
         }
@@ -2612,7 +2586,7 @@ impl<'a> JsEmitter<'a> {
     }
   }
 
-  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll };
+  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll, tx: { changes: [] } };
   try {
     const rawVal = await desc.fn(actHost, __viewer, resolvedArgs, rt);
     if (txOpen) {
@@ -2651,6 +2625,8 @@ impl<'a> JsEmitter<'a> {
 
 "#,
         );
+        self.end_owner();
+        out.push_str(&envelope);
 
         out
     }
@@ -2683,6 +2659,7 @@ impl<'a> JsEmitter<'a> {
             ));
             out.push_str("  const __viewer = null;\n");
             out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait } = __rt;\n");
+            out.push_str("  const __tx = __rt.tx;\n");
             for (pname, pty, _) in &info.params {
                 self.bind_var(pname, pty.clone());
                 let pspec = self.emit_ty_spec(pty);
@@ -2691,7 +2668,14 @@ impl<'a> JsEmitter<'a> {
                         info.name
                     ));
             }
-            let body = self.nir_body(self.nir.seed_fns[&s_idx], FxCtx::Action, 2);
+            let fid = self.nir.seed_fns[&s_idx];
+            self.begin_owner(crate::nir::OwnerKind::Seed, &info.name);
+            self.begin_tx_body(fid, false);
+            let body = self.nir_body(fid, FxCtx::Action, 2);
+            let decls = self.take_decls();
+            self.tx = None;
+            self.end_owner();
+            out.push_str(&decls);
             out.push_str(&body);
             out.push_str("\n}\n\n");
             self.pop_vars();
@@ -2725,7 +2709,8 @@ impl<'a> JsEmitter<'a> {
         }
         out.push_str("};\n\n");
 
-        out.push_str(
+        self.begin_owner(crate::nir::OwnerKind::System, "");
+        let envelope = self.subst_sql(
             r#"export async function executeSeed(__host, seedName, rawArgs = {}, opts = {}) {
   __host = Object.create(__host, { instant: { value: __host.clock.now() } });
   const desc = typeof seedName === "string" ? seeds[seedName] : null;
@@ -2735,7 +2720,7 @@ impl<'a> JsEmitter<'a> {
   let dbEnv = null;
   if (__host.sql.get("SELECT 1 AS ok FROM sqlite_schema WHERE type = 'table' AND name = 'noon_meta'")) {
     const row = __host.sql.get("SELECT value FROM noon_meta WHERE key = 'env'");
-    if (row) dbEnv = row.value;
+    if (row) dbEnv = row[0];
   }
   if (!desc.isBootstrap && (opts.env === "prod" || dbEnv === "prod")) {
     throw new Error(
@@ -2774,7 +2759,7 @@ impl<'a> JsEmitter<'a> {
     txOpen = true;
   }
   function markAwait() {}
-  const rt = { ensureTx, markAwait };
+  const rt = { ensureTx, markAwait, tx: { changes: [] } };
   try {
     const rawVal = await desc.fn(__host, rt, resolvedArgs);
     if (txOpen) {
@@ -2794,6 +2779,8 @@ impl<'a> JsEmitter<'a> {
 
 "#,
         );
+        self.end_owner();
+        out.push_str(&envelope);
         out
     }
 
@@ -2959,403 +2946,7 @@ impl<'a> JsEmitter<'a> {
             ));
         }
         out.push_str("  return null;\n}\n\n");
-
-        // loadRouteSnapshot(__host, __viewer, matched)
-        out.push_str("export function loadRouteSnapshot(__host, __viewer, matched) {\n");
-        out.push_str("  __host.sql.exec(\"BEGIN DEFERRED\");\n  try {\n");
-        for rp in &self.rir.routes {
-            let route = &self.tir.routes[rp.route_idx];
-            let vname = &rp.view_name;
-            out.push_str(&format!("    if (matched.name === {vname:?}) {{\n"));
-
-            // Hoisted route guards (execute 1x per snapshot transaction!).
-            for (pname, pty) in &route.params {
-                match pty {
-                    Ty::Scope(s_idx) => {
-                        let sname = &self.tir.scopes[*s_idx].name;
-                        let ssql = sql_table_name(sname);
-                        out.push_str(&format!(
-                            "      const __param_{pname} = __srvGetRow(__host, {ssql:?}, {sname:?}, matched.params[{pname:?}]);\n      if (!__param_{pname} || !policy_{sname}(__host, __viewer, \"read\", __param_{pname})) {{ __host.sql.exec(\"COMMIT\"); return {{ status: \"not_found\" }}; }}\n"
-                        ));
-                    }
-                    Ty::Entity(e_idx) => {
-                        let ename = &self.tir.entities[*e_idx].name;
-                        let esql = sql_table_name(ename);
-                        out.push_str(&format!(
-                            "      const __param_{pname} = __srvGetRow(__host, {esql:?}, {ename:?}, matched.params[{pname:?}]);\n      if (!__param_{pname} || !policy_{ename}(__host, __viewer, \"read\", __param_{pname})) {{ __host.sql.exec(\"COMMIT\"); return {{ status: \"not_found\" }}; }}\n"
-                        ));
-                    }
-                    _ => {
-                        out.push_str(&format!(
-                            "      const __param_{pname} = matched.params[{pname:?}];\n"
-                        ));
-                    }
-                }
-            }
-
-            out.push_str("      const slices = {};\n      const aggregates = {};\n");
-            for slice in &rp.slices {
-                let slice_sql_tbl = sql_table_name(&slice.table_name);
-                out.push_str("      {\n");
-                let mut bind_items: Vec<String> = Vec::new();
-                let mut has_scope_val_guard = false;
-                let mut scope_id_expr: Option<String> = None;
-
-                if let Some(pk) = &slice.pk_param {
-                    bind_items.push(format!("matched.params[{pk:?}]"));
-                } else if let Some(binding) = &slice.scope_binding {
-                    match binding {
-                        SliceScopeBinding::RouteParam { param_name } => {
-                            let s = format!("matched.params[{param_name:?}]");
-                            scope_id_expr = Some(s.clone());
-                            bind_items.push(s);
-                        }
-                        SliceScopeBinding::Val { val, scope_idx } => {
-                            let sc_name = &self.tir.scopes[*scope_idx].name;
-                            let sc_sql = sql_table_name(sc_name);
-                            let val_js = self.emit_sql_val_raw_js(val);
-                            out.push_str(&format!(
-                                "        const __scRow = __srvGetRow(__host, {sc_sql:?}, {sc_name:?}, idOf({val_js}));\n"
-                            ));
-                            match &slice.kind {
-                                RouteSliceKind::Rows => {
-                                    out.push_str(&format!(
-                                        "        if (!__scRow || !policy_{sc_name}(__host, __viewer, \"read\", __scRow)) {{\n          slices[{:?}] = [];\n        }} else {{\n",
-                                        slice.table_name
-                                    ));
-                                }
-                                RouteSliceKind::Count {
-                                    derive_name,
-                                    arg_vals,
-                                    ..
-                                } => {
-                                    let mut kparts = vec![format!("{derive_name:?}")];
-                                    for av in arg_vals {
-                                        kparts.push(format!(
-                                            "idOf({})",
-                                            self.emit_sql_val_raw_js(av)
-                                        ));
-                                    }
-                                    out.push_str(&format!(
-                                        "        if (!__scRow || !policy_{sc_name}(__host, __viewer, \"read\", __scRow)) {{\n          aggregates[[{}].join(\":\")] = 0;\n        }} else {{\n",
-                                        kparts.join(", ")
-                                    ));
-                                }
-                            }
-                            has_scope_val_guard = true;
-                            scope_id_expr = Some("__scRow.id".to_string());
-                            bind_items.push("__scRow.id".to_string());
-                        }
-                    }
-                }
-                for wb in &slice.where_binds {
-                    bind_items.push(self.emit_sql_val_bind_js(wb));
-                }
-                let bind_args = format!("[{}]", bind_items.join(", "));
-                let ind = if has_scope_val_guard {
-                    "          "
-                } else {
-                    "        "
-                };
-
-                match &slice.kind {
-                    RouteSliceKind::Rows => {
-                        let needs_row_policy_filter = match slice.table {
-                            TableRef::Scope(_) => slice.pk_param.is_none(),
-                            TableRef::Entity(e_idx) => {
-                                if slice.pk_param.is_some() {
-                                    false
-                                } else if slice.scope_binding.is_some() {
-                                    self.tir.entities[e_idx].has_policy
-                                } else {
-                                    true
-                                }
-                            }
-                            _ => false,
-                        };
-                        out.push_str(&format!(
-                            "{ind}const __raw = __host.sql.all({:?}, {bind_args});\n",
-                            slice.sql
-                        ));
-                        out.push_str(&format!("{ind}const __outRows = [];\n"));
-                        out.push_str(&format!("{ind}for (const r of __raw) {{\n"));
-                        if needs_row_policy_filter {
-                            out.push_str(&format!(
-                                "{ind}  const __fullRow = __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id);\n{ind}  if (!__fullRow || !policy_{}(__host, __viewer, \"read\", __fullRow)) continue;\n",
-                                slice.table_name, slice.table_name
-                            ));
-                        }
-                        out.push_str(&format!(
-                            "{ind}  const __obj = {{ ...r, __noon_table: {:?} }};\n",
-                            slice.table_name
-                        ));
-                        for tag_name in &slice.joined_tags {
-                            let t_idx = self.tir.tag_by_name[tag_name];
-                            if self.tir.tags[t_idx].has_policy {
-                                out.push_str(&format!(
-                                    "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name}) && policy_{tag_name}(__host, __viewer, \"read\", r.id, __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id));\n",
-                                    slice.table_name
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "{ind}  __obj.has_{tag_name} = Boolean(r.has_{tag_name});\n"
-                                ));
-                            }
-                        }
-                        for (comp_name, comp_cols) in &slice.joined_components {
-                            let c_idx = self.tir.component_by_name[comp_name];
-                            let c_sql = sql_table_name(comp_name);
-                            let comp_info = &self.tir.components[c_idx];
-                            let fields: Vec<String> = comp_cols
-                                .iter()
-                                .map(|c| {
-                                    let cty = comp_info
-                                        .columns
-                                        .iter()
-                                        .find(|ci| &ci.name == c)
-                                        .map(|ci| &ci.ty);
-                                    match cty {
-                                        Some(Ty::Bool) => format!("{c}: Boolean(r.{c_sql}_{c})"),
-                                        Some(Ty::Option(inner))
-                                            if matches!(inner.as_ref(), Ty::Bool) =>
-                                        {
-                                            format!(
-                                                "{c}: r.{c_sql}_{c} === null ? null : Boolean(r.{c_sql}_{c})"
-                                            )
-                                        }
-                                        _ => format!("{c}: r.{c_sql}_{c}"),
-                                    }
-                                })
-                                .collect();
-                            let present_cond = if comp_info.has_policy {
-                                format!(
-                                    "Boolean(r.__has_{comp_name}) && policy_{comp_name}(__host, __viewer, \"read\", r.id, __srvGetComp(__host, {c_sql:?}, {comp_name:?}, r.id))"
-                                )
-                            } else {
-                                format!("Boolean(r.__has_{comp_name})")
-                            };
-                            out.push_str(&format!(
-                                "{ind}  __obj.__comp_{comp_name} = ({present_cond}) ? {{ {} }} : null;\n",
-                                fields.join(", ")
-                            ));
-                        }
-                        for col in self.tir.table_columns(slice.table) {
-                            if !slice.projected_columns.contains(&col.name) {
-                                continue;
-                            }
-                            match &col.ty {
-                                Ty::Bool => {
-                                    out.push_str(&format!(
-                                        "{ind}  __obj.{0} = Boolean(r.{0});\n",
-                                        col.name
-                                    ));
-                                }
-                                Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool) => {
-                                    out.push_str(&format!(
-                                        "{ind}  __obj.{0} = r.{0} === null ? null : Boolean(r.{0});\n",
-                                        col.name
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-                        out.push_str(&format!("{ind}  __outRows.push(__obj);\n"));
-                        out.push_str(&format!("{ind}}}\n"));
-                        out.push_str(&format!(
-                            "{ind}slices[{:?}] = __outRows;\n",
-                            slice.table_name
-                        ));
-                    }
-                    RouteSliceKind::Count {
-                        derive_name,
-                        arg_vals,
-                        policy_filtered,
-                        residual_filtered,
-                        rq_span,
-                        derive_params,
-                        ..
-                    } => {
-                        let mut kparts = vec![format!("{derive_name:?}")];
-                        for av in arg_vals {
-                            kparts.push(format!("idOf({})", self.emit_sql_val_raw_js(av)));
-                        }
-                        out.push_str(&format!(
-                            "{ind}const __aggKey = [{}].join(\":\");\n",
-                            kparts.join(", ")
-                        ));
-                        if !*policy_filtered && !*residual_filtered {
-                            // Unconditional/hoisted read policy: check table policy once if needed.
-                            let needs_once_policy = match slice.table {
-                                TableRef::Scope(_) => true,
-                                TableRef::Entity(e_idx) => {
-                                    self.tir.entities[e_idx].has_policy
-                                        || self.tir.entities[e_idx].scope.is_none()
-                                }
-                                _ => false,
-                            };
-                            if needs_once_policy {
-                                let target_arg = if let Some(sc_id) = &scope_id_expr {
-                                    format!("{{ _scope: {sc_id} }}")
-                                } else {
-                                    "null".to_string()
-                                };
-                                out.push_str(&format!(
-                                    "{ind}if (!policy_{}(__host, __viewer, \"read\", {target_arg})) {{\n{ind}  aggregates[__aggKey] = 0;\n{ind}}} else {{\n{ind}  const __cntRow = __host.sql.get({:?}, {bind_args});\n{ind}  aggregates[__aggKey] = __cntRow ? Number(__cntRow.count) : 0;\n{ind}}}\n",
-                                    slice.table_name, slice.sql
-                                ));
-                            } else {
-                                out.push_str(&format!(
-                                    "{ind}const __cntRow = __host.sql.get({:?}, {bind_args});\n{ind}aggregates[__aggKey] = __cntRow ? Number(__cntRow.count) : 0;\n",
-                                    slice.sql
-                                ));
-                            }
-                        } else {
-                            // Policy-filtered and/or residual-filtered count: evaluate per-row on server,
-                            // emit ONLY the scalar integer on the wire.
-                            out.push_str(&format!(
-                                "{ind}const __raw = __host.sql.all({:?}, {bind_args});\n{ind}let __cnt = 0;\n",
-                                slice.sql
-                            ));
-                            // Bind derive parameters for residual `.where` evaluation if needed.
-                            if *residual_filtered {
-                                self.push_vars();
-                                for ((pname, pty), av) in derive_params.iter().zip(arg_vals.iter())
-                                {
-                                    let val_js = self.emit_sql_val_raw_js(av);
-                                    out.push_str(&format!("{ind}const __dp_{pname} = {val_js};\n"));
-                                    self.bind_var(pname, pty.clone());
-                                }
-                            }
-                            out.push_str(&format!("{ind}for (const r of __raw) {{\n"));
-                            out.push_str(&format!(
-                                "{ind}  const __fullRow = __srvGetRow(__host, {slice_sql_tbl:?}, {:?}, r.id);\n",
-                                slice.table_name
-                            ));
-                            if *policy_filtered {
-                                out.push_str(&format!(
-                                    "{ind}  if (!__fullRow || !policy_{}(__host, __viewer, \"read\", __fullRow)) continue;\n",
-                                    slice.table_name
-                                ));
-                            } else {
-                                out.push_str(&format!("{ind}  if (!__fullRow) continue;\n"));
-                            }
-                            if *residual_filtered
-                                && let Some(span) = rq_span
-                                && let Some(rq) = self.tir.relational_queries.get(span).cloned()
-                            {
-                                let row_ty = self.tir.table_ty(slice.table);
-                                for (pname, _) in derive_params {
-                                    out.push_str(&format!(
-                                        "{ind}  const {pname} = __dp_{pname};\n"
-                                    ));
-                                }
-                                for &wf in &rq.source.with_filters {
-                                    match wf {
-                                        TableRef::Tag(t_idx) => {
-                                            let tname = &self.tir.tags[t_idx].name;
-                                            let tsql = sql_table_name(tname);
-                                            if self.tir.tags[t_idx].has_policy {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (!(__srvHasTag(__host, {tsql:?}, r.id) && policy_{tname}(__host, __viewer, \"read\", r.id, __fullRow))) continue;\n"
-                                                ));
-                                            } else {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (!__srvHasTag(__host, {tsql:?}, r.id)) continue;\n"
-                                                ));
-                                            }
-                                        }
-                                        TableRef::Component(c_idx) => {
-                                            let cname = &self.tir.components[c_idx].name;
-                                            let csql = sql_table_name(cname);
-                                            if self.tir.components[c_idx].has_policy {
-                                                out.push_str(&format!(
-                                                    "{ind}  const __c_{cname} = __srvGetComp(__host, {csql:?}, {cname:?}, r.id);\n{ind}  if (!(__c_{cname} !== null && policy_{cname}(__host, __viewer, \"read\", r.id, __c_{cname}))) continue;\n"
-                                                ));
-                                            } else {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (__srvGetComp(__host, {csql:?}, {cname:?}, r.id) === null) continue;\n"
-                                                ));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                for &wof in &rq.source.without_filters {
-                                    match wof {
-                                        TableRef::Tag(t_idx) => {
-                                            let tname = &self.tir.tags[t_idx].name;
-                                            let tsql = sql_table_name(tname);
-                                            if self.tir.tags[t_idx].has_policy {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (__srvHasTag(__host, {tsql:?}, r.id) && policy_{tname}(__host, __viewer, \"read\", r.id, __fullRow)) continue;\n"
-                                                ));
-                                            } else {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (__srvHasTag(__host, {tsql:?}, r.id)) continue;\n"
-                                                ));
-                                            }
-                                        }
-                                        TableRef::Component(c_idx) => {
-                                            let cname = &self.tir.components[c_idx].name;
-                                            let csql = sql_table_name(cname);
-                                            if self.tir.components[c_idx].has_policy {
-                                                out.push_str(&format!(
-                                                    "{ind}  const __c_{cname} = __srvGetComp(__host, {csql:?}, {cname:?}, r.id);\n{ind}  if (__c_{cname} !== null && policy_{cname}(__host, __viewer, \"read\", r.id, __c_{cname})) continue;\n"
-                                                ));
-                                            } else {
-                                                out.push_str(&format!(
-                                                    "{ind}  if (__srvGetComp(__host, {csql:?}, {cname:?}, r.id) !== null) continue;\n"
-                                                ));
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                for st in &rq.stages {
-                                    if let RelStage::Where { params, cond, .. } = st {
-                                        let rp_name =
-                                            params.first().map(String::as_str).unwrap_or("__r");
-                                        self.push_vars();
-                                        self.bind_var(rp_name, row_ty.clone());
-                                        let c_js = self.emit_expr(cond);
-                                        self.pop_vars();
-                                        out.push_str(&format!(
-                                            "{ind}  if (!(({rp_name}) => ({c_js}))(__fullRow)) continue;\n"
-                                        ));
-                                    }
-                                }
-                            }
-                            if *residual_filtered {
-                                self.pop_vars();
-                            }
-                            out.push_str(&format!("{ind}  __cnt += 1;\n"));
-                            out.push_str(&format!("{ind}}}\n"));
-                            out.push_str(&format!("{ind}aggregates[__aggKey] = __cnt;\n"));
-                        }
-                    }
-                }
-                if has_scope_val_guard {
-                    out.push_str("        }\n");
-                }
-                out.push_str("      }\n");
-            }
-
-            let viewer_stmt = if let Some(u_idx) = self.tir.auth_user {
-                let uname = &self.tir.entities[u_idx].name;
-                format!(
-                    "      const __snapViewer = __viewer && __viewer.user && policy_{uname}(__host, __viewer, \"read\", __viewer.user) ? __TABLE_PROJECTORS[{uname:?}](__viewer.user) : null;\n"
-                )
-            } else {
-                "      const __snapViewer = null;\n".to_string()
-            };
-            out.push_str(&viewer_stmt);
-            out.push_str("      __host.sql.exec(\"COMMIT\");\n");
-            out.push_str("      return { status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices, aggregates, viewer: __snapViewer };\n");
-            out.push_str("    }\n");
-        }
-        out.push_str("    __host.sql.exec(\"COMMIT\");\n    return { status: \"not_found\" };\n");
-        out.push_str("  } catch (err) {\n    try { __host.sql.exec(\"ROLLBACK\"); } catch {}\n    throw err;\n  }\n}\n\n");
-
+        out.push_str(&self.emit_route_loads());
         out
     }
 
@@ -3579,14 +3170,4 @@ impl<'a> JsEmitter<'a> {
 
 pub(super) fn js_ident(name: &str) -> String {
     name.replace('?', "$q")
-}
-
-fn bool_col_names(cols: &[ColumnInfo]) -> Vec<String> {
-    cols.iter()
-        .filter(|c| {
-            matches!(c.ty, Ty::Bool)
-                || matches!(&c.ty, Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool))
-        })
-        .map(|c| format!("{:?}", c.name))
-        .collect()
 }

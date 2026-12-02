@@ -1,0 +1,24 @@
+seed 3
+clock 1700000000000
+
+run_seed Demo as demo
+
+client alice as $demo.alice
+client anon as public
+
+# Three projects, two of them Alice's: the viewer statement, BEGIN DEFERRED,
+# the slice joined from her memberships, COMMIT.
+connect alice /
+assert statements alice == 4
+dom alice
+
+# Two hundred projects: the same four statements and the same two projects.
+sql INSERT INTO project(id, title) WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 197) SELECT printf('p%03d', i), 'Other ' || i FROM n
+connect alice /
+assert statements alice == 4
+dom alice
+
+# A public request runs the same slice statement with no viewer: no rows.
+connect anon /
+assert statements anon == 3
+dom anon

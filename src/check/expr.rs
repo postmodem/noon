@@ -3930,6 +3930,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             .entry(tref)
             .or_default()
             .insert(col.name.clone());
+        if self.tir.auth_user.map(TableRef::Entity) == Some(tref) {
+            self.tir.auth_read_columns.insert(col.name.clone());
+        }
         match col.modifier {
             ast::ColumnModifier::Server if !self.kind.allows_server_reads() => {
                 self.error(

@@ -1,0 +1,666 @@
+//! Server rendering: prints each view template as string concatenation.
+//!
+//! Runs of static markup merge into one string literal; holes are escaped at
+//! run time only when their type can contain `&`, `<`, `>`, `"`, or `'`.
+//! Views read a `SliceReader` over the route load's slice rows.
+
+use super::js::JsEmitter;
+use super::nir_js::FxCtx;
+use crate::ast;
+use crate::nir::*;
+use crate::nir_interp::json_string;
+use crate::nir_view::{escape_html, escape_textarea, folded_str, join_classes, ssr_specialize};
+use crate::tir::Ty;
+
+/// A piece of output: markup known at compile time or a JS expression.
+enum Piece {
+    Static(String),
+    /// `string` when the expression always evaluates to a JS string.
+    Js {
+        code: String,
+        string: bool,
+    },
+}
+
+struct Ssr<'e, 'a> {
+    js: &'e mut JsEmitter<'a>,
+    out: String,
+    pending: Vec<Piece>,
+    ind: usize,
+    next_tmp: usize,
+}
+
+pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
+    let prev_vc = js.in_view_or_compute;
+    let prev_ssr = js.ssr;
+    js.in_view_or_compute = true;
+    js.ssr = true;
+
+    let mut out = String::new();
+    let views = js.nir.views.clone();
+    for v in &views {
+        let mut pnames = vec!["__store".to_string()];
+        pnames.extend(v.params.iter().map(|(n, _)| n.clone()));
+        out.push_str(&format!(
+            "function ssr_{}({}) {{\n  let __out = \"\";\n",
+            v.name,
+            pnames.join(", ")
+        ));
+        let mut s = Ssr::new(js, 2);
+        s.nodes(&v.nodes);
+        s.flush();
+        out.push_str(&s.out);
+        out.push_str("  return __out;\n}\n\n");
+    }
+
+    out.push_str("export function renderRouteSSR(matched, snap) {\n");
+    out.push_str("  const __store = new SliceReader(snap, INITIAL_RESOURCES);\n");
+    let mut routes: Vec<ast::RouteDecl> = js
+        .tir
+        .ast
+        .items
+        .iter()
+        .filter_map(|item| match &item.kind {
+            ast::ItemKind::Route(r) => Some(r.clone()),
+            _ => None,
+        })
+        .collect();
+    routes.sort_by_key(|r| crate::check::route_specificity_key(&r.path));
+    for r in &routes {
+        let vname = &r.view.name;
+        let v_idx = js.tir.view_by_name[vname];
+        let r_idx = js.tir.route_by_view[&v_idx];
+        let params = js.tir.routes[r_idx].params.clone();
+
+        out.push_str(&format!("  if (matched.name === {vname:?}) {{\n"));
+        out.push_str("    if (snap.status !== \"ok\") {\n      let __out = \"\";\n");
+        if let Some(t) = js.nir.not_found.get(&r_idx).cloned() {
+            let mut s = Ssr::new(js, 6);
+            s.nodes(&t.nodes);
+            s.flush();
+            out.push_str(&s.out);
+        }
+        out.push_str("      return __out;\n    }\n");
+
+        let mut call_args = vec!["__store".to_string()];
+        for (pn, pt) in &params {
+            match pt {
+                Ty::Scope(i) => {
+                    let n = &js.tir.scopes[*i].name;
+                    call_args.push(format!("__store.getRow({n:?}, matched.params[{pn:?}])"));
+                }
+                Ty::Entity(i) => {
+                    let n = &js.tir.entities[*i].name;
+                    call_args.push(format!("__store.getRow({n:?}, matched.params[{pn:?}])"));
+                }
+                _ => call_args.push(format!("matched.params[{pn:?}]")),
+            }
+        }
+        out.push_str(&format!(
+            "    return ssr_{vname}({});\n  }}\n",
+            call_args.join(", ")
+        ));
+    }
+    out.push_str("  return \"\";\n}\n\n");
+
+    js.ssr = prev_ssr;
+    js.in_view_or_compute = prev_vc;
+    out
+}
+
+/// Whether values of `ty` print as text without escaping.
+fn escape_free(tir: &crate::tir::TirProgram, ty: &Type) -> bool {
+    match ty {
+        Type::Int | Type::Float | Type::Bool | Type::Instant | Type::OrderKey => true,
+        Type::Enum(e) => tir.enums[*e].is_unit,
+        _ => false,
+    }
+}
+
+/// Whether values of `ty` are JS strings at run time.
+fn is_js_string(tir: &crate::tir::TirProgram, ty: &Type) -> bool {
+    match ty {
+        Type::String | Type::OrderKey | Type::Id(_) | Type::Route => true,
+        Type::Enum(e) => tir.enums[*e].is_unit,
+        _ => false,
+    }
+}
+
+impl<'e, 'a> Ssr<'e, 'a> {
+    fn new(js: &'e mut JsEmitter<'a>, ind: usize) -> Self {
+        Ssr {
+            js,
+            out: String::new(),
+            pending: Vec::new(),
+            ind,
+            next_tmp: 0,
+        }
+    }
+
+    fn markup(&mut self, s: &str) {
+        if let Some(Piece::Static(p)) = self.pending.last_mut() {
+            p.push_str(s);
+        } else if !s.is_empty() {
+            self.pending.push(Piece::Static(s.to_string()));
+        }
+    }
+
+    /// Appends the pending pieces to `__out` in one statement.
+    fn flush(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let n = self.pending.len();
+        let parts: Vec<String> = std::mem::take(&mut self.pending)
+            .into_iter()
+            .enumerate()
+            .map(|(i, p)| match p {
+                Piece::Static(s) => json_string(&s),
+                Piece::Js { code, string } if i == 0 && n > 1 && !string => {
+                    format!("String({code})")
+                }
+                Piece::Js { code, .. } => code,
+            })
+            .collect();
+        let pad = " ".repeat(self.ind);
+        self.out
+            .push_str(&format!("{pad}__out += {};\n", parts.join(" + ")));
+    }
+
+    fn line(&mut self, s: &str) {
+        self.flush();
+        let pad = " ".repeat(self.ind);
+        self.out.push_str(&format!("{pad}{s}\n"));
+    }
+
+    fn tmp(&mut self) -> String {
+        self.next_tmp += 1;
+        format!("__s{}", self.next_tmp)
+    }
+
+    /// A fragment as one JS expression, as server rendering evaluates it.
+    fn value(&mut self, f: &Function) -> String {
+        let g = ssr_specialize(self.js.tir, self.js.nir, f);
+        if let [Stmt::Return(Some(v))] = g.body.as_slice() {
+            return self.js.nir_expr(&g, v, FxCtx::Store);
+        }
+        let body = self.js.nir_fn_stmts(&g, FxCtx::Store, 2);
+        format!("(() => {{\n{body}}})()")
+    }
+
+    /// The literal a fragment folds to under server rendering.
+    fn literal(&self, f: &Function) -> Option<Value> {
+        let g = ssr_specialize(self.js.tir, self.js.nir, f);
+        match g.body.as_slice() {
+            [Stmt::Return(Some(v))] => v.as_lit().cloned(),
+            _ => None,
+        }
+    }
+
+    /// Text pieces of a fragment's value, escaped as its type requires.
+    fn text(&mut self, f: &Function) {
+        let g = ssr_specialize(self.js.tir, self.js.nir, f);
+        if let [Stmt::Return(Some(v))] = g.body.as_slice() {
+            let v = v.clone();
+            self.text_expr(&g, &v);
+            return;
+        }
+        let code = self.value(f);
+        self.text_code(code, &g.ret);
+    }
+
+    fn text_code(&mut self, code: String, ty: &Type) {
+        let tir = self.js.tir;
+        if escape_free(tir, ty) {
+            let string = is_js_string(tir, ty);
+            self.pending.push(Piece::Js { code, string });
+        } else {
+            self.pending.push(Piece::Js {
+                code: format!("escapeHtml({code})"),
+                string: true,
+            });
+        }
+    }
+
+    fn text_expr(&mut self, f: &Function, e: &Expr) {
+        match &e.kind {
+            ExprKind::Lit(Value::Str(s)) => self.markup(&escape_html(s)),
+            ExprKind::Op(Op::StrConcat, parts) => {
+                for p in parts {
+                    self.text_expr(f, p);
+                }
+            }
+            ExprKind::Op(Op::ToText(k), args) => match k {
+                TextKind::Int | TextKind::Float | TextKind::Bool => {
+                    let code = self.js.nir_expr(f, &args[0], FxCtx::Store);
+                    self.pending.push(Piece::Js {
+                        code,
+                        string: false,
+                    });
+                }
+                TextKind::UnitEnum(_) => {
+                    let code = self.js.nir_expr(f, &args[0], FxCtx::Store);
+                    self.pending.push(Piece::Js { code, string: true });
+                }
+                TextKind::Str => self.text_expr(f, &args[0]),
+            },
+            _ => {
+                let code = self.js.nir_expr(f, e, FxCtx::Store);
+                self.text_code(code, &e.ty);
+            }
+        }
+    }
+
+    fn nodes(&mut self, nodes: &[TNode]) {
+        for n in nodes {
+            self.node(n);
+        }
+    }
+
+    /// Nodes inside a JS block at one more indent level.
+    fn block(&mut self, open: &str, nodes: &[TNode]) {
+        self.line(open);
+        self.ind += 2;
+        self.nodes(nodes);
+        self.flush();
+        self.ind -= 2;
+    }
+
+    fn node(&mut self, n: &TNode) {
+        match n {
+            TNode::Static(s) => self.markup(s),
+            TNode::Text { value, .. } => self.text(value),
+            TNode::Local {
+                name,
+                mutable,
+                value,
+                ..
+            } => {
+                let v = self.value(value);
+                let kw = if *mutable { "let" } else { "const" };
+                self.line(&format!("{kw} {name} = {v};"));
+            }
+            TNode::Element(el) => self.element(el),
+            TNode::Region { region, marker, .. } => {
+                self.region(region);
+                if *marker {
+                    self.markup(crate::nir_view::MARKER);
+                }
+            }
+            TNode::List { list, .. } => {
+                self.list(list);
+                self.markup(crate::nir_view::MARKER);
+            }
+            TNode::Child { view, args, .. } => {
+                let mut xs = vec!["__store".to_string()];
+                for a in args {
+                    match a {
+                        Some(f) => xs.push(self.value(f)),
+                        None => xs.push("null".into()),
+                    }
+                }
+                self.pending.push(Piece::Js {
+                    code: format!("ssr_{view}({})", xs.join(", ")),
+                    string: true,
+                });
+            }
+        }
+    }
+
+    fn region(&mut self, r: &Region) {
+        match r {
+            Region::If {
+                cond,
+                negate,
+                then_nodes,
+                else_nodes,
+            } => {
+                let c = self.value(cond);
+                let test = if *negate { format!("!({c})") } else { c };
+                self.block(&format!("if ({test}) {{"), then_nodes);
+                if else_nodes.is_empty() {
+                    self.line("}");
+                } else {
+                    self.block("} else {", else_nodes);
+                    self.line("}");
+                }
+            }
+            Region::Case {
+                subject,
+                arms,
+                default,
+                ..
+            } => {
+                let subj = self.tmp();
+                let sty = subject.ret.clone();
+                let v = self.value(subject);
+                self.line("{");
+                self.ind += 2;
+                self.line(&format!("const {subj} = {v};"));
+                let mut first = true;
+                for arm in arms {
+                    let conds: Vec<String> = arm
+                        .pats
+                        .iter()
+                        .map(|p| self.js.pat_cond(&subj, &sty, p))
+                        .collect();
+                    let kw = if first { "if" } else { "} else if" };
+                    first = false;
+                    self.line(&format!("{kw} ({}) {{", conds.join(" || ")));
+                    self.ind += 2;
+                    for (name, ty, op) in &arm.bindings {
+                        let proj = self.projection(&subj, &sty, ty, op);
+                        self.line(&format!("const {name} = {proj};"));
+                    }
+                    self.nodes(&arm.nodes);
+                    self.flush();
+                    self.ind -= 2;
+                }
+                if let Some(d) = default {
+                    if first {
+                        self.block("{", d);
+                    } else {
+                        self.block("} else {", d);
+                    }
+                    self.line("}");
+                } else if !first {
+                    self.line("}");
+                }
+                self.ind -= 2;
+                self.line("}");
+            }
+        }
+    }
+
+    /// `op` applied to the case subject named `subj`.
+    fn projection(&mut self, subj: &str, sty: &Type, ty: &Type, op: &Op) -> String {
+        let f = Function {
+            name: "__case".into(),
+            origin: FnOrigin::Fragment,
+            params: vec![0],
+            locals: vec![Local {
+                name: subj.to_string(),
+                ty: sty.clone(),
+                mutable: false,
+            }],
+            ret: ty.clone(),
+            body: Vec::new(),
+        };
+        let e = Expr::op(ty.clone(), op.clone(), vec![Expr::local(sty.clone(), 0)]);
+        self.js.nir_expr(&f, &e, FxCtx::Store)
+    }
+
+    fn list(&mut self, l: &TList) {
+        match l {
+            TList::Each {
+                list, var, body, ..
+            } => {
+                let coll = self.value(list);
+                let v = var.clone().unwrap_or_else(|| "__item".into());
+                self.block(&format!("for (const {v} of {coll}) {{"), body);
+                self.line("}");
+            }
+            TList::Every {
+                entity,
+                components,
+                scope,
+                with,
+                without,
+                order,
+                bindings,
+                body,
+            } => {
+                let tir = self.js.tir;
+                let ename = tir.entities[*entity].name.clone();
+                let mut conds = Vec::new();
+                if let Some(sc) = scope {
+                    let s = self.value(sc);
+                    conds.push(format!(
+                        "(__row._scope === undefined || __row._scope === idOf({s}))"
+                    ));
+                }
+                for comp in components {
+                    conds.push(format!(
+                        "__row.__comp_{} != null",
+                        tir.components[*comp].name
+                    ));
+                }
+                for (t, negate) in with
+                    .iter()
+                    .map(|t| (t, false))
+                    .chain(without.iter().map(|t| (t, true)))
+                {
+                    let c = match t {
+                        crate::tir::TableRef::Tag(i) => {
+                            let tag = &tir.tags[*i];
+                            if tag.tier == ast::TagTier::Client {
+                                "false".to_string()
+                            } else {
+                                format!("Boolean(__row.has_{})", tag.name)
+                            }
+                        }
+                        crate::tir::TableRef::Component(i) => {
+                            format!("__row.__comp_{} != null", tir.components[*i].name)
+                        }
+                        _ => continue,
+                    };
+                    conds.push(if negate { format!("!({c})") } else { c });
+                }
+                let filter = if conds.is_empty() {
+                    "true".to_string()
+                } else {
+                    conds.join(" && ")
+                };
+                self.line("{");
+                self.ind += 2;
+                self.line(&format!(
+                    "const __everyRows = __store.getRows({ename:?}).filter((__row) => {filter});"
+                ));
+                match order {
+                    Some((param, key)) => {
+                        let k = self.value(key);
+                        self.line(&format!(
+                            "__everyRows.sort((__a, __b) => {{ const __kf = ({param}) => ({k}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return 1; else if (__vb == null) return -1; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c; }} }} return strCmp(__a.id, __b.id); }});"
+                        ));
+                    }
+                    None => self.line("__everyRows.sort((__a, __b) => strCmp(__a.id, __b.id));"),
+                }
+                self.line("for (const __row of __everyRows) {");
+                self.ind += 2;
+                for (i, b) in bindings.iter().enumerate() {
+                    let Some(b) = b else { continue };
+                    if i == 0 {
+                        self.line(&format!("const {b} = __row;"));
+                    } else if let Some(c) = components.get(i - 1) {
+                        let cname = &self.js.tir.components[*c].name;
+                        self.line(&format!("const {b} = __row.__comp_{cname};"));
+                    }
+                }
+                self.nodes(body);
+                self.flush();
+                self.ind -= 2;
+                self.line("}");
+                self.ind -= 2;
+                self.line("}");
+            }
+        }
+    }
+
+    fn element(&mut self, el: &TElement) {
+        self.markup(&format!("<{}", el.tag));
+        self.class(&el.class);
+        for a in &el.attrs {
+            match a {
+                TAttr::Static(name, v) => self.markup(&format!(" {name}=\"{}\"", escape_html(v))),
+                TAttr::Dynamic { name, value, .. } => {
+                    self.markup(&format!(" {name}=\""));
+                    self.text(value);
+                    self.markup("\"");
+                }
+                TAttr::Disabled { cond, .. } => match self.literal(cond) {
+                    Some(Value::Bool(true)) => self.markup(" disabled"),
+                    Some(Value::Bool(false)) => {}
+                    _ => {
+                        let c = self.value(cond);
+                        self.line(&format!("if ({c}) __out += \" disabled\";"));
+                    }
+                },
+            }
+        }
+        self.markup(">");
+        match &el.content {
+            TContent::Void => {}
+            TContent::TextArea { value, .. } => {
+                if let Some(f) = value {
+                    match folded_str(&ssr_specialize(self.js.tir, self.js.nir, f)) {
+                        Some(s) => {
+                            let m = escape_textarea(s);
+                            self.markup(&m);
+                        }
+                        None => {
+                            let v = self.value(f);
+                            self.pending.push(Piece::Js {
+                                code: format!("escapeTextarea({v})"),
+                                string: true,
+                            });
+                        }
+                    }
+                }
+                self.markup("</textarea>");
+            }
+            TContent::Children(nodes) => {
+                self.nodes(nodes);
+                self.markup(&format!("</{}>", el.tag));
+            }
+        }
+    }
+
+    fn class(&mut self, c: &TClass) {
+        let (prefix, style, args) = match c {
+            TClass::None => return,
+            TClass::Static(s) => {
+                self.markup(&format!(" class=\"{}\"", escape_html(s)));
+                return;
+            }
+            TClass::Style {
+                prefix,
+                style,
+                args,
+                ..
+            } => (prefix, *style, args),
+        };
+        let entry = self.js.nir.styles[style].clone();
+        let StyleClasses::Table(table) = &entry.classes else {
+            // A style whose classes are computed at run time.
+            let mut xs = Vec::new();
+            for a in args {
+                xs.push(self.value(a));
+            }
+            let call = format!("style_{}({})", entry.name, xs.join(", "));
+            let joined = if prefix.is_empty() {
+                call
+            } else {
+                format!(
+                    "[{}, {call}].filter(Boolean).join(\" \")",
+                    json_string(prefix)
+                )
+            };
+            self.line(&format!(
+                "{{ const __c = {joined}; if (__c) __out += ` class=\"${{escapeHtml(__c)}}\"`; }}"
+            ));
+            return;
+        };
+        let st = self.js.tir.styles.style_by_name[&entry.name];
+        let ptys: Vec<Ty> = self.js.tir.styles.styles[st]
+            .params
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect();
+        // The table index, folded when every argument is known.
+        let mut idx: Option<usize> = Some(0);
+        let mut idx_js = String::new();
+        for (i, (a, pty)) in args.iter().zip(&ptys).enumerate() {
+            let radix = match pty {
+                Ty::Enum(e) => self.js.tir.enums[*e].variants.len(),
+                _ => 2,
+            };
+            let lit = self.literal(a);
+            let digit = match (&lit, pty) {
+                (Some(Value::Bool(b)), _) => Some(usize::from(*b)),
+                (Some(Value::Variant(v, _)), _) => Some(*v),
+                (Some(Value::Str(s)), Ty::Enum(e)) => self.js.tir.enums[*e]
+                    .variants
+                    .iter()
+                    .position(|v| &v.name == s),
+                _ => None,
+            };
+            idx = match (idx, digit) {
+                (Some(acc), Some(d)) => Some(acc * radix + d),
+                _ => None,
+            };
+            let v = self.value(a);
+            let d_js = match pty {
+                Ty::Enum(e) => {
+                    let name = self.enum_index_table(*e);
+                    format!("{name}[{v}]")
+                }
+                _ => format!("({v} ? 1 : 0)"),
+            };
+            idx_js = if i == 0 {
+                d_js
+            } else {
+                format!("({idx_js}) * {radix} + {d_js}")
+            };
+        }
+        if let Some(i) = idx {
+            let joined = join_classes(prefix, &table[i]);
+            if !joined.is_empty() {
+                self.markup(&format!(" class=\"{}\"", escape_html(&joined)));
+            }
+            return;
+        }
+        let lookup = format!("__style_{}[{idx_js}]", entry.name);
+        if table.iter().all(|c| !c.is_empty()) {
+            let open = if prefix.is_empty() {
+                " class=\"".to_string()
+            } else {
+                format!(" class=\"{} ", escape_html(prefix))
+            };
+            self.markup(&open);
+            self.pending.push(Piece::Js {
+                code: lookup,
+                string: true,
+            });
+            self.markup("\"");
+        } else {
+            let joined = if prefix.is_empty() {
+                lookup
+            } else {
+                format!(
+                    "[{}, {lookup}].filter(Boolean).join(\" \")",
+                    json_string(prefix)
+                )
+            };
+            self.line(&format!(
+                "{{ const __c = {joined}; if (__c) __out += ` class=\"${{__c}}\"`; }}"
+            ));
+        }
+    }
+
+    /// A module constant mapping enum `e`'s variant names to their indices.
+    fn enum_index_table(&mut self, e: usize) -> String {
+        let info = &self.js.tir.enums[e];
+        let name = format!("__ENUM_INDEX_{}", info.name);
+        let entries: Vec<String> = info
+            .variants
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("{}: {i}", json_string(&v.name)))
+            .collect();
+        self.js.nir_helpers.insert(
+            name.clone(),
+            format!("const {name} = {{ {} }};\n", entries.join(", ")),
+        );
+        name
+    }
+}

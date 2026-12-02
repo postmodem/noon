@@ -74,6 +74,7 @@ synced entity Membership
   role: Role
 
   unique index by_script_user(screenplay, user)
+  index by_user(user)
 end
 
 policy Membership

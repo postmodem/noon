@@ -1,7 +1,7 @@
 # Noon Runtime Architecture
 
 Noon compiles a `.12pm` program into a self-contained ESM bundle running on
-Node 22+ (using built-in `node:sqlite`, `node:http`, and `node:crypto` with
+Node 22.16+ (using built-in `node:sqlite`, `node:http`, and `node:crypto` with
 zero npm packages) and modern browsers.
 
 ## Host boundary
@@ -14,6 +14,105 @@ Each pure `def` compiles to one function over hydrated rows, emitted
 byte-for-byte identically for SSR views, compute derives, and the client, plus a
 server variant that reads through `Host.sql` for mutations, server actions,
 policies, queries, and seeds.
+
+## Statement table and `Host.sql`
+
+- Every statement `server.mjs` runs against the program's schema is a
+  compile-time constant in one table, exported as `__STMTS`: route slices and
+  guards, policy checks, mutation, action, query, derive, and seed statements,
+  the viewer and session statements, transaction control, and the
+  `noon_clients` statements. Ids follow the owning declaration kind, then its
+  name, then position; identical texts share one id.
+- `Host.sql` is a prepared interface: `all(id, binds)` returns rows as
+  positional arrays in the statement's column order, `get(id, binds)` the first
+  row or `null`, `run(id, binds)` `{ changes }`, and `exec(id)` runs
+  transaction control. The Node host prepares each statement on its first use
+  with `DatabaseSync.prepare` and `setReturnArrays(true)` and keeps the handle
+  for the life of the connection, so a fresh or partly migrated database never
+  prepares a statement it does not run.
+- `Host.sql.raw.exec(text)` and `Host.sql.raw.get/all/run(text, binds)` take
+  statement text and return rows by column name. Migrations, backfills, the
+  migrator's guard queries, and `noon drive` internals (its `sql` command and
+  session seeding) use it; `server.mjs` never does, and the drive counters do
+  not count it.
+- Emitted code reads driver rows by index. A row that becomes a value (an
+  entity handle passed to a `def`, a returned row) is built by its table's
+  constructor (`__row_<Table>`) with fixed fields in declaration order; no
+  emitted code spreads a driver row or reads one by column name. Snapshot rows
+  keep their wire shape.
+- `run.mjs`, `drive_entry.mjs`, `seed_entry.mjs`, and `migrate_entry.mjs`
+  check `process.versions.node` before loading anything else and refuse Node
+  older than 22.16:
+  `` error: Node 22.16 or newer is required (found `v22.12.0`); set `NOON_NODE` to a newer `node` ``.
+
+## Policies as SQL (`src/policy_sql.rs`)
+
+- Every policy question lowers through one translation from the policy's rules
+  to a SQL boolean: `(allow₁ OR …) AND NOT (forbid₁ OR …)` with rules filtered
+  by action. The viewer id binds as a parameter that is `NULL` for a public
+  request; each `for: Viewer` rule is guarded with `? IS NOT NULL` unless its
+  body is one `EXISTS` comparing a column with the viewer id. Equality with a
+  nullable side uses `IS`/`IS NOT`, so no rule is `NULL`.
+- A predicate call inlines its relational `.any?` chain as
+  `EXISTS (SELECT 1 FROM <t> AS pN WHERE <every conjunct> LIMIT 1)` correlated
+  to the row; `has?(Tag)` and `get(Component)` presence are `EXISTS` on the
+  tag or component table; literals print inline. Scoped entities inherit their
+  scope's question over `_scope` (`read` for `read`, `update` otherwise), and
+  tags and components inherit their target's.
+- A route slice that needs a read decision after the hoisted guards adds the
+  question to its `WHERE`. When the question is one `.any?` chain on a table
+  with a unique index containing both the column matching the slice row and
+  the column compared with the viewer id, the slice joins from that table
+  (`FROM membership AS p1 JOIN screenplay AS t ON t.id = p1.screenplay WHERE
+  p1.user = ?`), and `noon plan` prints the index on each side
+  (`INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)`, or
+  `SCAN membership` without one). A policy `EXISTS` or join whose table has
+  no index led by one of its bound equality columns adds an `index warnings`
+  entry.
+- A hoisted guard is one `SELECT EXISTS (…) AS ok` point check. Questions about
+  one fetched row are boolean columns of the statement that fetches it
+  (`read_ok`, `update_ok`, …). A question about a row image (an inserted row, an
+  update's new image) runs in JavaScript when it needs no other table, and as
+  one `SELECT <question> AS ok` otherwise.
+- A rule atom the translation cannot express (a call to a `def` that reads no
+  table, string functions) is a residual, evaluated in JavaScript over the
+  row: the slice or point statement selects every column the residuals read
+  plus each SQL atom (an `.any?` `EXISTS`, a comparison) as a boolean column,
+  and each row is decided by evaluating every rule body in declaration order
+  with Noon's short-circuit semantics, then `(allow₁ || …) && !(forbid₁ ||
+  …)`. A residual never issues a statement. A question with an atom that is
+  neither (one that reads another row, or a `def` that reads a table) is
+  answered by the general row-at-a-time definition of the whole question.
+
+## Transaction memory
+
+- Within one mutation or server action transaction, emitted code holds every
+  row image it fetched or wrote; a later read or write of that row uses the
+  held image, and a write updates it to the exact new image (assigned columns,
+  defaults, and the transaction instant for `stamped` columns), so no write is
+  followed by a re-read. The answers to policy questions are reused until the
+  transaction writes a table the question reads.
+- An update re-checks a write question on the new image only when the question
+  reads a column the update assigns.
+- A `.despawn` first runs one `SELECT` per synced child table its delete
+  cascades to (recursively, by the parent key), collecting the child rows'
+  images.
+- Each write records `(table, old image, new image)` in the transaction's
+  change list. Transaction memory is dropped at `COMMIT` or `ROLLBACK`.
+
+## Route loads
+
+The viewer statement joins `noon_sessions` and the `auth` user table and
+selects only the user columns the program reads anywhere (by any expression
+of the user type or of `Viewer`), plus `id`; when a mutation or server action
+result can carry a user row, it also selects every non-`server` column. The
+snapshot's viewer carries the non-`server` columns of that list.
+
+A route load runs the viewer statement (when the request carries a session
+cookie and the program has `auth`); then, when the route has a guard or a
+slice, `BEGIN DEFERRED`, one point check per hoisted guard, one statement per
+slice, and `COMMIT`. Sliding session renewal, the one write a route load makes,
+is one `UPDATE` after the viewer statement, outside the read transaction.
 
 ## Instants
 
@@ -206,9 +305,10 @@ Every `server action` request carries `(schema_version, action, args)`:
 
 1. A malformed envelope or argument returns HTTP `400` (`bad_request`);
    mismatched `schema_version` returns HTTP `409` (`schema_mismatch`).
-2. Synced entity/scope parameters resolve with `Action::Read` (`404`
-   `not_found` on missing or denied) before checking `policy ActionName`
-   (`403` `denied`).
+2. Synced entity/scope parameters resolve with `Action::Read`, each in one
+   statement that fetches the row with its read check (`404` `not_found` on
+   missing or denied), before checking `policy ActionName` (`403` `denied`).
+   The viewer statement and any sliding renewal run before the action.
 3. Password crypto executes outside SQLite locks (enforced statically before
    any write or `Session.*` call). The write transaction (`BEGIN IMMEDIATE`)
    opens lazily on the first write or `Session.*` call; if the action suspended
@@ -227,20 +327,56 @@ Every `server action` request carries `(schema_version, action, args)`:
 ## Idempotent mutations & `SAVEPOINT` recovery
 
 Every mutation request carries `(client_id, mutation_id, schema_version)` and
-executes inside `BEGIN IMMEDIATE`:
+runs `BEGIN IMMEDIATE`, the viewer statement (under the write lock, so session
+revocation and viewer columns are read in the writing transaction), the
+`noon_clients` row, `SAVEPOINT m_body`, the body, `RELEASE m_body`, the
+`noon_clients` upsert, and `COMMIT`. The body fetches each entity or scope
+parameter in one statement with its read check and every write check the body
+applies to it:
 
 1. A malformed envelope returns HTTP `400` (`bad_request`) and mismatched
    `schema_version` HTTP `409` (`schema_mismatch`), both without changes.
 2. `mutation_id == last_mutation_id` returns the cached response from
    `noon_clients` idempotently without re-executing.
 3. `mutation_id < last_mutation_id` returns `{ status: "ok", already_applied: true }`.
-4. `mutation_id > last_mutation_id + 1` rolls back with HTTP `409` (`out_of_order`).
+4. `mutation_id > last_mutation_id + 1` returns HTTP `409` (`out_of_order`) without changes.
 5. `mutation_id == last_mutation_id + 1` checks the arguments, then runs the
    body inside `SAVEPOINT m_body`. If the arguments are rejected
    (`bad_request`, `400`, no body runs), a `read` check fails (`not_found`,
    `404`), or a write policy denies the change (`denied`, `403`), domain
    tables stay unchanged (`ROLLBACK TO m_body`) while `last_mutation_id` in
    `noon_clients` advances so subsequent mutations never stall.
+
+## Server rendering
+
+- Each view lowers to a NIR template: static markup and holes in document
+  order, plus a slot per dynamic part (text, attribute, class, `value`,
+  `disabled`, region, list, child view, view-body binding) recording the
+  sources it reads and their columns or fields.
+- `renderRouteSSR` renders from the route load's slice rows through a
+  `SliceReader` (rows by table in slice order, rows by id, the viewer, and
+  server-computed counts); it builds no `ClientStore`. Relational derives run
+  their evaluator over the slice rows, with no sort when every route's slice
+  of the source table is ordered like the derive; compute derives run their
+  body; each derive instance is evaluated once per render. Client tags are
+  empty, no server action is pending, and client resources hold their
+  defaults.
+- A view prints as string concatenation: each run of static markup (tags,
+  folded class strings, literal text and attributes, escaped at compile time)
+  is one string literal. Holes of type `Int`, `Float`, `Bool`, `Instant`,
+  `OrderKey`, or a unit enum are not escaped; other holes pass through
+  `escapeHtml`, and an interpolated string is split so only its non-literal
+  string parts are escaped. Zero-parameter styles and parameterized styles
+  with constant arguments fold into the markup; other parameterized styles
+  index their class table.
+- Every region (`when:`, `if`, `unless`, `case`, postfix `if`/`unless`, a
+  child view with `when:`) and every list (`.each`, `every`) ends with an
+  empty comment `<!---->`, unless the region always renders exactly one
+  element. Adjacent text (static text or a text hole next to another) is
+  separated by an empty comment, so each text slot parses to its own node.
+- A `TextArea` value is written with one extra line feed first when it
+  starts with a line feed, and every CR as `&#13;` (`escapeTextarea`), so the
+  HTML parser yields exactly the value.
 
 ## Client reactivity & `SimDOM`
 
@@ -251,3 +387,7 @@ surface headlessly for `noon drive` and verifies `assert ssr_parity` against
 fresh SSR HTML. Each client's `SimDOM` document counts the mutations the client
 runtime makes, and the driver counts each client's requests, body bytes,
 `Host.sql` statements, and view mounts per step (`stats`, `assert <counter>`).
+`SimDOM`'s HTML parser follows the browser parser where it changes text: CR
+and CRLF become LF, one line feed right after `<textarea>` or `<pre>` is
+dropped, and numeric character references are decoded. Its canonical
+serialization omits comments.

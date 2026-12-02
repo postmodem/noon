@@ -1,20 +1,28 @@
 //! `noon plan` human- and agent-readable compilation report.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{PolicyAudience, PolicyEffect, RouteAuthGateKind};
+use crate::ast::{ColumnModifier, PolicyAudience, PolicyEffect, RouteAuthGateKind};
 use crate::migrate::CompiledMigrationSet;
+use crate::nir::{
+    CountForm, CountNode, CountPart, Effect, Expr, ExprKind, Function, NirProgram, OwnerKind,
+    ServerPlan, Stmt, WriteKind,
+};
 use crate::rir::{RirProgram, sql_table_name};
-use crate::tir::{PolicyTarget, TirProgram, Ty};
+use crate::tir::{PolicyTarget, TableRef, TirProgram, Ty};
 use crate::vir::VirProgram;
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_plan(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
+    nir: &NirProgram,
+    server: &ServerPlan,
     migrations: Option<&CompiledMigrationSet>,
     loaded_files: &[String],
 ) -> String {
+    let has_auth = tir.auth_user.is_some();
     let mut out = String::new();
     out.push_str(&format!("schema_version: {}\n", rir.schema_version));
     if loaded_files.len() > 1 {
@@ -32,7 +40,15 @@ pub fn format_plan(
             "auth: {} (noon_sessions)\n",
             tir.entities[u_idx].name
         ));
+        out.push_str(&format!(
+            "viewer wire: [{}]\n",
+            server.viewer_wire.join(", ")
+        ));
     }
+    out.push_str(&format!(
+        "statement table: {} statements\n",
+        server.stmts.len()
+    ));
 
     if !tir.server_actions.is_empty() {
         out.push('\n');
@@ -76,6 +92,63 @@ pub fn format_plan(
             out.push_str(&format!(
                 "  - {sig} (policy: {policy_summary}){cap_suffix}\n"
             ));
+            let func = &nir.functions[nir.action_fns[&idx]];
+            let part = |p| server.count_part(OwnerKind::ServerAction, &action.name, p);
+            let viewer = CountForm::stmts(usize::from(has_auth));
+            let total = viewer.clone().then(part(CountPart::Total));
+            let parts = [
+                ("viewer", viewer),
+                ("transaction", part(CountPart::Transaction)),
+                ("body", part(CountPart::Body)),
+            ];
+            write_entry_details(
+                &mut out,
+                tir,
+                server,
+                &total,
+                &parts,
+                OwnerKind::ServerAction,
+                &action.name,
+                &action.params,
+                func,
+            );
+        }
+    }
+
+    if !tir.mutations.is_empty() {
+        out.push('\n');
+        out.push_str(&format!("mutations ({}):\n", tir.mutations.len()));
+        let mut idxs: Vec<usize> = (0..tir.mutations.len()).collect();
+        idxs.sort_by(|a, b| tir.mutations[*a].name.cmp(&tir.mutations[*b].name));
+        for idx in idxs {
+            let m = &tir.mutations[idx];
+            let params: Vec<String> = m
+                .params
+                .iter()
+                .map(|(n, ty)| format!("{n}: {}", ty.display(tir)))
+                .collect();
+            if params.is_empty() {
+                out.push_str(&format!("  mutation {}\n", m.name));
+            } else {
+                out.push_str(&format!("  mutation {}({})\n", m.name, params.join(", ")));
+            }
+            let mut parts = Vec::new();
+            if has_auth {
+                parts.push(("viewer", CountForm::stmts(1)));
+            }
+            parts.push(("envelope", CountForm::stmts(6)));
+            parts.push(("body", server.count(OwnerKind::Mutation, &m.name)));
+            write_entry_details(
+                &mut out,
+                tir,
+                server,
+                &sum(&parts),
+                &parts,
+                OwnerKind::Mutation,
+                &m.name,
+                &m.params,
+                &nir.functions[nir.mutation_fns[&idx]],
+            );
         }
     }
 
@@ -83,7 +156,8 @@ pub fn format_plan(
         out.push('\n');
         out.push_str(&format!("route {} -> {}\n", route.path, route.view_name));
 
-        if let Some(gate) = tir.routes.get(r_idx).and_then(|r| r.auth_gate) {
+        let gate = tir.routes.get(r_idx).and_then(|r| r.auth_gate);
+        if let Some(gate) = gate {
             let kind_str = match gate.kind {
                 RouteAuthGateKind::Unauthenticated => "unauthenticated",
                 RouteAuthGateKind::Authenticated => "authenticated",
@@ -92,11 +166,40 @@ pub fn format_plan(
             out.push_str(&format!("  auth gate: {kind_str} -> {target_path}\n"));
         }
 
+        // The route's own statements: one per hoisted guard, then the slices.
+        let mut nodes = Vec::new();
+        if let Some(t) = server.tree(OwnerKind::Route, &route.path) {
+            flatten_seq(t, &mut nodes);
+        }
+        let n_guards = route.hoisted_guards.len().min(nodes.len());
+        let guards_form = server.count_tree(&CountNode::Seq(nodes[..n_guards].to_vec()));
+        let slices_form = server.count_tree(&CountNode::Seq(nodes[n_guards..].to_vec()));
+        let mut parts = Vec::new();
+        if has_auth {
+            parts.push(("viewer", CountForm::stmts(1)));
+        }
+        let redirected =
+            has_auth && gate.is_some_and(|g| g.kind == RouteAuthGateKind::Authenticated);
+        if !redirected {
+            let tx = if server.statements(OwnerKind::Route, &route.path).is_empty() {
+                0
+            } else {
+                2
+            };
+            parts.push(("transaction", CountForm::stmts(tx)));
+            parts.push(("guards", guards_form));
+            parts.push(("slices", slices_form));
+        }
+        out.push_str(&format!(
+            "  statements: {}\n",
+            count_line(&sum(&parts), &parts)
+        ));
+
         out.push_str(&format!(
             "  hoisted guards ({}):\n",
             route.hoisted_guards.len()
         ));
-        for g in &route.hoisted_guards {
+        for (i, g) in route.hoisted_guards.iter().enumerate() {
             let preds = if g.predicates.is_empty() {
                 "inline policy".to_string()
             } else {
@@ -106,6 +209,11 @@ pub fn format_plan(
                 "    - {}.read ({}) via {}\n",
                 g.target_name, g.param_name, preds
             ));
+            if let Some(n) = nodes.get(i) {
+                for id in node_statements(server, n) {
+                    out.push_str(&format!("      sql: {}\n", server.stmts[id]));
+                }
+            }
         }
 
         out.push_str(&format!(
@@ -273,6 +381,274 @@ pub fn format_plan(
         vir.rule_count, vir.byte_count
     ));
     out
+}
+
+/// The count of parts that run one after another.
+fn sum(parts: &[(&str, CountForm)]) -> CountForm {
+    // Folded last part first, so an unbounded body names its own loop.
+    parts
+        .iter()
+        .rev()
+        .fold(CountForm::stmts(0), |acc, (_, f)| acc.then(f.clone()))
+}
+
+/// A statement count with its breakdown: `9 (viewer 1, envelope 6, body 2)`.
+/// Parts that run no statements are left out of the breakdown.
+fn count_line(total: &CountForm, parts: &[(&str, CountForm)]) -> String {
+    if total.unbounded.is_some() {
+        return total.to_string();
+    }
+    let shown: Vec<String> = parts
+        .iter()
+        .filter(|(_, f)| *f != CountForm::stmts(0))
+        .map(|(n, f)| format!("{n} {f}"))
+        .collect();
+    if shown.is_empty() {
+        total.to_string()
+    } else {
+        format!("{total} ({})", shown.join(", "))
+    }
+}
+
+/// The nodes of a sequence, with nested sequences spliced in.
+fn flatten_seq(n: &CountNode, out: &mut Vec<CountNode>) {
+    match n {
+        CountNode::Seq(xs) => {
+            for x in xs {
+                flatten_seq(x, out);
+            }
+        }
+        other => out.push(other.clone()),
+    }
+}
+
+/// The statement-table ids a count-tree node runs, in order of first
+/// appearance, including the code it calls.
+fn node_statements(server: &ServerPlan, n: &CountNode) -> Vec<usize> {
+    fn walk(
+        server: &ServerPlan,
+        n: &CountNode,
+        out: &mut Vec<usize>,
+        stack: &mut Vec<(OwnerKind, String)>,
+    ) {
+        match n {
+            CountNode::Stmt(i) => {
+                if !out.contains(i) {
+                    out.push(*i);
+                }
+            }
+            CountNode::Seq(xs) | CountNode::Alt(xs) => {
+                for x in xs {
+                    walk(server, x, out, stack);
+                }
+            }
+            CountNode::LoopParam(_, b) | CountNode::LoopUnbounded(_, b) | CountNode::Body(b) => {
+                walk(server, b, out, stack)
+            }
+            CountNode::Exit | CountNode::TxOpen | CountNode::Await | CountNode::Session(..) => {}
+            CountNode::Call(k, name) => {
+                let key = (*k, name.clone());
+                if stack.contains(&key) {
+                    return;
+                }
+                if let Some(t) = server.tree(*k, name) {
+                    stack.push(key);
+                    walk(server, t, out, stack);
+                    stack.pop();
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(server, n, &mut out, &mut Vec::new());
+    out
+}
+
+/// The `statements:`, body statements, `args wire:`, and `writes:` lines of
+/// a mutation or server action.
+#[allow(clippy::too_many_arguments)]
+fn write_entry_details(
+    out: &mut String,
+    tir: &TirProgram,
+    server: &ServerPlan,
+    total: &CountForm,
+    parts: &[(&str, CountForm)],
+    kind: OwnerKind,
+    name: &str,
+    params: &[(String, Ty)],
+    func: &Function,
+) {
+    out.push_str(&format!("    statements: {}\n", count_line(total, parts)));
+    let body = server.statements(kind, name);
+    if body.is_empty() {
+        out.push_str("    body: none\n");
+    } else {
+        out.push_str("    body:\n");
+        for (i, id) in body.iter().enumerate() {
+            out.push_str(&format!("      {}. {}\n", i + 1, server.stmts[*id]));
+        }
+    }
+    let args: Vec<String> = params
+        .iter()
+        .map(|(n, ty)| format!("{n}: {}", wire_ty(tir, ty)))
+        .collect();
+    out.push_str(&format!("    args wire: [{}]\n", args.join(", ")));
+    out.push_str(&format!("    writes: {}\n", format_writes(tir, func)));
+}
+
+/// The type a value of `ty` has on the wire: entity and scope rows travel as
+/// their ids.
+fn wire_ty(tir: &TirProgram, ty: &Ty) -> String {
+    match ty {
+        Ty::Scope(i) => format!("Id<{}>", tir.scopes[*i].name),
+        Ty::Entity(i) => format!("Id<{}>", tir.entities[*i].name),
+        Ty::Option(t) => format!("Option<{}>", wire_ty(tir, t)),
+        Ty::List(t) => format!("[{}]", wire_ty(tir, t)),
+        Ty::Map(k, v) => format!("Map<{}, {}>", wire_ty(tir, k), wire_ty(tir, v)),
+        Ty::Result(a, b) => format!("Result<{}, {}>", wire_ty(tir, a), wire_ty(tir, b)),
+        Ty::NamedTuple(fields) => {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|(n, t)| format!("{n}: {}", wire_ty(tir, t)))
+                .collect();
+            format!("({})", parts.join(", "))
+        }
+        other => other.display(tir),
+    }
+}
+
+/// Calls `fx` on every expression of `stmts`, outermost first.
+fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
+    fn expr(e: &Expr, fx: &mut dyn FnMut(&Expr)) {
+        fx(e);
+        match &e.kind {
+            ExprKind::Op(_, xs) | ExprKind::Call(_, xs) | ExprKind::Effect(_, xs) => {
+                for x in xs {
+                    expr(x, fx);
+                }
+            }
+            ExprKind::And(a, b) | ExprKind::Or(a, b) => {
+                expr(a, fx);
+                expr(b, fx);
+            }
+            ExprKind::Cond(a, b, c) => {
+                expr(a, fx);
+                expr(b, fx);
+                expr(c, fx);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
+                expr(e, fx)
+            }
+            Stmt::If(c, a, b) => {
+                expr(c, fx);
+                visit_exprs(a, fx);
+                visit_exprs(b, fx);
+            }
+            Stmt::Switch { arms, default, .. } => {
+                for a in arms {
+                    visit_exprs(&a.body, fx);
+                }
+                if let Some(d) = default {
+                    visit_exprs(d, fx);
+                }
+            }
+            Stmt::For { list, body, .. } => {
+                expr(list, fx);
+                visit_exprs(body, fx);
+            }
+            Stmt::While(c, body, _) => {
+                expr(c, fx);
+                visit_exprs(body, fx);
+            }
+            Stmt::ListPush { value, .. } => expr(value, fx),
+            Stmt::MapSet { key, value, .. } => {
+                expr(key, fx);
+                expr(value, fx);
+            }
+            Stmt::MapRemove { key, .. } => expr(key, fx),
+            Stmt::Decl(_) | Stmt::Break | Stmt::Next | Stmt::Return(None) | Stmt::Trap(_) => {}
+        }
+    }
+}
+
+/// The tables a body writes, sorted by name: each operation with the
+/// columns it assigns (`stamped` columns included), and the tables a delete
+/// cascades to: `Block (insert: order_key, kind, text, updated_at; update: text, updated_at)`.
+fn format_writes(tir: &TirProgram, func: &Function) -> String {
+    const OPS: [&str; 6] = [
+        "insert",
+        "upsert",
+        "ensure",
+        "update",
+        "delete",
+        "cascade delete",
+    ];
+    let mut writes: BTreeMap<String, (TableRef, BTreeMap<usize, BTreeSet<String>>)> =
+        BTreeMap::new();
+    let mut add = |t: TableRef, op: usize, cols: &[String]| {
+        let e = writes
+            .entry(tir.table_name(t).to_string())
+            .or_insert_with(|| (t, BTreeMap::new()));
+        let set = e.1.entry(op).or_default();
+        set.extend(cols.iter().cloned());
+        if op != 4 && op != 5 {
+            for c in tir.table_columns(t) {
+                if c.modifier == ColumnModifier::Stamped {
+                    set.insert(c.name.clone());
+                }
+            }
+        }
+    };
+    visit_exprs(&func.body, &mut |e| match &e.kind {
+        ExprKind::Effect(Effect::RowWrite { table, kind, cols }, _) => match kind {
+            WriteKind::Insert if matches!(table, TableRef::Component(_)) => add(*table, 1, cols),
+            WriteKind::Insert => add(*table, 0, cols),
+            WriteKind::Update => add(*table, 3, cols),
+            WriteKind::Delete => {
+                add(*table, 4, &[]);
+                let mut stack = vec![*table];
+                while let Some(t) = stack.pop() {
+                    for (child, _) in crate::emit::cascade_children(tir, t) {
+                        if !stack.contains(&child) && child != *table {
+                            add(child, 5, &[]);
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
+        },
+        ExprKind::Effect(Effect::EnsureRow { table, cols, .. }, _) => add(*table, 2, cols),
+        _ => {}
+    });
+    if writes.is_empty() {
+        return "none".into();
+    }
+    let mut out = Vec::new();
+    for (name, (t, ops)) in &writes {
+        let decl_cols = tir.table_columns(*t);
+        let ops_text: Vec<String> = ops
+            .iter()
+            .map(|(op, cols)| {
+                let ordered: Vec<&str> = decl_cols
+                    .iter()
+                    .filter(|c| cols.contains(&c.name))
+                    .map(|c| c.name.as_str())
+                    .collect();
+                if ordered.is_empty() {
+                    OPS[*op].to_string()
+                } else {
+                    format!("{}: {}", OPS[*op], ordered.join(", "))
+                }
+            })
+            .collect();
+        out.push(format!("{name} ({})", ops_text.join("; ")));
+    }
+    out.join(", ")
 }
 
 fn summarize_action_policy(tir: &TirProgram, action_idx: usize) -> String {

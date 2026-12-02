@@ -210,7 +210,7 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
  * integrity, and live structural drift check). Returns state summary.
  */
 export function preflightCheck(host, app, opts = {}) {
-  const empty = isEmptyDb(host.sql);
+  const empty = isEmptyDb(host.sql.raw);
   if (empty) {
     return {
       empty: true,
@@ -222,7 +222,7 @@ export function preflightCheck(host, app, opts = {}) {
     };
   }
 
-  const meta = getDbMeta(host.sql);
+  const meta = getDbMeta(host.sql.raw);
   if (!meta) {
     throw new Error(
       "database has existing tables without `noon_meta`; initialize a fresh database or run `noon migrate baseline <file> --db <path>`"
@@ -250,7 +250,7 @@ export function preflightCheck(host, app, opts = {}) {
         `database schema_version \`${meta.schema_version}\` does not match compiled \`${app.schemaVersion}\``
       );
     }
-    verifyCatalogDrift(host.sql, app.expectedDirectCatalog);
+    verifyCatalogDrift(host.sql.raw, app.expectedDirectCatalog);
     return {
       empty: false,
       env: meta.env || "dev",
@@ -262,12 +262,12 @@ export function preflightCheck(host, app, opts = {}) {
   }
 
   // Migrated mode: verify `noon_migrations` ledger & checksums.
-  if (!hasTable(host.sql, "noon_migrations")) {
+  if (!hasTable(host.sql.raw, "noon_migrations")) {
     throw new Error(
       "database is in `migrated` mode but `noon_migrations` table is missing"
     );
   }
-  const rows = host.sql.all(
+  const rows = host.sql.raw.all(
     "SELECT version, name, checksum, target_schema_version, applied_at, status FROM noon_migrations ORDER BY version ASC"
   );
   for (const r of rows) {
@@ -305,7 +305,7 @@ export function preflightCheck(host, app, opts = {}) {
         `database schema_version \`${meta.schema_version}\` does not match last applied migration \`${lastApplied.version}_${lastApplied.name}\` (\`${lastApplied.targetSchemaVersion}\`)`
       );
     }
-    verifyCatalogDrift(host.sql, lastApplied.targetCatalog);
+    verifyCatalogDrift(host.sql.raw, lastApplied.targetCatalog);
   }
 
   return {
@@ -347,7 +347,7 @@ function createPreMigrationBackup(host, dbPath, firstPendingVersion) {
     candidate = `${dbPath}.pre-${firstPendingVersion}-${stamp}-${suffix}.bak.db`;
     suffix += 1;
   }
-  host.sql.run("VACUUM INTO ?", [candidate]);
+  host.sql.raw.run("VACUUM INTO ?", [candidate]);
   return candidate;
 }
 
@@ -359,30 +359,30 @@ async function applySingleMigration(host, mig, envValue) {
     let txOpen = false;
     function ensureTx() {
       if (txOpen) return;
-      host.sql.exec("BEGIN IMMEDIATE;");
+      host.sql.raw.exec("BEGIN IMMEDIATE;");
       txOpen = true;
     }
     try {
       for (const step of mig.steps) {
         if (step.kind === "backfill") {
-          await step.fn(host, { ensureTx, markAwait: () => {} });
+          await step.fn(rawHost(host), { ensureTx, markAwait: () => {} });
         }
       }
       ensureTx();
-      host.sql.run(
+      host.sql.raw.run(
         "INSERT INTO noon_migrations(version, name, checksum, target_schema_version, applied_at, status) VALUES (?, ?, ?, ?, ?, 'applied')",
         [mig.version, mig.name, mig.checksum, mig.targetSchemaVersion, now]
       );
-      setDbMeta(host.sql, "schema_version", mig.targetSchemaVersion);
-      setDbMeta(host.sql, "mode", "migrated");
-      if (envValue) setDbMeta(host.sql, "env", envValue);
-      host.sql.run("DELETE FROM noon_clients;");
-      host.sql.exec("COMMIT;");
+      setDbMeta(host.sql.raw, "schema_version", mig.targetSchemaVersion);
+      setDbMeta(host.sql.raw, "mode", "migrated");
+      if (envValue) setDbMeta(host.sql.raw, "env", envValue);
+      host.sql.raw.run("DELETE FROM noon_clients;");
+      host.sql.raw.exec("COMMIT;");
       txOpen = false;
     } catch (err) {
       if (txOpen) {
         try {
-          host.sql.exec("ROLLBACK;");
+          host.sql.raw.exec("ROLLBACK;");
         } catch {}
       }
       throw err;
@@ -392,44 +392,44 @@ async function applySingleMigration(host, mig, envValue) {
 
   if (mig.hasRebuild) {
     // SQLite 12-step rebuild: disable foreign_keys OUTSIDE transaction and assert 0!
-    host.sql.exec("PRAGMA foreign_keys = OFF;");
-    const fkOff = Number(host.sql.get("PRAGMA foreign_keys;").foreign_keys);
+    host.sql.raw.exec("PRAGMA foreign_keys = OFF;");
+    const fkOff = Number(host.sql.raw.get("PRAGMA foreign_keys;").foreign_keys);
     if (fkOff !== 0) {
       throw new Error("failed to disable PRAGMA foreign_keys before 12-step table rebuild");
     }
     let txOpen = false;
     try {
-      host.sql.exec("BEGIN IMMEDIATE;");
+      host.sql.raw.exec("BEGIN IMMEDIATE;");
       txOpen = true;
       for (const step of mig.steps) {
         await executeStepInTx(host, step);
       }
-      const fkErrors = host.sql.all("PRAGMA foreign_key_check;");
+      const fkErrors = host.sql.raw.all("PRAGMA foreign_key_check;");
       if (fkErrors.length > 0) {
         const first = fkErrors[0];
         throw new Error(
           `foreign_key_check failed after migration \`${mig.version}_${mig.name}\` on table \`${first.table}\` (rowid ${first.rowid}, parent \`${first.parent}\`, fkid ${first.fkid})`
         );
       }
-      host.sql.run(
+      host.sql.raw.run(
         "INSERT INTO noon_migrations(version, name, checksum, target_schema_version, applied_at, status) VALUES (?, ?, ?, ?, ?, 'applied')",
         [mig.version, mig.name, mig.checksum, mig.targetSchemaVersion, now]
       );
-      setDbMeta(host.sql, "schema_version", mig.targetSchemaVersion);
-      setDbMeta(host.sql, "mode", "migrated");
-      if (envValue) setDbMeta(host.sql, "env", envValue);
-      host.sql.run("DELETE FROM noon_clients;");
-      host.sql.exec("COMMIT;");
+      setDbMeta(host.sql.raw, "schema_version", mig.targetSchemaVersion);
+      setDbMeta(host.sql.raw, "mode", "migrated");
+      if (envValue) setDbMeta(host.sql.raw, "env", envValue);
+      host.sql.raw.run("DELETE FROM noon_clients;");
+      host.sql.raw.exec("COMMIT;");
       txOpen = false;
     } catch (err) {
       if (txOpen) {
         try {
-          host.sql.exec("ROLLBACK;");
+          host.sql.raw.exec("ROLLBACK;");
         } catch {}
       }
       throw err;
     } finally {
-      host.sql.exec("PRAGMA foreign_keys = ON;");
+      host.sql.raw.exec("PRAGMA foreign_keys = ON;");
     }
     return;
   }
@@ -437,25 +437,25 @@ async function applySingleMigration(host, mig, envValue) {
   // Standard non-rebuild migration: PRAGMA foreign_keys stays ON throughout BEGIN IMMEDIATE..COMMIT.
   let txOpen = false;
   try {
-    host.sql.exec("BEGIN IMMEDIATE;");
+    host.sql.raw.exec("BEGIN IMMEDIATE;");
     txOpen = true;
     for (const step of mig.steps) {
       await executeStepInTx(host, step);
     }
-    host.sql.run(
+    host.sql.raw.run(
       "INSERT INTO noon_migrations(version, name, checksum, target_schema_version, applied_at, status) VALUES (?, ?, ?, ?, ?, 'applied')",
       [mig.version, mig.name, mig.checksum, mig.targetSchemaVersion, now]
     );
-    setDbMeta(host.sql, "schema_version", mig.targetSchemaVersion);
-    setDbMeta(host.sql, "mode", "migrated");
-    if (envValue) setDbMeta(host.sql, "env", envValue);
-    host.sql.run("DELETE FROM noon_clients;");
-    host.sql.exec("COMMIT;");
+    setDbMeta(host.sql.raw, "schema_version", mig.targetSchemaVersion);
+    setDbMeta(host.sql.raw, "mode", "migrated");
+    if (envValue) setDbMeta(host.sql.raw, "env", envValue);
+    host.sql.raw.run("DELETE FROM noon_clients;");
+    host.sql.raw.exec("COMMIT;");
     txOpen = false;
   } catch (err) {
     if (txOpen) {
       try {
-        host.sql.exec("ROLLBACK;");
+        host.sql.raw.exec("ROLLBACK;");
       } catch {}
     }
     throw err;
@@ -479,9 +479,15 @@ export class MigrationTrapError extends Error {
   }
 }
 
+// The host a backfill body runs against: its `sql` takes statement text,
+// since backfills run against intermediate schemas.
+function rawHost(host) {
+  return Object.create(host, { sql: { value: host.sql.raw } });
+}
+
 function runTrapGuard(host, guard) {
   if (!guard) return;
-  const row = host.sql.get(guard.sql);
+  const row = host.sql.raw.get(guard.sql);
   if (!row) return;
   const [rowId, trap] = Object.values(row);
   throw new MigrationTrapError(guard, rowId, trap);
@@ -493,27 +499,27 @@ async function executeStepInTx(host, step) {
       runTrapGuard(host, stmt.guard);
       const params = resolveParams(host, stmt.params);
       if (params.length > 0) {
-        host.sql.run(stmt.sql, params);
+        host.sql.raw.run(stmt.sql, params);
       } else {
-        host.sql.exec(stmt.sql);
+        host.sql.raw.exec(stmt.sql);
       }
     }
   } else if (step.kind === "rebuild") {
-    host.sql.exec(step.createNewSql);
+    host.sql.raw.exec(step.createNewSql);
     runTrapGuard(host, step.insertSelect.guard);
     const insParams = resolveParams(host, step.insertSelect.params);
     if (insParams.length > 0) {
-      host.sql.run(step.insertSelect.sql, insParams);
+      host.sql.raw.run(step.insertSelect.sql, insParams);
     } else {
-      host.sql.exec(step.insertSelect.sql);
+      host.sql.raw.exec(step.insertSelect.sql);
     }
-    host.sql.exec(step.dropOldSql);
-    host.sql.exec(step.renameNewSql);
+    host.sql.raw.exec(step.dropOldSql);
+    host.sql.raw.exec(step.renameNewSql);
     for (const idxSql of step.recreateIndexesSql) {
-      host.sql.exec(idxSql);
+      host.sql.raw.exec(idxSql);
     }
   } else if (step.kind === "backfill") {
-    await step.fn(host, { ensureTx: () => {}, markAwait: () => {} });
+    await step.fn(rawHost(host), { ensureTx: () => {}, markAwait: () => {} });
   }
 }
 
@@ -581,13 +587,13 @@ export async function migrateUp(host, app, dbPath, opts = {}) {
 
   if (pending.length === 0) {
     if (state.empty) {
-      bootstrapSystemTables(host.sql);
-      setDbMeta(host.sql, "env", opts.env ?? "dev");
-      setDbMeta(host.sql, "mode", "migrated");
-      setDbMeta(host.sql, "schema_version", app.schemaVersion);
+      bootstrapSystemTables(host.sql.raw);
+      setDbMeta(host.sql.raw, "env", opts.env ?? "dev");
+      setDbMeta(host.sql.raw, "mode", "migrated");
+      setDbMeta(host.sql.raw, "schema_version", app.schemaVersion);
     } else if (opts.env === "prod" && state.env !== "prod") {
       // Allow explicit dev -> prod promotion when requested on an up-to-date DB.
-      setDbMeta(host.sql, "env", "prod");
+      setDbMeta(host.sql.raw, "env", "prod");
     }
     return {
       applied: [],
@@ -624,7 +630,7 @@ export async function migrateUp(host, app, dbPath, opts = {}) {
   }
 
   // Bootstrap system tables before applying migrations.
-  bootstrapSystemTables(host.sql);
+  bootstrapSystemTables(host.sql.raw);
 
   const envToWrite = state.empty
     ? opts.env ?? "dev"
@@ -662,17 +668,17 @@ export function migrateBaseline(host, app, opts = {}) {
   if (!app.hasMigrations || app.migrations.length === 0) {
     throw new Error("no migrations found to baseline against");
   }
-  if (isEmptyDb(host.sql)) {
+  if (isEmptyDb(host.sql.raw)) {
     throw new Error(
       "cannot baseline an empty database; run `noon migrate up <file> --db <path>` instead"
     );
   }
-  const existingMeta = getDbMeta(host.sql);
+  const existingMeta = getDbMeta(host.sql.raw);
   if (existingMeta && existingMeta.env === "prod" && opts.env === "dev") {
     throw new Error("cannot downgrade production database to dev");
   }
-  if (hasTable(host.sql, "noon_migrations")) {
-    const countRow = host.sql.get("SELECT COUNT(*) AS cnt FROM noon_migrations");
+  if (hasTable(host.sql.raw, "noon_migrations")) {
+    const countRow = host.sql.raw.get("SELECT COUNT(*) AS cnt FROM noon_migrations");
     if (Number(countRow ? countRow.cnt : 0) > 0) {
       throw new Error(
         "cannot baseline a database that already has recorded migrations in `noon_migrations`"
@@ -681,28 +687,28 @@ export function migrateBaseline(host, app, opts = {}) {
   }
 
   const m1 = app.migrations[0];
-  verifyCatalogDrift(host.sql, m1.targetCatalog);
+  verifyCatalogDrift(host.sql.raw, m1.targetCatalog);
 
-  bootstrapSystemTables(host.sql);
+  bootstrapSystemTables(host.sql.raw);
   const now = host.clock.now();
   const envVal =
     existingMeta && existingMeta.env === "prod"
       ? "prod"
       : opts.env ?? (existingMeta ? existingMeta.env : "dev") ?? "dev";
 
-  host.sql.exec("BEGIN IMMEDIATE;");
+  host.sql.raw.exec("BEGIN IMMEDIATE;");
   try {
-    host.sql.run(
+    host.sql.raw.run(
       "INSERT INTO noon_migrations(version, name, checksum, target_schema_version, applied_at, status) VALUES (?, ?, ?, ?, ?, 'applied')",
       [m1.version, m1.name, m1.checksum, m1.targetSchemaVersion, now]
     );
-    setDbMeta(host.sql, "mode", "migrated");
-    setDbMeta(host.sql, "schema_version", m1.targetSchemaVersion);
-    setDbMeta(host.sql, "env", envVal);
-    host.sql.exec("COMMIT;");
+    setDbMeta(host.sql.raw, "mode", "migrated");
+    setDbMeta(host.sql.raw, "schema_version", m1.targetSchemaVersion);
+    setDbMeta(host.sql.raw, "env", envVal);
+    host.sql.raw.exec("COMMIT;");
   } catch (err) {
     try {
-      host.sql.exec("ROLLBACK;");
+      host.sql.raw.exec("ROLLBACK;");
     } catch {}
     throw err;
   }
@@ -722,7 +728,7 @@ export function migrateBaseline(host, app, opts = {}) {
  *   checksum mismatch, mode mismatch, schema_version mismatch, or structural drift exists.
  */
 export async function prepareRuntimeDb(host, app, opts = {}) {
-  const empty = isEmptyDb(host.sql);
+  const empty = isEmptyDb(host.sql.raw);
   if (empty) {
     const envVal = opts.env ?? "dev";
     if (app.hasMigrations) {
@@ -732,13 +738,13 @@ export async function prepareRuntimeDb(host, app, opts = {}) {
         noBackup: true,
       });
     } else {
-      bootstrapSystemTables(host.sql);
+      bootstrapSystemTables(host.sql.raw);
       if (app.ddl && strTrim(app.ddl).length > 0) {
-        host.sql.exec(app.ddl);
+        host.sql.raw.exec(app.ddl);
       }
-      setDbMeta(host.sql, "env", envVal);
-      setDbMeta(host.sql, "mode", "direct");
-      setDbMeta(host.sql, "schema_version", app.schemaVersion);
+      setDbMeta(host.sql.raw, "env", envVal);
+      setDbMeta(host.sql.raw, "mode", "direct");
+      setDbMeta(host.sql.raw, "schema_version", app.schemaVersion);
     }
     return;
   }

@@ -1,0 +1,27 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+# A block whose text starts with a line feed, and one with CR LF inside.
+sql UPDATE block SET text = char(10) || 'INT. NIGHT' WHERE id = '$demo.b1'
+sql UPDATE block SET text = 'Rain.' || char(13) || char(10) || 'Wind.' WHERE id = '$demo.b2'
+
+# The SSR markup parses back to the exact values.
+connect alice /scripts/$demo.script
+dom alice
+assert ssr_parity alice
+
+# A keystroke sends the full text: its JSON `"\nINT. NIGHTS"` is 15 bytes of 188.
+input alice textarea[aria-label="Block $demo.b1"] "\nINT. NIGHTS"
+stats alice
+assert wire_up alice == 188
+
+# Another viewer reads the stored text back through SSR.
+connect bob /scripts/$demo.script
+dom bob
+assert ssr_parity bob

@@ -183,8 +183,15 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     `Action::Delete` on tables/components/tags, and `Action::Call` exclusively
     on `server action`s (duplicates in one rule are rejected). Block parameters
     are explicit and unused non-`_` names are compile errors.
+  - Policies run as SQL: column comparisons, `Option` and `Bool` tests,
+    `has?(Tag)`, `get(Component)` presence, viewer columns, constants, and
+    predicate calls become part of the statement that reads or checks the
+    row (`noon plan` prints it). A rule that uses anything else is decided by
+    evaluating the policy row by row.
 - `predicate name[(params...)] -> Bool ... end`: Non-recursive boolean helpers
-  using relational `.any?` chains for reuse in `policy` blocks.
+  using relational `.any?` chains for reuse in `policy` blocks. A predicate
+  whose body is one `.any?` chain inlines into policy SQL as a correlated
+  `EXISTS`.
 
 ## 4. Derives, queries, functions & mutations
 
@@ -312,7 +319,8 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   - `Input` and `TextArea` require `label: String` or an enclosing `Label`.
     `Input` accepts optional `kind: InputKind::Text | InputKind::Email |
     InputKind::Password` (default `InputKind::Text`; `InputKind::Password`
-    never serializes `value` into SSR HTML).
+    never serializes `value` into SSR HTML). A `TextArea` value survives
+    server rendering exactly, including a leading line feed and CRs.
   - Iteration in views:
     - `collection.each[(key: |item| expr)] do |item| ... end` (auto-keyed on
       entity/scope rows; `key:` required on non-entity lists).
@@ -411,12 +419,32 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 - `noon check FILE [--migrations DIR]` — parse, type-check, policy-check, fold
   migrations (when present), and validate `FILE`.
 - `noon plan FILE [--migrations DIR]` — print `schema_version`, auth summary,
-  server actions, route auth gates, hoisted guards, policy dependencies,
-  shredded SQL slices, derive DAG, index warnings, `migrations:`, `seeds:`, and
-  CSS budget.
+  `viewer wire:`, `statement table: <n> statements` (distinct statement
+  texts), server actions, mutations, route auth gates, hoisted guards with
+  their point-check SQL, policy dependencies, shredded SQL slices (with the
+  policy join or `EXISTS` filter and the index each uses), derive DAG, index
+  warnings, `migrations:`, `seeds:`, and CSS budget.
+  - Every route load, mutation, and server action prints `statements:` with
+    its breakdown, e.g. `4 (viewer 1, transaction 2, slices 1)` or
+    `9 (viewer 1, envelope 6, body 2)`. A count is exact when every path runs
+    the same statements, `at most N` when paths differ, `at most N + k*len(p)`
+    when a `.each` over list parameter `p` issues statements, and
+    `unbounded (loop at file:line:col)` when a `while` loop or a loop over a
+    query result does. Counts assume a signed-in request with no session
+    renewal: renewal adds one statement, a public request drops the viewer
+    statement, and a route with an `authenticated:` gate prints its signed-in
+    redirect, `1 (viewer 1)`.
+  - Mutations (sorted by name) and server actions list their numbered body
+    statements (including the `SELECT` of each table a `.despawn` cascades
+    to), `args wire:` (each parameter with its wire type, rows as
+    `Id<Table>`), and `writes:` (each table with its operations and assigned
+    columns, `stamped` columns included, and `cascade delete` for tables a
+    delete cascades to). A server action's `transaction` part counts
+    `BEGIN IMMEDIATE`, `COMMIT`, the session check after a suspension, and
+    its `Session.*` statements.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
-- `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22+
+- `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22.16+
   ESM bundle (including `migrator.mjs`, `migrate_entry.mjs`, and
   `seed_entry.mjs`).
 - `noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]` —

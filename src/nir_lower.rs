@@ -15,7 +15,7 @@ use crate::diag::Diagnostic;
 use crate::nir::*;
 
 use crate::ast::ColumnModifier;
-use crate::tir::{DeriveKind, EntityOp, MapMutOp, TableRef, TirProgram, Ty};
+use crate::tir::{DeriveKind, EntityOp, MapMutOp, PolicyTarget, TableRef, TirProgram, Ty};
 use crate::vir::{CssLayer, VirProgram, class_for, prop_to_css_decls, style_state_layer_pseudo};
 
 /// Converts a checked type to its NIR type.
@@ -382,9 +382,104 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
         });
     }
 
+    let mut targets: Vec<(&str, PolicyTarget)> = tir
+        .policies
+        .keys()
+        .filter_map(|t| {
+            let name = match t {
+                PolicyTarget::Scope(i) => &tir.scopes[*i].name,
+                PolicyTarget::Entity(i) => &tir.entities[*i].name,
+                PolicyTarget::Component(i) => &tir.components[*i].name,
+                PolicyTarget::Tag(i) => &tir.tags[*i].name,
+                PolicyTarget::ServerAction(i) => &tir.server_actions[*i].name,
+                PolicyTarget::Query(_) => return None,
+            };
+            Some((name.as_str(), *t))
+        })
+        .collect();
+    targets.sort_by(|a, b| a.0.cmp(b.0));
+    for (_, target) in targets {
+        for (ri, rule) in tir.policies[&target].rules.iter().enumerate() {
+            let Some(cond) = &rule.condition else {
+                continue;
+            };
+            let env = rule_env(tir, target, rule);
+            let mut fl = FnLower::new(tir, &prog);
+            let params: Vec<LocalId> = env
+                .iter()
+                .map(|(n, t)| fl.declare(n, nir_type(t), false))
+                .collect();
+            let mut body = Vec::new();
+            let v = fl.expr(cond, &mut body);
+            body.push(Stmt::Return(Some(v)));
+            let f = Function {
+                name: format!("rule_{}_{ri}", tir_target_name(tir, target)),
+                origin: FnOrigin::Fragment,
+                params,
+                locals: fl.locals,
+                ret: Type::Bool,
+                body,
+            };
+            prog.rule_fns.insert((target, ri), prog.functions.len());
+            prog.functions.push(f);
+        }
+    }
+
     crate::nir_interp::fold_program(tir, &mut prog)?;
     crate::nir_own::run_program(tir, &mut prog);
+    let (views, not_found) = crate::nir_view::lower_views(tir, vir, &prog);
+    prog.views = views;
+    prog.not_found = not_found;
     Ok(prog)
+}
+
+/// The name of a policy target's declaration.
+pub fn tir_target_name(tir: &TirProgram, target: PolicyTarget) -> &str {
+    match target {
+        PolicyTarget::Scope(i) => &tir.scopes[i].name,
+        PolicyTarget::Entity(i) => &tir.entities[i].name,
+        PolicyTarget::Component(i) => &tir.components[i].name,
+        PolicyTarget::Tag(i) => &tir.tags[i].name,
+        PolicyTarget::ServerAction(i) => &tir.server_actions[i].name,
+        PolicyTarget::Query(i) => &tir.queries[i].name,
+    }
+}
+
+/// The parameters of a policy rule's function: a server action's arguments
+/// (sorted by name), then the viewer for `for: Viewer` rules, then the
+/// target row.
+pub fn rule_env(
+    tir: &TirProgram,
+    target: PolicyTarget,
+    rule: &ast::PolicyRule,
+) -> Vec<(String, Ty)> {
+    let (target_ty, mut env) = match target {
+        PolicyTarget::Scope(i) => (Some(Ty::Scope(i)), Vec::new()),
+        PolicyTarget::Entity(i) => (Some(Ty::Entity(i)), Vec::new()),
+        PolicyTarget::Component(i) => (Some(Ty::Component(i)), Vec::new()),
+        PolicyTarget::Tag(i) => (Some(tir.table_ty(tir.tags[i].target)), Vec::new()),
+        PolicyTarget::ServerAction(i) => (None, tir.server_actions[i].params.clone()),
+        PolicyTarget::Query(_) => (None, Vec::new()),
+    };
+    env.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut bind = |p: Option<&ast::Ident>, ty: Ty| {
+        if let Some(p) = p
+            && p.name != "_"
+        {
+            env.push((p.name.clone(), ty));
+        }
+    };
+    let user = rule.audience == ast::PolicyAudience::User;
+    match &target_ty {
+        Some(tt) if user => {
+            bind(rule.params.first(), Ty::Viewer);
+            bind(rule.params.get(1), tt.clone());
+        }
+        Some(tt) => bind(rule.params.first(), tt.clone()),
+        None if user => bind(rule.params.first(), Ty::Viewer),
+        None => {}
+    }
+    env
 }
 
 fn lower_style(tir: &TirProgram, vir: &VirProgram, st: &crate::tir::CheckedStyle) -> Function {
@@ -665,6 +760,38 @@ pub fn lower_fragment(
     f
 }
 
+/// The NIR pattern of `p` on a subject of type `sty` and, with `bind`, the
+/// names it binds: each name, its type, and the projection of the subject.
+pub fn case_pattern(
+    tir: &TirProgram,
+    prog: &NirProgram,
+    p: &ast::Pattern,
+    sty: &Type,
+    bind: bool,
+) -> (Pat, Vec<(String, Type, Op)>) {
+    let mut fl = FnLower::new(tir, prog);
+    let subj = fl.temp(sty.clone(), false);
+    let pat = fl.pattern(p, sty);
+    let mut body = Vec::new();
+    if bind {
+        fl.pattern_bindings(p, subj, sty, &mut body);
+    }
+    let bindings = body
+        .into_iter()
+        .filter_map(|s| match s {
+            Stmt::Let(
+                l,
+                Expr {
+                    ty,
+                    kind: ExprKind::Op(op, _),
+                },
+            ) => Some((fl.locals[l].name.clone(), ty, op)),
+            _ => None,
+        })
+        .collect();
+    (pat, bindings)
+}
+
 /// The key type a sort compares: `T` of `T` or `Option<T>`.
 fn sort_key_ty(t: &Type) -> Type {
     match t {
@@ -772,6 +899,7 @@ impl FnLower<'_> {
             var: item,
             list: items.list.clone(),
             body,
+            span: None,
         });
         self.sort_multi(items, specs, ids, out)
     }
@@ -856,6 +984,7 @@ pub fn lower_rel_eval(
                     var: item,
                     list: items.list.clone(),
                     body,
+                    span: Some(rq.span),
                 });
                 items.list = Expr::local(Type::List(Box::new(items.ty.clone())), acc);
             }
@@ -914,7 +1043,9 @@ pub fn lower_rel_eval(
                         var: r,
                         list: right,
                         body: inner,
+                        span: Some(rq.span),
                     }],
+                    span: Some(rq.span),
                 });
                 items = Items {
                     list: Expr::local(Type::List(Box::new(tup.clone())), acc),
@@ -974,6 +1105,7 @@ pub fn lower_rel_eval(
                     var: item,
                     list: items.list.clone(),
                     body,
+                    span: Some(rq.span),
                 });
                 items.list = fl.sort_multi(&items, specs, lists, &mut out);
                 sorted = true;
@@ -1030,6 +1162,7 @@ pub fn lower_rel_eval(
                     var: item,
                     list: items.list.clone(),
                     body,
+                    span: Some(rq.span),
                 });
                 items.list = Expr::local(Type::List(Box::new(tup.clone())), acc);
                 items.ty = tup;
@@ -1097,6 +1230,7 @@ pub fn lower_rel_eval(
                             var: item,
                             list: items.list.clone(),
                             body,
+                            span: Some(rq.span),
                         });
                         result = Some(Expr::local(Type::Bool, found));
                     }
@@ -1130,6 +1264,7 @@ pub fn lower_rel_eval(
                         value: v,
                         owned: false,
                     }],
+                    span: Some(rq.span),
                 });
                 Expr::local(Type::List(Box::new(row0)), acc)
             }
@@ -1393,7 +1528,7 @@ impl<'a> FnLower<'a> {
                 let c = self.expr(cond, &mut pre);
                 let b = self.scoped_stmts(&body.stmts);
                 if pre.is_empty() {
-                    out.push(Stmt::While(c, b));
+                    out.push(Stmt::While(c, b, Some(s.span)));
                 } else {
                     pre.push(Stmt::If(
                         Expr::op(Type::Bool, Op::Not, vec![c]),
@@ -1401,7 +1536,11 @@ impl<'a> FnLower<'a> {
                         Vec::new(),
                     ));
                     pre.extend(b);
-                    out.push(Stmt::While(Expr::lit(Type::Bool, Value::Bool(true)), pre));
+                    out.push(Stmt::While(
+                        Expr::lit(Type::Bool, Value::Bool(true)),
+                        pre,
+                        Some(s.span),
+                    ));
                 }
             }
             StmtKind::Each {
@@ -1409,7 +1548,7 @@ impl<'a> FnLower<'a> {
                 binding,
                 body,
                 ..
-            } => self.each(collection, binding, body, out),
+            } => self.each(collection, binding, body, s.span, out),
             StmtKind::AddTag { tag, target } => {
                 let t_idx = self.tir.tag_by_name[&tag.name];
                 self.tag_write(Effect::TagAdd(t_idx), t_idx, target, out);
@@ -1889,7 +2028,7 @@ impl<'a> FnLower<'a> {
                 binding,
                 body,
                 ..
-            } => self.each(collection, binding, body, out),
+            } => self.each(collection, binding, body, e.span, out),
             _ => {
                 let v = self.expr(e, out);
                 out.push(Stmt::Expr(v));
@@ -1902,6 +2041,7 @@ impl<'a> FnLower<'a> {
         collection: &ast::Expr,
         binding: &ast::Ident,
         body: &ast::Block,
+        span: crate::source::Span,
         out: &mut Vec<Stmt>,
     ) {
         let list = self.expr(collection, out);
@@ -1911,7 +2051,12 @@ impl<'a> FnLower<'a> {
         let mut b = Vec::new();
         self.stmts(&body.stmts, &mut b);
         self.pop_scope();
-        out.push(Stmt::For { var, list, body: b });
+        out.push(Stmt::For {
+            var,
+            list,
+            body: b,
+            span: Some(span),
+        });
     }
 
     fn compound(&self, op: AssignOp, lhs: Expr, rhs: Expr) -> Expr {
@@ -2981,6 +3126,7 @@ impl<'a> FnLower<'a> {
             var,
             list: list.clone(),
             body: b,
+            span: Some(e.span),
         });
         let acc_e = Expr::local(acc_ty.clone(), acc);
         match m {

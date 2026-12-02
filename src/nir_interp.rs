@@ -520,7 +520,9 @@ impl<'a> Interp<'a> {
                     return self.block(d, frame);
                 }
             }
-            Stmt::For { var, list, body } => {
+            Stmt::For {
+                var, list, body, ..
+            } => {
                 let xs = self.expr(list, frame)?.into_list();
                 for x in xs {
                     frame[*var] = Some(x);
@@ -532,7 +534,7 @@ impl<'a> Interp<'a> {
                     self.step()?;
                 }
             }
-            Stmt::While(c, body) => loop {
+            Stmt::While(c, body, _) => loop {
                 if !self.expr(c, frame)?.bool() {
                     break;
                 }
@@ -1420,7 +1422,7 @@ fn fold_stmts(tir: &TirProgram, prog: &NirProgram, stmts: &mut [Stmt]) {
                 fold_expr(tir, prog, list);
                 fold_stmts(tir, prog, body);
             }
-            Stmt::While(c, body) => {
+            Stmt::While(c, body, _) => {
                 fold_expr(tir, prog, c);
                 fold_stmts(tir, prog, body);
             }

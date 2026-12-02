@@ -1,0 +1,57 @@
+synced entity Note
+  text: String
+  stamped edited_at: Instant
+end
+
+policy Note
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+mutation AddNotes(ids: [Id<Note>], text: String)
+  ids.each do |i|
+    spawn Note(id: i, text: text)
+  end
+end
+
+mutation EditOrDrop(note: Note, text: String)
+  if text.length == 0
+    note.despawn
+  else
+    note.update(text: text)
+  end
+end
+
+server action Fill(count: Int) -> Int
+  n = 0
+  while n < count
+    spawn Note(id: Id.new, text: "note #{n}")
+    n = n + 1
+  end
+  n
+end
+
+policy Fill
+  allow Action::Call, for: Public
+end
+
+derive AllNotes
+  Note.all
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Not found")
+  end
+end
+
+view Home
+  notes = AllNotes
+  Column do
+    notes.each do |n|
+      P(n.text)
+    end
+  end
+end

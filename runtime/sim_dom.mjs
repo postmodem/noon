@@ -348,18 +348,28 @@ export function createSimDocument() {
   return doc;
 }
 
+const NAMED_ENTITIES = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
+const ENTITY_RE = /&(?:#(\d+)|#[xX]([0-9a-fA-F]+)|(quot|apos|lt|gt|amp));/g;
+
+// Decodes the named references `escapeHtml` writes and numeric character
+// references, in one pass.
 function decodeHtmlEntities(s) {
-  return s
-    .replaceAll("&quot;", '"')
-    .replaceAll("&#39;", "'")
-    .replaceAll("&lt;", "<")
-    .replaceAll("&gt;", ">")
-    .replaceAll("&amp;", "&");
+  if (!s.includes("&")) return s;
+  return s.replace(ENTITY_RE, (_, dec, hex, name) => {
+    if (name) return NAMED_ENTITIES[name];
+    const cp = dec !== undefined ? Number(dec) : parseInt(hex, 16);
+    const valid = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff);
+    return valid ? String.fromCodePoint(cp) : "�";
+  });
 }
 
 const VOID_TAGS = new Set(["input", "br", "hr", "img", "meta", "link"]);
 
+// Parses markup the way the HTML parser does where it changes text: CR and
+// CRLF become LF, and one line feed right after `<textarea>` or `<pre>` is
+// dropped.
 export function parseHtmlFragment(html, doc = null) {
+  html = html.replace(/\r\n?/g, "\n");
   const root = new SimFragment();
   root.ownerDocument = doc;
   const stack = [root];
@@ -429,7 +439,9 @@ export function parseHtmlFragment(html, doc = null) {
     if (tagName === "textarea") {
       // Read raw text content until </textarea> and normalize into value attribute.
       const closeIdx = html.indexOf("</textarea>", j + 1);
-      const inner = closeIdx < 0 ? "" : decodeHtmlEntities(html.slice(j + 1, closeIdx));
+      let raw = closeIdx < 0 ? "" : html.slice(j + 1, closeIdx);
+      if (raw.startsWith("\n")) raw = raw.slice(1);
+      const inner = decodeHtmlEntities(raw);
       el.value = inner;
       stack[stack.length - 1].appendChild(el);
       i = closeIdx < 0 ? n : closeIdx + "</textarea>".length;
@@ -447,6 +459,7 @@ export function parseHtmlFragment(html, doc = null) {
       stack.push(el);
     }
     i = j + 1;
+    if (tagName === "pre" && html[i] === "\n") i += 1;
   }
 
   return root;

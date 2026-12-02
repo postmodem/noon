@@ -12,7 +12,7 @@ use crate::sql_pred::{
 };
 use crate::tir::*;
 
-type OrderByKey = (String, SortDir, Option<NullsOrder>);
+pub type OrderByKey = (String, SortDir, Option<NullsOrder>);
 
 pub struct RirProgram {
     pub ddl: String,
@@ -72,13 +72,119 @@ pub struct RouteSlice {
     pub scope_binding: Option<SliceScopeBinding>,
     pub pk_param: Option<String>,
     pub where_pred: SqlPred,
-    pub where_binds: Vec<SqlVal>,
     pub projected_columns: Vec<String>,
     pub joined_tags: Vec<String>,
     pub joined_components: Vec<(String, Vec<String>)>,
     pub sql: String,
     pub wire_tuple: Vec<String>,
     pub index_used: String,
+    /// The rows' `ORDER BY` keys, ending with `id`; empty for a single-row slice.
+    pub order_by: Vec<OrderByKey>,
+    /// The bind parameters of `sql` in text order.
+    pub binds: Vec<SliceBind>,
+    /// The slice needs a row read check that has no SQL translation: rows
+    /// are filtered by the general policy definition instead.
+    pub policy_fallback: bool,
+    /// Joined tags and components whose own read policy has no SQL
+    /// translation (presence is filtered by the general definition).
+    pub member_fallback: Vec<String>,
+    /// Policy `EXISTS` or join tables without an index led by a bound
+    /// equality column: `(table, bound equality columns, join form)`.
+    pub policy_index_gaps: Vec<(String, Vec<String>, bool)>,
+    /// With a read policy in `sql`: the statement selecting the ids the slice
+    /// selects without it, and its binds.
+    pub candidates: Option<(String, Vec<SliceBind>)>,
+    /// A read policy with residuals, decided per row in JavaScript.
+    pub residual: Option<SliceResidual>,
+}
+
+/// A slice's read policy with residuals: the statement selects the columns
+/// the residuals read and each SQL atom as a boolean column, and each row is
+/// decided by `q`'s rule combination.
+#[derive(Clone, Debug)]
+pub struct SliceResidual {
+    pub q: crate::policy_sql::MixedQ,
+    /// The subject columns the residuals read and each one's index in the row.
+    pub img: Vec<(String, usize)>,
+    /// The index of the first atom column.
+    pub atom_start: usize,
+}
+
+/// The read policy of a slice of `tref` whose rules need residuals: a pure
+/// SQL part (the scope's question for a scoped entity whose scope is not
+/// bound) and the table's own rules mixed.
+pub fn slice_read_mixed(
+    tir: &TirProgram,
+    tref: TableRef,
+    scope_bound: bool,
+) -> Option<(Option<crate::policy_sql::SqlB>, crate::policy_sql::MixedQ)> {
+    use crate::policy_sql::{RowRef, Term, Translator};
+    let mut tr = Translator::new(tir);
+    match tref {
+        TableRef::Scope(_) => Some((None, tr.own_mixed(tref, PolicyAction::Read)?)),
+        TableRef::Entity(e) => {
+            let ent = &tir.entities[e];
+            match ent.scope {
+                Some(_) if scope_bound && ent.has_policy => {
+                    Some((None, tr.own_mixed(tref, PolicyAction::Read)?))
+                }
+                Some(s) if !scope_bound && ent.has_policy => {
+                    let parent = tr.question_id(
+                        TableRef::Scope(s),
+                        PolicyAction::Read,
+                        Term::Col(RowRef::Subject, "_scope".into()),
+                    )?;
+                    Some((Some(parent), tr.own_mixed(tref, PolicyAction::Read)?))
+                }
+                Some(_) => None,
+                None => Some((None, tr.own_mixed(tref, PolicyAction::Read)?)),
+            }
+        }
+        _ => None,
+    }
+}
+
+/// One bind parameter of a route slice statement.
+#[derive(Clone, Debug)]
+pub enum SliceBind {
+    /// The route parameter used as the primary key.
+    PkParam(String),
+    /// The scope id the slice is bound to.
+    Scope,
+    Where(SqlVal),
+    Policy(crate::policy_sql::Bind),
+}
+
+/// The read filter a route slice of `tref` needs after the hoisted guards:
+/// `None` when the guards cover it, `Some(None)` when the policy has no SQL
+/// translation, otherwise the SQL boolean over the slice row `t`.
+pub fn slice_read_filter(
+    tir: &TirProgram,
+    tref: TableRef,
+    pk_bound: bool,
+    scope_bound: bool,
+) -> Option<Option<crate::policy_sql::SqlB>> {
+    use crate::policy_sql::Translator;
+    if pk_bound {
+        return None;
+    }
+    let mut tr = Translator::new(tir);
+    match tref {
+        TableRef::Scope(_) => Some(tr.question(tref, PolicyAction::Read)),
+        TableRef::Entity(e) => {
+            let ent = &tir.entities[e];
+            if ent.scope.is_some() && scope_bound {
+                if ent.has_policy {
+                    Some(tr.own_question(tref, PolicyAction::Read))
+                } else {
+                    None
+                }
+            } else {
+                Some(tr.question(tref, PolicyAction::Read))
+            }
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -316,7 +422,7 @@ pub fn hash_canonical_schema(schema: &CanonicalSchema) -> String {
     sha256::sha256_hex_prefix(desc.as_bytes(), 16)
 }
 
-fn canonical_index_sql_cols(idx: &IndexInfo, is_scoped: bool) -> Vec<String> {
+pub fn canonical_index_sql_cols(idx: &IndexInfo, is_scoped: bool) -> Vec<String> {
     let mut cols: Vec<String> = Vec::new();
     if is_scoped && !idx.columns.iter().any(|c| c == "scope" || c == "_scope") {
         cols.push("_scope".to_string());
@@ -1846,6 +1952,24 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         slices.push(cslice);
     }
 
+    for (i, slice) in slices.iter().enumerate() {
+        for (table, eq, join) in &slice.policy_index_gaps {
+            let decl = crate::policy_sql::table_decl_name(tir, table);
+            let form = if *join { "policy join" } else { "policy check" };
+            let fix = if eq.is_empty() {
+                "add an index on the columns it compares".to_string()
+            } else {
+                format!("add `index by_{}({})`", eq.join("_"), eq.join(", "))
+            };
+            index_warnings.push(format!(
+                "route {} slice {} {}: {form} on `{decl}` scans; {fix} to `{decl}`",
+                route.path,
+                i + 1,
+                slice.name
+            ));
+        }
+    }
+
     index_warnings.sort();
     index_warnings.dedup();
 
@@ -1952,6 +2076,43 @@ fn build_table_slice(
         }
     }
 
+    // The read filter after the hoisted guards, rendered with the slice row `t`.
+    let read_filter = slice_read_filter(tir, tref, pk_param.is_some(), scope_binding.is_some());
+    let mut policy_fallback = matches!(read_filter, Some(None));
+    let mut filter = match read_filter {
+        Some(Some(f)) if f != crate::policy_sql::SqlB::True => Some(f),
+        _ => None,
+    };
+    let mut mixed = None;
+    if policy_fallback
+        && let Some((parent, m)) = slice_read_mixed(tir, tref, scope_binding.is_some())
+    {
+        policy_fallback = false;
+        filter = parent.filter(|f| *f != crate::policy_sql::SqlB::True);
+        mixed = Some(m);
+    }
+    let join = filter
+        .as_ref()
+        .and_then(|f| crate::policy_sql::join_form(tir, f));
+    let mut policy_index_gaps: Vec<(String, Vec<String>, bool)> = Vec::new();
+    if let Some(f) = &filter {
+        for (t, eq) in
+            crate::policy_sql::unsupported_policy_lookups(tir, f, join.as_ref().map(|j| j.local))
+        {
+            policy_index_gaps.push((t, eq, join.is_some()));
+        }
+    }
+    let mut render = crate::policy_sql::Render::new(
+        crate::policy_sql::SubjectSql::Alias("t".into()),
+        crate::policy_sql::ViewerSql::Bind,
+        Vec::new(),
+    );
+    if let Some(j) = &join {
+        render.alias_local(j.local, "p1");
+    }
+    let mut binds: Vec<SliceBind> = Vec::new();
+    let mut member_fallback = Vec::new();
+
     let mut select_exprs: Vec<String> = projected.iter().map(|c| format!("t.{c}")).collect();
     let mut wire_tuple: Vec<String> = projected.clone();
     let mut joins = Vec::new();
@@ -1978,7 +2139,32 @@ fn build_table_slice(
         joins.push(format!(
             "LEFT JOIN {t_sql} AS {alias} ON {alias}.entity_id = t.id"
         ));
-        select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
+        let own = if tir.tags[t_idx].has_policy {
+            crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Tag(t_idx), PolicyAction::Read)
+        } else {
+            Some(crate::policy_sql::SqlB::True)
+        };
+        match own {
+            Some(crate::policy_sql::SqlB::True) => {
+                select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
+            }
+            Some(q) => {
+                render.subject = crate::policy_sql::SubjectSql::Alias("t".into());
+                let before = render.binds.len();
+                let s = render.sql(&crate::policy_sql::SqlB::And(vec![q]));
+                select_exprs.push(format!(
+                    "({alias}.entity_id IS NOT NULL AND {s}) AS has_{tname}"
+                ));
+                for b in render.binds[before..].iter().cloned() {
+                    binds.push(SliceBind::Policy(b));
+                }
+            }
+            None => {
+                select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
+                member_fallback.push(tname.clone());
+            }
+        }
         wire_tuple.push(format!("has_{tname}"));
         joined_tags.push(tname.clone());
     }
@@ -1998,10 +2184,39 @@ fn build_table_slice(
         joins.push(format!(
             "LEFT JOIN {c_sql} AS {alias} ON {alias}.entity_id = t.id"
         ));
-        select_exprs.push(format!(
-            "({alias}.entity_id IS NOT NULL) AS __has_{}",
-            comp.name
-        ));
+        let own = if comp.has_policy {
+            crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Component(c_idx), PolicyAction::Read)
+        } else {
+            Some(crate::policy_sql::SqlB::True)
+        };
+        match own {
+            Some(crate::policy_sql::SqlB::True) => {
+                select_exprs.push(format!(
+                    "({alias}.entity_id IS NOT NULL) AS __has_{}",
+                    comp.name
+                ));
+            }
+            Some(q) => {
+                render.subject = crate::policy_sql::SubjectSql::Alias(alias.clone());
+                let before = render.binds.len();
+                let s = render.sql(&crate::policy_sql::SqlB::And(vec![q]));
+                select_exprs.push(format!(
+                    "({alias}.entity_id IS NOT NULL AND {s}) AS __has_{}",
+                    comp.name
+                ));
+                for b in render.binds[before..].iter().cloned() {
+                    binds.push(SliceBind::Policy(b));
+                }
+            }
+            None => {
+                select_exprs.push(format!(
+                    "({alias}.entity_id IS NOT NULL) AS __has_{}",
+                    comp.name
+                ));
+                member_fallback.push(comp.name.clone());
+            }
+        }
         let comp_reads = read_cols_by_table.get(&TableRef::Component(c_idx));
         let mut c_cols = Vec::new();
         for col in &comp.columns {
@@ -2019,25 +2234,109 @@ fn build_table_slice(
         }
         joined_components.push((comp.name.clone(), c_cols));
     }
+    render.subject = crate::policy_sql::SubjectSql::Alias("t".into());
 
-    let mut sql = format!("SELECT {} FROM {tbl} AS t", select_exprs.join(", "));
+    // A read policy with residuals: the columns they read, then each SQL atom.
+    let residual = mixed.map(|q| {
+        let need: Vec<String> = match q.residual_cols() {
+            Some(cs) => cs.into_iter().collect(),
+            None => {
+                let mut all = vec!["id".to_string()];
+                if is_scoped {
+                    all.push("_scope".to_string());
+                }
+                all.extend(cols.iter().map(|c| c.name.clone()));
+                all
+            }
+        };
+        let mut img = Vec::new();
+        for c in need {
+            let idx = match projected.iter().position(|p| *p == c) {
+                Some(i) => i,
+                None => {
+                    select_exprs.push(format!("t.{c}"));
+                    select_exprs.len() - 1
+                }
+            };
+            img.push((c, idx));
+        }
+        let atom_start = select_exprs.len();
+        for (k, a) in q.atoms().iter().enumerate() {
+            let before = render.binds.len();
+            let col = render.column(a);
+            select_exprs.push(format!("{col} AS ok_{}", k + 1));
+            for b in render.binds[before..].iter().cloned() {
+                binds.push(SliceBind::Policy(b));
+            }
+        }
+        SliceResidual { q, img, atom_start }
+    });
+
+    let mut sql = match &join {
+        Some(j) => format!(
+            "SELECT {} FROM {} AS p1 JOIN {tbl} AS t ON t.{} = p1.{}",
+            select_exprs.join(", "),
+            j.table,
+            j.subject_col,
+            j.join_col
+        ),
+        None => format!("SELECT {} FROM {tbl} AS t", select_exprs.join(", ")),
+    };
     for j in &joins {
         sql.push(' ');
         sql.push_str(j);
     }
 
     let mut where_parts = Vec::new();
-    let mut where_binds = Vec::new();
-    if pk_param.is_some() {
+    if let Some(j) = &join {
+        for c in &j.conds {
+            let before = render.binds.len();
+            where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![c.clone()])));
+            for b in render.binds[before..].iter().cloned() {
+                binds.push(SliceBind::Policy(b));
+            }
+        }
+    }
+    if let Some(pk) = &pk_param {
         where_parts.push("t.id = ?".to_string());
+        binds.push(SliceBind::PkParam(pk.clone()));
     } else {
         if is_scoped && scope_binding.is_some() {
             where_parts.push("t._scope = ?".to_string());
+            binds.push(SliceBind::Scope);
         }
         if !where_pred.is_true() {
             let (pred_sql, pred_binds) = render_sql_pred(tir, &where_pred, "t");
             where_parts.push(pred_sql);
-            where_binds.extend(pred_binds);
+            for b in &pred_binds {
+                binds.push(SliceBind::Where(b.clone()));
+            }
+        }
+    }
+    let candidates = (filter.is_some() || residual.is_some()).then(|| {
+        let plain: Vec<SliceBind> = binds
+            .iter()
+            .filter(|b| !matches!(b, SliceBind::Policy(_)))
+            .cloned()
+            .collect();
+        let skip = join.as_ref().map_or(0, |j| j.conds.len());
+        let mut s = format!("SELECT t.id FROM {tbl} AS t");
+        for j in &joins {
+            s.push(' ');
+            s.push_str(j);
+        }
+        if where_parts.len() > skip {
+            s.push_str(&format!(" WHERE {}", where_parts[skip..].join(" AND ")));
+        }
+        (s, plain)
+    });
+    if join.is_none()
+        && let Some(f) = &filter
+    {
+        let before = render.binds.len();
+        where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![f.clone()])));
+        for b in render.binds[before..].iter().cloned() {
+            binds.push(SliceBind::Policy(b));
         }
     }
     if !where_parts.is_empty() {
@@ -2087,6 +2386,17 @@ fn build_table_slice(
     if let Some(w) = maybe_warn {
         index_warnings.push(w);
     }
+    let index_used = match &join {
+        Some(j) => {
+            let subject = if j.subject_col == "id" {
+                format!("PRIMARY KEY ({tbl}.id)")
+            } else {
+                index_used
+            };
+            format!("{} + {subject}", join_index_used(tir, j))
+        }
+        None => index_used,
+    };
 
     let slice_name = if joined_tags.is_empty() && joined_components.is_empty() {
         type_name.clone()
@@ -2097,6 +2407,11 @@ fn build_table_slice(
         parts.join(" + ")
     };
 
+    let order_by = if pk_param.is_some() {
+        Vec::new()
+    } else {
+        order_by
+    };
     RouteSlice {
         kind: RouteSliceKind::Rows,
         name: slice_name,
@@ -2105,13 +2420,19 @@ fn build_table_slice(
         scope_binding,
         pk_param,
         where_pred,
-        where_binds,
         projected_columns: projected,
         joined_tags,
         joined_components,
         sql,
         wire_tuple,
         index_used,
+        order_by,
+        binds,
+        policy_fallback,
+        member_fallback,
+        policy_index_gaps,
+        candidates,
+        residual,
     }
 }
 
@@ -2135,7 +2456,23 @@ fn build_count_slice(
         || tag_policy
         || comp_policy;
     let residual_filtered = !cand.exact_pred;
-    let pure_sql_count = !policy_filtered && !residual_filtered;
+    let read_filter = if tag_policy || comp_policy {
+        Some(None)
+    } else {
+        slice_read_filter(tir, cand.table, false, cand.scope_binding.is_some())
+    };
+    let policy_fallback = matches!(read_filter, Some(None));
+    let filter = match read_filter {
+        Some(Some(f)) if f != crate::policy_sql::SqlB::True => Some(f),
+        _ => None,
+    };
+    let mut policy_index_gaps: Vec<(String, Vec<String>, bool)> = Vec::new();
+    if let Some(f) = &filter {
+        for (t, eq) in crate::policy_sql::unsupported_policy_lookups(tir, f, None) {
+            policy_index_gaps.push((t, eq, false));
+        }
+    }
+    let pure_sql_count = !policy_fallback && !residual_filtered;
 
     let mut joins = Vec::new();
     let mut joined_tags = Vec::new();
@@ -2160,7 +2497,14 @@ fn build_count_slice(
     let select_clause = if pure_sql_count {
         "COUNT(*) AS count".to_string()
     } else {
-        "t.id".to_string()
+        let mut cols = vec!["t.id".to_string()];
+        if is_scoped {
+            cols.push("t._scope".to_string());
+        }
+        for c in tir.table_columns(cand.table) {
+            cols.push(format!("t.{}", c.name));
+        }
+        cols.join(", ")
     };
     let mut sql = format!("SELECT {select_clause} FROM {tbl} AS t");
     for j in &joins {
@@ -2169,14 +2513,39 @@ fn build_count_slice(
     }
 
     let mut where_parts = Vec::new();
-    let mut where_binds = Vec::new();
+    let mut binds: Vec<SliceBind> = Vec::new();
     if is_scoped && cand.scope_binding.is_some() {
         where_parts.push("t._scope = ?".to_string());
+        binds.push(SliceBind::Scope);
     }
     if !cand.pred.is_true() {
         let (pred_sql, pred_binds) = render_sql_pred(tir, &cand.pred, "t");
         where_parts.push(pred_sql);
-        where_binds.extend(pred_binds);
+        for b in pred_binds {
+            binds.push(SliceBind::Where(b));
+        }
+    }
+    let candidates = filter.as_ref().map(|_| {
+        let mut s = format!("SELECT t.id FROM {tbl} AS t");
+        for j in &joins {
+            s.push(' ');
+            s.push_str(j);
+        }
+        if !where_parts.is_empty() {
+            s.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
+        }
+        (s, binds.clone())
+    });
+    if let Some(f) = &filter {
+        let mut render = crate::policy_sql::Render::new(
+            crate::policy_sql::SubjectSql::Alias("t".into()),
+            crate::policy_sql::ViewerSql::Bind,
+            Vec::new(),
+        );
+        where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![f.clone()])));
+        for b in render.binds {
+            binds.push(SliceBind::Policy(b));
+        }
     }
     if !where_parts.is_empty() {
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
@@ -2199,6 +2568,9 @@ fn build_count_slice(
         !joins.is_empty(),
         pure_sql_count,
     );
+    if pure_sql_count && filter.is_some() {
+        index_used.push_str(" (policy-filtered count)");
+    }
     if !pure_sql_count {
         let note = match (policy_filtered, residual_filtered) {
             (true, true) => " (policy-filtered, residual-filtered count)",
@@ -2227,13 +2599,19 @@ fn build_count_slice(
         scope_binding: cand.scope_binding.clone(),
         pk_param: None,
         where_pred: cand.pred.clone(),
-        where_binds,
         projected_columns: Vec::new(),
         joined_tags,
         joined_components,
         sql,
         wire_tuple: vec!["count".to_string()],
+        order_by: Vec::new(),
         index_used,
+        binds,
+        policy_fallback,
+        member_fallback: Vec::new(),
+        policy_index_gaps,
+        candidates,
+        residual: None,
     }
 }
 
@@ -2261,6 +2639,60 @@ enum OrderMatch {
     Ordered,
     TieBreakSort,
     TempSort(Vec<String>),
+}
+
+/// The index that drives a join-form slice from its policy table: the
+/// declared index whose leading columns match the most bound equality
+/// columns of the join's conditions, else a scan.
+fn join_index_used(tir: &TirProgram, j: &crate::policy_sql::JoinForm) -> String {
+    use crate::policy_sql::{CmpOp as PCmp, RowRef, SqlB, Term};
+    let l = RowRef::Local(j.local);
+    let mut eq: BTreeSet<String> = BTreeSet::new();
+    for c in &j.conds {
+        match c {
+            SqlB::Cmp(Term::Col(r, pc), PCmp::Eq | PCmp::Is, other)
+            | SqlB::Cmp(other, PCmp::Eq | PCmp::Is, Term::Col(r, pc))
+                if *r == l && !matches!(other, Term::Col(_, _)) =>
+            {
+                eq.insert(pc.clone());
+            }
+            SqlB::In(Term::Col(r, pc), _) if *r == l => {
+                eq.insert(pc.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut decls: Vec<(&[IndexInfo], bool)> = Vec::new();
+    for s in &tir.scopes {
+        if sql_table_name(&s.name) == j.table {
+            decls.push((&s.indexes, false));
+        }
+    }
+    for e in &tir.entities {
+        if sql_table_name(&e.name) == j.table {
+            decls.push((&e.indexes, e.scope.is_some()));
+        }
+    }
+    for c in &tir.components {
+        if sql_table_name(&c.name) == j.table {
+            decls.push((&c.indexes, false));
+        }
+    }
+    let mut best: Option<(usize, String)> = None;
+    for (indexes, scoped) in decls {
+        for idx in indexes {
+            let cols = canonical_index_sql_cols(idx, scoped);
+            let n = cols.iter().take_while(|c| eq.contains(*c)).count();
+            if n > 0 && best.as_ref().is_none_or(|(b, _)| n > *b) {
+                best = Some((n, format!("idx_{}_{}", j.table, idx.name)));
+            }
+        }
+    }
+    match best {
+        Some((_, name)) => format!("INDEX {name} (seek)"),
+        None if eq.contains("id") => format!("PRIMARY KEY ({}.id)", j.table),
+        None => format!("SCAN {}", j.table),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

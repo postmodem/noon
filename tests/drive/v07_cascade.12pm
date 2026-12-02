@@ -1,0 +1,68 @@
+scope Board
+  title: String
+  hidden: Bool = false
+end
+
+policy Board
+  allow Action::Read, for: Public do |b|
+    !b.hidden
+  end
+  allow Action::Delete, for: Public
+end
+
+synced entity Card
+  board: Board
+  text: String
+
+  index by_board(board)
+end
+
+policy Card
+  allow Action::Read, for: Public do |c|
+    visible(c.board)
+  end
+end
+
+predicate visible(board: Board) -> Bool
+  Board.all
+    .where do |b| b == board && !b.hidden end
+    .any?
+end
+
+derive AllCards
+  Card.all
+end
+
+route "/cards" -> Cards
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Cards
+  cards = AllCards
+  Main do
+    cards.each do |c|
+      P(c.text)
+    end
+  end
+end
+
+mutation DeleteBoard(board: Board)
+  board.despawn
+end
+
+seed Demo -> (one: Board, two: Board)
+  one = ensure Board(by: id, id: Id.named("one"), title: "One")
+  two = ensure Board(by: id, id: Id.named("two"), title: "Two")
+  ensure Card(by: id, id: Id.named("c1"), board: one, text: "one: a")
+  ensure Card(by: id, id: Id.named("c2"), board: one, text: "one: b")
+  ensure Card(by: id, id: Id.named("c3"), board: one, text: "one: c")
+  ensure Card(by: id, id: Id.named("c4"), board: two, text: "two: a")
+  ensure Card(by: id, id: Id.named("c5"), board: two, text: "two: b")
+  ensure Card(by: id, id: Id.named("c6"), board: two, text: "two: c")
+  (one: one, two: two)
+end

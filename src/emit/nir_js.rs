@@ -134,7 +134,10 @@ impl JsEmitter<'_> {
     pub fn nir_body(&mut self, f: FnId, ctx: FxCtx, indent: usize) -> String {
         let func = self.nir.functions[f].clone();
         let mut out = String::new();
+        self.cf_push();
         self.nir_stmts(&func, &func.body, ctx, indent, &mut out);
+        let b = self.cf_pop();
+        self.cf_node(crate::nir::CountNode::Body(Box::new(b)));
         if out.ends_with('\n') {
             out.pop();
         }
@@ -144,7 +147,10 @@ impl JsEmitter<'_> {
     /// Prints the body of a function that is not part of the program.
     pub fn nir_fn_stmts(&mut self, func: &Function, ctx: FxCtx, indent: usize) -> String {
         let mut out = String::new();
+        self.cf_push();
         self.nir_stmts(func, &func.body, ctx, indent, &mut out);
+        let b = self.cf_pop();
+        self.cf_node(crate::nir::CountNode::Body(Box::new(b)));
         out
     }
 
@@ -183,7 +189,15 @@ impl JsEmitter<'_> {
             Stmt::Decl(l) => out.push_str(&format!("{p}let {};\n", self.local_name(f, *l))),
             Stmt::Let(l, e) => {
                 let kw = if f.locals[*l].mutable { "let" } else { "const" };
+                if let ExprKind::Effect(Effect::StoreGetRow { .. }, _) = &e.kind
+                    && let Some(tx) = self.tx.as_mut()
+                {
+                    tx.binding = Some(*l);
+                }
                 let v = self.nir_expr(f, e, ctx);
+                if let Some(tx) = self.tx.as_mut() {
+                    tx.binding = None;
+                }
                 out.push_str(&format!("{p}{kw} {} = {v};\n", self.local_name(f, *l)));
             }
             Stmt::Assign(l, e) => {
@@ -192,11 +206,22 @@ impl JsEmitter<'_> {
             }
             Stmt::If(c, t, e) => {
                 let c = self.nir_expr(f, c, ctx);
+                let before = self.tx_snap();
+                self.cf_push();
                 let t = self.nir_block(f, t, ctx, ind + 2);
+                let ct = self.cf_pop();
+                let after_t = self.tx_snap();
+                self.tx_restore(&before);
+                self.cf_push();
+                let eb = self.nir_block(f, e, ctx, ind + 2);
+                let ce = self.cf_pop();
+                let after_e = self.tx_snap();
+                self.tx_meet(&[after_t, after_e]);
+                self.cf_node(crate::nir::CountNode::Alt(vec![ct, ce]));
                 if e.is_empty() {
                     out.push_str(&format!("{p}if ({c}) {{\n{t}{p}}}\n"));
                 } else {
-                    let e = self.nir_block(f, e, ctx, ind + 2);
+                    let e = eb;
                     out.push_str(&format!("{p}if ({c}) {{\n{t}{p}}} else {{\n{e}{p}}}\n"));
                 }
             }
@@ -208,6 +233,9 @@ impl JsEmitter<'_> {
                 let subj = self.local_name(f, *subject);
                 let sty = f.locals[*subject].ty.clone();
                 let mut first = true;
+                let before = self.tx_snap();
+                let mut ends = Vec::new();
+                let mut alts = Vec::new();
                 for arm in arms {
                     let conds: Vec<String> = arm
                         .pats
@@ -220,22 +248,59 @@ impl JsEmitter<'_> {
                         " else if".to_string()
                     };
                     first = false;
+                    self.tx_restore(&before);
+                    self.cf_push();
                     let body = self.nir_block(f, &arm.body, ctx, ind + 2);
+                    alts.push(self.cf_pop());
+                    ends.push(self.tx_snap());
                     out.push_str(&format!("{kw} ({}) {{\n{body}{p}}}", conds.join(" || ")));
                 }
                 if let Some(d) = default {
+                    self.tx_restore(&before);
+                    self.cf_push();
                     let body = self.nir_block(f, d, ctx, ind + 2);
+                    alts.push(self.cf_pop());
+                    ends.push(self.tx_snap());
                     if first {
                         out.push_str(&format!("{p}{{\n{body}{p}}}"));
                     } else {
                         out.push_str(&format!(" else {{\n{body}{p}}}"));
                     }
+                } else {
+                    alts.push(crate::nir::CountNode::Seq(Vec::new()));
+                    ends.push(before.clone());
                 }
+                self.tx_meet(&ends);
+                self.cf_node(crate::nir::CountNode::Alt(alts));
                 out.push('\n');
             }
-            Stmt::For { var, list, body } => {
+            Stmt::For {
+                var,
+                list,
+                body,
+                span,
+            } => {
                 let l = self.nir_expr(f, list, ctx);
+                self.tx_loop_enter(body);
+                let before = self.tx_snap();
+                self.cf_push();
                 let b = self.nir_block(f, body, ctx, ind + 2);
+                let cb = self.cf_pop();
+                let after = self.tx_snap();
+                self.tx_meet(&[before, after]);
+                let node = match &list.kind {
+                    ExprKind::Local(x) if f.params.contains(x) => {
+                        crate::nir::CountNode::LoopParam(f.locals[*x].name.clone(), Box::new(cb))
+                    }
+                    _ => crate::nir::CountNode::LoopUnbounded(
+                        crate::nir::LoopAt {
+                            span: *span,
+                            func: f.name.clone(),
+                        },
+                        Box::new(cb),
+                    ),
+                };
+                self.cf_node(node);
                 let kw = if f.locals[*var].mutable {
                     "let"
                 } else {
@@ -246,25 +311,49 @@ impl JsEmitter<'_> {
                     self.local_name(f, *var)
                 ));
             }
-            Stmt::While(c, body) => {
+            Stmt::While(c, body, span) => {
+                self.tx_loop_enter(body);
+                let before = self.tx_snap();
+                self.cf_push();
                 let c = self.nir_expr(f, c, ctx);
                 let b = self.nir_block(f, body, ctx, ind + 2);
+                let cb = self.cf_pop();
+                let after = self.tx_snap();
+                self.tx_meet(&[before, after]);
+                self.cf_node(crate::nir::CountNode::LoopUnbounded(
+                    crate::nir::LoopAt {
+                        span: *span,
+                        func: f.name.clone(),
+                    },
+                    Box::new(cb),
+                ));
                 out.push_str(&format!("{p}while ({c}) {{\n{b}{p}}}\n"));
             }
             Stmt::Break => out.push_str(&format!("{p}break;\n")),
             Stmt::Next => out.push_str(&format!("{p}continue;\n")),
-            Stmt::Return(None) => out.push_str(&format!("{p}return;\n")),
+            Stmt::Return(None) => {
+                self.cf_node(crate::nir::CountNode::Exit);
+                out.push_str(&format!("{p}return;\n"))
+            }
             Stmt::Return(Some(e)) => {
                 let v = self.nir_expr(f, e, ctx);
+                self.cf_node(crate::nir::CountNode::Exit);
                 out.push_str(&format!("{p}return {v};\n"));
             }
             Stmt::Trap(name) => {
+                self.cf_node(crate::nir::CountNode::Exit);
                 out.push_str(&format!("{p}throw new NoonTrap({});\n", json_string(name)))
             }
             Stmt::Expr(e) => {
                 if let ExprKind::Effect(eff @ Effect::RowWrite { .. }, args) = &e.kind {
                     let a = self.nir_args(f, args, ctx);
-                    let block = self.nir_row_write(eff, &a, args, ctx, ind);
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = true;
+                    }
+                    let block = self.nir_row_write(f, eff, &a, args, ctx, ind);
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = false;
+                    }
                     out.push_str(&block);
                     out.push('\n');
                     return;
@@ -319,7 +408,7 @@ impl JsEmitter<'_> {
         }
     }
 
-    fn pat_cond(&self, subj: &str, sty: &Type, pt: &Pat) -> String {
+    pub(crate) fn pat_cond(&self, subj: &str, sty: &Type, pt: &Pat) -> String {
         match pt {
             Pat::Wildcard => "true".into(),
             Pat::Bool(b) => format!("{subj} === {b}"),
@@ -388,6 +477,10 @@ impl JsEmitter<'_> {
                     xs.push("__host".to_string());
                 }
                 xs.extend(self.nir_args(f, args, ctx));
+                if host {
+                    let n = target.name.clone();
+                    self.count_call(crate::nir::OwnerKind::Def, &n);
+                }
                 let prefix = if host { "srvfn_" } else { "fn_" };
                 let call = format!("{prefix}{name}({})", xs.join(", "));
                 if client {
@@ -416,6 +509,9 @@ impl JsEmitter<'_> {
                 let name = self.tir.table_name(*table).to_string();
                 let sql = sql_table_name(&name);
                 let id = &a[0];
+                if self.table_mode() && ctx.server() {
+                    return self.tx_get_row(f, *table, *bang, &args[0], id, ctx);
+                }
                 match ctx {
                     FxCtx::Host => format!("__srvGetRow(__host, {sql:?}, {name:?}, {id})"),
                     FxCtx::Action if *bang => format!(
@@ -437,7 +533,9 @@ impl JsEmitter<'_> {
             }
             Effect::CompGet(c) => {
                 let cname = self.tir.components[*c].name.clone();
-                if ctx.server() {
+                if ctx.server() && self.table_mode() {
+                    self.get_comp_js(*c, &a[0])
+                } else if ctx.server() {
                     format!(
                         "__srvGetComp(__host, {:?}, {cname:?}, idOf({}))",
                         sql_table_name(&cname),
@@ -450,7 +548,13 @@ impl JsEmitter<'_> {
             Effect::TagHas(t) => {
                 let tname = self.tir.tags[*t].name.clone();
                 if self.tir.tags[*t].tier == TagTier::Client {
-                    format!("__store.hasLocalTag({tname:?}, idOf({}))", a[0])
+                    if self.ssr {
+                        "false".into()
+                    } else {
+                        format!("__store.hasLocalTag({tname:?}, idOf({}))", a[0])
+                    }
+                } else if ctx.server() && self.table_mode() {
+                    self.has_tag_js(*t, &a[0])
                 } else if ctx.server() {
                     format!(
                         "__srvHasTag(__host, {:?}, idOf({}))",
@@ -471,31 +575,36 @@ impl JsEmitter<'_> {
             Effect::DeriveCall(d) => {
                 let name = self.tir.derives[*d].name.clone();
                 if ctx.server() {
+                    self.count_call(crate::nir::OwnerKind::Derive, &name);
                     let mut xs = vec!["__host".to_string(), "__viewer".to_string()];
                     xs.extend(a);
                     format!("srv_derive_{name}({})", xs.join(", "))
                 } else {
                     let mut xs = vec!["__store".to_string()];
                     xs.extend(a);
-                    format!("derive_{name}({})", xs.join(", "))
+                    let prefix = if self.ssr { "ssr_" } else { "" };
+                    format!("{prefix}derive_{name}({})", xs.join(", "))
                 }
             }
             Effect::QueryCall(q) => {
                 let name = self.tir.queries[*q].name.clone();
                 if ctx.server() {
+                    self.count_call(crate::nir::OwnerKind::Query, &name);
                     let mut xs = vec!["__host".to_string(), "__viewer".to_string()];
                     xs.extend(a);
                     format!("srv_query_{name}({})", xs.join(", "))
                 } else {
                     let mut xs = vec!["__store".to_string()];
                     xs.extend(a);
-                    format!("query_{name}({})", xs.join(", "))
+                    let prefix = if self.ssr { "ssr_" } else { "" };
+                    format!("{prefix}query_{name}({})", xs.join(", "))
                 }
             }
             Effect::ResourceRead { resource, field } => {
                 let r = &self.tir.client_resources[*resource].name;
                 format!("__store.resources.{r}.{field}")
             }
+            Effect::ActionPending(_) if self.ssr => "false".into(),
             Effect::ActionPending(i) => {
                 format!(
                     "__store.isActionPending({:?})",
@@ -566,8 +675,11 @@ impl JsEmitter<'_> {
                 s
             }
             Effect::RowWrite { .. } => {
-                let body = self.nir_row_write(eff, &a, args, ctx, 2);
+                let body = self.nir_row_write(f, eff, &a, args, ctx, 2);
                 format!("(() => {{\n{body}\n}})()")
+            }
+            Effect::EnsureRow { span, table, cols } if self.table_mode() => {
+                self.tx_ensure(*span, *table, cols, &a)
             }
             Effect::EnsureRow { span, table, cols } => self.nir_ensure(*span, *table, cols, &a),
             Effect::SeedCall(s) => {
@@ -590,19 +702,32 @@ impl JsEmitter<'_> {
                 format!("__host.crypto.uuidV5({sql:?}, {})", a[0])
             }
             Effect::PasswordHash => {
+                self.cf_action(crate::nir::CountNode::Await);
                 format!(
                     "(__markAwait(), await __host.crypto.hashPassword({}))",
                     a[0]
                 )
             }
-            Effect::PasswordVerify => format!(
-                "(__markAwait(), await __host.crypto.verifyPassword({}, {}))",
-                a[0], a[1]
-            ),
-            Effect::Session(SessionOp::Create) => format!("__sessionCreate({})", a[0]),
-            Effect::Session(SessionOp::Revoke) => "__sessionRevoke()".into(),
-            Effect::Session(SessionOp::RevokeAll) => format!("__sessionRevokeAll({})", a[0]),
+            Effect::PasswordVerify => {
+                self.cf_action(crate::nir::CountNode::Await);
+                format!(
+                    "(__markAwait(), await __host.crypto.verifyPassword({}, {}))",
+                    a[0], a[1]
+                )
+            }
+            Effect::Session(op) => {
+                self.cf_action(crate::nir::CountNode::TxOpen);
+                let viewer = *op == SessionOp::RevokeAll && self.is_viewer_row(&args[0]);
+                self.cf_action(crate::nir::CountNode::Session(*op, viewer));
+                match op {
+                    SessionOp::Create => format!("__sessionCreate({})", a[0]),
+                    SessionOp::Revoke => "__sessionRevoke()".into(),
+                    SessionOp::RevokeAll => format!("__sessionRevokeAll({})", a[0]),
+                }
+            }
             Effect::PredicateCall(p) => {
+                let pn = self.tir.predicates[*p].name.clone();
+                self.count_call(crate::nir::OwnerKind::Predicate, &pn);
                 let mut xs = vec!["__host".to_string()];
                 xs.extend(a);
                 format!(
@@ -661,6 +786,7 @@ impl JsEmitter<'_> {
     /// A block performing row write `eff` with operands `ops` printed as `a`.
     fn nir_row_write(
         &mut self,
+        f: &Function,
         eff: &Effect,
         a: &[String],
         ops: &[Expr],
@@ -670,6 +796,9 @@ impl JsEmitter<'_> {
         let Effect::RowWrite { table, kind, cols } = eff else {
             unreachable!()
         };
+        if self.table_mode() {
+            return self.tx_row_write(f, *table, *kind, cols, a, ops, ctx, ind);
+        }
         let p = pad(ind);
         let action = ctx != FxCtx::Mutation;
         let tir = self.tir;

@@ -155,6 +155,77 @@ suites run via `cargo test` and `nix flake check`.
 - **`v07_modules_use_typed_equality`:** Builds the screenplay bundle and
   checks that `server.mjs` and `client.mjs`, printed from NIR, call no
   `deepEq` or `toS` (equality and text conversion are typed per operand).
+- **`v07_ssr_templates`:** Builds the screenplay bundle and checks that SSR
+  builds no `ClientStore` (`renderRouteSSR` reads a `SliceReader`), that the
+  `OrderedBlocks` and `AllScreenplays` evaluators do not sort, that every
+  view's static markup runs are single string literals, that no `Int` hole or
+  class-table lookup is escaped (`ScriptStats` calls no `escapeHtml`), that
+  `TextArea` values go through `escapeTextarea`, and that regions and lists
+  end with `<!---->`. The `nir_view` unit tests check text separators, region
+  markers, and slot dependency sets on a small view.
+- **`v07/textarea.drive`:** A block whose text starts with a line feed and one
+  containing CR LF render through SSR and parse back exactly
+  (`assert ssr_parity`); a keystroke's request carries the leading line feed,
+  and a second viewer's SSR shows the stored text.
+- **`v07/counts.drive`:** Route loads (`/scripts/:script` 6 statements, `/` 4,
+  the 1-statement signed-in redirect of `/login`, 0 for a request without a
+  session), mutations from a client on no route (`UpdateBlockText` 9,
+  `SplitBlock` 10, `ArchiveScreenplay` 9), and a route load past the renewal
+  threshold (5).
+- **`v07_policy_join` / `v07_cascade`:** `/` lists the same two projects in 4
+  statements with 3 and 200 projects, and in 3 for a public request with no
+  rows; a `.despawn` of a board runs its fused fetch, one `SELECT` of the
+  cascaded cards, and the `DELETE`. `tests/plan/v07_policy_index` shows the
+  `index warnings` entry of a policy join without a supporting index.
+- **`v07_plan_statements`:** `noon plan` lists the cascade `SELECT` among
+  `DeleteBoard`'s body statements with its count and `writes:`, and every
+  screenplay server action driven through success and failure paths runs no
+  more statements than its plan bound. `tests/plan/v07_statement_bounds`
+  shows the `+ k*len(p)` and `unbounded` count forms and a mutation whose
+  branches run the same number of statements.
+- **`v07_screenplay_statement_counts` / `v07_cascade_statements`** (in-crate,
+  `src/emit/mod.rs`): the statement table and count trees of the screenplay and
+  cascade programs give the counts above and the statements of each body.
+  `v07_action_counts_follow_paths` checks that a `return` ends its path and
+  that a server action's transaction and session statements follow each path
+  (`Login` at most 8, `ChangePassword` at most 9 with the viewer statement);
+  `v07_unbounded_loop_location` prints a `while` and an `.each` over a query
+  result as `unbounded (loop at app.12pm:11:3)`;
+  `v07_residual_counts_and_viewer_columns` checks the residual program's
+  counts (route 4, mutation 9) and the viewer columns.
+- **`tests/drive/v07_policy_residual`:** read and update rules mix a
+  membership `.any?` with a `def` call; the route load runs 4 statements and
+  each `SetCode` request 9 (allowed, denied by the update residual, hidden by
+  the read residual, not a member), also under the oracle drive run.
+- **`v07_statement_table_and_prepared_host`:** `server.mjs` exports `__STMTS`
+  and never uses `sql.raw`; one `UpdateBlockText` request's statement log
+  starts with `BEGIN IMMEDIATE`, then the viewer statement, and has 9
+  entries; with `DatabaseSync.prototype.prepare` counted, every statement is
+  prepared once, on first use. `v07_prepared_after_intermediate_migration`
+  shows no program statement prepared at an intermediate migration and each
+  prepared once after `migrate_to` the latest.
+- **`v07_node_version_check`:** `nodeVersionError` rejects `v22.12.0` with the
+  exact diagnostic and accepts `v22.16.0`; each entry module calls it before
+  any other import.
+- **`v07_oracle_drive_run`** (in-crate, `src/emit/oracle.rs`): builds every
+  drive program with a test-only emission path that writes `oracle.mjs` (every
+  policy question as row-at-a-time code from the NIR rule functions, with no
+  SQL pushdown) and runs each script; after each SQL policy decision the
+  runtime checks the general definition through the same connection and
+  transaction via `Host.sql.raw`, which no counter sees. Output must equal the
+  golden; `v07_oracle_reports_disagreement` breaks the general
+  `Screenplay.read` and expects
+  `` noon: oracle: policy `Screenplay.read` disagrees for row `…` (sql true, general false) ``.
+  The checks cover whole questions, each question of a fused fetch or point
+  check on its own, own-rule checks on row images, and slice rows' tag and
+  component presence columns; `v07_oracle_reports_tag_rule_disagreement`,
+  `v07_oracle_reports_component_rule_disagreement`,
+  `v07_oracle_reports_tag_write_disagreement`, and
+  `v07_oracle_reports_residual_disagreement` break a tag's read and insert
+  rules, a component's read rule, and a residual read rule
+  (`tests/drive/v07_oracle_members`, `tests/drive/v07_policy_residual`).
+  `v07_no_oracle_in_cli` checks that `noon drive --oracle` is an unknown option
+  and that the `noon` binary contains no oracle emitter.
 
 To regenerate expected golden files for review:
 
@@ -197,7 +268,7 @@ Each script line is a step, and the driver counts per client and per step:
 
 | Counter | Counts |
 |---|---|
-| `statements` | statements executed through `Host.sql` while serving the client's requests, including transaction control and the viewer statement |
+| `statements` | statement-table statements executed through `Host.sql` while serving the client's requests, including transaction control and the viewer statement (`Host.sql.raw`, which the drive's own `sql` command uses, is not counted) |
 | `requests` | HTTP requests the client sent, including followed redirects |
 | `wire_up` / `wire_down` | UTF-8 bytes of request and response bodies |
 | `dom_ops` | `SimDOM` mutations by the client runtime: element, text, and comment creation; insertion and moves; removal; attribute set and removal (including `className` and `disabled`); `.value` sets; text `data` sets. The `.value` that `input` sets is not counted |

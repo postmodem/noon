@@ -246,7 +246,9 @@ impl Liveness {
                 l.insert(*subject);
                 live = l;
             }
-            Stmt::For { var, list, body } => {
+            Stmt::For {
+                var, list, body, ..
+            } => {
                 let mut head = after.clone();
                 loop {
                     self.loops.push((after.clone(), head.clone()));
@@ -263,7 +265,7 @@ impl Liveness {
                 live = head;
                 uses(list, &mut live);
             }
-            Stmt::While(c, body) => {
+            Stmt::While(c, body, _) => {
                 let mut head = after.clone();
                 uses(c, &mut head);
                 loop {
@@ -582,7 +584,9 @@ impl Flow<'_> {
                 }
                 return out;
             }
-            Stmt::For { var, list, body } => {
+            Stmt::For {
+                var, list, body, ..
+            } => {
                 let lo = self.eval(list, &mut st);
                 let entry = st;
                 let mut head = entry.clone();
@@ -613,7 +617,7 @@ impl Flow<'_> {
                     head = next;
                 }
             }
-            Stmt::While(c, body) => {
+            Stmt::While(c, body, _) => {
                 let entry = st;
                 let mut head = entry.clone();
                 loop {
@@ -720,7 +724,7 @@ fn apply(stmts: &mut [Stmt], owned: &HashMap<usize, bool>, copied: &mut BTreeSet
                     apply(d, owned, copied);
                 }
             }
-            Stmt::For { body, .. } | Stmt::While(_, body) => apply(body, owned, copied),
+            Stmt::For { body, .. } | Stmt::While(_, body, _) => apply(body, owned, copied),
             Stmt::ListPush {
                 local, owned: o, ..
             }

@@ -1,0 +1,24 @@
+seed 5
+clock 1700000000000
+
+run_seed Demo as demo
+
+client reader as public
+client writer as public
+client direct as public
+
+connect reader /cards
+assert statements reader == 3
+dom reader
+
+# A despawn runs the fused fetch of the board, one SELECT of the card rows it
+# cascades to, and the DELETE: three body statements in the six-statement
+# envelope. `direct` is on no route, so no snapshot follows the reply.
+mutate direct DeleteBoard {"board": "$demo.one"}
+assert statements direct == 9
+
+# The writer on the policy-filtered card list loads its route again after the reply.
+connect writer /cards
+mutate writer DeleteBoard {"board": "$demo.two"}
+stats writer
+dom writer

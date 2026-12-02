@@ -30,11 +30,13 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   // Virtual time as set by `clock` and `advance`, read by drive setup steps.
   let driveTime = 1700000000000;
   const host = createSqliteHost(":memory:", "", {
+    stmts: app.__STMTS,
     initialTime: driveTime,
     seed: 1n,
     deterministicCrypto: true,
   });
-  // Counts `Host.sql` statements against the client whose request is being served.
+  // Counts statement-table executions against the client whose request is
+  // being served; the text path `host.sql.raw` is not counted.
   let servingStep = null;
   for (const method of ["get", "all", "run", "exec"]) {
     const inner = host.sql[method];
@@ -182,7 +184,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     const hash = host.crypto.sha256Hex(token);
     const now = driveTime;
     const expires = now + SESSION_IDLE_TTL_MS;
-    host.sql.run(
+    host.sql.raw.run(
       "INSERT OR REPLACE INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
       [hash, userId, now, expires]
     );
@@ -289,7 +291,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       }
     } else if (cmd === "sql") {
       await ensureDbReady();
-      host.sql.exec(expandBindings(rest, false, lineNo));
+      host.sql.raw.exec(expandBindings(rest, false, lineNo));
     } else if (cmd === "run_seed") {
       await ensureDbReady();
       // run_seed <SeedName> [<json_args>] [as <alias>]

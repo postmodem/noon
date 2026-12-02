@@ -1,0 +1,44 @@
+schema_version: a4d8d2ff10082522
+tables: 0 scopes, 1 entities, 0 components, 0 tags
+statement table: 22 statements
+
+server actions (1):
+  - Fill(count: Int) -> Int (policy: Public)
+    statements: unbounded (loop at tests/plan/v07_statement_bounds.12pm:26:3)
+    body:
+      1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
+    args wire: [count: Int]
+    writes: Note (insert: text, edited_at)
+
+mutations (2):
+  mutation AddNotes(ids: [Id<Note>], text: String)
+    statements: at most 6 + 1*len(ids) (envelope 6, body at most 1*len(ids))
+    body:
+      1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
+    args wire: [ids: [Id<Note>], text: String]
+    writes: Note (insert: text, edited_at)
+  mutation EditOrDrop(note: Note, text: String)
+    statements: 8 (envelope 6, body 2)
+    body:
+      1. SELECT t.id, t.text, t.edited_at, 1 AS read_ok, 1 AS delete_ok, 1 AS update_ok FROM note AS t WHERE t.id = ?
+      2. DELETE FROM note WHERE id = ?
+      3. UPDATE note SET text = ?, edited_at = ? WHERE id = ?
+    args wire: [note: Id<Note>, text: String]
+    writes: Note (update: text, edited_at; delete)
+
+route / -> Home
+  statements: 3 (transaction 2, slices 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Note
+       sql: SELECT t.id, t.text FROM note AS t ORDER BY t.id COLLATE BINARY ASC
+       wire: [id, text]
+       index: PRIMARY KEY (note.id)
+  index warnings: 0
+
+derives (1):
+  - AllNotes: incremental (relational filter/sort)
+
+css: 2 atomic rules, 301 bytes

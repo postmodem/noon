@@ -675,7 +675,7 @@ fn uses_unscripted_effect(stmts: &[Stmt]) -> bool {
                 || default.as_ref().is_some_and(|d| uses_unscripted_effect(d))
         }
         Stmt::For { list, body, .. } => expr(list) || uses_unscripted_effect(body),
-        Stmt::While(c, body) => expr(c) || uses_unscripted_effect(body),
+        Stmt::While(c, body, _) => expr(c) || uses_unscripted_effect(body),
         Stmt::MapSet { key, value, .. } => expr(key) || expr(value),
         Stmt::MapRemove { key, .. } => expr(key),
         _ => false,

@@ -1,0 +1,27 @@
+schema_version: 850452494baecdea
+tables: 1 scopes, 2 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 28 statements
+
+route / -> Home
+  statements: 4 (viewer 1, transaction 2, slices 1)
+  hoisted guards (0):
+  read-revocation deps: Member
+  write-policy deps: none
+  slices (1):
+    1. Project
+       sql: SELECT t.id, t.title FROM member AS p1 JOIN project AS t ON t.id = p1.project WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC
+       wire: [id, title]
+       index: SCAN member + PRIMARY KEY (project.id)
+  index warnings: 1
+    - route / slice 1 Project: policy join on `Member` scans; add `index by_user(user)` to `Member`
+
+derives (1):
+  - AllProjects: incremental (relational filter/sort)
+
+seeds:
+  seed Demo [dev/test] -> (alice: User, alpha: Project)
+    writes: member, project, user
+
+css: 1 atomic rules, 262 bytes

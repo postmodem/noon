@@ -1,0 +1,36 @@
+seed 4
+clock 1700000000000
+
+run_seed Demo as demo
+
+client alice as $demo.alice
+client writer as $demo.alice
+client bob as $demo.bob
+
+# The read rule is a membership `EXISTS` and a `def` call: the slice selects
+# the membership atom as a column and the code the `def` reads, and decides
+# each row in JavaScript. Beta's code hides it; Gamma is Bob's.
+connect alice /
+assert statements alice == 4
+dom alice
+
+# The fused fetch carries the read and update atoms and the columns the
+# residuals read; the update rule reads no assigned column, so no re-check.
+# `writer` is on no route, so no snapshot follows the reply.
+mutate writer SetCode {"project": "$demo.alpha", "code": "x-9"}
+assert statements writer == 9
+connect alice /
+assert statements alice == 4
+dom alice
+
+# A title too long for the update rule: denied after the same fused fetch.
+mutate writer SetCode {"project": "$demo.long", "code": "l-5"}
+assert statements writer == 9
+
+# A project the residual hides from its member reads as missing.
+mutate writer SetCode {"project": "$demo.beta", "code": "b-2"}
+assert statements writer == 9
+
+# Bob is no member of Alpha.
+mutate bob SetCode {"project": "$demo.alpha", "code": "a-1"}
+assert statements bob == 9

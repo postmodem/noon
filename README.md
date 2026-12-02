@@ -235,7 +235,7 @@ nix run . -- seed examples/screenplay.12pm DemoScreenplay --db screenplay.db --j
 nix run . -- emit-sql examples/screenplay.12pm
 nix run . -- emit-css examples/screenplay.12pm
 
-# Build a self-contained Node 22+ ESM bundle into ./dist
+# Build a self-contained Node 22.16+ ESM bundle into ./dist
 nix run . -- build examples/screenplay.12pm -o dist
 
 # Serve locally with SQLite persistence
@@ -255,7 +255,7 @@ noon check FILE [--migrations DIR]                  report errors without genera
 noon plan FILE [--migrations DIR]                   print guards, SQL slices, derives, migrations, seeds, and CSS budget
 noon emit-sql FILE                                  print generated SQLite DDL and route slice SQL
 noon emit-css FILE                                  print generated @layer atomic CSS
-noon build FILE [-o DIR] [--migrations DIR]         emit a self-contained Node 22+ ESM bundle
+noon build FILE [-o DIR] [--migrations DIR]         emit a self-contained Node 22.16+ ESM bundle
 noon run FILE [--port N] [--db PATH] [--seed Name]  compile and serve locally (fails closed on pending migrations/drift)
 noon seed FILE <SeedName> --db PATH [--json]        run a compiled seed deterministically
 noon migrate create|plan|up|status|verify|baseline  scaffold, inspect, apply, verify, and adopt safe migrations
@@ -277,7 +277,7 @@ error: cannot read `server` column `User.password_hash` in this context
 ```
 
 The compiler is Rust with zero external crate dependencies. It emits
-self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
+self-contained ESM targeting Node 22.16+ (using built-in `node:sqlite`,
 `node:http`, and `node:crypto` with zero npm packages) and modern browsers.
 
 ## Documentation
@@ -287,7 +287,7 @@ self-contained ESM targeting Node 22+ (using built-in `node:sqlite`,
 | [`docs/language.md`](docs/language.md) | The `0.6` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
-| [`docs/runtime.md`](docs/runtime.md) | Node 22+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
+| [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
 | [`docs/testing.md`](docs/testing.md) | Golden test suites and `noon drive` commands |
 | [`tests/COVERAGE.md`](tests/COVERAGE.md) | Section-by-section coverage map |
 | [`specs/`](specs/) | One spec per change, with acceptance criteria and outcome |

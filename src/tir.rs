@@ -595,6 +595,9 @@ pub struct TirProgram {
     pub local_mutated: HashMap<Span, bool>,
     /// First span where `Viewer.current` is read in a client-facing context (`view`, `derive`, `query`, `client def`, handler).
     pub uses_client_viewer: Option<Span>,
+    /// Columns of the `auth` user entity read anywhere in the program, by any
+    /// expression of its type or of `Viewer`.
+    pub auth_read_columns: BTreeSet<String>,
 
     // Name lookup maps
     pub const_by_name: HashMap<String, usize>,
@@ -660,6 +663,7 @@ impl TirProgram {
             zero_arg_route_calls: HashMap::new(),
             local_mutated: HashMap::new(),
             uses_client_viewer: None,
+            auth_read_columns: BTreeSet::new(),
             const_by_name: HashMap::new(),
             enum_by_name: HashMap::new(),
             struct_by_name: HashMap::new(),

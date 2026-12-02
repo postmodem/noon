@@ -1,0 +1,22 @@
+run_seed Demo ok as demo
+connect alice / -> ok
+assert statements alice == 4 -> ok
+dom alice:
+  <main class="n0">
+    <p>Alpha</p>
+    <p>A rather long title</p>
+  </main>
+mutate writer SetCode -> ok
+assert statements writer == 9 -> ok
+connect alice / -> ok
+assert statements alice == 4 -> ok
+dom alice:
+  <main class="n0">
+    <p>A rather long title</p>
+  </main>
+mutate writer SetCode -> denied
+assert statements writer == 9 -> ok
+mutate writer SetCode -> not_found
+assert statements writer == 9 -> ok
+mutate bob SetCode -> not_found
+assert statements bob == 9 -> ok

@@ -4,7 +4,14 @@
 mod harness;
 mod js;
 mod nir_js;
+#[cfg(test)]
+mod oracle;
+mod server;
+mod ssr;
+mod stmts;
 mod view;
+
+pub use server::cascade_children;
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -80,6 +87,27 @@ pub fn emit_bundle(
     Ok(())
 }
 
+/// Writes the bundle with the policy oracle: `server.mjs` checks each SQL
+/// policy decision against `oracle.mjs`.
+#[cfg(test)]
+pub fn emit_oracle_bundle(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    nir: &NirProgram,
+    migrations: Option<&CompiledMigrationSet>,
+    out_dir: &Path,
+) -> Result<(), String> {
+    emit_bundle(tir, rir, vir, nir, migrations, out_dir)?;
+    let server = build_server(tir, rir, vir, nir, migrations, &|js| js.oracle = true).0;
+    write_file(out_dir, "server.mjs", &server)?;
+    write_file(
+        out_dir,
+        "oracle.mjs",
+        &oracle::build_oracle_mjs(tir, rir, vir, nir),
+    )
+}
+
 /// Writes `core.mjs` and the interpreter-vs-JS differential harness
 /// `harness.mjs` (`inputs` seeded cases per function) to `out_dir`.
 #[cfg(test)]
@@ -110,13 +138,41 @@ fn build_server_mjs(
     nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
 ) -> String {
+    build_server(tir, rir, vir, nir, migrations, &|_| {}).0
+}
+
+/// The plan-driven server of a program: its statement table and the count
+/// tree of every statement owner.
+pub fn server_plan(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    nir: &NirProgram,
+) -> crate::nir::ServerPlan {
+    build_server(tir, rir, vir, nir, None, &|_| {}).1
+}
+
+fn build_server(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    vir: &VirProgram,
+    nir: &NirProgram,
+    migrations: Option<&CompiledMigrationSet>,
+    configure: &dyn Fn(&mut JsEmitter),
+) -> (String, crate::nir::ServerPlan) {
     let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Server);
+    js.stmts = Some(stmts::StmtRegistry::default());
+    configure(&mut js);
     let mut out = String::new();
     out.push_str(CORE_IMPORTS);
     out.push_str(TEXT_IMPORTS);
-    out.push_str("import { ClientStore } from \"./client_store.mjs\";\n");
+    out.push_str("import { escapeTextarea, SliceReader } from \"./core.mjs\";\n");
+    #[cfg(test)]
+    if js.oracle {
+        out.push_str("import * as __ORACLE from \"./oracle.mjs\";\n");
+    }
     out.push_str(
-        "import { SESSION_IDLE_TTL_MS, SESSION_ABSOLUTE_TTL_MS, formatSessionCookie, formatClearSessionCookie } from \"./server_host.mjs\";\n\n",
+        "import { SESSION_IDLE_TTL_MS, SESSION_ABSOLUTE_TTL_MS, formatSessionCookie, formatClearSessionCookie, sessionRenewal } from \"./server_host.mjs\";\n\n",
     );
     out.push_str(&format!(
         "export const schemaVersion = {:?};\n",
@@ -154,11 +210,21 @@ fn build_server_mjs(
     } else {
         body.push_str("export const migrationCaseTable = null;\n\n");
     }
-    body.push_str(&view::emit_ssr_views(&mut js));
+    body.push_str(&ssr::emit_ssr_views(&mut js));
     body.push_str(&js.emit_nir_helpers());
+    let reg = js.stmts.take().expect("statement table");
+    let (body, texts) = reg.finish(&body);
+    let mut plan = reg.plan();
+    plan.viewer_cols = js.viewer_cols();
+    plan.viewer_wire = js.viewer_wire();
     out.push_str(js.emit_case_table());
+    out.push_str("export const __STMTS = [\n");
+    for t in &texts {
+        out.push_str(&format!("  {},\n", crate::nir_interp::json_string(t)));
+    }
+    out.push_str("];\n\n");
     out.push_str(&body);
-    out
+    (out, plan)
 }
 
 fn serialize_catalog_js(cat: &CatalogSnapshot) -> String {
@@ -339,13 +405,26 @@ fn build_client_mjs(
     out
 }
 
+/// The first lines of every bundle entry module: refuse a Node older than
+/// 22.16 before any other module loads.
+const NODE_CHECK_JS: &str = r#"import { nodeVersionError } from "./core.mjs";
+
+const __nodeError = nodeVersionError(process.versions.node);
+if (__nodeError !== null) {
+  process.stderr.write(`${__nodeError}\n`);
+  process.exit(1);
+}
+"#;
+
 fn build_run_entry_mjs() -> String {
-    r#"import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import * as app from "./server.mjs";
-import { createSqliteHost, startHttpServer } from "./server_host.mjs";
-import { prepareRuntimeDb } from "./migrator.mjs";
+    NODE_CHECK_JS.to_string()
+        + r#"
+const { default: fs } = await import("node:fs");
+const { default: path } = await import("node:path");
+const { fileURLToPath } = await import("node:url");
+const app = await import("./server.mjs");
+const { createSqliteHost, startHttpServer } = await import("./server_host.mjs");
+const { prepareRuntimeDb } = await import("./migrator.mjs");
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] ?? "3000");
@@ -369,7 +448,7 @@ const assets = {
   },
 };
 
-const host = createSqliteHost(dbPath, "");
+const host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
 try {
   await prepareRuntimeDb(host, app, { env: envArg ?? undefined });
   if (seedArg) {
@@ -383,13 +462,14 @@ try {
 
 startHttpServer(app, host, assets, port, { secureCookies });
 "#
-    .to_string()
 }
 
 fn build_seed_entry_mjs() -> String {
-    r#"import * as app from "./server.mjs";
-import { createSqliteHost } from "./server_host.mjs";
-import { prepareRuntimeDb } from "./migrator.mjs";
+    NODE_CHECK_JS.to_string()
+        + r#"
+const app = await import("./server.mjs");
+const { createSqliteHost } = await import("./server_host.mjs");
+const { prepareRuntimeDb } = await import("./migrator.mjs");
 
 const args = process.argv.slice(2);
 const seedName = args[0];
@@ -416,7 +496,7 @@ try {
   process.exit(1);
 }
 
-const host = createSqliteHost(dbPath, "");
+const host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
 try {
   await prepareRuntimeDb(host, app, { env: envArg ?? undefined });
   const out = await app.executeSeed(host, seedName, parsedArgs, { env: envArg ?? undefined });
@@ -432,18 +512,16 @@ try {
   host.sql.close();
 }
 "#
-    .to_string()
 }
 
 fn build_migrate_entry_mjs() -> String {
-    r#"import * as app from "./server.mjs";
-import { createSqliteHost } from "./server_host.mjs";
-import {
-  formatMigrationSqlLines,
-  migrateBaseline,
-  migrateUp,
-  preflightCheck,
-} from "./migrator.mjs";
+    NODE_CHECK_JS.to_string()
+        + r#"
+const app = await import("./server.mjs");
+const { createSqliteHost } = await import("./server_host.mjs");
+const { formatMigrationSqlLines, migrateBaseline, migrateUp, preflightCheck } = await import(
+  "./migrator.mjs"
+);
 
 const args = process.argv.slice(2);
 const subcmd = args[0];
@@ -485,7 +563,7 @@ try {
     }
     let list;
     if (dbPath) {
-      host = createSqliteHost(dbPath, "");
+      host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
       const st = preflightCheck(host, app);
       list = st.pending;
     } else {
@@ -506,7 +584,7 @@ try {
       }
     }
   } else if (subcmd === "up") {
-    host = createSqliteHost(dbPath, "");
+    host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
     const res = await migrateUp(host, app, dbPath, {
       env: envArg ?? undefined,
       allowDestructive,
@@ -527,7 +605,7 @@ try {
       }
     }
   } else if (subcmd === "status") {
-    host = createSqliteHost(dbPath, "");
+    host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
     const st = preflightCheck(host, app);
     const out = {
       empty: st.empty,
@@ -547,7 +625,7 @@ try {
       process.stdout.write(`pending (${out.pending.length}): ${out.pending.join(", ") || "none"}\n`);
     }
   } else if (subcmd === "verify") {
-    host = createSqliteHost(dbPath, "");
+    host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
     const st = preflightCheck(host, app);
     const out = {
       ok: true,
@@ -565,7 +643,7 @@ try {
       );
     }
   } else if (subcmd === "baseline") {
-    host = createSqliteHost(dbPath, "");
+    host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
     const res = migrateBaseline(host, app, { env: envArg ?? undefined });
     if (jsonOut) {
       process.stdout.write(`${JSON.stringify(res)}\n`);
@@ -585,16 +663,17 @@ try {
   if (host) host.sql.close();
 }
 "#
-    .to_string()
 }
 
 fn build_drive_entry_mjs() -> String {
-    r#"import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-import * as app from "./server.mjs";
-import * as clientMod from "./client.mjs";
-import { runDriveScript, readScriptFile, DriveError } from "./driver.mjs";
+    NODE_CHECK_JS.to_string()
+        + r#"
+const { default: fs } = await import("node:fs");
+const { default: path } = await import("node:path");
+const { fileURLToPath } = await import("node:url");
+const app = await import("./server.mjs");
+const clientMod = await import("./client.mjs");
+const { runDriveScript, readScriptFile, DriveError } = await import("./driver.mjs");
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
 const scriptArg = process.argv[2] ?? "-";
@@ -618,7 +697,6 @@ try {
   process.exit(1);
 }
 "#
-    .to_string()
 }
 
 pub fn run_drive(
@@ -828,4 +906,188 @@ fn temp_bundle_dir(kind: &str) -> PathBuf {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     std::env::temp_dir().join(format!("noon_{kind}_{}_{nanos}", std::process::id()))
+}
+
+#[cfg(test)]
+mod server_plan_tests {
+    use crate::nir::OwnerKind;
+    use std::path::Path;
+
+    pub(crate) fn compile(
+        path: &Path,
+    ) -> (
+        crate::tir::TirProgram,
+        crate::rir::RirProgram,
+        crate::vir::VirProgram,
+        crate::nir::NirProgram,
+    ) {
+        let mut sources = crate::source::SourceMap::new();
+        let (program, _) = crate::loader::load_program(&mut sources, path, None)
+            .unwrap_or_else(|_| panic!("load `{}`", path.display()));
+        let tir =
+            crate::check::check(program).unwrap_or_else(|_| panic!("check `{}`", path.display()));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir)
+            .unwrap_or_else(|_| panic!("lower `{}`", path.display()));
+        let rir = crate::rir::build(&tir);
+        (tir, rir, vir, nir)
+    }
+
+    /// Route loads, mutations, and the statement table of the screenplay
+    /// example: the counts `noon plan` prints and `noon drive` checks.
+    #[test]
+    fn v07_screenplay_statement_counts() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        // A route with guards or slices: the viewer, BEGIN DEFERRED and COMMIT, then its own.
+        let route = |p: &str| {
+            let own = plan.count(OwnerKind::Route, p);
+            let tx = if plan.statements(OwnerKind::Route, p).is_empty() {
+                0
+            } else {
+                2
+            };
+            own.plus(1 + tx).to_string()
+        };
+        assert_eq!(route("/"), "4");
+        assert_eq!(route("/scripts/:script"), "6");
+        assert_eq!(route("/login"), "1");
+        assert_eq!(route("/signup"), "1");
+        // A mutation: the viewer and the six envelope statements, then its body.
+        let mutation = |m: &str| plan.count(OwnerKind::Mutation, m).plus(7).to_string();
+        assert_eq!(mutation("UpdateBlockText"), "9");
+        assert_eq!(mutation("SplitBlock"), "10");
+        assert_eq!(mutation("ArchiveScreenplay"), "9");
+        let body = plan.statements(OwnerKind::Mutation, "UpdateBlockText");
+        assert_eq!(body.len(), 2);
+        assert!(plan.stmts[body[0]].starts_with("SELECT t.id, t._scope, t.order_key, t.kind, t.text, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t._scope AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS"), "{}", plan.stmts[body[0]]);
+        assert_eq!(
+            plan.stmts[body[1]],
+            "UPDATE block SET text = ?, updated_at = ? WHERE id = ?"
+        );
+        // Public and signed-in route loads share the slice statement.
+        assert_eq!(
+            plan.stmts
+                .iter()
+                .filter(|s| s.contains("JOIN screenplay AS t ON t.id = p1.screenplay"))
+                .count(),
+            1
+        );
+    }
+
+    /// Server action counts are the most any path runs: a `return` ends its
+    /// path, the write transaction opens once per path, and the session
+    /// statements follow the request's token.
+    #[test]
+    fn v07_action_counts_follow_paths() {
+        use crate::nir::CountPart;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        // The viewer statement, then the action's own.
+        let total = |a: &str| plan.count(OwnerKind::ServerAction, a).plus(1).to_string();
+        assert_eq!(total("Login"), "at most 8");
+        assert_eq!(total("ChangePassword"), "at most 9");
+        let part = |a: &str, p| plan.count_part(OwnerKind::ServerAction, a, p).to_string();
+        assert_eq!(part("Login", CountPart::Transaction), "at most 5");
+        assert_eq!(part("Login", CountPart::Body), "at most 2");
+        let tree = plan.tree(OwnerKind::ServerAction, "Login").unwrap();
+        assert_eq!(
+            plan.count_tree(tree),
+            plan.count(OwnerKind::ServerAction, "Login")
+        );
+        // Mutation counts stay exact.
+        let mutation = |m: &str| plan.count(OwnerKind::Mutation, m).plus(7).to_string();
+        assert_eq!(mutation("UpdateBlockText"), "9");
+        assert_eq!(mutation("SplitBlock"), "10");
+        assert_eq!(mutation("ArchiveScreenplay"), "9");
+    }
+
+    /// A loop that issues statements makes the count unbounded, located at
+    /// the loop as `file:line:col`.
+    #[test]
+    fn v07_unbounded_loop_location() {
+        let dir = super::temp_bundle_dir("loop_loc");
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("app.12pm");
+        std::fs::write(
+            &src,
+            "synced entity Note\n  text: String\nend\n\npolicy Note\n  allow Action::Read, Action::Insert, Action::Update, for: Public\nend\n\nserver action Fill(n: Int) -> Int\n  i = 0\n  while i < n\n    spawn Note(id: Id.new, text: \"x\")\n    i += 1\n  end\n  i\nend\n\npolicy Fill\n  allow Action::Call, for: Public\nend\n\nserver action Touch -> Int\n  notes = Note.all\n  notes.each do |n|\n    n.update(text: \"y\")\n  end\n  notes.length\nend\n\npolicy Touch\n  allow Action::Call, for: Public\nend\n",
+        )
+        .unwrap();
+        let mut sources = crate::source::SourceMap::new();
+        let (program, _) = crate::loader::load_program(&mut sources, &src, None)
+            .unwrap_or_else(|_| panic!("load"));
+        let tir = crate::check::check(program).unwrap_or_else(|_| panic!("check"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|_| panic!("lower"));
+        let rir = crate::rir::build(&tir);
+        let mut plan = super::server_plan(&tir, &rir, &vir, &nir);
+        plan.locate(&sources);
+        // The file is named as diagnostics name it (here, as it was given).
+        let file = sources.file(sources.root().unwrap()).name.clone();
+        assert_eq!(
+            plan.count(OwnerKind::ServerAction, "Fill").to_string(),
+            format!("unbounded (loop at {file}:11:3)")
+        );
+        assert_eq!(
+            plan.count(OwnerKind::ServerAction, "Touch").to_string(),
+            format!("unbounded (loop at {file}:24:3)")
+        );
+        assert!(file.ends_with("app.12pm"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Residual policies: the route load and the mutation run exactly the
+    /// counts the drive program asserts, and the viewer statement selects
+    /// only the user columns the program reads.
+    #[test]
+    fn v07_residual_counts_and_viewer_columns() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (tir, rir, vir, nir) = compile(&root.join("tests/drive/v07_policy_residual.12pm"));
+        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        assert_eq!(plan.count(OwnerKind::Route, "/").plus(3).to_string(), "4");
+        assert_eq!(
+            plan.count(OwnerKind::Mutation, "SetCode")
+                .plus(7)
+                .to_string(),
+            "9"
+        );
+        assert_eq!(plan.viewer_cols, ["id"]);
+        assert_eq!(plan.viewer_wire, ["id"]);
+        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        assert_eq!(
+            plan.viewer_cols,
+            ["id", "email", "display_name", "password_hash"]
+        );
+        assert_eq!(plan.viewer_wire, ["id", "email", "display_name"]);
+    }
+
+    /// A despawn runs one SELECT per cascading child table before its DELETE.
+    #[test]
+    fn v07_cascade_statements() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (tir, rir, vir, nir) = compile(&root.join("tests/drive/v07_cascade.12pm"));
+        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        assert_eq!(
+            plan.count(OwnerKind::Mutation, "DeleteBoard")
+                .plus(6)
+                .to_string(),
+            "9"
+        );
+        let body: Vec<&str> = plan
+            .statements(OwnerKind::Mutation, "DeleteBoard")
+            .iter()
+            .map(|&i| plan.stmts[i].as_str())
+            .collect();
+        assert_eq!(
+            body[1..],
+            [
+                "SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?",
+                "DELETE FROM board WHERE id = ?",
+            ]
+        );
+    }
 }

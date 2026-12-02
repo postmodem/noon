@@ -1,0 +1,379 @@
+//! The server statement table: every statement `server.mjs` runs against the
+//! program's schema, interned while the server module prints, with ids in
+//! canonical order (owning declaration kind, then name, then position), and
+//! the statement-count tree of every route load, mutation, and server action.
+
+use std::collections::HashMap;
+
+use super::js::JsEmitter;
+use crate::nir::{CountNode, OwnerKind, ServerPlan};
+use crate::rir::sql_table_name;
+use crate::tir::{TableRef, Ty};
+
+/// Opens a statement placeholder; the interned index follows, then `PH_CLOSE`.
+const PH_OPEN: char = '\u{FDD0}';
+const PH_CLOSE: char = '\u{FDD1}';
+
+/// An owner of statements: a declaration kind and name.
+pub type OwnerKey = (OwnerKind, String);
+
+#[derive(Default)]
+pub struct StmtRegistry {
+    texts: Vec<String>,
+    index: HashMap<String, usize>,
+    /// The first owner and position of each interned text.
+    first: Vec<(OwnerKey, usize)>,
+    owner: Option<OwnerKey>,
+    positions: HashMap<OwnerKey, usize>,
+    /// Open count-tree frames of the current owner, innermost last.
+    frames: Vec<Vec<CountNode>>,
+    /// Finished count trees by owner.
+    pub trees: HashMap<OwnerKey, CountNode>,
+}
+
+impl StmtRegistry {
+    /// Starts recording statements and their count tree for `owner`.
+    pub fn begin(&mut self, kind: OwnerKind, name: &str) {
+        self.owner = Some((kind, name.to_string()));
+        self.frames = vec![Vec::new()];
+    }
+
+    /// Ends the current owner and stores its count tree.
+    pub fn end(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            let mut frames = std::mem::take(&mut self.frames);
+            let seq = frames.pop().unwrap_or_default();
+            let node = CountNode::Seq(seq);
+            match self.trees.get_mut(&owner) {
+                Some(CountNode::Seq(prev)) => prev.push(node),
+                _ => {
+                    self.trees.insert(owner, node);
+                }
+            }
+        }
+    }
+
+    /// Interns `text` for the current owner and returns its placeholder.
+    pub fn intern(&mut self, text: &str) -> String {
+        let owner = self
+            .owner
+            .clone()
+            .unwrap_or((OwnerKind::System, String::new()));
+        let pos = self.positions.entry(owner.clone()).or_insert(0);
+        let k = match self.index.get(text) {
+            Some(&k) => k,
+            None => {
+                let k = self.texts.len();
+                self.texts.push(text.to_string());
+                self.index.insert(text.to_string(), k);
+                self.first.push((owner.clone(), *pos));
+                *pos += 1;
+                k
+            }
+        };
+        if let Some(f) = self.frames.last_mut() {
+            f.push(CountNode::Stmt(k));
+        }
+        format!("{PH_OPEN}{k}{PH_CLOSE}")
+    }
+
+    /// The kind of the owner being recorded.
+    pub fn owner_kind(&self) -> Option<OwnerKind> {
+        self.owner.as_ref().map(|(k, _)| *k)
+    }
+
+    /// Records a call to another owner's code in the current count tree.
+    pub fn call(&mut self, kind: OwnerKind, name: &str) {
+        if let Some(f) = self.frames.last_mut() {
+            f.push(CountNode::Call(kind, name.to_string()));
+        }
+    }
+
+    /// Opens a nested frame (a branch or a loop body).
+    pub fn push_frame(&mut self) {
+        if self.owner.is_some() {
+            self.frames.push(Vec::new());
+        }
+    }
+
+    /// Closes the innermost frame and returns its sequence.
+    pub fn pop_frame(&mut self) -> CountNode {
+        if self.owner.is_some() && self.frames.len() > 1 {
+            CountNode::Seq(self.frames.pop().unwrap_or_default())
+        } else {
+            CountNode::Seq(Vec::new())
+        }
+    }
+
+    /// Appends a finished node to the current frame.
+    pub fn push_node(&mut self, node: CountNode) {
+        if self.owner.is_some()
+            && let Some(f) = self.frames.last_mut()
+        {
+            f.push(node);
+        }
+    }
+
+    /// Canonical ids: the interned index of each id, and the id of each
+    /// interned index.
+    fn canonical(&self) -> (Vec<usize>, Vec<usize>) {
+        let mut order: Vec<usize> = (0..self.texts.len()).collect();
+        order.sort_by(|a, b| {
+            let (oa, pa) = &self.first[*a];
+            let (ob, pb) = &self.first[*b];
+            (oa.0, &oa.1, pa).cmp(&(ob.0, &ob.1, pb))
+        });
+        let mut id_of = vec![0; self.texts.len()];
+        for (id, &k) in order.iter().enumerate() {
+            id_of[k] = id;
+        }
+        (order, id_of)
+    }
+
+    /// Replaces every placeholder in `code` by its canonical id and returns
+    /// the code plus the statement texts in id order.
+    pub fn finish(&self, code: &str) -> (String, Vec<String>) {
+        let (order, id_of) = self.canonical();
+        let mut out = String::with_capacity(code.len());
+        let mut chars = code.chars();
+        while let Some(c) = chars.next() {
+            if c == PH_OPEN {
+                let mut n = String::new();
+                for d in chars.by_ref() {
+                    if d == PH_CLOSE {
+                        break;
+                    }
+                    n.push(d);
+                }
+                let k: usize = n.parse().expect("statement placeholder");
+                out.push_str(&id_of[k].to_string());
+            } else {
+                out.push(c);
+            }
+        }
+        let texts = order.iter().map(|&k| self.texts[k].clone()).collect();
+        (out, texts)
+    }
+
+    /// The server plan: the statement table and the count tree of every owner,
+    /// with statements named by canonical id.
+    pub fn plan(&self) -> ServerPlan {
+        let (order, id_of) = self.canonical();
+        let mut trees: Vec<((OwnerKind, String), CountNode)> = self
+            .trees
+            .iter()
+            .map(|(k, v)| (k.clone(), v.renumber(&id_of)))
+            .collect();
+        trees.sort_by(|a, b| (a.0.0, &a.0.1).cmp(&(b.0.0, &b.0.1)));
+        ServerPlan {
+            stmts: order.iter().map(|&k| self.texts[k].clone()).collect(),
+            trees,
+            ..ServerPlan::default()
+        }
+    }
+}
+
+impl<'a> JsEmitter<'a> {
+    /// Whether server code prints statement-table calls (`server.mjs`) rather
+    /// than statement text (migration backfills, the harness, the oracle).
+    pub fn table_mode(&self) -> bool {
+        self.stmts.is_some()
+    }
+
+    /// The placeholder of statement `text` in the statement table.
+    pub fn stmt(&mut self, text: &str) -> String {
+        self.stmts
+            .as_mut()
+            .expect("statement table in table mode")
+            .intern(text)
+    }
+
+    /// The columns of a row value of `t`, in declaration order: `id`, `_scope`
+    /// on scoped entities (components: `entity_id`), then every column.
+    pub fn row_cols(&self, t: TableRef) -> Vec<(String, Ty)> {
+        let mut out = Vec::new();
+        match t {
+            TableRef::Component(_) | TableRef::Tag(_) => {
+                out.push(("entity_id".to_string(), Ty::String));
+            }
+            TableRef::Entity(e) => {
+                out.push(("id".to_string(), Ty::String));
+                if let Some(s) = self.tir.entities[e].scope {
+                    out.push(("_scope".to_string(), Ty::Scope(s)));
+                }
+            }
+            TableRef::Scope(_) => out.push(("id".to_string(), Ty::String)),
+        }
+        for c in self.tir.table_columns(t) {
+            out.push((c.name.clone(), c.ty.clone()));
+        }
+        out
+    }
+
+    /// The select list of a whole row of `t` under `alias`.
+    pub fn row_select(&self, t: TableRef, alias: &str) -> String {
+        self.row_cols(t)
+            .iter()
+            .map(|(c, _)| format!("{alias}.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    /// The name of the per-table row constructor of `t`.
+    pub fn row_ctor(&self, t: TableRef) -> String {
+        format!("__row_{}", self.tir.table_name(t))
+    }
+
+    /// One positional column `r[i]` read as a value of type `ty`.
+    pub fn col_value_js(r: &str, i: usize, ty: &Ty) -> String {
+        match ty {
+            Ty::Bool => format!("{r}[{i}] === 1"),
+            Ty::Option(inner) if matches!(inner.as_ref(), Ty::Bool) => {
+                format!("({r}[{i}] === null ? null : {r}[{i}] === 1)")
+            }
+            _ => format!("{r}[{i}]"),
+        }
+    }
+
+    /// Per-table row constructors over positional statement rows.
+    pub fn emit_row_ctors(&self) -> String {
+        let mut tables: Vec<TableRef> = Vec::new();
+        tables.extend((0..self.tir.scopes.len()).map(TableRef::Scope));
+        tables.extend((0..self.tir.entities.len()).map(TableRef::Entity));
+        tables.extend((0..self.tir.components.len()).map(TableRef::Component));
+        tables.sort_by(|a, b| self.tir.table_name(*a).cmp(self.tir.table_name(*b)));
+        let mut out = String::new();
+        for t in tables {
+            let fields: Vec<String> = self
+                .row_cols(t)
+                .iter()
+                .enumerate()
+                .map(|(i, (c, ty))| format!("{c}: {}", Self::col_value_js("r", i, ty)))
+                .collect();
+            out.push_str(&format!(
+                "function {}(r) {{ return {{ {} }}; }}\n",
+                self.row_ctor(t),
+                fields.join(", ")
+            ));
+        }
+        out.push_str("function __mkRows(rs, mk) {\n  const out = new Array(rs.length);\n  for (let i = 0; i < rs.length; i++) out[i] = mk(rs[i]);\n  return out;\n}\n");
+        out.push_str("function __mkOne(r, mk) { return r === null ? null : mk(r); }\n\n");
+        out
+    }
+
+    /// The row of `t` with id `id_js`, or `null`.
+    pub fn get_row_js(&mut self, t: TableRef, id_js: &str) -> String {
+        let name = self.tir.table_name(t).to_string();
+        let sql = sql_table_name(&name);
+        if self.table_mode() {
+            let s = self.stmt(&format!(
+                "SELECT {} FROM {sql} AS t WHERE t.id = ?",
+                self.row_select(t, "t")
+            ));
+            format!(
+                "__mkOne(__host.sql.get({s}, [idOf({id_js})]), {})",
+                self.row_ctor(t)
+            )
+        } else {
+            format!("__srvGetRow(__host, {sql:?}, {name:?}, {id_js})")
+        }
+    }
+
+    /// Every row of `t`.
+    pub fn all_rows_js(&mut self, t: TableRef) -> String {
+        let name = self.tir.table_name(t).to_string();
+        let sql = sql_table_name(&name);
+        if self.table_mode() {
+            let s = self.stmt(&format!(
+                "SELECT {} FROM {sql} AS t",
+                self.row_select(t, "t")
+            ));
+            format!("__mkRows(__host.sql.all({s}, []), {})", self.row_ctor(t))
+        } else {
+            format!("__srvAllRows(__host, {sql:?}, {name:?})")
+        }
+    }
+
+    /// The rows of `t` a query returns; `sql_of` builds the query text from
+    /// the select list.
+    pub fn query_rows_js(
+        &mut self,
+        t: TableRef,
+        sql_of: &dyn Fn(&str) -> String,
+        binds: &[String],
+    ) -> String {
+        let name = self.tir.table_name(t).to_string();
+        if self.table_mode() {
+            let s = self.stmt(&sql_of(&self.row_select(t, "t")));
+            format!(
+                "__mkRows(__host.sql.all({s}, [{}]), {})",
+                binds.join(", "),
+                self.row_ctor(t)
+            )
+        } else {
+            format!(
+                "__srvQueryRows(__host, {:?}, [{}], {name:?})",
+                sql_of("t.*"),
+                binds.join(", ")
+            )
+        }
+    }
+
+    /// Whether the row with id `id_js` carries synced tag `t_idx`.
+    pub fn has_tag_js(&mut self, t_idx: usize, id_js: &str) -> String {
+        let tsql = sql_table_name(&self.tir.tags[t_idx].name);
+        if self.table_mode() {
+            let s = self.stmt(&format!("SELECT 1 FROM {tsql} WHERE entity_id = ?"));
+            format!("(__host.sql.get({s}, [idOf({id_js})]) !== null)")
+        } else {
+            format!("__srvHasTag(__host, {tsql:?}, {id_js})")
+        }
+    }
+
+    /// The component `c_idx` row of the row with id `id_js`, or `null`.
+    pub fn get_comp_js(&mut self, c_idx: usize, id_js: &str) -> String {
+        let cname = self.tir.components[c_idx].name.clone();
+        let csql = sql_table_name(&cname);
+        if self.table_mode() {
+            let t = TableRef::Component(c_idx);
+            let s = self.stmt(&format!(
+                "SELECT {} FROM {csql} AS t WHERE t.entity_id = ?",
+                self.row_select(t, "t")
+            ));
+            format!(
+                "__mkOne(__host.sql.get({s}, [idOf({id_js})]), {})",
+                self.row_ctor(t)
+            )
+        } else {
+            format!("__srvGetComp(__host, {csql:?}, {cname:?}, {id_js})")
+        }
+    }
+
+    /// Runs a write statement.
+    pub fn sql_run_js(&mut self, text: &str, binds: &[String]) -> String {
+        if self.table_mode() {
+            let s = self.stmt(text);
+            format!("__host.sql.run({s}, [{}])", binds.join(", "))
+        } else {
+            format!("__host.sql.run({text:?}, [{}])", binds.join(", "))
+        }
+    }
+
+    /// The first row of a query as a positional array (table mode) or an
+    /// object (text mode), or `null`.
+    pub fn sql_get_js(&mut self, text: &str, binds: &[String]) -> String {
+        if self.table_mode() {
+            let s = self.stmt(text);
+            format!("__host.sql.get({s}, [{}])", binds.join(", "))
+        } else {
+            format!("__host.sql.get({text:?}, [{}])", binds.join(", "))
+        }
+    }
+
+    /// Records a call to another owner's statements in the count tree.
+    pub fn count_call(&mut self, kind: OwnerKind, name: &str) {
+        if let Some(r) = self.stmts.as_mut() {
+            r.call(kind, name);
+        }
+    }
+}
