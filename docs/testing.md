@@ -34,6 +34,19 @@ suites run via `cargo test` and `nix flake check`.
   Runs every script in `tests/drive/v07/` against `examples/screenplay.12pm`
   and compares stdout to its `NAME.out`. Each script starts with the setup
   lines of `examples/screenplay.drive`.
+- **`v07_wire_snapshots` (`tests/wire/NAME.json`):** Against
+  `examples/screenplay.12pm` with the `DemoScreenplay` seed,
+  `screenplay_script.json` is the exact snapshot body of
+  `/scripts/$demo.script` for `alice` and `screenplay_not_found.json` the
+  exact SSR init payload of `/scripts/00000000-0000-0000-0000-000000000000`.
+  The test also checks that the snapshot has no `__noon_table` and lists
+  each row id once, that the SSR init payload of the same route equals the
+  snapshot body, that `ClientStore.applyWireSnapshot` builds the stored rows
+  and viewer from the columns, that a not-found snapshot is
+  `{"status":"not_found"}`, that every UTF-16 code unit outside the
+  surrogates encodes as the wire's string rule says, and that a string with
+  U+0000, U+0008, U+001F, `"`, `\`, `/`, and `é` encodes to exactly
+  `"\u0000\b\u001f\"\\/é"`.
 - **`primitive_exactness`:** Verifies 53-bit `Int` overflow/division/remainder,
   `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round`,
   Unicode scalar-value `.length`/`.slice`, `COLLATE BINARY` string comparison,
@@ -68,7 +81,19 @@ suites run via `cargo test` and `nix flake check`.
   `/_noon/mutate` and `/_noon/action`, live `SignUp` (real RFC 7914 `scrypt` +
   `Set-Cookie` + zero `password_hash` leak), `CreateScreenplay`,
   `ChangePassword` (session rotation), `Logout` (`Max-Age=0`), `Login`, and
-  authenticated mutation persistence.
+  authenticated mutation persistence. It then checks compression and assets
+  over raw `node:http` requests: `Accept-Encoding: br`, `gzip`, and `*`
+  return `br`, `gzip`, and `br` bodies that decompress to the identity body;
+  no header and `identity;q=0` return identity; responses under 1,024 bytes
+  are uncompressed; the document shell references `/_noon/client.<h>.mjs` and
+  `/_noon/app.<h>.css` once each with one module script; both assets carry
+  immutable `Cache-Control`, name the hash of their bytes, and serve
+  precompressed bodies; and `/_noon/client.mjs` and `/_noon/app.css` return
+  `404`.
+- **`v07_accept_encoding_selection`:** Checks `selectEncoding` in
+  `runtime/server_host.mjs` on listed codings, `*`, qvalues (including `0`,
+  `0.001`, and malformed values), and `identity;q=0`, and the one-pass
+  escape of the init payload.
 - **`v05_slice1..4_*`:** Verifies unit `enum` `TEXT` storage and semantic
   `schema_version`, `noon seed` CLI and `prod` refusal, static migration
   folding and `noon migrate create` ambiguity refusal, multi-version 12-step

@@ -2217,6 +2217,7 @@ fn build_table_slice(
                 member_fallback.push(comp.name.clone());
             }
         }
+        wire_tuple.push(format!("has_{}", comp.name));
         let comp_reads = read_cols_by_table.get(&TableRef::Component(c_idx));
         let mut c_cols = Vec::new();
         for col in &comp.columns {
@@ -2228,9 +2229,6 @@ fn build_table_slice(
                 wire_tuple.push(format!("{}.{}", comp.name, col.name));
                 c_cols.push(col.name.clone());
             }
-        }
-        if c_cols.is_empty() {
-            wire_tuple.push(format!("has_{}", comp.name));
         }
         joined_components.push((comp.name.clone(), c_cols));
     }

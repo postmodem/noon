@@ -493,7 +493,7 @@ impl<'a> JsEmitter<'a> {
         let wire_fields: Vec<String> = self
             .viewer_wire()
             .iter()
-            .map(|c| format!("{c}: u.{c}"))
+            .map(|c| format!("u.{c}"))
             .collect();
         let q = Translator::new(self.tir)
             .question(t, PolicyAction::Read)
@@ -540,7 +540,7 @@ impl<'a> JsEmitter<'a> {
         let vhook = self.oracle_row_as(t, PolicyAction::Read, "user.id", "readOk", "__viewer");
         self.end_owner();
         format!(
-            "export function resolveViewer(__host, session) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [session.tokenHash]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = sessionRenewal(r[{c}], r[{e}], now);\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return {{ {} }}; }}\n\n",
+            "export function resolveViewer(__host, session) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [session.tokenHash]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = sessionRenewal(r[{c}], r[{e}], now);\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return [{}]; }}\n\n",
             user_fields.join(", "),
             wire_fields.join(", "),
             c = ncols,
@@ -758,7 +758,7 @@ impl<'a> JsEmitter<'a> {
                 .collect();
             if guarded.is_empty() && rp.slices.is_empty() {
                 out.push_str(&format!(
-                    "    return {{ status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices: {{}}, aggregates: {{}}, viewer: {snap_viewer} }};\n  }}\n"
+                    "    return {{ status: \"ok\", route: matched.name, params: matched.params, viewer: {snap_viewer}, slices: [] }};\n  }}\n"
                 ));
                 self.end_owner();
                 continue;
@@ -775,12 +775,15 @@ impl<'a> JsEmitter<'a> {
                     ));
                 }
             }
-            out.push_str("      const slices = {};\n      const aggregates = {};\n");
-            for slice in &rp.slices {
-                out.push_str(&self.emit_slice_load(slice));
+            out.push_str(&format!(
+                "      const slices = new Array({});\n",
+                rp.slices.len()
+            ));
+            for (k, slice) in rp.slices.iter().enumerate() {
+                out.push_str(&self.emit_slice_load(slice, k));
             }
             out.push_str(&format!(
-                "      __host.sql.exec({commit});\n      return {{ status: \"ok\", route: matched.name, params: matched.params, schema_version: SCHEMA_VERSION, slices, aggregates, viewer: {snap_viewer} }};\n    }} catch (err) {{\n      try {{ __host.sql.exec({rollback}); }} catch {{}}\n      throw err;\n    }}\n  }}\n"
+                "      __host.sql.exec({commit});\n      return {{ status: \"ok\", route: matched.name, params: matched.params, viewer: {snap_viewer}, slices }};\n    }} catch (err) {{\n      try {{ __host.sql.exec({rollback}); }} catch {{}}\n      throw err;\n    }}\n  }}\n"
             ));
             self.end_owner();
         }
@@ -788,7 +791,7 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    fn emit_slice_load(&mut self, slice: &crate::rir::RouteSlice) -> String {
+    fn emit_slice_load(&mut self, slice: &crate::rir::RouteSlice, k: usize) -> String {
         let mut out = String::from("      {\n");
         let mut ind = "        ".to_string();
         let mut scope_js = String::new();
@@ -801,18 +804,11 @@ impl<'a> JsEmitter<'a> {
                 let v = self.emit_sql_val_raw_js(val);
                 out.push_str(&self.scope_check_js(*scope_idx, &v, &ind));
                 let empty = match &slice.kind {
-                    RouteSliceKind::Rows => format!("slices[{:?}] = [];", slice.table_name),
-                    RouteSliceKind::Count {
-                        derive_name,
-                        arg_vals,
-                        ..
-                    } => {
-                        let mut k = vec![format!("{derive_name:?}")];
-                        for av in arg_vals {
-                            k.push(format!("idOf({})", self.emit_sql_val_raw_js(av)));
-                        }
-                        format!("aggregates[[{}].join(\":\")] = 0;", k.join(", "))
-                    }
+                    RouteSliceKind::Rows => format!(
+                        "slices[{k}] = [{}];",
+                        vec!["[]"; slice.wire_tuple.len()].join(", ")
+                    ),
+                    RouteSliceKind::Count { .. } => format!("slices[{k}] = 0;"),
                 };
                 out.push_str(&format!(
                     "{ind}if (!__scOk) {{\n{ind}  {empty}\n{ind}}} else {{\n"
@@ -831,40 +827,26 @@ impl<'a> JsEmitter<'a> {
         let s = self.stmt(&slice.sql);
         match &slice.kind {
             RouteSliceKind::Rows => {
-                out.push_str(&self.emit_rows_slice(slice, &s, &binds, &ind));
-                let hook = self.oracle_slice(
-                    slice,
-                    &scope_js,
-                    &format!("slices[{:?}].map((r) => r.id)", slice.table_name),
-                    false,
-                );
+                out.push_str(&self.emit_rows_slice(slice, k, &s, &binds, &ind));
+                let hook = self.oracle_slice(slice, &scope_js, &format!("slices[{k}][0]"), false);
                 if !hook.is_empty() {
                     out.push_str(&format!("{ind}{hook}\n"));
                 }
             }
             RouteSliceKind::Count {
-                derive_name,
                 arg_vals,
                 residual_filtered,
                 rq_span,
                 derive_params,
                 ..
             } => {
-                let mut k = vec![format!("{derive_name:?}")];
-                for av in arg_vals {
-                    k.push(format!("idOf({})", self.emit_sql_val_raw_js(av)));
-                }
-                out.push_str(&format!(
-                    "{ind}const __aggKey = [{}].join(\":\");\n",
-                    k.join(", ")
-                ));
                 let pure = slice.sql.starts_with("SELECT COUNT(*)");
                 if pure {
                     out.push_str(&format!(
-                        "{ind}aggregates[__aggKey] = __host.sql.get({s}, [{}])[0];\n",
+                        "{ind}slices[{k}] = __host.sql.get({s}, [{}])[0];\n",
                         binds.join(", ")
                     ));
-                    let hook = self.oracle_slice(slice, &scope_js, "aggregates[__aggKey]", true);
+                    let hook = self.oracle_slice(slice, &scope_js, &format!("slices[{k}]"), true);
                     if !hook.is_empty() {
                         out.push_str(&format!("{ind}{hook}\n"));
                     }
@@ -922,7 +904,7 @@ impl<'a> JsEmitter<'a> {
                         self.pop_vars();
                     }
                     out.push_str(&format!(
-                        "{ind}  __cnt += 1;\n{ind}}}\n{ind}aggregates[__aggKey] = __cnt;\n"
+                        "{ind}  __cnt += 1;\n{ind}}}\n{ind}slices[{k}] = __cnt;\n"
                     ));
                 }
             }
@@ -970,30 +952,32 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
-    /// A row slice's rows in the snapshot wire shape: the selected columns by
-    /// name, the table tag, then component objects.
+    /// A row slice in the snapshot wire shape: one array per `wire:` column,
+    /// filled by position from the positional rows, with tag and component
+    /// presence decided per row and component columns `null` when absent.
     fn emit_rows_slice(
         &mut self,
         slice: &crate::rir::RouteSlice,
+        k: usize,
         s: &str,
         binds: &[String],
         ind: &str,
     ) -> String {
         let tir = self.tir;
-        let mut fields: Vec<String> = Vec::new();
+        let col_js = |ty: Option<Ty>, i: usize| match ty {
+            Some(Ty::Bool) => format!("r[{i}] === 1"),
+            Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Bool) => {
+                format!("(r[{i}] === null ? null : r[{i}] === 1)")
+            }
+            _ => format!("r[{i}]"),
+        };
+        let mut vals: Vec<String> = Vec::new();
+        let mut pre: Vec<String> = Vec::new();
         let mut i = 0usize;
         let cols = tir.table_columns(slice.table);
-        let mut full = Vec::new();
         for c in &slice.projected_columns {
             let ty = cols.iter().find(|ci| &ci.name == c).map(|ci| ci.ty.clone());
-            let v = match ty {
-                Some(Ty::Bool) => format!("r[{i}] === 1"),
-                Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Bool) => {
-                    format!("(r[{i}] === null ? null : r[{i}] === 1)")
-                }
-                _ => format!("r[{i}]"),
-            };
-            fields.push(format!("{c}: {v}"));
+            vals.push(col_js(ty, i));
             i += 1;
         }
         let mut hooks = Vec::new();
@@ -1004,41 +988,18 @@ impl<'a> JsEmitter<'a> {
                 hooks.push(self.oracle_member(TableRef::Tag(t_idx), &slice.table_name, "r[0]", &v));
             }
             if slice.member_fallback.contains(tname) {
-                full.push(tname.clone());
                 v = format!(
                     "{v} && policy_{tname}(__host, __viewer, \"read\", r[0], {})",
                     self.get_row_js(slice.table, "r[0]")
                 );
             }
-            fields.push(format!("has_{tname}: {v}"));
+            vals.push(v);
             i += 1;
         }
-        let mut comps = Vec::new();
-        for (cname, ccols) in &slice.joined_components {
+        for (n, (cname, ccols)) in slice.joined_components.iter().enumerate() {
             let c_idx = tir.component_by_name[cname];
-            let csql = sql_table_name(cname);
-            let has_i = i;
-            fields.push(format!("__has_{cname}: r[{i}]"));
+            let mut present = format!("r[{i}] === 1");
             i += 1;
-            let mut obj = Vec::new();
-            for c in ccols {
-                let ty = tir.components[c_idx]
-                    .columns
-                    .iter()
-                    .find(|ci| &ci.name == c)
-                    .map(|ci| ci.ty.clone());
-                let v = match ty {
-                    Some(Ty::Bool) => format!("r[{i}] === 1"),
-                    Some(Ty::Option(inner)) if matches!(inner.as_ref(), Ty::Bool) => {
-                        format!("(r[{i}] === null ? null : r[{i}] === 1)")
-                    }
-                    _ => format!("r[{i}]"),
-                };
-                fields.push(format!("{csql}_{c}: r[{i}]"));
-                obj.push(format!("{c}: {v}"));
-                i += 1;
-            }
-            let mut present = format!("r[{has_i}] === 1");
             if tir.components[c_idx].has_policy && !slice.member_fallback.contains(cname) {
                 hooks.push(self.oracle_member(
                     TableRef::Component(c_idx),
@@ -1052,16 +1013,29 @@ impl<'a> JsEmitter<'a> {
                 present =
                     format!("{present} && policy_{cname}(__host, __viewer, \"read\", r[0], {get})");
             }
-            comps.push(format!(
-                "__comp_{cname}: ({present}) ? {{ {} }} : null",
-                obj.join(", ")
-            ));
+            if ccols.is_empty() {
+                vals.push(present);
+                continue;
+            }
+            pre.push(format!("const __p{n} = {present};"));
+            vals.push(format!("__p{n}"));
+            for c in ccols {
+                let ty = tir.components[c_idx]
+                    .columns
+                    .iter()
+                    .find(|ci| &ci.name == c)
+                    .map(|ci| ci.ty.clone());
+                vals.push(format!("__p{n} ? {} : null", col_js(ty, i)));
+                i += 1;
+            }
         }
-        fields.push(format!("__noon_table: {:?}", slice.table_name));
-        fields.extend(comps);
+        debug_assert_eq!(vals.len(), slice.wire_tuple.len());
+        let names: Vec<String> = (0..vals.len()).map(|j| format!("__c{j}")).collect();
+        let decl: Vec<String> = names.iter().map(|n| format!("{n} = []")).collect();
         let mut out = format!(
-            "{ind}const __raw = __host.sql.all({s}, [{}]);\n{ind}const __out = [];\n{ind}for (const r of __raw) {{\n",
-            binds.join(", ")
+            "{ind}const __raw = __host.sql.all({s}, [{}]);\n{ind}const {};\n{ind}for (const r of __raw) {{\n",
+            binds.join(", "),
+            decl.join(", ")
         );
         if let Some(res) = &slice.residual {
             let tcols = self.row_cols(slice.table);
@@ -1099,10 +1073,15 @@ impl<'a> JsEmitter<'a> {
         for h in hooks.iter().filter(|h| !h.is_empty()) {
             out.push_str(&format!("{ind}  {h}\n"));
         }
+        for p in &pre {
+            out.push_str(&format!("{ind}  {p}\n"));
+        }
+        for (n, v) in names.iter().zip(&vals) {
+            out.push_str(&format!("{ind}  {n}.push({v});\n"));
+        }
         out.push_str(&format!(
-            "{ind}  __out.push({{ {} }});\n{ind}}}\n{ind}slices[{:?}] = __out;\n",
-            fields.join(", "),
-            slice.table_name
+            "{ind}}}\n{ind}slices[{k}] = [{}];\n",
+            names.join(", ")
         ));
         out
     }

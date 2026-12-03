@@ -58,6 +58,22 @@ nix run . -- run examples/screenplay.12pm --port 3000 --db app.db
 nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
 ```
 
+`noon build` writes:
+
+| File | Contents |
+|---|---|
+| `server.mjs` | The compiled server: statement table, routes, mutations, actions, SSR, and `assetPaths` (the hashed URLs of `client.mjs` and `app.css`) |
+| `client.mjs` | One self-contained browser module with no imports: the compiled client program and only the runtime parts it reaches |
+| `app.css` | The atomic stylesheet |
+| `schema.sql` | The SQLite DDL |
+| `core.mjs`, `server_host.mjs`, `migrator.mjs`, `driver.mjs`, `sim_dom.mjs` | The Node runtime modules |
+| `run.mjs`, `drive_entry.mjs`, `seed_entry.mjs`, `migrate_entry.mjs` | Entry modules for `noon run`, `noon drive`, `noon seed`, and `noon migrate` |
+
+The server serves `client.mjs` at `/_noon/client.<h>.mjs` and `app.css` at
+`/_noon/app.<h>.css`, where `<h>` is the first 16 hex characters of the
+SHA-256 of the file's bytes, with immutable caching, and compresses responses
+by `Accept-Encoding` (see `docs/runtime.md`).
+
 `noon` resolves the Node runtime from `NOON_NODE` (defaulting to `node` on
 `PATH`) and strips `LD_LIBRARY_PATH` before spawning child processes. Bundles
 need Node 22.16 or newer (`StatementSync.setReturnArrays`); every bundle entry

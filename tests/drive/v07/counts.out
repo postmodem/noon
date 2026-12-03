@@ -4,7 +4,7 @@ assert statements alice == 6 -> ok
 connect alice / -> ok
 assert statements alice == 4 -> ok
 connect alice /login -> redirect / -> ok
-stats alice: statements=5 requests=2 wire_up=0 wire_down=1285 dom_ops=53 renders=1
+stats alice: statements=5 requests=2 wire_up=0 wire_down=1223 dom_ops=53 renders=1
 connect anon /login -> ok
 assert statements anon == 0 -> ok
 mutate writer UpdateBlockText -> ok

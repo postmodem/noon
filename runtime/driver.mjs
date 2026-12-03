@@ -209,7 +209,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     }
     client.lastStatus = data.status;
     if (data.status === "ok") {
-      client.store.applySnapshot(data.slices, data.viewer ?? null, data.aggregates ?? {});
+      client.store.applyWireSnapshot(data);
     } else {
       client.store.awaitingSessionSync = false;
       client.mountNotFound();
@@ -483,7 +483,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
           if (init.status === "ok") {
-            client.store.applySnapshot(init.slices, init.viewer ?? null, init.aggregates ?? {});
+            client.store.applyWireSnapshot(init);
           }
           const clientHost = {
             routeGeneration: client.hostObj ? client.hostObj.routeGeneration : 0,

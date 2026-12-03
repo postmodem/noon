@@ -40,7 +40,7 @@ route /projects/:p -> ProjectDetail
        index: PRIMARY KEY (project.id)
     2. Task + Details + Flagged
        sql: SELECT t.id, t.project, t.title, t.archived, t.priority, (comp_details.entity_id IS NOT NULL) AS __has_Details, comp_details.summary AS details_summary, (comp_flagged.entity_id IS NOT NULL) AS __has_Flagged FROM task AS t LEFT JOIN details AS comp_details ON comp_details.entity_id = t.id LEFT JOIN flagged AS comp_flagged ON comp_flagged.entity_id = t.id WHERE t.project = ? AND t.archived = 0 ORDER BY t.title COLLATE BINARY ASC, t.id COLLATE BINARY ASC
-       wire: [id, project, title, archived, priority, Details.summary, has_Flagged]
+       wire: [id, project, title, archived, priority, has_Details, Details.summary, has_Flagged]
        index: INDEX idx_task_by_project (seek only; temp sort on title, id)
   index warnings: 0
 

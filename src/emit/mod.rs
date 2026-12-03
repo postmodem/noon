@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod harness;
 mod js;
+mod link;
 mod nir_js;
 #[cfg(test)]
 mod oracle;
@@ -10,6 +11,7 @@ mod server;
 mod ssr;
 mod stmts;
 mod view;
+mod wire;
 
 pub use server::cascade_children;
 
@@ -63,8 +65,9 @@ pub fn emit_bundle(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
 
-    let server_js = build_server_mjs(tir, rir, vir, nir, migrations);
     let client_js = build_client_mjs(tir, rir, vir, nir);
+    let assets = asset_paths_js(&client_js, &vir.css);
+    let server_js = build_server(tir, rir, vir, nir, migrations, &assets, &|_| {}).0;
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
     let seed_js = build_seed_entry_mjs();
@@ -74,7 +77,6 @@ pub fn emit_bundle(
     write_file(out_dir, "app.css", &vir.css)?;
     write_file(out_dir, "core.mjs", CORE_MJS)?;
     write_file(out_dir, "sim_dom.mjs", SIM_DOM_MJS)?;
-    write_file(out_dir, "client_store.mjs", CLIENT_STORE_MJS)?;
     write_file(out_dir, "server_host.mjs", SERVER_HOST_MJS)?;
     write_file(out_dir, "migrator.mjs", MIGRATOR_MJS)?;
     write_file(out_dir, "driver.mjs", DRIVER_MJS)?;
@@ -99,7 +101,11 @@ pub fn emit_oracle_bundle(
     out_dir: &Path,
 ) -> Result<(), String> {
     emit_bundle(tir, rir, vir, nir, migrations, out_dir)?;
-    let server = build_server(tir, rir, vir, nir, migrations, &|js| js.oracle = true).0;
+    let assets = asset_paths_js(&build_client_mjs(tir, rir, vir, nir), &vir.css);
+    let server = build_server(tir, rir, vir, nir, migrations, &assets, &|js| {
+        js.oracle = true
+    })
+    .0;
     write_file(out_dir, "server.mjs", &server)?;
     write_file(
         out_dir,
@@ -131,16 +137,6 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
     std::fs::write(&path, contents).map_err(|e| format!("cannot write `{}`: {e}", path.display()))
 }
 
-fn build_server_mjs(
-    tir: &TirProgram,
-    rir: &RirProgram,
-    vir: &VirProgram,
-    nir: &NirProgram,
-    migrations: Option<&CompiledMigrationSet>,
-) -> String {
-    build_server(tir, rir, vir, nir, migrations, &|_| {}).0
-}
-
 /// The plan-driven server of a program: its statement table and the count
 /// tree of every statement owner.
 pub fn server_plan(
@@ -149,15 +145,17 @@ pub fn server_plan(
     vir: &VirProgram,
     nir: &NirProgram,
 ) -> crate::nir::ServerPlan {
-    build_server(tir, rir, vir, nir, None, &|_| {}).1
+    build_server(tir, rir, vir, nir, None, "", &|_| {}).1
 }
 
+/// `server.mjs` and the plan behind it; `assets` is the `assetPaths` export.
 fn build_server(
     tir: &TirProgram,
     rir: &RirProgram,
     vir: &VirProgram,
     nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
+    assets: &str,
     configure: &dyn Fn(&mut JsEmitter),
 ) -> (String, crate::nir::ServerPlan) {
     let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Server);
@@ -188,6 +186,7 @@ fn build_server(
         "export const hasMigrations = {};\n",
         migrations.is_some()
     ));
+    out.push_str(assets);
     let direct_catalog = crate::migrate::fold::SchemaState::from_tir(tir).to_catalog_snapshot();
     out.push_str(&format!(
         "export const expectedDirectCatalog = {};\n\n",
@@ -210,6 +209,7 @@ fn build_server(
     } else {
         body.push_str("export const migrationCaseTable = null;\n\n");
     }
+    body.push_str(&wire::emit_wire_schema(&js));
     body.push_str(&ssr::emit_ssr_views(&mut js));
     body.push_str(&js.emit_nir_helpers());
     let reg = js.stmts.take().expect("statement table");
@@ -387,10 +387,6 @@ fn build_client_mjs(
 ) -> String {
     let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Client);
     let mut out = String::new();
-    out.push_str(CORE_IMPORTS);
-    out.push_str(TEXT_IMPORTS);
-    out.push_str("import { ClientStore } from \"./client_store.mjs\";\n\n");
-
     let mut body = String::new();
     body.push_str(&js.emit_regexes());
     body.push_str(&js.emit_consts());
@@ -398,11 +394,29 @@ fn build_client_mjs(
     body.push('\n');
     body.push_str(&js.emit_shared_header());
     body.push_str(&js.emit_local_defs());
+    body.push_str(&wire::emit_wire_schema(&js));
     body.push_str(&view::emit_client_views(&mut js));
     body.push_str(&js.emit_nir_helpers());
     out.push_str(js.emit_case_table());
     out.push_str(&body);
-    out
+    link::link_client(&out)
+}
+
+/// The URL path of a hashed asset: `/_noon/<stem>.<h>.<ext>`, where `<h>` is
+/// the first 16 hex characters of the SHA-256 of its bytes.
+fn hashed_asset_path(stem: &str, ext: &str, bytes: &str) -> String {
+    let h = crate::sha256::sha256_hex_prefix(bytes.as_bytes(), 16);
+    format!("/_noon/{stem}.{h}.{ext}")
+}
+
+/// The `server.mjs` export naming the hashed URL paths of `client.mjs` and
+/// `app.css`.
+fn asset_paths_js(client_js: &str, css: &str) -> String {
+    format!(
+        "export const assetPaths = {{ client: {:?}, css: {:?} }};\n",
+        hashed_asset_path("client", "mjs", client_js),
+        hashed_asset_path("app", "css", css)
+    )
 }
 
 /// The first lines of every bundle entry module: refuse a Node older than
@@ -439,13 +453,8 @@ for (let i = 0; i < rest.length; i++) {
 }
 
 const assets = {
-  css: fs.readFileSync(path.join(dir, "app.css"), "utf8"),
-  modules: {
-    "client.mjs": fs.readFileSync(path.join(dir, "client.mjs"), "utf8"),
-    "core.mjs": fs.readFileSync(path.join(dir, "core.mjs"), "utf8"),
-    "sim_dom.mjs": fs.readFileSync(path.join(dir, "sim_dom.mjs"), "utf8"),
-    "client_store.mjs": fs.readFileSync(path.join(dir, "client_store.mjs"), "utf8"),
-  },
+  css: fs.readFileSync(path.join(dir, "app.css")),
+  client: fs.readFileSync(path.join(dir, "client.mjs")),
 };
 
 const host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
@@ -679,13 +688,8 @@ const dir = path.dirname(fileURLToPath(import.meta.url));
 const scriptArg = process.argv[2] ?? "-";
 
 const assets = {
-  css: fs.readFileSync(path.join(dir, "app.css"), "utf8"),
-  modules: {
-    "client.mjs": fs.readFileSync(path.join(dir, "client.mjs"), "utf8"),
-    "core.mjs": fs.readFileSync(path.join(dir, "core.mjs"), "utf8"),
-    "sim_dom.mjs": fs.readFileSync(path.join(dir, "sim_dom.mjs"), "utf8"),
-    "client_store.mjs": fs.readFileSync(path.join(dir, "client_store.mjs"), "utf8"),
-  },
+  css: fs.readFileSync(path.join(dir, "app.css")),
+  client: fs.readFileSync(path.join(dir, "client.mjs")),
 };
 
 const scriptText = readScriptFile(scriptArg);

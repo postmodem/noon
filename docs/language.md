@@ -434,6 +434,10 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     renewal: renewal adds one statement, a public request drops the viewer
     statement, and a route with an `authenticated:` gate prints its signed-in
     redirect, `1 (viewer 1)`.
+  - Each slice's `wire:` line lists its snapshot columns in order: the
+    selected columns (`id` first), `has_<Tag>` per joined tag, and per joined
+    component `has_<Component>` followed by `<Component>.<column>` for each
+    column read; a count slice prints `[count]`.
   - Mutations (sorted by name) and server actions list their numbered body
     statements (including the `SELECT` of each table a `.despawn` cascades
     to), `args wire:` (each parameter with its wire type, rows as

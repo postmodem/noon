@@ -1,7 +1,7 @@
 // Client reactive store: snapshot-to-delta diffing, incremental derive engine with stats,
 // viewer & pending-action state, client tags, client resources, and fine-grained DOM subscriptions.
 
-import { NoonMap, NoonRegexMatch, strCmp } from "./core.mjs";
+import { NoonMap, NoonRegexMatch, strCmp, decodeSlices } from "./core.mjs";
 
 function structuralEq(a, b) {
   if (a === b) return true;
@@ -37,8 +37,11 @@ function structuralEq(a, b) {
 }
 
 export class ClientStore {
-  constructor(initialResources = {}) {
+  constructor(initialResources = {}, wire = {}, viewerOf = (v) => v) {
     this._initialResources = initialResources;
+    // Schema tables of the wire: route -> slice number -> table and row builder or count key
+    this.wire = wire;
+    this.viewerOf = viewerOf;
     // Map<TableName, Map<id, rowObject>>
     this.tables = new Map();
     // Map<AggregateKey, number> for server-computed scalar count slices
@@ -189,6 +192,13 @@ export class ClientStore {
   notifyLocalChange() {
     this.propagateDeltas(new Map(), true, false);
     this.notify();
+  }
+
+  // Applies a route load in the wire shape (a snapshot body or the init payload),
+  // decoding its slices by slice number into rows by table.
+  applyWireSnapshot(snap) {
+    const d = decodeSlices(this.wire, this.viewerOf, snap);
+    this.applySnapshot(d.tables, d.viewer, d.aggregates);
   }
 
   // Applies a fresh snapshot (map of tableName -> array of row objects), optional viewer,

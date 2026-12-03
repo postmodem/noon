@@ -114,6 +114,44 @@ slice, `BEGIN DEFERRED`, one point check per hoisted guard, one statement per
 slice, and `COMMIT`. Sliding session renewal, the one write a route load makes,
 is one `UPDATE` after the viewer statement, outside the read transaction.
 
+## Wire
+
+- Values are JSON written byte-exactly: numbers as ECMAScript
+  `Number::toString`; strings with only `"` and `\` escaped (`\"`, `\\`),
+  U+0008, U+0009, U+000A, U+000C, and U+000D as `\b`, `\t`, `\n`, `\f`, and
+  `\r`, other U+0000–U+001F as lowercase `\u00xx`, and nothing else (no `/`,
+  no non-ASCII); no whitespace between tokens. `JSON.stringify` writes exactly
+  this for Noon values, so the encoders use it. `Int`, `Instant`, and `Float`
+  columns are numbers; `Bool` columns and tag and component presence flags
+  are `true`/`false`; `String`, `OrderKey`, and `Id<T>` columns are strings;
+  unit enums are variant names; `Option<T>` is `null` or the value.
+- A snapshot (`GET <route>` with `Accept: application/vnd.noon+json`) and the
+  SSR init payload are the same object, with keys in this order:
+
+  ```json
+  {"status":"ok","schema_version":"…","route":"ScriptWorkspace","path":"/scripts/ac52…","params":{"script":"ac52…"},"viewer":["…","alice@example.com","Alice"],"slices":[[["ac52…"],["High Noon"],[1700000000001],[false]],[["9218…","59fa…"],["a0","a1"],["SceneHeading","Action"],["INT. CAFE - DAY","Rain taps the window."]]]}
+  ```
+
+  `slices` has one entry per slice in `noon plan` order. A row slice is an
+  array of columns in its `wire:` order (`id` first, once), each column an
+  array with one value per row in the slice statement's order; component
+  columns are `null` where the component is absent. A count slice is a
+  number. `viewer` is the tuple in `viewer wire:` order, or `null`. No row
+  carries a table tag: the slice number identifies the table.
+- `loadRouteSnapshot` builds the slices in this shape, writing each column by
+  position from the positional rows. A snapshot of a route that is not found
+  is `{"status":"not_found"}`; a redirect is
+  `{"status":"redirect","location":"/login"}`. The init payload of an SSR
+  not-found page is
+  `{"status":"not_found","schema_version":"…","route":"…","path":"…","params":{…}}`.
+- `server.mjs` and `client.mjs` both carry the schema tables (`__WIRE`): per
+  route, slice number to the table, its `wire:` columns, and its row builder
+  (row slices) or its derive key (count slices), plus the viewer builder.
+  `decodeSlices` turns a route load into rows by table, counts by key, and
+  the viewer row; `SliceReader` and `ClientStore.applyWireSnapshot` both use
+  it. Store rows hold the selected columns, `has_<Tag>`, and
+  `__comp_<Component>` (an object of its columns, or `null`).
+
 ## Instants
 
 - Each server request reads `Host.clock` once, on entry. Session expiry and
@@ -232,19 +270,51 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 
 ## HTTP, SSR, CSRF & XSS
 
-- `GET /_noon/app.css` serves the deterministic `@layer reset, base, state,
-  media, print;` stylesheet.
+- `client.mjs` and the deterministic `@layer reset, base, state, media,
+  print;` stylesheet `app.css` are served at content-hashed URLs,
+  `/_noon/client.<h>.mjs` and `/_noon/app.<h>.css`, where `<h>` is the first
+  16 hex characters of the SHA-256 of the file's bytes. The compiler computes
+  both paths and exports them from `server.mjs` as `assetPaths`. Hashed assets
+  carry `Cache-Control: public, max-age=31536000, immutable`; every other
+  `GET /_noon/` path, including `/_noon/client.mjs` and `/_noon/app.css`,
+  returns `404`.
+- `client.mjs` is one self-contained module: the compiled client program
+  plus only the runtime declarations it reaches (client store, `NoonMap`,
+  `OrderKey`, the regex VM, the case table, and the primitives these name),
+  with no imports. The compiler links it by splitting `runtime/core.mjs` and
+  `runtime/client_store.mjs` into top-level declarations and including every
+  declaration the program names, directly or through an included
+  declaration; the runtime part is scoped in one function that returns the
+  names the program uses. `noon drive` imports the same `client.mjs`.
 - `GET <route>` evaluates optional route auth gates (`unauthenticated:` /
   `authenticated:`) before loading data. Gate redirects return HTTP `302`
   with `Location` for HTML requests, or HTTP `200` `{ status: "redirect",
   location }` for `Accept: application/vnd.noon+json`. Otherwise `GET <route>`
   runs hoisted route guards and shredded SQL slices inside one read
   transaction, emitting either snapshot JSON (including projected `viewer` when
-  signed in) or SSR HTML with XSS-escaped `<script id="__noon_init"
-  type="application/json">` (`<`, `>`, `&`, `\u2028`, `\u2029` escaped as
-  Unicode sequences) and hydrates with `/_noon/client.mjs`.
-- Responses for apps with `auth` carry `Cache-Control: private, no-store` and
+  signed in) or SSR HTML.
+- The SSR document shell is
+  `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/_noon/app.<h>.css"><script type="module" src="/_noon/client.<h>.mjs"></script></head><body>\u2026markup\u2026<script id="__noon_init" type="application/json">\u2026</script></body></html>`.
+  The module script is deferred, so it runs after the init payload is parsed,
+  and no second module request follows it. The init payload is escaped in one
+  pass: `<`, `>`, `&`, U+2028, and U+2029 become `\uXXXX` escapes.
+- HTML and JSON responses carry `Cache-Control: private, no-store` and
   `Vary: Cookie`.
+- `noon run` compresses responses of at least 1,024 bytes by the request's
+  `Accept-Encoding`: `br` when it accepts `br`, otherwise `gzip` when it
+  accepts `gzip`, otherwise identity. A coding is accepted when it is listed,
+  or not listed and covered by `*`, with a qvalue above 0; identity is the
+  fallback even under `identity;q=0`. Dynamic responses use brotli quality 5
+  or gzip level 6 from `node:zlib`; the hashed assets are compressed once at
+  server start (brotli quality 11, gzip level 9) and kept in memory. Responses
+  of at least 1,024 bytes carry `Vary: Accept-Encoding`, joined with `Cookie`
+  where present (`Vary: Cookie, Accept-Encoding`). `noon drive` sends no
+  `Accept-Encoding`, so its byte counts are identity bytes.
+- Compressing authenticated pages and snapshots is safe because bodies never
+  contain the session token or another per-session secret (the cookie is
+  `HttpOnly`), the session cookie is `SameSite=Lax`, snapshots require
+  `Accept: application/vnd.noon+json`, which a navigation cannot set, and
+  not-found responses carry no slices or viewer.
 - Missing and unauthorized route loads both return `404` (`not_found`) so
   protected routes do not leak row existence.
 - `POST /_noon/mutate` and `POST /_noon/action` share a 4-layer CSRF guard:

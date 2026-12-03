@@ -14,6 +14,6 @@ mutate direct DeleteBoard -> ok
 assert statements direct == 9 -> ok
 connect writer /cards -> ok
 mutate writer DeleteBoard -> ok
-stats writer: statements=12 requests=2 wire_up=162 wire_down=145 dom_ops=5 renders=1
+stats writer: statements=12 requests=2 wire_up=162 wire_down=143 dom_ops=5 renders=1
 dom writer:
   <main class="n0" />

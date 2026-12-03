@@ -75,7 +75,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
 "#,
     );
     out.push_str(
-        "export function createStore() {\n  return new ClientStore(INITIAL_RESOURCES);\n}\n\n",
+        "export function createStore() {\n  return new ClientStore(INITIAL_RESOURCES, __WIRE, __wireViewer);\n}\n\n",
     );
     out.push_str("export function mountRoute(__root, __store, __host, __init) {\n");
     out.push_str("  const __ctx = { store: __store, host: __host, doc: __host.doc };\n");
@@ -171,7 +171,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
   if (initEl) {
     const init = JSON.parse(initEl.textContent || "{}");
     const store = createStore();
-    if (init.status === "ok" && init.slices) store.applySnapshot(init.slices, init.viewer ?? null, init.aggregates ?? {});
+    if (init.status === "ok") store.applyWireSnapshot(init);
     let clientId = "browser_" + Math.random().toString(36).slice(2, 10);
     let nextMutId = 1;
     const host = {
@@ -189,7 +189,7 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
           return;
         }
         if (snap.status === "ok") {
-          store.applySnapshot(snap.slices, snap.viewer ?? null, snap.aggregates ?? {});
+          store.applyWireSnapshot(snap);
         } else {
           store.awaitingSessionSync = false;
           window.location.reload();

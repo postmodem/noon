@@ -1187,16 +1187,73 @@ export function escapeTextarea(str) {
   return s.replace(TEXTAREA_SPECIAL_GLOBAL_RE, textareaEntity);
 }
 
+// Decodes a route load in the wire shape by slice number, with the route's
+// schema table `wire[snap.route]`: each row slice's columns become rows of
+// its table (in slice order), each count slice's number is stored under its
+// derive key, and the viewer tuple becomes the viewer row.
+export function decodeSlices(wire, viewerOf, snap) {
+  const tables = {};
+  const aggregates = {};
+  if (snap.status !== "ok") return { tables, aggregates, viewer: null };
+  const specs = wire[snap.route] ?? [];
+  let counts = false;
+  for (let s = 0; s < specs.length; s++) {
+    const spec = specs[s];
+    if (spec.count) {
+      counts = true;
+      continue;
+    }
+    const cols = snap.slices[s];
+    const n = cols[0].length;
+    const rows = new Array(n);
+    for (let i = 0; i < n; i++) rows[i] = spec.row(cols, i);
+    tables[spec.table] = rows;
+  }
+  if (counts) {
+    const getRow = (table, id) => (tables[table] ?? []).find((r) => r.id === id) ?? null;
+    for (let s = 0; s < specs.length; s++) {
+      if (specs[s].count) aggregates[specs[s].count(snap.params, getRow)] = snap.slices[s];
+    }
+  }
+  return { tables, aggregates, viewer: viewerOf(snap.viewer ?? null) };
+}
+
+// The JSON text of a route load in the wire shape: the snapshot body and the
+// SSR init payload.
+export function snapshotJson(schemaVersion, path, snap) {
+  return JSON.stringify({
+    status: "ok",
+    schema_version: schemaVersion,
+    route: snap.route,
+    path,
+    params: snap.params,
+    viewer: snap.viewer,
+    slices: snap.slices,
+  });
+}
+
+// The JSON text of the init payload of an SSR page whose route load was not
+// found.
+export function notFoundInitJson(schemaVersion, matched, path) {
+  return JSON.stringify({
+    status: "not_found",
+    schema_version: schemaVersion,
+    route: matched.name,
+    path,
+    params: matched.params,
+  });
+}
+
 // Read access to a route load's slice rows for server rendering: rows by
 // table in slice order, rows by id, the viewer, server-computed counts, and
 // client resources at their defaults. Client tags are empty and no action is
 // pending. `memo` evaluates each derive instance once per render.
 export class SliceReader {
-  constructor(snap, resources) {
-    const ok = snap.status === "ok";
-    this.slices = ok ? snap.slices ?? {} : {};
-    this.aggregates = ok ? snap.aggregates ?? {} : {};
-    this.viewer = ok ? snap.viewer ?? null : null;
+  constructor(snap, resources, wire, viewerOf) {
+    const d = decodeSlices(wire, viewerOf, snap);
+    this.slices = d.tables;
+    this.aggregates = d.aggregates;
+    this.viewer = d.viewer;
     this.resources = resources;
     this.byId = new Map();
     this.memos = new Map();
@@ -1256,13 +1313,18 @@ export function nodeVersionError(version) {
   return `error: Node 22.16 or newer is required (found \`v${v}\`); set \`NOON_NODE\` to a newer \`node\``;
 }
 
-export function escapeInitJson(obj) {
-  return JSON.stringify(obj)
-    .replaceAll("<", "\\u003c")
-    .replaceAll(">", "\\u003e")
-    .replaceAll("&", "\\u0026")
-    .replaceAll("\u2028", "\\u2028")
-    .replaceAll("\u2029", "\\u2029");
+const INIT_JSON_ESCAPES = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
+
+// JSON text made safe inside a `<script>` element in one pass: `<`, `>`,
+// `&`, U+2028, and U+2029 become `\uXXXX` escapes.
+export function escapeInitJson(json) {
+  return json.replace(/[<>&\u2028\u2029]/g, (c) => INIT_JSON_ESCAPES[c]);
 }
 
 function isAsciiWordCp(cp) {

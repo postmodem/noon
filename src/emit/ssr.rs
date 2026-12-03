@@ -54,7 +54,9 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     }
 
     out.push_str("export function renderRouteSSR(matched, snap) {\n");
-    out.push_str("  const __store = new SliceReader(snap, INITIAL_RESOURCES);\n");
+    out.push_str(
+        "  const __store = new SliceReader(snap, INITIAL_RESOURCES, __WIRE, __wireViewer);\n",
+    );
     let mut routes: Vec<ast::RouteDecl> = js
         .tir
         .ast

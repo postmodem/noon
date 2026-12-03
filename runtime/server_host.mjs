@@ -9,7 +9,8 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 import http from "node:http";
-import { createSeededRng, escapeInitJson } from "./core.mjs";
+import zlib from "node:zlib";
+import { createSeededRng, escapeInitJson, snapshotJson, notFoundInitJson } from "./core.mjs";
 import { asciiLower, asciiUpper, strTrim } from "./core.mjs";
 
 export const SESSION_IDLE_TTL_MS = 30 * 86_400_000;
@@ -29,6 +30,86 @@ const DYNAMIC_HEADERS = {
   "cache-control": "private, no-store",
   vary: "Cookie",
 };
+
+const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+
+// Responses shorter than this are sent uncompressed.
+export const COMPRESS_MIN_BYTES = 1024;
+
+// The quality of the qvalue `q=<v>` parameter list of one `Accept-Encoding`
+// entry; a malformed qvalue counts as 0.
+function codingQuality(params) {
+  let q = 1;
+  for (const p of params) {
+    const eq = p.indexOf("=");
+    if (eq < 0 || asciiLower(strTrim(p.slice(0, eq))) !== "q") continue;
+    const v = strTrim(p.slice(eq + 1));
+    q = /^(0(\.\d{0,3})?|1(\.0{0,3})?)$/.test(v) ? Number(v) : 0;
+  }
+  return q;
+}
+
+// The content coding for a request's `Accept-Encoding` header: `"br"` when
+// it accepts `br` (listed, or covered by `*`, with a qvalue above 0), else
+// `"gzip"` under the same rule, else `null` for identity. Identity is the
+// fallback even when the header refuses it with `identity;q=0`.
+export function selectEncoding(header) {
+  if (typeof header !== "string") return null;
+  const quality = new Map();
+  for (const entry of header.split(",")) {
+    const parts = entry.split(";");
+    const coding = asciiLower(strTrim(parts[0]));
+    if (coding === "") continue;
+    quality.set(coding, codingQuality(parts.slice(1)));
+  }
+  const accepts = (coding) => {
+    if (quality.has(coding)) return quality.get(coding) > 0;
+    return quality.has("*") && quality.get("*") > 0;
+  };
+  if (accepts("br")) return "br";
+  if (accepts("gzip")) return "gzip";
+  return null;
+}
+
+function compressSync(encoding, body, isStatic) {
+  if (encoding === "br") {
+    return zlib.brotliCompressSync(body, {
+      params: {
+        [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+        [zlib.constants.BROTLI_PARAM_QUALITY]: isStatic ? 11 : 5,
+        [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length,
+      },
+    });
+  }
+  return zlib.gzipSync(body, { level: isStatic ? 9 : 6 });
+}
+
+function compressAsync(encoding, body) {
+  return new Promise((resolve, reject) => {
+    const done = (err, out) => (err ? reject(err) : resolve(out));
+    if (encoding === "br") {
+      zlib.brotliCompress(
+        body,
+        {
+          params: {
+            [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT,
+            [zlib.constants.BROTLI_PARAM_QUALITY]: 5,
+            [zlib.constants.BROTLI_PARAM_SIZE_HINT]: body.length,
+          },
+        },
+        done
+      );
+    } else {
+      zlib.gzip(body, { level: 6 }, done);
+    }
+  });
+}
+
+function toBuffer(body) {
+  if (body === undefined || body === null) return Buffer.alloc(0);
+  if (typeof body === "string") return Buffer.from(body, "utf8");
+  return Buffer.isBuffer(body) ? body : Buffer.from(body);
+}
 
 export function sha256Hex(input) {
   return createHash("sha256").update(String(input)).digest("hex");
@@ -491,8 +572,27 @@ function parseJsonBody(body) {
   }
 }
 
+// The hashed static assets by URL path: `client.mjs` and `app.css` at the
+// paths `server.mjs` names in `assetPaths`.
+function staticAssetTable(app, assets) {
+  const table = new Map();
+  const paths = app.assetPaths ?? {};
+  if (paths.client) {
+    table.set(paths.client, {
+      contentType: "text/javascript; charset=utf-8",
+      body: toBuffer(assets.client),
+    });
+  }
+  if (paths.css) {
+    table.set(paths.css, { contentType: "text/css; charset=utf-8", body: toBuffer(assets.css) });
+  }
+  return table;
+}
+
 export function createServerHandler(app, appHost, assets, opts = {}) {
   const secureCookies = opts.secureCookies === true;
+  const staticAssets = staticAssetTable(app, assets);
+  const assetPaths = app.assetPaths ?? { client: "", css: "" };
 
   async function handleRequest(req) {
     const host = Object.create(appHost, { instant: { value: appHost.clock.now() } });
@@ -505,23 +605,21 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
       headers[asciiLower(k)] = Array.isArray(v) ? v.join("; ") : String(v);
     }
 
-    if (method === "GET" && pathname === "/_noon/app.css") {
-      return {
-        status: 200,
-        headers: { "content-type": "text/css; charset=utf-8" },
-        body: assets.css,
-      };
-    }
-    if (method === "GET" && pathname.startsWith("/_noon/") && pathname.endsWith(".mjs")) {
-      const file = pathname.slice("/_noon/".length);
-      if (assets.modules[file] !== undefined) {
+    if (method === "GET" && pathname.startsWith("/_noon/")) {
+      const asset = staticAssets.get(pathname);
+      if (asset !== undefined) {
         return {
           status: 200,
-          headers: { "content-type": "text/javascript; charset=utf-8" },
-          body: assets.modules[file],
+          headers: { "content-type": asset.contentType, "cache-control": IMMUTABLE_CACHE },
+          body: asset.body,
+          staticAsset: pathname,
         };
       }
-      return { status: 404, headers: { "content-type": "text/plain" }, body: "not found" };
+      return {
+        status: 404,
+        headers: { "content-type": "text/plain; charset=utf-8", ...DYNAMIC_HEADERS },
+        body: "Not Found",
+      };
     }
 
     if (method === "POST" && pathname === "/_noon/mutate") {
@@ -655,27 +753,22 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
             "content-type": "application/vnd.noon+json; charset=utf-8",
             ...baseHeaders,
           },
-          body: JSON.stringify(snap),
+          body: snapshotJson(app.schemaVersion, pathname, snap),
         };
       }
 
       const bodyHtml = app.renderRouteSSR(matched, snap);
-      const initPayload = {
-        route: matched.name,
-        path: pathname,
-        params: matched.params,
-        status: snap.status,
-        schema_version: app.schemaVersion,
-        slices: snap.status === "ok" ? snap.slices : {},
-        aggregates: snap.status === "ok" ? (snap.aggregates ?? {}) : {},
-        viewer: snap.status === "ok" ? (snap.viewer ?? null) : null,
-      };
+      const initJson =
+        snap.status === "ok"
+          ? snapshotJson(app.schemaVersion, pathname, snap)
+          : notFoundInitJson(app.schemaVersion, matched, pathname);
       const html =
         `<!doctype html><html><head><meta charset="utf-8">` +
-        `<link rel="stylesheet" href="/_noon/app.css"></head><body>` +
+        `<link rel="stylesheet" href="${assetPaths.css}">` +
+        `<script type="module" src="${assetPaths.client}"></script></head><body>` +
         bodyHtml +
-        `<script id="__noon_init" type="application/json">${escapeInitJson(initPayload)}</script>` +
-        `<script type="module" src="/_noon/client.mjs"></script></body></html>`;
+        `<script id="__noon_init" type="application/json">${escapeInitJson(initJson)}</script>` +
+        `</body></html>`;
 
       return {
         status: snap.status === "ok" ? 200 : 404,
@@ -691,23 +784,59 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
     };
   }
 
-  return { handleRequest };
+  return { handleRequest, staticAssets };
+}
+
+// Each static asset's body in every content coding, compressed once.
+function precompressAssets(staticAssets) {
+  const out = new Map();
+  for (const [p, asset] of staticAssets) {
+    const big = asset.body.length >= COMPRESS_MIN_BYTES;
+    out.set(p, {
+      br: big ? compressSync("br", asset.body, true) : null,
+      gzip: big ? compressSync("gzip", asset.body, true) : null,
+    });
+  }
+  return out;
+}
+
+// The response as sent for a request's `Accept-Encoding`: bodies of at least
+// `COMPRESS_MIN_BYTES` vary by it and are compressed when it allows.
+async function encodeResponse(out, acceptEncoding, compressed) {
+  let body = toBuffer(out.body);
+  const headers = { ...out.headers };
+  if (body.length >= COMPRESS_MIN_BYTES) {
+    headers.vary = headers.vary ? `${headers.vary}, Accept-Encoding` : "Accept-Encoding";
+    const encoding = selectEncoding(acceptEncoding);
+    if (encoding !== null) {
+      const pre = out.staticAsset !== undefined ? compressed.get(out.staticAsset) : undefined;
+      body = pre !== undefined ? pre[encoding] : await compressAsync(encoding, body);
+      headers["content-encoding"] = encoding;
+    }
+  }
+  headers["content-length"] = String(body.length);
+  return { status: out.status, headers, body };
 }
 
 export function startHttpServer(app, host, assets, port = 3000, opts = {}) {
-  const { handleRequest } = createServerHandler(app, host, assets, opts);
+  const { handleRequest, staticAssets } = createServerHandler(app, host, assets, opts);
+  const compressed = precompressAssets(staticAssets);
   const server = http.createServer((req, res) => {
     const chunks = [];
     req.on("data", (c) => chunks.push(c));
     req.on("end", async () => {
       const body = Buffer.concat(chunks);
       try {
-        const out = await handleRequest({
-          method: req.method,
-          url: req.url,
-          headers: req.headers,
-          body,
-        });
+        const out = await encodeResponse(
+          await handleRequest({
+            method: req.method,
+            url: req.url,
+            headers: req.headers,
+            body,
+          }),
+          req.headers["accept-encoding"],
+          compressed
+        );
         res.writeHead(out.status, out.headers);
         res.end(out.body);
       } catch {

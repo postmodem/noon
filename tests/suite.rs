@@ -488,8 +488,9 @@ assert.equal(r2.status, 200);
 const j2 = await r2.json();
 assert.equal(j2.status, "ok");
 
-// 3. CSS 200
-const r3 = await fetch(`${{base}}/_noon/app.css`);
+// 3. CSS 200 at its hashed URL
+const cssPath = /\/_noon\/app\.[0-9a-f]{{16}}\.css/.exec(html1)[0];
+const r3 = await fetch(`${{base}}${{cssPath}}`);
 assert.equal(r3.status, 200);
 assert.ok((await r3.text()).includes("@layer reset"));
 
@@ -626,6 +627,90 @@ assert.equal(r11e.status, 200);
 const j11e = await r11e.json();
 assert.equal(j11e.value.__tag, "Ok");
 assert.ok((r11e.headers.get("set-cookie") ?? "").startsWith("noon_session="));
+
+// 12. Compression by Accept-Encoding, hashed assets, and the document shell.
+const http = await import("node:http");
+const zlib = await import("node:zlib");
+const {{ createHash }} = await import("node:crypto");
+function raw(path, headers = {{}}) {{
+  return new Promise((resolve, reject) => {{
+    const req = http.request(`${{base}}${{path}}`, {{ headers }}, (res) => {{
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({{ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }}));
+    }});
+    req.on("error", reject);
+    req.end();
+  }});
+}}
+const page = `/scripts/${{scriptId}}`;
+const plain = await raw(page, {{ cookie }});
+assert.equal(plain.status, 200);
+assert.equal(plain.headers["content-encoding"], undefined);
+assert.ok(plain.body.length >= 1024, `SSR body is ${{plain.body.length}} bytes`);
+assert.equal(plain.headers["vary"], "Cookie, Accept-Encoding");
+const brPage = await raw(page, {{ cookie, "accept-encoding": "br" }});
+assert.equal(brPage.headers["content-encoding"], "br");
+assert.ok(zlib.brotliDecompressSync(brPage.body).equals(plain.body));
+assert.equal(brPage.headers["vary"], "Cookie, Accept-Encoding");
+const gzPage = await raw(page, {{ cookie, "accept-encoding": "gzip" }});
+assert.equal(gzPage.headers["content-encoding"], "gzip");
+assert.ok(zlib.gunzipSync(gzPage.body).equals(plain.body));
+const starPage = await raw(page, {{ cookie, "accept-encoding": "*" }});
+assert.equal(starPage.headers["content-encoding"], "br");
+assert.ok(zlib.brotliDecompressSync(starPage.body).equals(plain.body));
+const idPage = await raw(page, {{ cookie, "accept-encoding": "identity;q=0" }});
+assert.equal(idPage.headers["content-encoding"], undefined);
+assert.ok(idPage.body.equals(plain.body));
+
+// Responses under 1,024 bytes are uncompressed.
+const small = await raw("/_noon/client.mjs", {{ "accept-encoding": "br, gzip" }});
+assert.ok(small.body.length < 1024);
+assert.equal(small.headers["content-encoding"], undefined);
+assert.ok(!(small.headers["vary"] ?? "").includes("Accept-Encoding"));
+
+// The shell: one module script, each hashed asset referenced once.
+const html = plain.body.toString("utf8");
+const clientRefs = html.match(/\/_noon\/client\.[0-9a-f]{{16}}\.mjs/g) ?? [];
+const cssRefs = html.match(/\/_noon\/app\.[0-9a-f]{{16}}\.css/g) ?? [];
+assert.equal(clientRefs.length, 1, "client module referenced once");
+assert.equal(cssRefs.length, 1, "stylesheet referenced once");
+assert.equal((html.match(/<script type="module"/g) ?? []).length, 1);
+assert.equal((html.match(/<script/g) ?? []).length, 2);
+assert.ok(html.startsWith(`<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="${{cssRefs[0]}}"><script type="module" src="${{clientRefs[0]}}"></script></head><body>`));
+assert.ok(/<script id="__noon_init" type="application\/json">[^<]*<\/script><\/body><\/html>$/.test(html));
+
+// Hashed assets: immutable caching, the hash of their bytes, precompressed bodies.
+for (const [assetPath, type] of [[clientRefs[0], "text/javascript"], [cssRefs[0], "text/css"]]) {{
+  const a = await raw(assetPath);
+  assert.equal(a.status, 200, assetPath);
+  assert.equal(a.headers["cache-control"], "public, max-age=31536000, immutable");
+  assert.ok(a.headers["content-type"].startsWith(type));
+  const h = createHash("sha256").update(a.body).digest("hex").slice(0, 16);
+  assert.ok(assetPath.includes(`.${{h}}.`), `${{assetPath}} names the hash of its bytes`);
+  if (a.body.length >= 1024) {{
+    const b = await raw(assetPath, {{ "accept-encoding": "gzip, br" }});
+    assert.equal(b.headers["content-encoding"], "br");
+    assert.equal(b.headers["cache-control"], "public, max-age=31536000, immutable");
+    assert.ok(zlib.brotliDecompressSync(b.body).equals(a.body));
+    const g = await raw(assetPath, {{ "accept-encoding": "gzip" }});
+    assert.equal(g.headers["content-encoding"], "gzip");
+    assert.ok(zlib.gunzipSync(g.body).equals(a.body));
+  }}
+}}
+const clientSrc = (await raw(clientRefs[0])).body.toString("utf8");
+assert.ok(!/^import /m.test(clientSrc), "client module imports nothing");
+
+// The unhashed paths are gone.
+assert.equal((await raw("/_noon/client.mjs")).status, 404);
+assert.equal((await raw("/_noon/app.css")).status, 404);
+assert.equal((await raw("/_noon/core.mjs")).status, 404);
+assert.equal((await raw(clientRefs[0].replace(/\.[0-9a-f]{{16}}\./, ".0000000000000000."))).status, 404);
+
+// HTML and JSON keep private caching.
+const snapRes = await raw(page, {{ cookie, accept: "application/vnd.noon+json", "accept-encoding": "br" }});
+assert.equal(snapRes.headers["cache-control"], "private, no-store");
+assert.equal(plain.headers["cache-control"], "private, no-store");
 "#,
         seed_json = seed_json_str,
         base_url = base_url,
@@ -6304,11 +6389,20 @@ fn v07_modules_use_typed_equality() {
         let text = std::fs::read_to_string(bundle.join(file)).expect("read module");
         assert!(!text.contains("deepEq("), "{file} calls `deepEq`");
         assert!(!text.contains("toS("), "{file} calls `toS`");
-        assert!(
-            !text.contains("function strCmp"),
+        // `client.mjs` carries the runtime's `strCmp`; neither module emits its own.
+        let copies = usize::from(file == "client.mjs");
+        assert_eq!(
+            text.matches("function strCmp(").count(),
+            copies,
             "{file} defines its own `strCmp`"
         );
     }
+    let core = std::fs::read_to_string(bundle.join("core.mjs")).expect("read core.mjs");
+    let client = std::fs::read_to_string(bundle.join("client.mjs")).expect("read client.mjs");
+    let start = core.find("export function strCmp(").unwrap() + "export ".len();
+    let end = start + core[start..].find("\n}\n").unwrap() + 3;
+    assert!(client.contains(&core[start..end]));
+    assert!(!core[start..end].contains("Array.from"));
     let _ = std::fs::remove_dir_all(&bundle);
 }
 
@@ -6555,7 +6649,7 @@ fn v07_ssr_templates() {
     assert!(!server.contains("evalRelationalDerive"));
     let render = js_function_body(&server, "renderRouteSSR");
     assert!(
-        render.contains("new SliceReader(snap, INITIAL_RESOURCES)"),
+        render.contains("new SliceReader(snap, INITIAL_RESOURCES, __WIRE, __wireViewer)"),
         "{render}"
     );
     // Slice rows already arrive in the derive's order: the evaluators do not sort.
@@ -6939,4 +7033,152 @@ action alice Logout {}\nstats alice\n";
         }
     }
     assert_eq!(checked, 6, "{text}");
+}
+
+/// `Accept-Encoding` selection: `br`, then `gzip`, each listed or covered by
+/// `*` with a qvalue above 0, else identity; and the one-pass escape of the
+/// init payload.
+#[test]
+fn v07_accept_encoding_selection() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { selectEncoding } from "./runtime/server_host.mjs";
+import { escapeInitJson } from "./runtime/core.mjs";
+
+const cases = [
+  [undefined, null],
+  ["", null],
+  ["br", "br"],
+  ["gzip", "gzip"],
+  ["gzip, deflate, br", "br"],
+  ["BR", "br"],
+  [" gzip ;q=0.8 , br;q=0", "gzip"],
+  ["*", "br"],
+  ["*;q=0", null],
+  ["*;q=0.001", "br"],
+  ["br;q=0, *", "gzip"],
+  ["br;q=0, gzip;q=0, *", null],
+  ["gzip;q=0, *;q=0.5", "br"],
+  ["br;q=0", null],
+  ["gzip;q=0.000", null],
+  ["gzip;q=0.5, br;q=0.1", "br"],
+  ["br;q=1.0", "br"],
+  ["br; q=0.5", "br"],
+  ["br;q=2", null],
+  ["br;q=abc, gzip", "gzip"],
+  ["deflate", null],
+  ["x-gzip", null],
+  ["identity", null],
+  ["identity;q=0", null],
+  ["identity;q=0, gzip;q=0.5", "gzip"],
+  ["identity;q=0, *;q=0", null],
+];
+for (const [header, want] of cases) {
+  assert.equal(selectEncoding(header), want, JSON.stringify(header));
+}
+
+assert.equal(
+  escapeInitJson('{"t":"</script><!-- a&b \u2028\u2029 é"}'),
+  '{"t":"\\u003c/script\\u003e\\u003c!-- a\\u0026b \\u2028\\u2029 é"}'
+);
+"#;
+    run_node_script("v07_accept_encoding_selection", script);
+}
+
+#[test]
+fn v07_wire_snapshots() {
+    let bundle = build_screenplay_bundle("v07_wire");
+    let script = format!(
+        "{SCREENPLAY_HOST_JS}{}",
+        r#"
+import assert from "node:assert/strict";
+
+const clientMod = await load("client.mjs");
+async function get(url, accept) {
+  const headers = { cookie: aliceCookie };
+  if (accept) headers.accept = accept;
+  return server.handleRequest({ method: "GET", url, headers, body: Buffer.alloc(0) });
+}
+const initOf = (html) => /<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/.exec(html)[1];
+
+// Snapshot body: schema-addressed columns, no table tags, each row id once.
+const scriptPath = `/scripts/${demo.script}`;
+const snap = await get(scriptPath, "application/vnd.noon+json");
+assert.equal(snap.status, 200);
+assert.ok(!snap.body.includes("__noon_table"), snap.body);
+const parsed = JSON.parse(snap.body);
+assert.deepEqual(Object.keys(parsed), ["status", "schema_version", "route", "path", "params", "viewer", "slices"]);
+const slicesText = JSON.stringify(parsed.slices);
+for (const id of [demo.script, demo.b1, demo.b2]) {
+  assert.equal(slicesText.split(JSON.stringify(id)).length - 1, 1, `${id} in ${slicesText}`);
+}
+
+// The SSR init payload of the same route is the same object.
+const page = await get(scriptPath, null);
+assert.equal(page.status, 200);
+assert.equal(initOf(page.body), snap.body);
+
+// The client store builds its rows from the columns by slice number.
+const store = clientMod.createStore();
+store.applyWireSnapshot(parsed);
+const b2 = host.sql.raw.get("SELECT id, order_key, kind, text FROM block WHERE id = ?", [demo.b2]);
+assert.deepEqual(store.getRow("Block", demo.b2), { ...b2 });
+assert.equal(store.getRow("Screenplay", demo.script).has_Archived, false);
+assert.deepEqual(store.getViewer(), { id: demo.alice, email: "alice@example.com", display_name: "Alice" });
+
+// An SSR page whose route load is not found carries route, path, and params only.
+const missingPath = "/scripts/00000000-0000-0000-0000-000000000000";
+const missing = await get(missingPath, null);
+assert.equal(missing.status, 404);
+const notFound = initOf(missing.body);
+const missingSnap = await get(missingPath, "application/vnd.noon+json");
+assert.equal(missingSnap.body, '{"status":"not_found"}');
+
+// Strings: only `"`, `\`, and U+0000-U+001F are escaped, with the short forms where JSON has them.
+const short = { 0x22: '\\"', 0x5c: "\\\\", 0x08: "\\b", 0x09: "\\t", 0x0a: "\\n", 0x0c: "\\f", 0x0d: "\\r" };
+const expectEscape = (cu) =>
+  short[cu] ?? (cu < 0x20 ? "\\u00" + cu.toString(16).padStart(2, "0") : String.fromCharCode(cu));
+for (let cu = 0; cu <= 0xffff; cu++) {
+  if (cu >= 0xd800 && cu <= 0xdfff) continue;
+  assert.equal(JSON.stringify(String.fromCharCode(cu)), `"${expectEscape(cu)}"`, `U+${cu.toString(16)}`);
+}
+assert.equal(JSON.stringify("\u{1F3AC}"), '"\u{1F3AC}"');
+const { snapshotJson } = await load("core.mjs");
+const oddSnap = structuredClone(app.loadRouteSnapshot(host, app.resolveViewer(host, { tokenHash: host.crypto.sha256Hex(aliceToken) }), app.matchRoute(scriptPath)));
+oddSnap.slices[1][3][1] = "\u0000\b\u001f\"\\/é";
+const odd = snapshotJson(app.schemaVersion, scriptPath, oddSnap);
+assert.ok(odd.includes(',"\\u0000\\b\\u001f\\"\\\\/é"]]]}'), odd);
+
+process.stdout.write(snap.body + "\n" + notFound + "\n");
+"#
+    );
+    let out = Command::new(node_bin())
+        .args([
+            "--input-type=module",
+            "-e",
+            &script,
+            bundle.to_str().unwrap(),
+        ])
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .expect("run v07_wire_snapshots in node");
+    let _ = std::fs::remove_dir_all(&bundle);
+    assert!(
+        out.status.success(),
+        "v07_wire_snapshots failed:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut lines = text.lines();
+    let snapshot = lines.next().unwrap();
+    let not_found = lines.next().unwrap();
+    assert_golden(
+        Path::new("tests/wire/screenplay_script.json"),
+        &format!("{snapshot}\n"),
+    );
+    assert_golden(
+        Path::new("tests/wire/screenplay_not_found.json"),
+        &format!("{not_found}\n"),
+    );
 }
