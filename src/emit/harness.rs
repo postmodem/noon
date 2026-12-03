@@ -765,7 +765,6 @@ struct Target {
 pub fn build_harness(
     tir: &TirProgram,
     rir: &RirProgram,
-    vir: &VirProgram,
     nir: &NirProgram,
     inputs: usize,
     seed: u64,
@@ -866,7 +865,7 @@ pub fn build_harness(
     }
     let nir = &prog;
 
-    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Client);
+    let mut js = JsEmitter::new(tir, rir, nir, EmitSide::Client);
     let mut code = String::new();
     let mut targets: Vec<Target> = Vec::new();
 
@@ -1143,8 +1142,8 @@ mod tests {
         let mut functions = 0;
         for prog in &programs {
             let dir = base.join(prog.file_stem().unwrap());
-            let (tir, rir, vir, nir) = compile(prog);
-            crate::emit::emit_harness(&tir, &rir, &vir, &nir, 5000, &dir)
+            let (tir, rir, _, nir) = compile(prog);
+            crate::emit::emit_harness(&tir, &rir, &nir, 5000, &dir)
                 .unwrap_or_else(|e| panic!("harness for `{}`: {e}", prog.display()));
             let run = std::process::Command::new(&node)
                 .arg(dir.join("harness.mjs"))

@@ -2,7 +2,7 @@ run_seed Demo ok as demo
 connect alice / -> ok
 assert statements alice == 4 -> ok
 dom alice:
-  <main class="n0">
+  <main>
     <p>Alpha</p>
     <p>A rather long title</p>
   </main>
@@ -11,7 +11,7 @@ assert statements writer == 9 -> ok
 connect alice / -> ok
 assert statements alice == 4 -> ok
 dom alice:
-  <main class="n0">
+  <main>
     <p>A rather long title</p>
   </main>
 mutate writer SetCode -> denied

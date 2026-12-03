@@ -468,7 +468,7 @@ fn dispatch(args: &Args) -> u8 {
         "plan" => {
             let rir = rir::build(&tir);
             let vir = vir::build(&tir);
-            let mut server = emit::server_plan(&tir, &rir, &vir, &nir);
+            let mut server = emit::server_plan(&tir, &rir, &nir);
             server.locate(&sources);
             print!(
                 "{}",

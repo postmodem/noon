@@ -7,6 +7,7 @@ import { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } from "./se
 import { migrateUp, prepareRuntimeDb } from "./migrator.mjs";
 import {
   createSimDocument,
+  loadSsrBody,
   parseFullSsrBody,
   querySelector,
   serializeSimDOM,
@@ -439,7 +440,8 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
             ? JSON.parse(initMatch[1])
             : { status: ssrRes.status === 400 ? "bad_request" : "not_found", slices: {}, viewer: null };
           client.lastStatus = init.status;
-          client.doc.body.childNodes = [];
+          if (initMatch) loadSsrBody(client.doc, ssrRes.body);
+          else client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
           client.session.store = client.store;
           client.session.path = client.path;
@@ -457,18 +459,25 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
             countRender: () => {
               client.renders += 1;
             },
+            // An adoption mismatch fails the step instead of recreating the view.
+            strictAdopt: true,
           };
           const store = client.store;
-          client.mounted = clientMod.mountRoute(client.doc.body, store, clientHost, init);
+          try {
+            client.mounted = clientMod.mountRoute(client.doc.body, store, clientHost, init);
+          } catch (err) {
+            if (err && err.adoptMismatch) throw new DriveError(err.message);
+            throw err;
+          }
           client.mountNotFound = () => {
             client.mounted.unmount();
-            client.doc.body.childNodes = [];
-            client.mounted = clientMod.mountRoute(client.doc.body, store, clientHost, {
-              ...init,
-              status: "not_found",
-              slices: {},
-              viewer: null,
-            });
+            client.mounted = clientMod.mountRoute(
+              client.doc.body,
+              store,
+              clientHost,
+              { ...init, status: "not_found", slices: {}, viewer: null },
+              false
+            );
           };
           return { status: init.status, redirects };
         },
@@ -523,7 +532,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: ${cmd} ${cname}: no element matches \`${sel}\``);
       client.store.resetStepStats();
-      startDispatch(client, el.dispatchEvent(cmd));
+      startDispatch(client, cmd === "focus" ? el.focusAsUser() : el.dispatchEvent(cmd));
       await drain(client);
     } else if (cmd === "input") {
       // input <name> <selector> "<text>"
@@ -542,7 +551,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       if (!el) throw new Error(`line ${lineNo + 1}: input ${cname}: no element matches \`${sel}\``);
       client.store.resetStepStats();
       el.setValueAsUser(text);
-      startDispatch(client, el.dispatchEvent("input", { target: el }));
+      startDispatch(client, el.dispatchEvent("input"));
       await drain(client);
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]

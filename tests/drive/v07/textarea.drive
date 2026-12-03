@@ -11,8 +11,10 @@ client anon as public
 sql UPDATE block SET text = char(10) || 'INT. NIGHT' WHERE id = '$demo.b1'
 sql UPDATE block SET text = 'Rain.' || char(13) || char(10) || 'Wind.' WHERE id = '$demo.b2'
 
-# The SSR markup parses back to the exact values.
+# The SSR markup parses back to the exact values, and the client adopts it
+# without writing to the DOM.
 connect alice /scripts/$demo.script
+assert dom_ops alice == 0
 dom alice
 assert ssr_parity alice
 

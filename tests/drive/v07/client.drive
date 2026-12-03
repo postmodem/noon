@@ -1,0 +1,34 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+# The client adopts the server-rendered DOM: six view instances, no writes.
+connect alice /scripts/$demo.script
+assert dom_ops alice == 0
+assert renders alice == 6
+
+# Selecting a block changes only the classes that read `Selected`.
+focus alice textarea[aria-label="Block $demo.b2"]
+assert renders alice == 0
+assert dom_ops alice == 1
+focus alice textarea[aria-label="Block $demo.b1"]
+assert renders alice == 0
+assert dom_ops alice == 3
+tags alice Selected
+
+# A keystroke's reply leaves the textarea that already shows the text alone.
+input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
+assert renders alice == 0
+assert dom_ops alice == 0
+derive_stats alice OrderedBlocks
+derive_stats alice Scenes
+
+# A split creates one row and updates the block count.
+click alice section article:nth-of-type(1) button
+assert renders alice == 1
+stats alice

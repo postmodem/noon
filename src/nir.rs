@@ -754,7 +754,18 @@ pub struct TElement {
     pub attrs: Vec<TAttr>,
     /// Event types with handlers.
     pub events: Vec<&'static str>,
+    /// Event handlers in `events` order (a `Link` has none of its own).
+    pub handlers: Vec<THandler>,
     pub content: TContent,
+}
+
+/// An event handler: its event type, source expression, and the names in
+/// scope where it appears with their types.
+#[derive(Clone, Debug)]
+pub struct THandler {
+    pub event: &'static str,
+    pub expr: crate::ast::Expr,
+    pub env: Vec<(String, crate::tir::Ty)>,
 }
 
 #[derive(Clone, Debug)]

@@ -5,9 +5,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use super::nir_js::FxCtx;
 use crate::ast::{
-    self, AssignTarget, CallArg, ColumnModifier, Expr, ExprKind, NullsOrder, Pattern,
-    PatternBinding, PatternKind, PolicyAction, PolicyAudience, PolicyDecl, PolicyEffect, Stmt,
-    StmtKind, StorageTier, TagTier,
+    self, CallArg, ColumnModifier, Expr, ExprKind, NullsOrder, PolicyAction, PolicyAudience,
+    PolicyDecl, PolicyEffect, Stmt, StmtKind, StorageTier, TagTier,
 };
 use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
@@ -20,7 +19,6 @@ use crate::tir::{
     CheckedStyle, DeriveKind, PolicyTarget, RelOrderKey, RelSourceKind, RelStage, RelationalQuery,
     TableRef, TirProgram, Ty,
 };
-use crate::vir::VirProgram;
 
 /// Wire argument checks: `__checkVal` returns the canonical value (`-0` read as
 /// `0`) or `__BAD`; strings must be well-formed UTF-16 and objects must carry
@@ -126,13 +124,10 @@ pub enum EmitSide {
 pub struct JsEmitter<'a> {
     pub tir: &'a TirProgram,
     pub rir: &'a RirProgram,
-    pub vir: &'a VirProgram,
     pub side: EmitSide,
     pub in_mutation: bool,
     pub in_server_action: bool,
     pub in_view_or_compute: bool,
-    /// Names of unit enums (represented at runtime and in SQLite as variant-name strings).
-    pub unit_enums: HashSet<String>,
     /// Tracks local variable types in current scope for exact operator/method lowering.
     pub var_types: Vec<HashMap<String, Ty>>,
     /// Set once emitted code calls `.to_lower` or `.to_upper` (reads `__NOON_CASE`).
@@ -161,25 +156,16 @@ impl<'a> JsEmitter<'a> {
     pub fn new(
         tir: &'a TirProgram,
         rir: &'a RirProgram,
-        vir: &'a VirProgram,
         nir: &'a NirProgram,
         side: EmitSide,
     ) -> JsEmitter<'a> {
-        let mut unit_enums = HashSet::new();
-        for e in &tir.enums {
-            if e.is_unit {
-                unit_enums.insert(e.name.clone());
-            }
-        }
         JsEmitter {
             tir,
             rir,
-            vir,
             side,
             in_mutation: false,
             in_server_action: false,
             in_view_or_compute: false,
-            unit_enums,
             var_types: vec![HashMap::new()],
             uses_case_table: false,
             nir,
@@ -493,8 +479,9 @@ impl<'a> JsEmitter<'a> {
                 }
                 let body = self.nir_body(self.nir.derive_fns[&d_idx], FxCtx::Store, 6);
                 let uses_viewer = info.uses_viewer;
+                let sources = self.compute_derive_sources(self.nir.derive_fns[&d_idx]);
                 out.push_str(&format!(
-                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalComputeDerive({:?}, __key, {{\n    usesLocal: true,\n    usesViewer: {uses_viewer},\n    depKeys: [{}],\n    compute(__store) {{\n{body}\n    }},\n  }});\n}}\n\n",
+                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalComputeDerive({:?}, __key, {{\n    usesLocal: true,\n    usesViewer: {uses_viewer},\n    depKeys: [{}],\n{sources}    compute(__store) {{\n{body}\n    }},\n  }});\n}}\n\n",
                     info.name,
                     param_names.join(", "),
                     info.name,
@@ -2799,7 +2786,7 @@ impl<'a> JsEmitter<'a> {
         let rir = crate::rir::build(synth_tir);
         let vir = crate::vir::build(synth_tir);
         let nir = crate::nir_lower::lower(synth_tir, &vir).unwrap_or_default();
-        let mut js = JsEmitter::new(synth_tir, &rir, &vir, &nir, EmitSide::Server);
+        let mut js = JsEmitter::new(synth_tir, &rir, &nir, EmitSide::Server);
         js.in_server_action = true;
 
         let mut out = String::new();
@@ -3006,37 +2993,6 @@ impl<'a> JsEmitter<'a> {
         s
     }
 
-    /// Prints a view-level local binding `name = value` and binds `name`.
-    pub fn emit_local_binding(&mut self, stmt: &Stmt, indent: usize) -> String {
-        let pad = " ".repeat(indent);
-        let StmtKind::Assign {
-            target: AssignTarget::Local(ident),
-            ty: ann,
-            value,
-            ..
-        } = &stmt.kind
-        else {
-            let ctx = self.cur_ctx();
-            return self.emit_stmts_in(std::slice::from_ref(stmt), ctx, indent);
-        };
-        let v = self.emit_expr(value);
-        let ty = ann
-            .as_ref()
-            .map(|t| {
-                let mut errs = Vec::new();
-                crate::check::resolve_type(self.tir, t, &mut errs)
-            })
-            .filter(|t| !t.is_error())
-            .unwrap_or_else(|| self.expr_ty(value));
-        self.bind_var(&ident.name, ty);
-        let kw = if *self.tir.local_mutated.get(&ident.span).unwrap_or(&false) {
-            "let"
-        } else {
-            "const"
-        };
-        format!("{pad}{kw} {} = {v};", ident.name)
-    }
-
     pub(super) fn sql_bind_expr(ty: &Ty, v_js: &str) -> String {
         match ty {
             Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_) => format!("idOf({v_js})"),
@@ -3070,108 +3026,9 @@ impl<'a> JsEmitter<'a> {
             .collect()
     }
 
-    pub fn emit_pattern_cond(&mut self, subj: &str, pat: &Pattern) -> String {
-        match &pat.kind {
-            PatternKind::Wildcard => "true".into(),
-            PatternKind::Bool(b) => format!("{subj} === {b}"),
-            PatternKind::Int(n) => format!("{subj} === {n}"),
-            PatternKind::Str(s) => format!("{subj} === {s:?}"),
-            PatternKind::PreludeUnit { name, .. } => match name.as_str() {
-                "None" => format!("{subj} === null"),
-                _ => "false".into(),
-            },
-            PatternKind::PreludePayload { variant, .. } => match variant.as_str() {
-                "Some" => format!("{subj} !== null"),
-                "Ok" => format!("{subj} && {subj}.__tag === \"Ok\""),
-                "Err" => format!("{subj} && {subj}.__tag === \"Err\""),
-                _ => "false".into(),
-            },
-            PatternKind::EnumVariant {
-                enum_name, variant, ..
-            } => {
-                if self.unit_enums.contains(&enum_name.name) {
-                    return format!("{subj} === {:?}", variant.name);
-                }
-                format!("{subj} && {subj}.__tag === {:?}", variant.name)
-            }
-        }
-    }
-
-    pub fn emit_pattern_bindings(&mut self, subj: &str, pat: &Pattern, subj_ty: &Ty) -> String {
-        let mut out = String::new();
-        match &pat.kind {
-            PatternKind::PreludePayload {
-                variant,
-                binding: PatternBinding::Ident(id),
-            } => {
-                let (val_expr, inner_ty) = match (variant.as_str(), subj_ty) {
-                    ("Some", Ty::Option(inner)) => (subj.to_string(), (**inner).clone()),
-                    ("Ok", Ty::Result(ok, _)) => (format!("{subj}.value"), (**ok).clone()),
-                    ("Err", Ty::Result(_, err)) => (format!("{subj}.value"), (**err).clone()),
-                    _ => (format!("{subj}.value"), Ty::Error),
-                };
-                self.bind_var(&id.name, inner_ty);
-                out.push_str(&format!("    const {} = {val_expr};\n", id.name));
-            }
-            PatternKind::EnumVariant {
-                enum_name,
-                variant,
-                fields,
-                positional,
-                ..
-            } => {
-                if enum_name.name == "Stamped" && variant.name == "Confirmed" {
-                    if let Some(PatternBinding::Ident(id)) = positional {
-                        let inner_ty = match subj_ty {
-                            Ty::Stamped(inner) => (**inner).clone(),
-                            _ => Ty::Error,
-                        };
-                        self.bind_var(&id.name, inner_ty);
-                        out.push_str(&format!("    const {} = {subj}.value;\n", id.name));
-                    }
-                    return out;
-                }
-                let vfields = self
-                    .tir
-                    .enum_by_name
-                    .get(&enum_name.name)
-                    .and_then(|&idx| {
-                        self.tir.enums[idx]
-                            .variants
-                            .iter()
-                            .find(|v| v.name == variant.name)
-                            .map(|v| v.fields.clone())
-                    })
-                    .unwrap_or_default();
-                for (fname, bind) in fields {
-                    if let PatternBinding::Ident(id) = bind {
-                        let fty = vfields
-                            .iter()
-                            .find(|(n, _, _)| n == &fname.name)
-                            .map(|(_, t, _)| t.clone())
-                            .unwrap_or(Ty::Error);
-                        self.bind_var(&id.name, fty);
-                        out.push_str(&format!("    const {} = {subj}.{};\n", id.name, fname.name));
-                    }
-                }
-            }
-            _ => {}
-        }
-        out
-    }
-
     /// The type the checker recorded for the expression at `span`.
     fn expr_ty_at(&self, span: crate::source::Span) -> Ty {
         self.tir.expr_types.get(&span).cloned().unwrap_or(Ty::Error)
-    }
-
-    /// The type the checker recorded for `expr`.
-    pub fn expr_ty(&self, expr: &Expr) -> Ty {
-        self.tir
-            .expr_types
-            .get(&expr.span)
-            .cloned()
-            .unwrap_or(Ty::Error)
     }
 }
 

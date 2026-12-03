@@ -17,6 +17,65 @@ function adopt(node, doc) {
   return node;
 }
 
+// Event types that bubble from the target through its ancestors.
+const BUBBLING_TYPES = new Set(["click", "input", "submit", "focusin"]);
+
+// Event phases, numbered as in the DOM `Event` interface.
+export const NONE = 0;
+export const AT_TARGET = 2;
+export const BUBBLING_PHASE = 3;
+
+// An event in dispatch: `target` is the node it was dispatched at and
+// `currentTarget` the node whose listeners are running (null outside
+// dispatch). Fields of `init` other than `type`, `target`, and
+// `currentTarget` are copied onto the event.
+export class SimEvent {
+  constructor(type, target, init = {}) {
+    for (const [k, v] of Object.entries(init)) {
+      if (k !== "type" && k !== "target" && k !== "currentTarget") this[k] = v;
+    }
+    this.type = type;
+    this.bubbles = BUBBLING_TYPES.has(type);
+    this.target = target;
+    this.currentTarget = null;
+    this.eventPhase = NONE;
+    this.defaultPrevented = false;
+  }
+
+  preventDefault() {
+    this.defaultPrevented = true;
+  }
+}
+
+// The nodes an event dispatched at `target` visits, innermost first: the
+// target alone, or, when `bubbles`, the target and its ancestors up to and
+// including `body` (or the root of a detached tree).
+export function eventPath(target, bubbles) {
+  const path = [target];
+  if (!bubbles) return path;
+  let cur = target;
+  while (cur.parentNode && !(cur.nodeType === 1 && cur.tagName === "body")) {
+    cur = cur.parentNode;
+    path.push(cur);
+  }
+  return path;
+}
+
+// Starts `node`'s listeners for `ev.type` in registration order, collecting
+// their promises in `running`; a listener added during dispatch does not run,
+// and one that throws does not stop the others.
+function invokeListeners(node, ev, running) {
+  const list = node.listeners?.get(ev.type);
+  if (!list) return;
+  for (const fn of [...list]) {
+    try {
+      running.push(fn.call(node, ev));
+    } catch (err) {
+      running.push(Promise.reject(err));
+    }
+  }
+}
+
 export class SimNode {
   constructor(nodeType) {
     this.nodeType = nodeType;
@@ -49,17 +108,23 @@ export class SimNode {
       }
       return child;
     }
+    if (ref === undefined) ref = null;
+    if (ref !== null && ref.parentNode !== this) {
+      throw new Error("insertBefore: the reference node is not a child of this node");
+    }
+    // Inserting a node before itself places it before its next sibling.
+    if (ref === child) ref = child.nextSibling;
+    // A connected node moves: it leaves its old parent without a counted
+    // removal, so a move counts as one operation.
     if (child.parentNode) {
       child.parentNode.detachChild(child);
     }
     countOp(this);
     child.parentNode = this;
-    if (ref === null || ref === undefined) {
+    if (ref === null) {
       this.childNodes.push(child);
     } else {
-      const idx = this.childNodes.indexOf(ref);
-      if (idx < 0) this.childNodes.push(child);
-      else this.childNodes.splice(idx, 0, child);
+      this.childNodes.splice(this.childNodes.indexOf(ref), 0, child);
     }
     return child;
   }
@@ -183,13 +248,13 @@ export class SimElement extends SimNode {
   set textContent(v) {
     countOp(this);
     const s = String(v);
+    for (const c of this.childNodes) c.parentNode = null;
+    this.childNodes = [];
     if (this.tagName === "textarea") {
       this._value = s;
       this.attributes.set("value", s);
-      this.childNodes = [];
       return;
     }
-    this.childNodes = [];
     if (s.length > 0) {
       const t = new SimText(s);
       t.ownerDocument = this.ownerDocument;
@@ -203,29 +268,30 @@ export class SimElement extends SimNode {
     this.listeners.get(type).push(fn);
   }
 
+  // Dispatches a `type` event at this element: its listeners run with
+  // `eventPhase` AT_TARGET, then, for a bubbling type, each ancestor's up to
+  // `body` with BUBBLING_PHASE, innermost first, with `currentTarget` set to
+  // the node whose listeners are running. Listeners start in order without
+  // waiting for each other, as in a browser. A `click` on a `submit` button
+  // whose default was not prevented then dispatches `submit` at its form.
+  // The returned promise settles when every handler has finished, with
+  // `false` when a listener called `preventDefault()`.
   async dispatchEvent(type, payload = {}) {
     if (type === "click" && this.tagName === "button" && this._disabled) {
-      return;
+      return true;
     }
-    const list = this.listeners.get(type) ?? [];
-    let defaultPrevented = false;
-    const ev = {
-      type,
-      target: this,
-      preventDefault() {
-        defaultPrevented = true;
-      },
-      ...payload,
-    };
-    // Listeners start in order without waiting for each other, as in a
-    // browser; the returned promise settles when every handler has finished.
+    const ev = new SimEvent(type, this, payload);
     const running = [];
-    for (const fn of list) {
-      running.push(fn(ev));
+    for (const node of eventPath(this, ev.bubbles)) {
+      ev.currentTarget = node;
+      ev.eventPhase = node === this ? AT_TARGET : BUBBLING_PHASE;
+      invokeListeners(node, ev, running);
     }
+    ev.currentTarget = null;
+    ev.eventPhase = NONE;
     if (
       type === "click" &&
-      !defaultPrevented &&
+      !ev.defaultPrevented &&
       this.tagName === "button" &&
       this.attributes.get("type") === "submit"
     ) {
@@ -239,6 +305,14 @@ export class SimElement extends SimNode {
       }
     }
     await Promise.all(running);
+    return !ev.defaultPrevented;
+  }
+
+  // Simulates the user focusing this element: dispatches `focus` at the
+  // element, then `focusin`, which bubbles. The returned promise settles when
+  // the handlers of both have finished.
+  focusAsUser() {
+    return Promise.all([this.dispatchEvent("focus"), this.dispatchEvent("focusin")]);
   }
 
   cloneNode(deep = false) {
@@ -344,12 +418,37 @@ export function createSimDocument() {
       f.ownerDocument = doc;
       return f;
     },
+    // New nodes parsed from markup, as cloning a `<template>` makes them:
+    // one creation counted per node.
     createTemplate(html) {
-      return parseHtmlFragment(html, doc);
+      const frag = parseHtmlFragment(html);
+      own(frag, doc, true);
+      return frag;
     },
   };
   body.ownerDocument = doc;
   return doc;
+}
+
+// Gives every node under `node` the owning document, counting one creation
+// per node when `count`.
+function own(node, doc, count) {
+  for (const c of node.childNodes) {
+    c.ownerDocument = doc;
+    if (count) doc.domOps += 1;
+    own(c, doc, count);
+  }
+}
+
+// Replaces the body's children with the body of a server-rendered page, as
+// the browser's parser builds it before any script runs (no counted mutation).
+export function loadSsrBody(doc, html) {
+  const frag = parseFullSsrBody(html);
+  own(frag, doc, false);
+  for (const c of doc.body.childNodes) c.parentNode = null;
+  doc.body.childNodes = frag.childNodes;
+  for (const c of doc.body.childNodes) c.parentNode = doc.body;
+  frag.childNodes = [];
 }
 
 const NAMED_ENTITIES = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };

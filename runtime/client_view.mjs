@@ -1,0 +1,878 @@
+// Surgical client views: adopts the server-rendered DOM, creates and updates
+// view instances from compiled view templates, and dispatches events through
+// one delegated listener per event type on the route root.
+//
+// A template is a range: `{ nodes, g, n }`, where `g` lists the global change
+// keys its subtree reads and `n` the scope names it reads. Template nodes:
+//   { k: 0, h, m }                 static markup and its top-level node shapes
+//   { k: 1, v, d }                 text slot
+//   { k: 2, t, c, cv, a, ta, h, ln, kids }   element
+//   { k: 3, c, ng, sj, arms, df, b, mk, d }  region (if or case) and branches
+//   { k: 4, it, kk, vars, r, kt, d }         list and its row template
+//   { k: 5, w, a, d }              child view instance
+//   { k: 6, n, v, d }              view-body binding
+// `v` functions evaluate a slot as `(scope, store)`; `d` lists what a slot
+// reads: global keys (`T:Table`, `D:Derive`, `G:Tag`, `R:Res`, `R:Res.field`,
+// `V`, `P:Action`, `Q`), scope names (`["n", name, cols]`), and client tags
+// read on a scope name's id (`["k", tag, name]`).
+
+import { asciiLower, idOf } from "./core.mjs";
+
+const NO_NAMES = new Map();
+
+// Thrown when the server-rendered DOM does not have the template's shape.
+class AdoptMismatch extends Error {
+  constructor(view, node) {
+    super(`adopt mismatch in \`${view}\` at ${domPath(node)}`);
+    this.adoptMismatch = true;
+  }
+}
+
+// The selector path from `body` to `node` (its parent element when `node` is
+// not an element).
+function domPath(node) {
+  let el = node;
+  while (el && el.nodeType !== 1) el = el.parentNode;
+  const parts = [];
+  while (el && el.parentNode && el.tagName !== "body") {
+    const tag = asciiLower(el.tagName);
+    let same = 0;
+    let pos = 0;
+    for (let c = el.parentNode.firstChild; c; c = c.nextSibling) {
+      if (c.nodeType === 1 && c.tagName === el.tagName) {
+        same += 1;
+        if (c === el) pos = same;
+      }
+    }
+    parts.push(same > 1 ? `${tag}:nth-of-type(${pos})` : tag);
+    el = el.parentNode;
+  }
+  parts.push("body");
+  return parts.reverse().join(" > ");
+}
+
+// Mounts the route of `init` on `root`: adopts the server-rendered DOM when
+// `adopt`, otherwise clears `root` and creates the route's nodes. Returns
+// `{ unmount }`.
+function mountView(views, routes, root, store, host, init, adopt) {
+  const cx = {
+    views,
+    store,
+    host,
+    doc: host.doc,
+    root,
+    ctx: { store, host, doc: host.doc },
+    handlers: new WeakMap(),
+    top: null,
+    params: null,
+  };
+  if (!root.__noonListening) {
+    root.__noonListening = true;
+    for (const type of ["click", "input", "submit", "focusin"]) {
+      root.addEventListener(type, (ev) => {
+        const active = root.__noonView;
+        return active ? viewDispatch(active, ev) : undefined;
+      });
+    }
+  }
+  root.__noonView = cx;
+  const route = routes[init.route];
+  let tpl = null;
+  const scope = {};
+  let name = "";
+  let missing = false;
+  if (route) {
+    if (init.status !== "ok") {
+      tpl = route.nf;
+    } else {
+      cx.params = [];
+      tpl = views[init.route];
+      name = init.route;
+      for (const [pname, table] of route.params) {
+        const raw = init.params[pname];
+        const value = table ? store.getRow(table, raw) : raw;
+        cx.params.push({ name: pname, table, raw, value });
+        scope[pname] = value;
+        if (value === null) missing = true;
+      }
+    }
+  }
+  cx.tpl = tpl;
+  cx.name = name;
+  if (tpl && !missing) {
+    if (adopt) {
+      try {
+        cx.top = { desc: tpl, scope, parts: [], view: name };
+        if (name) host.countRender?.();
+        adoptList(cx, cx.top, cx.top.parts, tpl.nodes, root, root.firstChild);
+      } catch (err) {
+        if (!err || !err.adoptMismatch || host.strictAdopt) throw err;
+        cx.handlers = new WeakMap();
+        clearRoot(root);
+        cx.top = createTop(cx, tpl, scope, name);
+      }
+    } else {
+      clearRoot(root);
+      cx.top = createTop(cx, tpl, scope, name);
+    }
+  } else if (!adopt) {
+    clearRoot(root);
+  }
+  store.onFlush = (ch) => viewFlush(cx, ch);
+  return {
+    unmount() {
+      if (store.onFlush && root.__noonView === cx) store.onFlush = null;
+      if (root.__noonView === cx) root.__noonView = null;
+    },
+  };
+}
+
+function clearRoot(root) {
+  while (root.firstChild) root.removeChild(root.firstChild);
+}
+
+function createTop(cx, tpl, scope, name) {
+  const top = { desc: tpl, scope, parts: [], view: name };
+  if (name) cx.host.countRender?.();
+  createList(cx, top, top.parts, tpl.nodes, cx.root, null);
+  return top;
+}
+
+// Applies one flushed change set: route parameters re-read from the store,
+// then every slot whose dependencies it intersects.
+function viewFlush(cx, ch) {
+  if (!cx.tpl) return;
+  let names = NO_NAMES;
+  let missing = false;
+  for (const p of cx.params ?? []) {
+    if (p.table && (ch.all || ch.keys.has("T:" + p.table))) {
+      const row = cx.store.getRow(p.table, p.raw);
+      const cols = changedCols(p.value, row, ch);
+      if (cols !== null) {
+        p.value = row;
+        names = addName(names, p.name, cols);
+      }
+    }
+    if (p.value === null) missing = true;
+  }
+  if (missing) {
+    if (cx.top) {
+      removeRange(cx.top);
+      cx.top = null;
+    }
+    return;
+  }
+  if (!cx.top) {
+    const scope = {};
+    for (const p of cx.params ?? []) scope[p.name] = p.value;
+    cx.top = createTop(cx, cx.tpl, scope, cx.name);
+    return;
+  }
+  for (const p of cx.params ?? []) cx.top.scope[p.name] = p.value;
+  if (enters(cx.top.desc, ch, names)) updateRange(cx, cx.top, ch, names);
+}
+
+// Runs the handlers recorded on the path from the event target to the root,
+// innermost first; `focusin` runs an element's `on_focus:` only when it is the
+// focused element itself.
+function viewDispatch(cx, ev) {
+  const type = ev.type === "focusin" ? "focus" : ev.type;
+  const runs = [];
+  for (let n = ev.target; n; n = n.parentNode) {
+    const hs = cx.handlers.get(n);
+    if (hs) {
+      const h = hs[type];
+      if (h && (type !== "focus" || n === ev.target)) runs.push(h(cx, ev, n));
+    }
+    if (n === cx.root) break;
+  }
+  return Promise.all(runs);
+}
+
+// Records an element's handlers; each runs against the range's scope at
+// dispatch time.
+function bindHandlers(cx, el, nd, range) {
+  if (!nd.h && !nd.ln) return;
+  const hs = {};
+  if (nd.h) {
+    for (const type of Object.keys(nd.h)) {
+      const fn = nd.h[type];
+      hs[type] = (cx, ev) => fn(cx, ev, range.scope);
+    }
+  }
+  if (nd.ln) hs.click = linkClick;
+  cx.handlers.set(el, hs);
+}
+
+// An internal link: the host follows it as a page load when it can, or it
+// becomes a queued `navigate`.
+function linkClick(cx, ev, el) {
+  const href = el.getAttribute("href");
+  if (cx.host.followLink && cx.host.followLink(href)) return undefined;
+  ev.preventDefault();
+  return cx.host.navigate(href);
+}
+
+// ---- adoption ----
+
+function expect(cx, range, node, shape, parent) {
+  const ok =
+    node !== null &&
+    (shape === "#t"
+      ? node.nodeType === 3
+      : shape === "#c"
+        ? node.nodeType === 8
+        : node.nodeType === 1 && asciiLower(node.tagName) === shape);
+  if (!ok) throw new AdoptMismatch(range.view, node ?? parent);
+}
+
+function adoptList(cx, range, parts, nodes, parent, cur) {
+  for (const nd of nodes) cur = adoptNode(cx, range, parts, nd, parent, cur);
+  return cur;
+}
+
+function adoptNode(cx, range, parts, nd, parent, cur) {
+  const s = range.scope;
+  const store = cx.store;
+  switch (nd.k) {
+    case 0: {
+      const p = { k: 0, nodes: [] };
+      for (const shape of nd.m) {
+        expect(cx, range, cur, shape, parent);
+        p.nodes.push(cur);
+        cur = cur.nextSibling;
+      }
+      parts.push(p);
+      return cur;
+    }
+    case 1: {
+      const v = String(nd.v(s, store));
+      let node;
+      if (v === "") {
+        node = cx.doc.createTextNode("");
+        parent.insertBefore(node, cur);
+      } else {
+        expect(cx, range, cur, "#t", parent);
+        node = cur;
+        cur = cur.nextSibling;
+      }
+      parts.push({ k: 1, d: nd, node, last: v });
+      return cur;
+    }
+    case 2: {
+      expect(cx, range, cur, nd.t, parent);
+      const el = cur;
+      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, kids: [] };
+      if (nd.cv) p.cls = String(nd.cv.v(s, store));
+      for (const a of nd.a) p.attrs.push(a.v ? attrValue(a, a.v(s, store)) : null);
+      if (nd.ta) p.ta = nd.ta.v(s, store);
+      bindHandlers(cx, el, nd, range);
+      if (nd.kids) {
+        const end = adoptList(cx, range, p.kids, nd.kids, el, el.firstChild);
+        if (end !== null) throw new AdoptMismatch(range.view, end);
+      }
+      parts.push(p);
+      return cur.nextSibling;
+    }
+    case 3: {
+      const [idx, binds] = regionBranch(nd, s, store);
+      const p = { k: 3, d: nd, idx, branch: null, mk: null };
+      if (idx >= 0) {
+        const b = newRange(nd.b[idx], Object.create(s), range.view);
+        if (binds) Object.assign(b.scope, binds);
+        cur = adoptList(cx, b, b.parts, nd.b[idx].nodes, parent, cur);
+        p.branch = b;
+      }
+      if (nd.mk) {
+        expect(cx, range, cur, "#c", parent);
+        p.mk = cur;
+        cur = cur.nextSibling;
+      }
+      parts.push(p);
+      return cur;
+    }
+    case 4: {
+      const items = nd.it(s, store);
+      const p = { k: 4, d: nd, rows: [], byKey: new Map(), mk: null };
+      for (let i = 0; i < items.length; i++) {
+        const row = newRow(nd, s, items[i], listKey(nd, s, store, items[i], i), range.view);
+        cur = adoptList(cx, row, row.parts, nd.r.nodes, parent, cur);
+        p.rows.push(row);
+        p.byKey.set(row.key, row);
+      }
+      expect(cx, range, cur, "#c", parent);
+      p.mk = cur;
+      parts.push(p);
+      return cur.nextSibling;
+    }
+    case 5: {
+      const p = { k: 5, d: nd, args: [], child: null };
+      p.child = newChild(cx, nd, s, p.args);
+      cx.host.countRender?.();
+      cur = adoptList(cx, p.child, p.child.parts, p.child.desc.nodes, parent, cur);
+      parts.push(p);
+      return cur;
+    }
+    case 6: {
+      s[nd.n] = nd.v(s, store);
+      parts.push({ k: 6, d: nd });
+      return cur;
+    }
+  }
+  return cur;
+}
+
+// ---- creation ----
+
+function createList(cx, range, parts, nodes, parent, before) {
+  for (const nd of nodes) createNode(cx, range, parts, nd, parent, before);
+}
+
+const STATIC_TEMPLATES = new WeakMap();
+
+// New nodes for static markup: parsed by a simulated document, cloned from a
+// cached `<template>` in a browser.
+function staticNodes(doc, html) {
+  if (typeof doc.createTemplate === "function") return [...doc.createTemplate(html).childNodes];
+  let cache = STATIC_TEMPLATES.get(doc);
+  if (!cache) STATIC_TEMPLATES.set(doc, (cache = new Map()));
+  let t = cache.get(html);
+  if (!t) {
+    t = doc.createElement("template");
+    t.innerHTML = html;
+    cache.set(html, t);
+  }
+  return [...t.content.cloneNode(true).childNodes];
+}
+
+function createNode(cx, range, parts, nd, parent, before) {
+  const s = range.scope;
+  const store = cx.store;
+  const doc = cx.doc;
+  switch (nd.k) {
+    case 0: {
+      const p = { k: 0, nodes: staticNodes(doc, nd.h) };
+      for (const n of p.nodes) parent.insertBefore(n, before);
+      parts.push(p);
+      return;
+    }
+    case 1: {
+      const v = String(nd.v(s, store));
+      const node = doc.createTextNode(v);
+      parent.insertBefore(node, before);
+      parts.push({ k: 1, d: nd, node, last: v });
+      return;
+    }
+    case 2: {
+      const el = doc.createElement(nd.t);
+      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, kids: [] };
+      const cls = nd.cv ? String(nd.cv.v(s, store)) : nd.c;
+      if (nd.cv) p.cls = cls;
+      if (cls) el.setAttribute("class", cls);
+      for (const a of nd.a) {
+        if (!a.v) {
+          el.setAttribute(a.n, a.s);
+          p.attrs.push(null);
+          continue;
+        }
+        const v = attrValue(a, a.v(s, store));
+        p.attrs.push(v);
+        if (a.x === 1) {
+          if (v) el.disabled = true;
+        } else if (a.x === 2) {
+          el.value = v;
+        } else {
+          el.setAttribute(a.n, v);
+        }
+      }
+      if (nd.ta) {
+        p.ta = nd.ta.v(s, store);
+        el.value = p.ta;
+      }
+      bindHandlers(cx, el, nd, range);
+      if (nd.kids) createList(cx, range, p.kids, nd.kids, el, null);
+      parent.insertBefore(el, before);
+      parts.push(p);
+      return;
+    }
+    case 3: {
+      const [idx, binds] = regionBranch(nd, s, store);
+      const p = { k: 3, d: nd, idx, branch: null, mk: null };
+      if (idx >= 0) p.branch = createBranch(cx, range, nd, idx, binds, parent, before);
+      if (nd.mk) {
+        p.mk = doc.createComment("");
+        parent.insertBefore(p.mk, before);
+      }
+      parts.push(p);
+      return;
+    }
+    case 4: {
+      const items = nd.it(s, store);
+      const p = { k: 4, d: nd, rows: [], byKey: new Map(), mk: null };
+      for (let i = 0; i < items.length; i++) {
+        const row = newRow(nd, s, items[i], listKey(nd, s, store, items[i], i), range.view);
+        createList(cx, row, row.parts, nd.r.nodes, parent, before);
+        p.rows.push(row);
+        p.byKey.set(row.key, row);
+      }
+      p.mk = doc.createComment("");
+      parent.insertBefore(p.mk, before);
+      parts.push(p);
+      return;
+    }
+    case 5: {
+      const p = { k: 5, d: nd, args: [], child: null };
+      p.child = newChild(cx, nd, s, p.args);
+      cx.host.countRender?.();
+      createList(cx, p.child, p.child.parts, p.child.desc.nodes, parent, before);
+      parts.push(p);
+      return;
+    }
+    case 6: {
+      s[nd.n] = nd.v(s, store);
+      parts.push({ k: 6, d: nd });
+      return;
+    }
+  }
+}
+
+function createBranch(cx, range, nd, idx, binds, parent, before) {
+  const b = newRange(nd.b[idx], Object.create(range.scope), range.view);
+  if (binds) Object.assign(b.scope, binds);
+  createList(cx, b, b.parts, nd.b[idx].nodes, parent, before);
+  return b;
+}
+
+// ---- instances ----
+
+function newRange(desc, scope, view) {
+  return { desc, scope, parts: [], view };
+}
+
+function newRow(nd, scope, item, key, view) {
+  const row = newRange(nd.r, Object.create(scope), view);
+  row.key = key;
+  row.item = item;
+  bindRow(nd, row.scope, item);
+  return row;
+}
+
+function bindRow(nd, scope, item) {
+  for (const [name, prop] of nd.vars) scope[name] = prop === null ? item : item[prop];
+}
+
+function listKey(nd, s, store, item, i) {
+  if (nd.kk === 0) return i;
+  if (nd.kk === 1) return idOf(item);
+  return nd.kk(s, store, item);
+}
+
+// A child view instance: stored parameters are evaluated now; a parameter
+// only handlers read is evaluated from the parent's scope at dispatch.
+function newChild(cx, nd, s, args) {
+  const w = cx.views[nd.w];
+  const cs = {};
+  for (let i = 0; i < w.params.length; i++) {
+    const a = nd.a[i];
+    const pname = w.params[i];
+    if (!a) {
+      cs[pname] = null;
+      args.push(null);
+    } else if (w.st[i]) {
+      const v = a.v(s, cx.store);
+      cs[pname] = v;
+      args.push(v);
+    } else {
+      Object.defineProperty(cs, pname, {
+        get: () => a.v(s, cx.store),
+        enumerable: true,
+      });
+      args.push(null);
+    }
+  }
+  return newRange(w, cs, w.name);
+}
+
+// The branch a region shows and the names its `case` arm binds.
+function regionBranch(nd, s, store) {
+  if (nd.c) return [Boolean(nd.c(s, store)) !== nd.ng ? 0 : 1, null];
+  const v = nd.sj(s, store);
+  for (let i = 0; i < nd.arms.length; i++) {
+    const arm = nd.arms[i];
+    if (arm.t(v)) return [i, arm.b ? arm.b(v) : null];
+  }
+  return [nd.df, null];
+}
+
+function attrValue(a, v) {
+  return a.x === 1 ? Boolean(v) : String(v);
+}
+
+// ---- nodes of ranges ----
+
+function rangeNodes(r, out) {
+  for (const p of r.parts) partNodes(p, out);
+  return out;
+}
+
+function partNodes(p, out) {
+  switch (p.k) {
+    case 0:
+      for (const n of p.nodes) out.push(n);
+      break;
+    case 1:
+      out.push(p.node);
+      break;
+    case 2:
+      out.push(p.el);
+      break;
+    case 3:
+      if (p.branch) rangeNodes(p.branch, out);
+      if (p.mk) out.push(p.mk);
+      break;
+    case 4:
+      for (const r of p.rows) rangeNodes(r, out);
+      out.push(p.mk);
+      break;
+    case 5:
+      rangeNodes(p.child, out);
+      break;
+  }
+}
+
+function firstNode(r) {
+  for (const p of r.parts) {
+    const n = partFirst(p);
+    if (n) return n;
+  }
+  return null;
+}
+
+function partFirst(p) {
+  switch (p.k) {
+    case 0:
+      return p.nodes[0] ?? null;
+    case 1:
+      return p.node;
+    case 2:
+      return p.el;
+    case 3:
+      return (p.branch && firstNode(p.branch)) || p.mk;
+    case 4:
+      for (const r of p.rows) {
+        const n = firstNode(r);
+        if (n) return n;
+      }
+      return p.mk;
+    case 5:
+      return firstNode(p.child);
+  }
+  return null;
+}
+
+function removeRange(r) {
+  for (const n of rangeNodes(r, [])) n.parentNode.removeChild(n);
+}
+
+// ---- updates ----
+
+// Whether a range's subtree reads anything in the change set or the changed
+// names.
+function enters(desc, ch, names) {
+  if (ch.all) return true;
+  for (const k of desc.g) if (ch.keys.has(k)) return true;
+  if (names.size > 0) for (const n of desc.n) if (names.has(n)) return true;
+  return false;
+}
+
+// Whether a slot's dependencies intersect the change set or the changed names.
+function hits(d, ch, names, s) {
+  if (ch.all) return true;
+  for (const x of d) {
+    if (typeof x === "string") {
+      if (ch.keys.has(x)) return true;
+    } else if (x[0] === "n") {
+      const c = names.get(x[1]);
+      if (c === undefined) continue;
+      if (c === true || x[2] === null) return true;
+      for (const col of x[2]) if (c.has(col)) return true;
+    } else {
+      const ids = ch.tags.get(x[1]);
+      if (ids && ids.has(idOf(s[x[2]]))) return true;
+    }
+  }
+  return false;
+}
+
+// The columns that changed between two values of a name: null when
+// unchanged, a set of columns for two images of the same row, or true.
+function changedCols(old, v, ch) {
+  if (old === v) return ch.values.has(v) ? true : null;
+  if (
+    old === null ||
+    v === null ||
+    typeof old !== "object" ||
+    typeof v !== "object" ||
+    Array.isArray(v) ||
+    old.id === undefined ||
+    old.id !== v.id
+  ) {
+    return sameValue(old, v) ? null : true;
+  }
+  const cols = new Set();
+  for (const k of Object.keys(v)) if (!sameValue(old[k], v[k])) cols.add(k);
+  for (const k of Object.keys(old)) if (!(k in v)) cols.add(k);
+  return cols.size > 0 ? cols : null;
+}
+
+// Equality of plain values and one level of plain objects.
+function sameValue(a, b) {
+  if (a === b) return true;
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) return false;
+  const ka = Object.keys(a);
+  if (ka.length !== Object.keys(b).length) return false;
+  for (const k of ka) if (a[k] !== b[k]) return false;
+  return true;
+}
+
+function addName(names, name, cols) {
+  const next = new Map(names);
+  next.set(name, cols);
+  return next;
+}
+
+function updateRange(cx, r, ch, names) {
+  updateList(cx, r, r.parts, ch, names);
+}
+
+function updateList(cx, r, parts, ch, names) {
+  for (const p of parts) names = updatePart(cx, r, p, ch, names);
+  return names;
+}
+
+function updatePart(cx, r, p, ch, names) {
+  const s = r.scope;
+  const store = cx.store;
+  const nd = p.d;
+  switch (p.k) {
+    case 1: {
+      if (hits(nd.d, ch, names, s)) {
+        const v = String(nd.v(s, store));
+        if (v !== p.last) {
+          p.node.data = v;
+          p.last = v;
+        }
+      }
+      return names;
+    }
+    case 2: {
+      const el = p.el;
+      if (nd.cv && hits(nd.cv.d, ch, names, s)) {
+        const v = String(nd.cv.v(s, store));
+        if (v !== p.cls) {
+          if (v) el.className = v;
+          else el.removeAttribute("class");
+          p.cls = v;
+        }
+      }
+      for (let i = 0; i < nd.a.length; i++) {
+        const a = nd.a[i];
+        if (!a.v || !hits(a.d, ch, names, s)) continue;
+        const v = attrValue(a, a.v(s, store));
+        if (a.x === 2) {
+          p.attrs[i] = v;
+          if (el.value !== v) el.value = v;
+        } else if (v !== p.attrs[i]) {
+          p.attrs[i] = v;
+          if (a.x === 1) el.disabled = v;
+          else el.setAttribute(a.n, v);
+        }
+      }
+      if (nd.ta && hits(nd.ta.d, ch, names, s)) {
+        const v = nd.ta.v(s, store);
+        p.ta = v;
+        if (el.value !== v) el.value = v;
+      }
+      if (p.kids.length > 0) updateList(cx, r, p.kids, ch, names);
+      return names;
+    }
+    case 3: {
+      let bnames = names;
+      if (hits(nd.d, ch, names, s)) {
+        const [idx, binds] = regionBranch(nd, s, store);
+        if (idx !== p.idx) {
+          const old = p.branch ? rangeNodes(p.branch, []) : [];
+          const before = p.mk ?? old[0];
+          const parent = before.parentNode;
+          p.branch = idx >= 0 ? createBranch(cx, r, nd, idx, binds, parent, before) : null;
+          for (const n of old) parent.removeChild(n);
+          p.idx = idx;
+          return names;
+        }
+        if (binds && p.branch) {
+          for (const key of Object.keys(binds)) {
+            const cols = changedCols(p.branch.scope[key], binds[key], ch);
+            if (cols !== null) {
+              p.branch.scope[key] = binds[key];
+              bnames = addName(bnames, key, cols);
+            }
+          }
+        }
+      }
+      if (p.branch && enters(p.branch.desc, ch, bnames)) updateRange(cx, p.branch, ch, bnames);
+      return names;
+    }
+    case 4: {
+      let changed = null;
+      if (hits(nd.d, ch, names, s)) changed = reconcile(cx, r, p, nd.it(s, store), ch);
+      const rd = nd.r;
+      let all = ch.all;
+      if (!all && names.size > 0) for (const n of rd.n) if (names.has(n)) all = true;
+      let byTag = null;
+      if (!all) {
+        for (const k of rd.g) {
+          if (!ch.keys.has(k)) continue;
+          const tag = k.startsWith("G:") ? k.slice(2) : null;
+          if (tag !== null && nd.kt.includes(tag)) {
+            (byTag ??= new Set());
+            for (const id of ch.tags.get(tag) ?? []) byTag.add(id);
+          } else {
+            all = true;
+            break;
+          }
+        }
+      }
+      if (all) {
+        for (const row of p.rows) {
+          const cols = changed?.get(row);
+          updateRange(cx, row, ch, cols === undefined ? names : rowNames(nd, names, cols));
+        }
+        return names;
+      }
+      if (changed) {
+        for (const [row, cols] of changed) updateRange(cx, row, ch, rowNames(nd, names, cols));
+      }
+      if (byTag) {
+        for (const id of byTag) {
+          const row = p.byKey.get(id);
+          if (row && !changed?.has(row)) updateRange(cx, row, ch, names);
+        }
+      }
+      return names;
+    }
+    case 5: {
+      let cnames = NO_NAMES;
+      const w = p.child.desc;
+      if (hits(nd.d, ch, names, s)) {
+        for (let i = 0; i < w.params.length; i++) {
+          const a = nd.a[i];
+          if (!a || !w.st[i]) continue;
+          const v = a.v(s, store);
+          const cols = changedCols(p.args[i], v, ch);
+          if (cols !== null) {
+            p.args[i] = v;
+            p.child.scope[w.params[i]] = v;
+            cnames = addName(cnames, w.params[i], cols);
+          }
+        }
+      }
+      if (enters(w, ch, cnames)) updateRange(cx, p.child, ch, cnames);
+      return names;
+    }
+    case 6: {
+      if (hits(nd.d, ch, names, s)) {
+        const v = nd.v(s, store);
+        const cols = changedCols(s[nd.n], v, ch);
+        if (cols !== null) {
+          s[nd.n] = v;
+          return addName(names, nd.n, cols);
+        }
+      }
+      return names;
+    }
+  }
+  return names;
+}
+
+function rowNames(nd, names, cols) {
+  let out = names;
+  for (const [name, prop] of nd.vars) out = addName(out, name, prop === null ? cols : true);
+  return out;
+}
+
+// Brings a list's rows to `items`: removed keys lose their nodes, new keys
+// are created before their successor, and kept rows outside the longest
+// increasing run of old positions move with one `insertBefore` per top-level
+// node. Returns the kept rows whose item changed, with the changed columns.
+function reconcile(cx, r, p, items, ch) {
+  const nd = p.d;
+  const s = r.scope;
+  const store = cx.store;
+  const keys = new Array(items.length);
+  const next = new Map();
+  for (let i = 0; i < items.length; i++) {
+    keys[i] = listKey(nd, s, store, items[i], i);
+    next.set(keys[i], i);
+  }
+  const kept = [];
+  for (const row of p.rows) {
+    if (next.has(row.key)) {
+      kept.push(row);
+    } else {
+      removeRange(row);
+      p.byKey.delete(row.key);
+    }
+  }
+  const stay = longestRun(kept, (row) => next.get(row.key));
+  const changed = new Map();
+  const parent = p.mk.parentNode;
+  const rows = new Array(items.length);
+  let before = p.mk;
+  for (let i = items.length - 1; i >= 0; i--) {
+    let row = p.byKey.get(keys[i]);
+    if (row === undefined) {
+      row = newRow(nd, s, items[i], keys[i], r.view);
+      createList(cx, row, row.parts, nd.r.nodes, parent, before);
+      p.byKey.set(row.key, row);
+    } else {
+      if (row.item !== items[i]) {
+        const cols = changedCols(row.item, items[i], ch);
+        row.item = items[i];
+        if (cols !== null) {
+          bindRow(nd, row.scope, items[i]);
+          changed.set(row, cols);
+        }
+      }
+      if (!stay.has(row)) {
+        for (const n of rangeNodes(row, [])) parent.insertBefore(n, before);
+      }
+    }
+    rows[i] = row;
+    const f = firstNode(row);
+    if (f) before = f;
+  }
+  p.rows = rows;
+  return changed;
+}
+
+// The rows of `rows` forming a longest run whose positions `pos` increase.
+function longestRun(rows, pos) {
+  const tails = [];
+  const prev = new Array(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const v = pos(rows[i]);
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pos(rows[tails[mid]]) < v) lo = mid + 1;
+      else hi = mid;
+    }
+    prev[i] = lo > 0 ? tails[lo - 1] : -1;
+    tails[lo] = i;
+  }
+  const out = new Set();
+  for (let i = tails.length > 0 ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) out.add(rows[i]);
+  return out;
+}

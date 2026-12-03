@@ -1,0 +1,148 @@
+connect c /boards/k -> ok
+assert dom_ops c == 0 -> ok
+assert ssr_parity c -> ok
+mutate c SetLabel -> ok
+assert dom_ops c == 2 -> ok
+assert ssr_parity c -> ok
+mutate c SetRank -> ok
+assert dom_ops c == 2 -> ok
+dom c:
+  <main>
+    <button type="button">Flip</button>
+    <section>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>A</span>
+      </div>
+    </section>
+    <aside>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>A</span>
+      </div>
+    </aside>
+  </main>
+assert ssr_parity c -> ok
+assert dom_ops c == 3 -> ok
+dom c:
+  <main>
+    <button type="button">Flip</button>
+    <section>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>A</span>
+      </div>
+    </section>
+    <aside>
+      <div class="n0">
+        <span>A</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+    </aside>
+  </main>
+mutate c AddCard -> ok
+stats c: statements=8 requests=1 wire_up=167 wire_down=64 dom_ops=14 renders=0
+dom c:
+  <main>
+    <button type="button">Flip</button>
+    <section>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>E</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>A</span>
+      </div>
+    </section>
+    <aside>
+      <div class="n0">
+        <span>A</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>C</span>
+      </div>
+      <div class="n0">
+        <span>E</span>
+      </div>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+    </aside>
+  </main>
+mutate c RemoveCard -> ok
+assert dom_ops c == 2 -> ok
+dom c:
+  <main>
+    <button type="button">Flip</button>
+    <section>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+      <div class="n0">
+        <span>E</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>A</span>
+      </div>
+    </section>
+    <aside>
+      <div class="n0">
+        <span>A</span>
+      </div>
+      <div class="n0">
+        <span>D</span>
+      </div>
+      <div class="n0">
+        <span>E</span>
+      </div>
+      <div class="n0">
+        <span>Bee</span>
+      </div>
+    </aside>
+  </main>

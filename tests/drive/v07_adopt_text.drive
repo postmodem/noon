@@ -1,0 +1,15 @@
+seed 1
+client c as public
+
+# Adoption binds the static text and both holes to the parsed text nodes.
+connect c /
+assert dom_ops c == 0
+assert renders c == 1
+assert ssr_parity c
+dom c
+
+# A new first name updates only its own text node; the input already shows it.
+input c input[aria-label="First name"] "Grace"
+assert dom_ops c == 1
+dom c
+quit

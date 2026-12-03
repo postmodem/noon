@@ -22,6 +22,6 @@ input alice textarea[aria-label="Block $demo.b2"] "Sun"
 # sets apply in one batch when the last reply arrives.
 release alice
 assert requests alice == 2
-stats alice
+assert dom_ops alice == 0
 dom alice
 assert ssr_parity alice

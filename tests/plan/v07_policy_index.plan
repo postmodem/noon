@@ -25,4 +25,4 @@ seeds:
   seed Demo [dev/test] -> (alice: User, alpha: Project)
     writes: member, project, user
 
-css: 1 atomic rules, 262 bytes
+css: 0 atomic rules, 187 bytes

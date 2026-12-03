@@ -514,6 +514,57 @@ applies to it:
   starts with a line feed, and every CR as `&#13;` (`escapeTextarea`), so the
   HTML parser yields exactly the value.
 
+## Client views
+
+- The client prints each view template as a template table that one runtime
+  walker (`runtime/client_view.mjs`) adopts, creates, and updates. Static
+  subtrees (no slots, no handlers) are markup only: adoption steps over their
+  nodes, and creation clones them from a template. Every slot has an
+  evaluation function over its instance's scope and the list of what it
+  reads: tables, derives, client tags (by the id of the row they are read
+  on, when every read is), client resource fields, the viewer, pending
+  actions, and the scope names and columns it reads. Every range (a view, a
+  region branch, a list row) records what its whole subtree reads.
+- On load, `mountRoute` walks the server-rendered body in template order
+  with `firstChild`/`nextSibling`, binding each slot to its node and each
+  region and list to its range. It creates no element and sets no attribute;
+  a text hole whose value is empty gets an empty text node, the only
+  mutation adoption makes. A node of the wrong type or tag is an adoption
+  mismatch: the browser discards the route's nodes and creates them, and
+  `noon drive` fails the step with
+  `` adopt mismatch in `View` at body > main > div:nth-of-type(2) ``.
+- `ClientStore` publishes changes per batch (a handler's synchronous part,
+  one applied set of reply frames, one route load) and flushes them once.
+  The flush visits only the ranges whose subtree reads a changed source or a
+  changed scope name, and re-evaluates only the slots whose dependencies
+  intersect the change: text slots set `data`, attribute, class, and
+  `disabled` slots write when their value changes, and `value` slots write
+  only when the element's current `.value` differs. A view-body binding or a
+  child view's parameter that changes passes on the columns that changed, so
+  a row update reaches only the slots that read those columns. A parameter
+  that only handlers read is not stored: the handler evaluates the parent's
+  argument when it runs.
+- A region whose branch changes removes the old branch's nodes and creates
+  the new branch. Lists are keyed by row id (or `key:`; by position for
+  other values): a new key is created before its successor's nodes, a removed
+  key's nodes are removed, kept rows outside the longest run of rows already
+  in order move with one `insertBefore` per top-level node, and a kept row
+  whose item changed updates only its slots. A client tag change visits only
+  the rows whose id it names when the row body reads that tag only on the
+  row.
+- `mountRoute` adds one listener per event type (`click`, `input`, `submit`,
+  `focusin`) to the route root and records each element's handlers in a map.
+  The listener runs the handlers recorded on the path from the event target
+  to the root, innermost first; `on_focus:` runs on `focusin` only at the
+  focused element itself. A handler reads its instance's parameters, loop
+  row, and bindings as they are when it runs. `Form` `on_submit:` prevents
+  the default submission. An internal `Link` click is followed as a page
+  load when the request queue is empty, and becomes a queued `navigate`
+  otherwise.
+- No update calls `focus()`, reads `activeElement`, or rebuilds a node that
+  still exists, so focus, selection, and composition stay on their node.
+- A view instance created or adopted counts as one render.
+
 ## Client reactivity & `SimDOM`
 
 `ClientStore` keeps each route slice's rows as a slice instance (one per slice
@@ -523,8 +574,12 @@ it. Route loads and reply frames apply in batches: `u` upserts rows by id,
 `viewer` replaces the viewer; table changes are computed from the resulting
 rows and reach incremental `derive` nodes as row-level deltas (unaffected
 downstream derives do zero recomputations and emit zero deltas), flushed once
-per batch. A relational derive keeps its row array in place, so a value a
-handler read before an `await` holds the current rows after it.
+per batch. A relational derive keeps its rows in a sorted array maintained by
+binary search on its order (sort keys, then `id`): one search and one splice
+per row change, never a full re-sort. The array changes in place, so a value
+a handler read before an `await` holds the current rows after it. A compute
+derive recomputes only when a derive, table, client tag, client resource, or
+the viewer that its body reads changes.
 
 Each client has one request queue for mutations (`run`), server actions
 (`call`), snapshot loads, and navigations, served in issue order with at most
@@ -543,8 +598,25 @@ the route's `not_found` block. `SimDOM` implements the same DOM
 surface headlessly for `noon drive` and verifies `assert ssr_parity` against
 fresh SSR HTML. Each client's `SimDOM` document counts the mutations the client
 runtime makes, and the driver counts each client's requests, body bytes,
-`Host.sql` statements, and view mounts per step (`stats`, `assert <counter>`).
+`Host.sql` statements, and view instances created or adopted per step (`stats`,
+`assert <counter>`).
 `SimDOM`'s HTML parser follows the browser parser where it changes text: CR
 and CRLF become LF, one line feed right after `<textarea>` or `<pre>` is
 dropped, and numeric character references are decoded. Its canonical
 serialization omits comments.
+
+`SimDOM` nodes keep their identity across updates: `insertBefore` of a
+connected node moves it and counts as one operation, and a reference node
+that is not a child of the parent is an error. `dispatchEvent(type)` runs the
+listeners of the target (`eventPhase` 2) and then, for the bubbling types
+`click`, `input`, `submit`, and `focusin`, those of each ancestor up to and
+including `body` (`eventPhase` 3), innermost first. `event.target` is the
+element the event was dispatched at, and `event.currentTarget` is the node
+whose listeners are running (null after dispatch). `focus` runs at the target
+only. Listeners start in order without waiting for each other; a listener
+that throws does not stop the others. The returned promise settles when every
+handler has finished, with `false` when a listener called `preventDefault()`.
+An enabled `submit` button's `click` whose default was not prevented then
+dispatches `submit` at its form. Focusing an element as the user (`noon
+drive`'s `focus`) dispatches `focus` and then `focusin`. There is no capture
+phase, `stopPropagation`, `activeElement`, or focusability check.

@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{CLIENT_STORE_MJS, CORE_MJS};
+use super::{CLIENT_STORE_MJS, CLIENT_VIEW_MJS, CORE_MJS};
 
 /// One top-level declaration of a runtime module.
 struct Decl<'a> {
@@ -66,7 +66,7 @@ fn split_decls(src: &str) -> Vec<Decl<'_>> {
 }
 
 /// The identifier tokens a piece of code names.
-fn names(code: &str) -> BTreeSet<&str> {
+pub(crate) fn names(code: &str) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for line in code.lines() {
         if line.trim_start().starts_with("//") {
@@ -106,6 +106,7 @@ fn names(code: &str) -> BTreeSet<&str> {
 pub fn link_client(program: &str) -> String {
     let mut pool = split_decls(CORE_MJS);
     pool.extend(split_decls(CLIENT_STORE_MJS));
+    pool.extend(split_decls(CLIENT_VIEW_MJS));
     let mut by_name: BTreeMap<&str, usize> = BTreeMap::new();
     for (i, d) in pool.iter().enumerate() {
         let prev = by_name.insert(d.name, i);

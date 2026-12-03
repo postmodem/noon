@@ -188,9 +188,31 @@ suites run via `cargo test` and `nix flake check`.
   `TextArea` values go through `escapeTextarea`, and that regions and lists
   end with `<!---->`. The `nir_view` unit tests check text separators, region
   markers, and slot dependency sets on a small view.
+- **`v07/client.drive`:** The surgical client on the screenplay route:
+  `connect` adopts six view instances with no DOM operation; focusing a block
+  with nothing selected changes one class, and focusing another changes
+  three (the two articles and the outline button); a keystroke renders
+  nothing and writes nothing (`OrderedBlocks` takes one delta, `Scenes`
+  none); the `SplitBlock` click renders one view instance, and its `stats`
+  line shows the new row's creation plus one text update in `ScriptStats`.
+- **`v07_adopt_text`:** Static text next to a text hole and two adjacent
+  holes in one element adopt with no DOM operation, and a change to one
+  hole's source writes only its text node.
+- **`v07_keyed_lists`:** A list over a sorted relational derive and a list
+  over a computed `.sort_by` of it: a column update writes one text node per
+  list, a sort-key update moves one row per list, reversing the computed
+  list moves three of four rows, an insert lands before its successor, and a
+  delete removes one row per list.
+- **`v07_surgical_client`:** The built screenplay `client.mjs` has no
+  `.focus(`, `activeElement`, or route re-render, and one `addEventListener`
+  call (the route root's delegated listeners); markup whose `aside` arrives
+  as a `nav` fails adoption with
+  `` adopt mismatch in `SceneOutline` at body > main > div > nav `` under a
+  strict host and is recreated otherwise.
 - **`v07/textarea.drive`:** A block whose text starts with a line feed and one
   containing CR LF render through SSR and parse back exactly
-  (`assert ssr_parity`); a keystroke's request carries the leading line feed,
+  (`assert ssr_parity`), and the client adopts them with no DOM operation; a
+  keystroke's request carries the leading line feed,
   and a second viewer's SSR shows the stored text.
 - **`v07/counts.drive`:** Route loads (`/scripts/:script` 6 statements, `/` 4,
   the 1-statement signed-in redirect of `/login`, 0 for a request without a
@@ -219,9 +241,10 @@ suites run via `cargo test` and `nix flake check`.
   `/login`.
 - **`v07/hold.drive` / `v07/hold_call.drive` / `v07_queue`:** Under `hold`,
   keystrokes queue behind a held reply and `release` sends the rest and
-  applies every frame set at once (the textarea keeps `Sun`, with SSR
-  parity); a held `call Login` keeps its submit handler suspended until
-  `release`, which navigates to `WorkspaceHome`; a click that runs a
+  applies every frame set at once (the textarea keeps `Sun` with no DOM
+  operation, with SSR parity); a held `call Login` keeps its submit handler
+  suspended until `release`, which navigates to `WorkspaceHome`; a click
+  that runs a
   mutation and navigates sends both writes before the new route's load, and
   a handler that copies a derive's count after `call`, with a keystroke
   queued behind it, sees the action's write.
@@ -321,10 +344,10 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 | `run_seed <SeedName> [<json>] [as <alias>]` | Run compiled seed through `Host`, optionally binding primitive `$alias.field` values (`$$` escapes literal `$`) |
 | `sql <SQL>` | Execute raw SQL against the in-memory SQLite DB |
 | `client <name> as <user_id \| public>` | Create a simulated browser client with per-client cookie jar and session |
-| `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), hydrate `SimDOM`, print chain (`bad_request` for a `400`) |
+| `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), parse its body into `SimDOM`, have the client adopt it (an adoption mismatch fails the step), print chain (`bad_request` for a `400`) |
 | `click <name> <selector>` | Dispatch `click` on first matching element (submits enclosing `Form` for enabled `submit` buttons) |
 | `input <name> <selector> "<text>"` | Set `.value` and dispatch `input` |
-| `focus <name> <selector>` | Dispatch `focus` |
+| `focus <name> <selector>` | Dispatch `focus` at the element, then `focusin`, which bubbles |
 | `submit <name> <selector>` | Dispatch `submit` |
 | `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Queue the mutation on the client (sent with its current path, or `null` before any `connect`), drain the queue, and print the reply status (`held` when the reply is not delivered in the step) |
 | `action <name> <ActionName> [<json>]` | Queue the server action on the client the same way; `session_changed` resets the store and queues a snapshot load |
@@ -340,7 +363,9 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 | `assert <counter> <name> == <n>` / `assert <counter> <name> <= <n>` | Check a counter of the previous step; print `assert dom_ops alice == 0 -> ok`, or fail the script with `assert dom_ops alice == 0 failed: dom_ops=3` |
 | `quit` | End simulation |
 
-The input commands (`click`, `input`, `focus`, `submit`) run the dispatch
+The input commands (`click`, `input`, `focus`, `submit`) dispatch through
+`SimDOM`'s event walk (`click`, `input`, `submit`, and `focusin` bubble to
+`body`; `focus` does not; see `docs/runtime.md`) and run the dispatch
 until every handler has finished or is suspended on a `call` reply; the
 client's queue is served whenever every handler is finished or suspended,
 and the step ends when the queue is empty and no handler can make progress.
@@ -362,7 +387,7 @@ Each script line is a step, and the driver counts per client and per step:
 | `requests` | HTTP requests the client sent, including followed redirects |
 | `wire_up` / `wire_down` | UTF-8 bytes of request and response bodies |
 | `dom_ops` | `SimDOM` mutations by the client runtime: element, text, and comment creation; insertion and moves; removal; attribute set and removal (including `className` and `disabled`); `.value` sets; text `data` sets. The `.value` that `input` sets is not counted |
-| `renders` | view and component instances mounted |
+| `renders` | view instances created or adopted |
 
 `stats` and `assert` read the counters of the most recent step that was not
 itself a `stats`, `assert`, `dom`, `tags`, `derive_stats`, or `reply` line. The request

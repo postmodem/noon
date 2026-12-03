@@ -7,7 +7,7 @@ mutate c1 RenameItem -> denied
 mutate c1 AddItem -> ok
 refresh c1 -> ok
 dom c1:
-  <main class="n1 n0">
+  <main class="n0">
     <p>First</p>
     <p>Second</p>
     <p>Immutable</p>

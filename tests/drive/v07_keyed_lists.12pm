@@ -1,0 +1,76 @@
+# Keyed list maintenance: a list over a sorted relational derive and a list
+# over a computed `.sort_by` of it. Rows keep their nodes; an insert goes
+# before its successor, a delete removes the row's nodes, and a reorder
+# moves only the rows outside the longest run that keeps its order.
+
+scope Board
+  title: String
+end
+
+policy Board
+  allow Action::Read, Action::Update, for: Public
+end
+
+synced entity Card, in: Board
+  rank: Int
+  label: String
+end
+
+policy Card
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+client resource Ui
+  desc: Bool = false
+end
+
+derive ByRank(board: Board)
+  Card.in(board)
+    .order do |c| c.rank end
+end
+
+mutation SetRank(card: Card, rank: Int)
+  card.update(rank: rank)
+end
+
+mutation SetLabel(card: Card, label: String)
+  card.update(label: label)
+end
+
+mutation AddCard(board: Board, id: Id<Card>, rank: Int, label: String)
+  spawn Card(id: id, rank: rank, label: label, scope: board)
+end
+
+mutation RemoveCard(card: Card)
+  card.despawn
+end
+
+route "/boards/:board" -> BoardView(board: Board)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view BoardView(board: Board)
+  cards = ByRank(board)
+  Main do
+    Button("Flip", on_click: Ui.desc = !Ui.desc)
+    Section do
+      cards.each do |c|
+        Row do
+          Span(c.label)
+        end
+      end
+    end
+    Aside do
+      cards.sort_by(desc: Ui.desc) do |c| c.rank end.each do |c|
+        Row do
+          Span(c.label)
+        end
+      end
+    end
+  end
+end

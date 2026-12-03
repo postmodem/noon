@@ -84,7 +84,7 @@ fn lower_template(
     for (n, t) in params {
         vl.bind(n, t.clone(), true);
     }
-    let nodes = vl.block(&body.stmts, false);
+    let nodes = vl.block(&body.stmts);
     ViewTemplate {
         name: name.to_string(),
         params: params
@@ -168,22 +168,22 @@ impl ViewLower<'_> {
         self.slots.len() - 1
     }
 
-    fn block(&mut self, stmts: &[ast::Stmt], in_chrome: bool) -> Vec<TNode> {
+    fn block(&mut self, stmts: &[ast::Stmt]) -> Vec<TNode> {
         let mut out = Vec::new();
         for s in stmts {
-            self.stmt(s, in_chrome, &mut out);
+            self.stmt(s, &mut out);
         }
         out
     }
 
-    fn scoped_block(&mut self, stmts: &[ast::Stmt], in_chrome: bool) -> Vec<TNode> {
+    fn scoped_block(&mut self, stmts: &[ast::Stmt]) -> Vec<TNode> {
         self.push();
-        let nodes = self.block(stmts, in_chrome);
+        let nodes = self.block(stmts);
         self.pop();
         nodes
     }
 
-    fn stmt(&mut self, s: &ast::Stmt, in_chrome: bool, out: &mut Vec<TNode>) {
+    fn stmt(&mut self, s: &ast::Stmt, out: &mut Vec<TNode>) {
         match &s.kind {
             StmtKind::Assign {
                 target: AssignTarget::Local(id),
@@ -212,7 +212,7 @@ impl ViewLower<'_> {
             }
             StmtKind::Element {
                 name, args, body, ..
-            } => self.element(&name.name, args, body.as_ref(), in_chrome, out),
+            } => self.element(&name.name, args, body.as_ref(), out),
             StmtKind::Each {
                 collection,
                 key,
@@ -239,7 +239,7 @@ impl ViewLower<'_> {
                     self.pop();
                     (k.param.name.clone(), f)
                 });
-                let body = self.block(&body.stmts, in_chrome);
+                let body = self.block(&body.stmts);
                 self.pop();
                 let mut fns = vec![&list];
                 if let Some((_, k)) = &key {
@@ -309,7 +309,7 @@ impl ViewLower<'_> {
                     self.bind(&b.name, ty, false);
                     names.push(Some(b.name.clone()));
                 }
-                let body = self.block(&body.stmts, in_chrome);
+                let body = self.block(&body.stmts);
                 self.pop();
                 let mut fns: Vec<&Function> = Vec::new();
                 if let Some(f) = &scope_fn {
@@ -367,7 +367,7 @@ impl ViewLower<'_> {
                 negate,
             } => {
                 let cond = self.frag(cond);
-                let then_nodes = self.scoped_block(std::slice::from_ref(inner.as_ref()), in_chrome);
+                let then_nodes = self.scoped_block(std::slice::from_ref(inner.as_ref()));
                 let slot = self.slot(SlotKind::Region, &[&cond]);
                 out.push(TNode::Region {
                     slot,
@@ -380,12 +380,12 @@ impl ViewLower<'_> {
                     marker: true,
                 });
             }
-            StmtKind::Expr(e) => self.expr_stmt(e, in_chrome, out),
+            StmtKind::Expr(e) => self.expr_stmt(e, out),
             _ => {}
         }
     }
 
-    fn expr_stmt(&mut self, e: &ast::Expr, in_chrome: bool, out: &mut Vec<TNode>) {
+    fn expr_stmt(&mut self, e: &ast::Expr, out: &mut Vec<TNode>) {
         match &e.kind {
             AK::If {
                 cond,
@@ -394,10 +394,10 @@ impl ViewLower<'_> {
                 else_block,
             } => {
                 let cond = self.frag(cond);
-                let then_nodes = self.scoped_block(&then_block.stmts, in_chrome);
+                let then_nodes = self.scoped_block(&then_block.stmts);
                 let else_nodes = else_block
                     .as_ref()
-                    .map(|b| self.scoped_block(&b.stmts, in_chrome))
+                    .map(|b| self.scoped_block(&b.stmts))
                     .unwrap_or_default();
                 let slot = self.slot(SlotKind::Region, &[&cond]);
                 out.push(TNode::Region {
@@ -432,7 +432,7 @@ impl ViewLower<'_> {
                     for (n, t, _) in &bindings {
                         self.bind(n, ty_of(t), false);
                     }
-                    let nodes = self.block(&arm.body.stmts, in_chrome);
+                    let nodes = self.block(&arm.body.stmts);
                     self.pop();
                     tarms.push(TArm {
                         pats,
@@ -440,9 +440,7 @@ impl ViewLower<'_> {
                         nodes,
                     });
                 }
-                let default = else_block
-                    .as_ref()
-                    .map(|b| self.scoped_block(&b.stmts, in_chrome));
+                let default = else_block.as_ref().map(|b| self.scoped_block(&b.stmts));
                 let slot = self.slot(SlotKind::Region, &[&subject]);
                 let exhaustive = exhaustive(self.tir, &sty, &tarms);
                 out.push(TNode::Region {
@@ -526,16 +524,9 @@ impl ViewLower<'_> {
         TNode::Text { slot, value: f }
     }
 
-    fn element(
-        &mut self,
-        el: &str,
-        args: &[CallArg],
-        body: Option<&Block>,
-        in_chrome: bool,
-        out: &mut Vec<TNode>,
-    ) {
+    fn element(&mut self, el: &str, args: &[CallArg], body: Option<&Block>, out: &mut Vec<TNode>) {
         let when = find_named_arg(args, "when").map(|e| self.frag(e));
-        let node = self.element_node(el, args, body, in_chrome);
+        let node = self.element_node(el, args, body);
         match when {
             Some(cond) => {
                 let slot = self.slot(SlotKind::Region, &[&cond]);
@@ -554,16 +545,9 @@ impl ViewLower<'_> {
         }
     }
 
-    fn element_node(
-        &mut self,
-        el: &str,
-        args: &[CallArg],
-        body: Option<&Block>,
-        in_chrome: bool,
-    ) -> TNode {
+    fn element_node(&mut self, el: &str, args: &[CallArg], body: Option<&Block>) -> TNode {
         let tag = html_tag_for(el);
-        let child_in_chrome = in_chrome || matches!(el, "Aside" | "Nav" | "Header" | "Footer");
-        let class = self.class(el, args, body, child_in_chrome);
+        let class = self.class(el, args);
 
         let mut attrs = Vec::new();
         if el == "Button" {
@@ -606,6 +590,7 @@ impl ViewLower<'_> {
         }
 
         let mut events = Vec::new();
+        let mut handlers = Vec::new();
         if el == "Link" {
             events.push("click");
         }
@@ -615,8 +600,19 @@ impl ViewLower<'_> {
             ("on_submit", "submit"),
             ("on_input", "input"),
         ] {
-            if find_named_arg(args, prop).is_some() && !events.contains(&ev) {
+            if let Some(h) = find_named_arg(args, prop)
+                && !events.contains(&ev)
+            {
                 events.push(ev);
+                handlers.push(THandler {
+                    event: ev,
+                    expr: h.clone(),
+                    env: self
+                        .visible()
+                        .into_iter()
+                        .map(|(n, (t, _))| (n, t))
+                        .collect(),
+                });
             }
         }
 
@@ -631,7 +627,7 @@ impl ViewLower<'_> {
             let f = self.frag(t);
             TContent::Children(vec![self.text(f)])
         } else if let Some(b) = body {
-            TContent::Children(self.scoped_block(&b.stmts, child_in_chrome))
+            TContent::Children(self.scoped_block(&b.stmts))
         } else {
             TContent::Children(Vec::new())
         };
@@ -641,6 +637,7 @@ impl ViewLower<'_> {
             class,
             attrs,
             events,
+            handlers,
             content,
         }))
     }
@@ -658,34 +655,12 @@ impl ViewLower<'_> {
         }
     }
 
-    fn class(
-        &mut self,
-        el: &str,
-        args: &[CallArg],
-        body: Option<&Block>,
-        child_in_chrome: bool,
-    ) -> TClass {
+    fn class(&mut self, el: &str, args: &[CallArg]) -> TClass {
         let mut statics: Vec<String> = Vec::new();
         for decl in element_args_to_css_decls(el, args) {
             if let Some(c) = class_for(self.vir, CssLayer::Base, "", &decl) {
                 statics.push(c.to_string());
             }
-        }
-        if let Some(b) = body
-            && !child_in_chrome
-            && b.stmts.len() == 1
-            && matches!(
-                b.stmts[0].kind,
-                StmtKind::Each { .. } | StmtKind::Every { .. }
-            )
-            && let Some(c) = class_for(
-                self.vir,
-                CssLayer::Base,
-                "",
-                "content-visibility:auto;contain-intrinsic-size:auto 48px",
-            )
-        {
-            statics.push(c.to_string());
         }
         let prefix = statics.join(" ");
         let style = find_named_arg(args, "style").and_then(|e| match &e.kind {
@@ -862,6 +837,15 @@ pub fn ssr_specialize(tir: &TirProgram, prog: &NirProgram, f: &Function) -> Func
 }
 
 // ---- dependency sets ----
+
+/// What `fns` read, with every parameter counted as a view-body name.
+pub fn fragment_deps(tir: &TirProgram, fns: &[&Function]) -> Vec<Dep> {
+    let mut deps = DepSet::default();
+    for f in fns {
+        deps.function(tir, f, &BTreeSet::new());
+    }
+    deps.finish()
+}
 
 #[derive(Default)]
 struct DepSet {

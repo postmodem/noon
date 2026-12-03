@@ -1,6 +1,6 @@
 // Client reactive store: slice instances updated by route loads and reply frames, incremental
-// derive engine with stats, viewer & pending-action state, client tags, client resources, DOM
-// subscriptions, and the client request queue.
+// derive engine with stats, viewer & pending-action state, client tags, client resources,
+// per-batch change sets flushed to the mounted route, and the client request queue.
 
 import { NoonMap, NoonRegexMatch, strCmp } from "./core.mjs";
 
@@ -58,7 +58,7 @@ export class ClientStore {
     this.viewer = null;
     // Map<ActionName, number> counts of queued calls whose results are not yet delivered
     this.pendingActions = new Map();
-    // Pauses subscriber renders between session_changed resetAll() and the next route load
+    // Holds flushes between session_changed resetAll() and the next route load
     this.awaitingSessionSync = false;
     // Client resources by name
     this.resources = {};
@@ -68,7 +68,48 @@ export class ClientStore {
     // Registered incremental derives by key
     this.derives = new Map();
     this.deriveStatsByName = new Map();
-    this.listeners = new Set();
+    // The change set of the current batch: `all` after a reset, `keys` of the
+    // changed sources (`T:Table`, `D:Derive`, `G:Tag`, `R:Res`, `R:Res.field`,
+    // `V`, `P:Action`, `Q`), client tag ids by tag, and relational derive row
+    // arrays changed in place.
+    this.changes = null;
+    this.flushQueued = false;
+    // Receives each flushed change set (the mounted route)
+    this.onFlush = null;
+  }
+
+  // The change set of the current batch.
+  change() {
+    if (this.changes === null) {
+      this.changes = { all: false, keys: new Set(), tags: new Map(), values: new Set() };
+    }
+    return this.changes;
+  }
+
+  touchTag(tag, id) {
+    const ch = this.change();
+    ch.keys.add("G:" + tag);
+    ch.keys.add("Q");
+    let ids = ch.tags.get(tag);
+    if (!ids) ch.tags.set(tag, (ids = new Set()));
+    ids.add(id);
+  }
+
+  // Ends the batch of a handler's synchronous part once it yields.
+  scheduleFlush() {
+    if (this.flushQueued) return;
+    this.flushQueued = true;
+    queueMicrotask(() => this.flush());
+  }
+
+  // Delivers the batch's changes once; held while a session change waits for
+  // its route load.
+  flush() {
+    this.flushQueued = false;
+    if (this.awaitingSessionSync || this.changes === null) return;
+    const ch = this.changes;
+    this.changes = null;
+    this.onFlush?.(ch);
   }
 
   resetStepStats() {
@@ -98,8 +139,9 @@ export class ClientStore {
   }
 
   beginAction(name) {
-    this.pendingActions.set(name, (this.pendingActions.get(name) ?? 0) + 1);
-    this.notifyLocalChange();
+    const prev = this.pendingActions.get(name) ?? 0;
+    this.pendingActions.set(name, prev + 1);
+    if (prev === 0) this.notifyLocalChange({ pending: name });
   }
 
   endAction(name) {
@@ -107,14 +149,14 @@ export class ClientStore {
     const next = prev > 1 ? prev - 1 : 0;
     if (next === 0) this.pendingActions.delete(name);
     else this.pendingActions.set(name, next);
-    if (!this.awaitingSessionSync) {
-      this.notifyLocalChange();
-    }
+    if (prev > 0 && next === 0) this.notifyLocalChange({ pending: name });
   }
 
   // Hard sync-cache reset on session_changed (login, logout, account switch).
-  // Leaves pendingActions and listeners intact, and pauses renders until the next route load.
+  // Leaves pendingActions intact; every view slot updates on the next route
+  // load's flush.
   resetAll() {
+    this.change().all = true;
     this.tables.clear();
     this.instances.clear();
     this.aggregates.clear();
@@ -154,22 +196,25 @@ export class ClientStore {
     const set = this.localTags.get(tag);
     if (!set.has(id)) {
       set.add(id);
-      this.notifyLocalChange();
+      this.touchTag(tag, id);
+      this.notifyLocalChange({ tag });
     }
   }
 
   removeLocalTag(tag, id) {
     const set = this.localTags.get(tag);
     if (set && set.delete(id)) {
-      this.notifyLocalChange();
+      this.touchTag(tag, id);
+      this.notifyLocalChange({ tag });
     }
   }
 
   clearLocalTag(tag) {
     const set = this.localTags.get(tag);
     if (set && set.size > 0) {
+      for (const id of set) this.touchTag(tag, id);
       set.clear();
-      this.notifyLocalChange();
+      this.notifyLocalChange({ tag });
     }
   }
 
@@ -182,23 +227,20 @@ export class ClientStore {
     if (!this.resources[resName]) this.resources[resName] = {};
     if (!structuralEq(this.resources[resName][field], value)) {
       this.resources[resName][field] = value;
-      this.notifyLocalChange();
+      const ch = this.change();
+      ch.keys.add("R:" + resName);
+      ch.keys.add("R:" + resName + "." + field);
+      this.notifyLocalChange({ resource: resName });
     }
   }
 
-  subscribe(fn) {
-    this.listeners.add(fn);
-    return () => this.listeners.delete(fn);
-  }
-
-  notify() {
-    if (this.awaitingSessionSync) return;
-    for (const fn of this.listeners) fn();
-  }
-
-  notifyLocalChange() {
-    this.propagateDeltas(new Map(), true, false);
-    this.notify();
+  // Records a client-side change (`{ tag }`, `{ resource }`, or `{ pending }`),
+  // updates the derives that read it, and ends the batch when the handler's
+  // synchronous part yields.
+  notifyLocalChange(local) {
+    if (local.pending !== undefined) this.change().keys.add("P:" + local.pending);
+    this.propagateDeltas(new Map(), local, false);
+    this.scheduleFlush();
   }
 
   // Applies a route load in the wire shape (a snapshot body or the init payload)
@@ -323,7 +365,12 @@ export class ClientStore {
         }
       }
       if (map.size === 0) this.tables.delete(table);
-      if (deltas.length > 0) tableDeltas.set(table, deltas);
+      if (deltas.length > 0) {
+        tableDeltas.set(table, deltas);
+        const keys = this.change().keys;
+        keys.add("T:" + table);
+        keys.add("Q");
+      }
     }
 
     const aggregateDeltas = new Set();
@@ -345,10 +392,14 @@ export class ClientStore {
 
     const viewerChanged = viewer !== undefined && !structuralEq(this.viewer, viewer);
     if (viewer !== undefined) this.viewer = viewer;
+    if (viewerChanged) {
+      this.change().keys.add("V");
+      this.change().keys.add("Q");
+    }
     if (snapshotApplied) this.awaitingSessionSync = false;
 
-    this.propagateDeltas(tableDeltas, false, viewerChanged, aggregateDeltas);
-    this.notify();
+    this.propagateDeltas(tableDeltas, null, viewerChanged, aggregateDeltas);
+    this.flush();
     return { notFound };
   }
 
@@ -436,9 +487,20 @@ export class ClientStore {
     return node.value;
   }
 
-  propagateDeltas(tableDeltas, localChanged, viewerChanged = false, aggregateDeltas = new Set()) {
-    // Evaluate registered derives in insertion (topological) order.
+  // Updates every registered derive in registration (topological) order from
+  // table changes, a client-side change (`local`), a viewer change, and
+  // server count changes, recording each changed derive in the change set.
+  propagateDeltas(tableDeltas, local, viewerChanged = false, aggregateDeltas = new Set()) {
     const deriveDeltas = new Map();
+    const changedNames = new Set();
+    const localChanged = local !== null;
+    const changed = (node, deltas) => {
+      deriveDeltas.set(node.key, deltas);
+      changedNames.add(node.name);
+      const ch = this.change();
+      ch.keys.add("D:" + node.name);
+      if (Array.isArray(node.rows)) ch.values.add(node.rows);
+    };
 
     for (const node of this.derives.values()) {
       const stats = this.ensureStats(node.name);
@@ -449,7 +511,7 @@ export class ClientStore {
             node.value = nextVal;
             stats.recomputations += 1;
             stats.deltas += 1;
-            deriveDeltas.set(node.key, [{ op: "update" }]);
+            changed(node, [{ op: "update" }]);
           }
         }
       } else if (node.kind === "relational_count") {
@@ -462,7 +524,7 @@ export class ClientStore {
             node.count = nextCount;
             stats.recomputations += 1;
             stats.deltas += 1;
-            deriveDeltas.set(node.key, [{ op: "update" }]);
+            changed(node, [{ op: "update" }]);
           }
           continue;
         }
@@ -492,7 +554,7 @@ export class ClientStore {
           node.count += delta;
           stats.recomputations += 1;
           stats.deltas += touched;
-          deriveDeltas.set(node.key, [{ op: "update" }]);
+          changed(node, [{ op: "update" }]);
         }
       } else if (node.kind === "relational") {
         let upstream = null;
@@ -520,13 +582,13 @@ export class ClientStore {
               replaceRows(node, nextRows);
               stats.recomputations += 1;
               stats.deltas += outDeltas.length;
-              deriveDeltas.set(node.key, outDeltas);
+              changed(node, outDeltas);
             }
           } else if (!structuralEq(node.rows, nextRows)) {
             replaceRows(node, nextRows);
             stats.recomputations += 1;
             stats.deltas += 1;
-            deriveDeltas.set(node.key, [{ op: "update" }]);
+            changed(node, [{ op: "update" }]);
           }
           continue;
         }
@@ -535,7 +597,7 @@ export class ClientStore {
           continue;
         }
 
-        // Apply row-level filter & sort delta check so unaffected derives do ZERO work.
+        // Row-level filter: a derive that no changed row matches does no work.
         const outDeltas = [];
         for (const d of upstream) {
           const oldMatch = d.oldRow !== null && node.spec.matches(d.oldRow, this);
@@ -553,38 +615,103 @@ export class ClientStore {
         }
 
         if (outDeltas.length > 0) {
-          // Maintain sorted list incrementally by applying only changed rows.
-          const byId = new Map(node.rows.map((r) => [r.id, r]));
-          for (const d of outDeltas) {
-            if (d.op === "delete") byId.delete(d.id);
-            else byId.set(d.id, d.newRow);
-          }
-          const nextRows = Array.from(byId.values());
-          if (node.spec.compare) {
-            nextRows.sort(node.spec.compare);
-          }
-          replaceRows(node, nextRows);
+          const cmp = node.spec.compare ?? compareIds;
+          for (const d of outDeltas) applySorted(node.rows, d, cmp);
           stats.recomputations += 1;
           stats.deltas += outDeltas.length;
-          deriveDeltas.set(node.key, outDeltas);
+          changed(node, outDeltas);
         }
       } else if (node.kind === "compute") {
-        const depChanged =
-          (node.spec.usesLocal && localChanged) ||
-          (node.spec.usesViewer && viewerChanged) ||
-          node.spec.depKeys.some((dk) => (deriveDeltas.get(dk)?.length ?? 0) > 0);
-        if (depChanged) {
+        if (computeSourceChanged(node.spec, tableDeltas, changedNames, deriveDeltas, local, viewerChanged)) {
           const nextVal = node.spec.compute(this);
           if (!structuralEq(node.value, nextVal)) {
             node.value = nextVal;
             stats.recomputations += 1;
             stats.deltas += 1;
-            deriveDeltas.set(node.key, [{ op: "update" }]);
+            changed(node, [{ op: "update" }]);
           }
         }
       }
     }
   }
+}
+
+// Whether a compute derive reads a source that changed: `spec.sources` names
+// the derives, tables, client tags, and resources it reads, and whether it
+// reads the viewer.
+function computeSourceChanged(spec, tableDeltas, changedNames, deriveDeltas, local, viewerChanged) {
+  const src = spec.sources;
+  if (!src) {
+    return (
+      (spec.usesLocal && local !== null) ||
+      (spec.usesViewer && viewerChanged) ||
+      spec.depKeys.some((dk) => (deriveDeltas.get(dk)?.length ?? 0) > 0)
+    );
+  }
+  if (src.viewer && viewerChanged) return true;
+  if (src.derives.some((d) => changedNames.has(d))) return true;
+  if (src.tables.some((t) => tableDeltas.has(t))) return true;
+  if (local !== null) {
+    if (local.tag !== undefined && src.tags.includes(local.tag)) return true;
+    if (local.resource !== undefined && src.resources.includes(local.resource)) return true;
+  }
+  return false;
+}
+
+function compareIds(a, b) {
+  return strCmp(a.id, b.id);
+}
+
+// The index of `row` in `rows`, sorted by `cmp`, or -1.
+function sortedFind(rows, row, cmp) {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    const c = cmp(rows[mid], row);
+    if (c === 0) {
+      return rows[mid].id === row.id ? mid : rows.findIndex((r) => r.id === row.id);
+    }
+    if (c < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return rows.findIndex((r) => r.id === row.id);
+}
+
+// The index at which `row` keeps `rows` sorted by `cmp`.
+function sortedInsertAt(rows, row, cmp) {
+  let lo = 0;
+  let hi = rows.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (cmp(rows[mid], row) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+// Applies one row change to a sorted row array in place: one binary search
+// and one splice, or a replacement in place when an update keeps its position.
+function applySorted(rows, d, cmp) {
+  if (d.op === "insert") {
+    rows.splice(sortedInsertAt(rows, d.newRow, cmp), 0, d.newRow);
+    return;
+  }
+  const i = sortedFind(rows, d.oldRow, cmp);
+  if (d.op === "delete") {
+    if (i >= 0) rows.splice(i, 1);
+    return;
+  }
+  if (
+    i >= 0 &&
+    (i === 0 || cmp(rows[i - 1], d.newRow) < 0) &&
+    (i === rows.length - 1 || cmp(d.newRow, rows[i + 1]) < 0)
+  ) {
+    rows[i] = d.newRow;
+    return;
+  }
+  if (i >= 0) rows.splice(i, 1);
+  rows.splice(sortedInsertAt(rows, d.newRow, cmp), 0, d.newRow);
 }
 
 // Replaces a relational derive's rows, keeping the array in place so a value

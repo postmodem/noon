@@ -1,0 +1,23 @@
+connect c / -> ok
+assert dom_ops c == 0 -> ok
+assert renders c == 1 -> ok
+assert ssr_parity c -> ok
+dom c:
+  <main>
+    <p>
+      "Name: "
+      "Ada"
+      "Lovelace"
+    </p>
+    <input aria-label="First name" type="text" value="Ada" />
+  </main>
+assert dom_ops c == 1 -> ok
+dom c:
+  <main>
+    <p>
+      "Name: "
+      "Grace"
+      "Lovelace"
+    </p>
+    <input aria-label="First name" type="text" value="Grace" />
+  </main>

@@ -33,6 +33,7 @@ use js::{EmitSide, JsEmitter};
 const CORE_MJS: &str = include_str!("../../runtime/core.mjs");
 const SIM_DOM_MJS: &str = include_str!("../../runtime/sim_dom.mjs");
 const CLIENT_STORE_MJS: &str = include_str!("../../runtime/client_store.mjs");
+const CLIENT_VIEW_MJS: &str = include_str!("../../runtime/client_view.mjs");
 const SERVER_HOST_MJS: &str = include_str!("../../runtime/server_host.mjs");
 const MIGRATOR_MJS: &str = include_str!("../../runtime/migrator.mjs");
 const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
@@ -66,9 +67,9 @@ pub fn emit_bundle(
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
 
-    let client_js = build_client_mjs(tir, rir, vir, nir);
+    let client_js = build_client_mjs(tir, rir, nir);
     let assets = asset_paths_js(&client_js, &vir.css);
-    let server_js = build_server(tir, rir, vir, nir, migrations, &assets, &|_| {}).0;
+    let server_js = build_server(tir, rir, nir, migrations, &assets, &|_| {}).0;
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
     let seed_js = build_seed_entry_mjs();
@@ -102,16 +103,13 @@ pub fn emit_oracle_bundle(
     out_dir: &Path,
 ) -> Result<(), String> {
     emit_bundle(tir, rir, vir, nir, migrations, out_dir)?;
-    let assets = asset_paths_js(&build_client_mjs(tir, rir, vir, nir), &vir.css);
-    let server = build_server(tir, rir, vir, nir, migrations, &assets, &|js| {
-        js.oracle = true
-    })
-    .0;
+    let assets = asset_paths_js(&build_client_mjs(tir, rir, nir), &vir.css);
+    let server = build_server(tir, rir, nir, migrations, &assets, &|js| js.oracle = true).0;
     write_file(out_dir, "server.mjs", &server)?;
     write_file(
         out_dir,
         "oracle.mjs",
-        &oracle::build_oracle_mjs(tir, rir, vir, nir),
+        &oracle::build_oracle_mjs(tir, rir, nir),
     )
 }
 
@@ -121,14 +119,13 @@ pub fn emit_oracle_bundle(
 pub fn emit_harness(
     tir: &TirProgram,
     rir: &RirProgram,
-    vir: &VirProgram,
     nir: &NirProgram,
     inputs: usize,
     out_dir: &Path,
 ) -> Result<(), String> {
     std::fs::create_dir_all(out_dir)
         .map_err(|e| format!("cannot create `{}`: {e}", out_dir.display()))?;
-    let harness = harness::build_harness(tir, rir, vir, nir, inputs, HARNESS_SEED);
+    let harness = harness::build_harness(tir, rir, nir, inputs, HARNESS_SEED);
     write_file(out_dir, "core.mjs", CORE_MJS)?;
     write_file(out_dir, "harness.mjs", &harness)
 }
@@ -140,26 +137,20 @@ fn write_file(dir: &Path, name: &str, contents: &str) -> Result<(), String> {
 
 /// The plan-driven server of a program: its statement table and the count
 /// tree of every statement owner.
-pub fn server_plan(
-    tir: &TirProgram,
-    rir: &RirProgram,
-    vir: &VirProgram,
-    nir: &NirProgram,
-) -> crate::nir::ServerPlan {
-    build_server(tir, rir, vir, nir, None, "", &|_| {}).1
+pub fn server_plan(tir: &TirProgram, rir: &RirProgram, nir: &NirProgram) -> crate::nir::ServerPlan {
+    build_server(tir, rir, nir, None, "", &|_| {}).1
 }
 
 /// `server.mjs` and the plan behind it; `assets` is the `assetPaths` export.
 fn build_server(
     tir: &TirProgram,
     rir: &RirProgram,
-    vir: &VirProgram,
     nir: &NirProgram,
     migrations: Option<&CompiledMigrationSet>,
     assets: &str,
     configure: &dyn Fn(&mut JsEmitter),
 ) -> (String, crate::nir::ServerPlan) {
-    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Server);
+    let mut js = JsEmitter::new(tir, rir, nir, EmitSide::Server);
     js.stmts = Some(stmts::StmtRegistry::default());
     configure(&mut js);
     let mut out = String::new();
@@ -380,13 +371,8 @@ fn serialize_migration_js(m: &CompiledMigration) -> String {
     )
 }
 
-fn build_client_mjs(
-    tir: &TirProgram,
-    rir: &RirProgram,
-    vir: &VirProgram,
-    nir: &NirProgram,
-) -> String {
-    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Client);
+fn build_client_mjs(tir: &TirProgram, rir: &RirProgram, nir: &NirProgram) -> String {
+    let mut js = JsEmitter::new(tir, rir, nir, EmitSide::Client);
     let mut out = String::new();
     let mut body = String::new();
     body.push_str(&js.emit_regexes());
@@ -943,8 +929,8 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_screenplay_statement_counts() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
-        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
         // A route with guards or slices: the viewer, BEGIN DEFERRED and COMMIT, then its own.
         let route = |p: &str| {
             let own = plan.count(OwnerKind::Route, p);
@@ -988,8 +974,8 @@ pub(crate) mod server_plan_tests {
     fn v07_action_counts_follow_paths() {
         use crate::nir::CountPart;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
-        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
         // The viewer statement, then the action's own.
         let total = |a: &str| plan.count(OwnerKind::ServerAction, a).plus(1).to_string();
         assert_eq!(total("Login"), "at most 8");
@@ -1028,7 +1014,7 @@ pub(crate) mod server_plan_tests {
         let vir = crate::vir::build(&tir);
         let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|_| panic!("lower"));
         let rir = crate::rir::build(&tir);
-        let mut plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let mut plan = super::server_plan(&tir, &rir, &nir);
         plan.locate(&sources);
         // The file is named as diagnostics name it (here, as it was given).
         let file = sources.file(sources.root().unwrap()).name.clone();
@@ -1050,8 +1036,8 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_residual_counts_and_viewer_columns() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, vir, nir) = compile(&root.join("tests/drive/v07_policy_residual.12pm"));
-        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_policy_residual.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(plan.count(OwnerKind::Route, "/").plus(3).to_string(), "4");
         assert_eq!(
             plan.count(OwnerKind::Mutation, "SetCode")
@@ -1061,8 +1047,8 @@ pub(crate) mod server_plan_tests {
         );
         assert_eq!(plan.viewer_cols, ["id"]);
         assert_eq!(plan.viewer_wire, ["id"]);
-        let (tir, rir, vir, nir) = compile(&root.join("examples/screenplay.12pm"));
-        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(
             plan.viewer_cols,
             ["id", "email", "display_name", "password_hash"]
@@ -1074,8 +1060,8 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_cascade_statements() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, vir, nir) = compile(&root.join("tests/drive/v07_cascade.12pm"));
-        let plan = super::server_plan(&tir, &rir, &vir, &nir);
+        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_cascade.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(
             plan.count(OwnerKind::Mutation, "DeleteBoard")
                 .plus(6)

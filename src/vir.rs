@@ -53,10 +53,10 @@ pub fn build(tir: &TirProgram) -> VirProgram {
     // 2. Collect atomic declarations from inline layout & style props in all `view`s and `route`s.
     for item in &tir.ast.items {
         match &item.kind {
-            ast::ItemKind::View(v) => collect_view_block_css(&v.body, false, &mut keys),
+            ast::ItemKind::View(v) => collect_view_block_css(&v.body, &mut keys),
             ast::ItemKind::Route(r) => {
-                collect_view_block_css(&r.loading, false, &mut keys);
-                collect_view_block_css(&r.not_found, false, &mut keys);
+                collect_view_block_css(&r.loading, &mut keys);
+                collect_view_block_css(&r.not_found, &mut keys);
             }
             _ => {}
         }
@@ -170,54 +170,29 @@ fn collect_prop_rules(
     }
 }
 
-fn collect_view_block_css(
-    block: &ast::Block,
-    in_chrome: bool,
-    keys: &mut BTreeMap<AtomicRuleKey, ()>,
-) {
+fn collect_view_block_css(block: &ast::Block, keys: &mut BTreeMap<AtomicRuleKey, ()>) {
     for stmt in &block.stmts {
-        collect_view_stmt_css(stmt, in_chrome, keys);
+        collect_view_stmt_css(stmt, keys);
     }
 }
 
-fn collect_view_stmt_css(
-    stmt: &ast::Stmt,
-    in_chrome: bool,
-    keys: &mut BTreeMap<AtomicRuleKey, ()>,
-) {
+fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()>) {
     match &stmt.kind {
         ast::StmtKind::Element {
             name, args, body, ..
         } => {
-            let el = name.name.as_str();
-            for decl in element_args_to_css_decls(el, args) {
+            for decl in element_args_to_css_decls(&name.name, args) {
                 insert_rule(keys, CssLayer::Base, "", decl);
             }
-            let child_in_chrome = in_chrome || matches!(el, "Aside" | "Nav" | "Header" | "Footer");
             if let Some(b) = body {
-                // Emit `content-visibility: auto` on containers whose sole child is an `each` or `every` outside chrome.
-                if !child_in_chrome
-                    && b.stmts.len() == 1
-                    && matches!(
-                        b.stmts[0].kind,
-                        ast::StmtKind::Each { .. } | ast::StmtKind::Every { .. }
-                    )
-                {
-                    insert_rule(
-                        keys,
-                        CssLayer::Base,
-                        "",
-                        "content-visibility:auto;contain-intrinsic-size:auto 48px".into(),
-                    );
-                }
-                collect_view_block_css(b, child_in_chrome, keys);
+                collect_view_block_css(b, keys);
             }
         }
         ast::StmtKind::Each { body, .. } | ast::StmtKind::Every { body, .. } => {
-            collect_view_block_css(body, in_chrome, keys);
+            collect_view_block_css(body, keys);
         }
         ast::StmtKind::PostfixIf { stmt: inner, .. } => {
-            collect_view_stmt_css(inner, in_chrome, keys);
+            collect_view_stmt_css(inner, keys);
         }
         ast::StmtKind::Expr(expr) => match &expr.kind {
             ExprKind::If {
@@ -225,19 +200,19 @@ fn collect_view_stmt_css(
                 else_block,
                 ..
             } => {
-                collect_view_block_css(then_block, in_chrome, keys);
+                collect_view_block_css(then_block, keys);
                 if let Some(eb) = else_block {
-                    collect_view_block_css(eb, in_chrome, keys);
+                    collect_view_block_css(eb, keys);
                 }
             }
             ExprKind::Case {
                 arms, else_block, ..
             } => {
                 for arm in arms {
-                    collect_view_block_css(&arm.body, in_chrome, keys);
+                    collect_view_block_css(&arm.body, keys);
                 }
                 if let Some(eb) = else_block {
-                    collect_view_block_css(eb, in_chrome, keys);
+                    collect_view_block_css(eb, keys);
                 }
             }
             _ => {}

@@ -1,0 +1,15 @@
+run_seed DemoScreenplay ok as demo
+connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert dom_ops alice == 0 -> ok
+assert renders alice == 6 -> ok
+assert renders alice == 0 -> ok
+assert dom_ops alice == 1 -> ok
+assert renders alice == 0 -> ok
+assert dom_ops alice == 3 -> ok
+tags alice Selected: [92187310-9039-5ece-bf44-eb207d76316d]
+assert renders alice == 0 -> ok
+assert dom_ops alice == 0 -> ok
+derive_stats alice OrderedBlocks: recomputations=1 deltas=1
+derive_stats alice Scenes: recomputations=0 deltas=0
+assert renders alice == 1 -> ok
+stats alice: statements=10 requests=1 wire_up=297 wire_down=148 dom_ops=17 renders=1

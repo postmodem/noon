@@ -14,22 +14,22 @@ assert ssr_parity a2 -> ok
 action a1 CreateBoard -> ok (Ok)
 connect a1 / -> ok
 dom a1:
-  <main class="n1">
+  <main class="n0">
     <h1>Home</h1>
     <span>Viewer: Alice</span>
     <span>Draft: </span>
-    <div class="n1 n0">
+    <div class="n0">
       <a href="/boards/018bcfe5-6800-74f4-880e-7217c6a729fc">Alice Board</a>
     </div>
   </main>
 tags a1 Starred: [018bcfe5-6800-729a-b542-c100fde65127]
 dom a1:
-  <main class="n1">
+  <main class="n0">
     <h1>Alice Board</h1>
     <span>Draft: starred:First card</span>
     <button type="button">Summary</button>
-    <div class="n1 n0">
-      <div class="n2">
+    <div class="n0">
+      <div class="n1">
         <span>First card</span>
         <span>STAR</span>
         <button type="button">Star</button>
@@ -40,12 +40,12 @@ action a1 AdminSummary -> not_found
 action member AdminSummary -> denied
 connect admin /boards/82aef786-f438-5346-9910-baf724d3bd6d -> ok
 dom admin:
-  <main class="n1">
+  <main class="n0">
     <h1>Admin Board</h1>
     <span>Draft: Admin Board: cards=1/1, alice_audits=4</span>
     <button type="button">Summary</button>
-    <div class="n1 n0">
-      <div class="n2">
+    <div class="n0">
+      <div class="n1">
         <span>Admin Card</span>
         <button type="button">Star</button>
       </div>
@@ -65,10 +65,10 @@ action a1 SignUp -> ok (Ok)
 connect a1 / -> ok
 tags a1 Starred: []
 dom a1:
-  <main class="n1">
+  <main class="n0">
     <h1>Home</h1>
     <span>Viewer: Bob</span>
     <span>Draft: </span>
-    <div class="n1 n0" />
+    <div class="n0" />
   </main>
 assert ssr_parity a1 -> ok

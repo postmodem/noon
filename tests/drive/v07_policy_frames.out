@@ -1,7 +1,7 @@
 run_seed Demo ok as demo
 connect alice / -> ok
 dom alice:
-  <main class="n0">
+  <main>
     <p>Mine</p>
   </main>
 action alice Purge -> ok
@@ -13,7 +13,7 @@ mutate trapper SetWeight -> error
 reply trapper: {"status":"error","message":"DivByZero"}
 connect trapper / -> ok
 dom trapper:
-  <main class="n0">
+  <main>
     <p>Renamed</p>
   </main>
 connect climber / -> ok

@@ -11,7 +11,6 @@ use crate::nir::NirProgram;
 use crate::policy_sql::action_name;
 use crate::rir::{RirProgram, sql_table_name};
 use crate::tir::{PolicyTarget, TableRef, TirProgram};
-use crate::vir::VirProgram;
 
 /// The check of a decision on a stored row.
 pub fn row_hook(table: &str, action: &str, id_js: &str, ok_js: &str, viewer_js: &str) -> String {
@@ -401,13 +400,8 @@ impl<'a> JsEmitter<'a> {
 }
 
 /// `oracle.mjs` of a program.
-pub fn build_oracle_mjs(
-    tir: &TirProgram,
-    rir: &RirProgram,
-    vir: &VirProgram,
-    nir: &NirProgram,
-) -> String {
-    let mut js = JsEmitter::new(tir, rir, vir, nir, EmitSide::Server);
+pub fn build_oracle_mjs(tir: &TirProgram, rir: &RirProgram, nir: &NirProgram) -> String {
+    let mut js = JsEmitter::new(tir, rir, nir, EmitSide::Server);
     js.no_pushdown = true;
     js.emit_oracle_module()
 }

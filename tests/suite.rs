@@ -6697,7 +6697,7 @@ fn v07_ssr_templates() {
     assert!(!stats.contains("escapeHtml"), "{stats}");
     assert!(
         stats.contains(
-            "\"<span class=\\\"n31 n19\\\">\" + (stats).scenes + \" scenes, \" + (stats).blocks + \" blocks</span>\""
+            "\"<span class=\\\"n30 n19\\\">\" + (stats).scenes + \" scenes, \" + (stats).blocks + \" blocks</span>\""
         ),
         "{stats}"
     );
@@ -7205,7 +7205,7 @@ const wire = {
 };
 const store = new ClientStore({}, wire, (v) => (v === null ? null : { id: v[0], name: v[1] }));
 let flushes = 0;
-store.subscribe(() => (flushes += 1));
+store.onFlush = () => (flushes += 1);
 store.applyWireSnapshot({
   status: "ok",
   route: "R",
@@ -7307,7 +7307,7 @@ function setup() {
     newClientId: () => `c${++ids}`,
   });
   let flushes = 0;
-  store.subscribe(() => (flushes += 1));
+  store.onFlush = () => (flushes += 1);
   // Serves the next request and answers it with `data`.
   async function answer(data) {
     const serving = session.serveNext();
@@ -7528,4 +7528,245 @@ reply home
             || frames.contains(r#"["High Noon","Second"]"#),
         "{frames}"
     );
+}
+
+/// `SimDOM` events: bubbling innermost first with `currentTarget` per node,
+/// `focus` at the target only, `focusin` bubbling, `submit` default
+/// prevention, and `insertBefore` of a connected node as one counted move.
+#[test]
+fn v07_sim_dom_events() {
+    let script = r#"
+import assert from "node:assert/strict";
+import {
+  createSimDocument,
+  parseHtmlFragment,
+  AT_TARGET,
+  BUBBLING_PHASE,
+} from "./runtime/sim_dom.mjs";
+
+const doc = createSimDocument();
+doc.body.appendChild(
+  parseHtmlFragment(
+    '<main><form><div><button type="submit">Go</button><textarea></textarea></div></form><p>x</p></main>',
+    doc
+  )
+);
+const main = doc.body.childNodes[0];
+const form = main.childNodes[0];
+const div = form.childNodes[0];
+const button = div.childNodes[0];
+const textarea = div.childNodes[1];
+const p = main.childNodes[1];
+const name = (n) => n.tagName;
+
+// Bubbling types visit the target, then each ancestor up to `body`,
+// innermost first, with `currentTarget` per node and `target` the inner element.
+const seen = [];
+const record = (label) => (ev) => {
+  seen.push([label, ev.type, name(ev.target), name(ev.currentTarget), ev.eventPhase]);
+};
+for (const node of [doc.body, main, form, div, textarea]) {
+  for (const type of ["input", "focus", "focusin", "click"]) {
+    node.addEventListener(type, record(name(node)));
+  }
+}
+await textarea.dispatchEvent("input");
+assert.deepEqual(seen, [
+  ["textarea", "input", "textarea", "textarea", AT_TARGET],
+  ["div", "input", "textarea", "div", BUBBLING_PHASE],
+  ["form", "input", "textarea", "form", BUBBLING_PHASE],
+  ["main", "input", "textarea", "main", BUBBLING_PHASE],
+  ["body", "input", "textarea", "body", BUBBLING_PHASE],
+]);
+
+// `focus` runs at the target only; `focusin` bubbles.
+seen.length = 0;
+await textarea.dispatchEvent("focus");
+assert.deepEqual(seen, [["textarea", "focus", "textarea", "textarea", AT_TARGET]]);
+seen.length = 0;
+await textarea.dispatchEvent("focusin");
+assert.deepEqual(
+  seen.map((s) => s[0]),
+  ["textarea", "div", "form", "main", "body"]
+);
+assert.ok(seen.every((s) => s[1] === "focusin" && s[2] === "textarea"));
+
+// Focusing as the user dispatches `focus` and then `focusin`.
+seen.length = 0;
+await textarea.focusAsUser();
+assert.deepEqual(
+  seen.map((s) => `${s[0]}:${s[1]}`),
+  [
+    "textarea:focus",
+    "textarea:focusin",
+    "div:focusin",
+    "form:focusin",
+    "main:focusin",
+    "body:focusin",
+  ]
+);
+
+// A listener on an ancestor sees `target` as the inner element, and
+// `currentTarget` is null after dispatch.
+seen.length = 0;
+let afterDispatch;
+main.addEventListener("click", (ev) => {
+  afterDispatch = ev;
+});
+const clicked = button.dispatchEvent("click");
+assert.equal(afterDispatch.target, button);
+assert.equal(afterDispatch.currentTarget, null);
+await clicked;
+assert.deepEqual(
+  seen.map((s) => `${s[0]}:${s[2]}`),
+  ["div:button", "form:button", "main:button", "body:button"]
+);
+
+// `submit` bubbles, and `preventDefault()` makes the dispatch report the
+// default as prevented; listeners start without waiting for each other.
+const order = [];
+let release;
+const gate = new Promise((r) => (release = r));
+form.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  order.push("form start");
+  await gate;
+  order.push("form end");
+});
+main.addEventListener("submit", (ev) => {
+  order.push(`main ${ev.defaultPrevented} ${name(ev.target)}`);
+});
+const submitted = form.dispatchEvent("submit");
+assert.deepEqual(order, ["form start", "main true form"]);
+release();
+assert.equal(await submitted, false);
+assert.deepEqual(order, ["form start", "main true form", "form end"]);
+
+// A click on a `submit` button submits its form; preventing the click's
+// default does not.
+order.length = 0;
+await button.dispatchEvent("click");
+assert.deepEqual(order, ["form start", "main true form", "form end"]);
+order.length = 0;
+button.addEventListener("click", (ev) => ev.preventDefault());
+assert.equal(await button.dispatchEvent("click"), false);
+assert.deepEqual(order, []);
+
+// A disabled button dispatches no `click`.
+seen.length = 0;
+button.disabled = true;
+await button.dispatchEvent("click");
+assert.deepEqual(seen, []);
+
+// A listener that throws does not stop the walk; the dispatch rejects.
+const other = doc.createElement("span");
+p.appendChild(other);
+const hits = [];
+other.addEventListener("click", () => {
+  throw new Error("boom");
+});
+p.addEventListener("click", () => hits.push("p"));
+await assert.rejects(other.dispatchEvent("click"), /boom/);
+assert.deepEqual(hits, ["p"]);
+
+// Nodes keep their identity: `insertBefore` of a connected node moves it
+// and counts one operation; inserting a node before itself leaves it in
+// place; a reference node that is not a child is an error.
+const list = doc.createElement("ul");
+const items = ["a", "b", "c"].map((t) => {
+  const li = doc.createElement("li");
+  li.appendChild(doc.createTextNode(t));
+  list.appendChild(li);
+  return li;
+});
+doc.body.appendChild(list);
+const [a, b, c] = items;
+let before = doc.domOps;
+list.insertBefore(c, a);
+assert.equal(doc.domOps - before, 1);
+assert.deepEqual(list.childNodes, [c, a, b]);
+assert.equal(c.parentNode, list);
+list.insertBefore(a, a);
+assert.deepEqual(list.childNodes, [c, a, b]);
+before = doc.domOps;
+p.insertBefore(b, null);
+assert.equal(doc.domOps - before, 1);
+assert.deepEqual(list.childNodes, [c, a]);
+assert.equal(b.parentNode, p);
+assert.throws(() => list.insertBefore(a, b), /reference node is not a child/);
+
+// Events bubble from a moved node through its new ancestors.
+const path = [];
+for (const node of [list, p, main, doc.body]) {
+  node.addEventListener("input", (ev) => path.push(name(ev.currentTarget)));
+}
+await b.dispatchEvent("input");
+assert.deepEqual(path, ["p", "main", "body"]);
+"#;
+    run_node_script("v07_sim_dom_events", script);
+}
+
+/// The surgical client: the built module never moves focus, reads
+/// `activeElement`, or re-renders a route, and listens on the route root
+/// only; the stylesheet has no containment properties; adoption of server-rendered markup that does not match its template
+/// fails with the selector path of the mismatched node under a strict host
+/// and recreates the route otherwise.
+#[test]
+fn v07_surgical_client() {
+    let bundle = build_screenplay_bundle("v07_surgical_client");
+    let client = std::fs::read_to_string(bundle.join("client.mjs")).unwrap();
+    for banned in [".focus(", "activeElement", "__render", "rerender"] {
+        assert!(!client.contains(banned), "client.mjs contains `{banned}`");
+    }
+    assert_eq!(client.matches("addEventListener(").count(), 1);
+    let css = std::fs::read_to_string(bundle.join("app.css")).unwrap();
+    for banned in ["content-visibility", "contain:", "contain-intrinsic"] {
+        assert!(!css.contains(banned), "app.css contains `{banned}`");
+    }
+
+    let script = format!(
+        "{SCREENPLAY_HOST_JS}{}",
+        r#"
+import assert from "node:assert/strict";
+const clientMod = await load("client.mjs");
+const { createSimDocument, loadSsrBody, parseFullSsrBody, serializeSimDOM } = await load("sim_dom.mjs");
+
+const res = await request("GET", `/scripts/${demo.script}`, undefined, aliceCookie);
+const html = res.body;
+const init = JSON.parse(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/.exec(html)[1]);
+
+function mount(markup, strict) {
+  const doc = createSimDocument();
+  loadSsrBody(doc, markup);
+  const store = clientMod.createStore();
+  store.applyWireSnapshot(init);
+  let renders = 0;
+  const host = { clock: host_clock, doc, countRender: () => (renders += 1), strictAdopt: strict };
+  clientMod.mountRoute(doc.body, store, host, init);
+  return { doc, renders: () => renders };
+}
+const host_clock = { now: () => 1700000000000 };
+
+// Matching markup is adopted as is.
+const ok = mount(html, true);
+assert.equal(ok.doc.domOps, 0);
+assert.equal(ok.renders(), 6);
+
+// The outline's `aside` arrives as a `nav`.
+const bad = html.replace("<aside", "<nav").replace("</aside>", "</nav>");
+assert.throws(() => mount(bad, true), (err) => {
+  assert.equal(err.adoptMismatch, true);
+  assert.equal(err.message, "adopt mismatch in `SceneOutline` at body > main > div > nav");
+  return true;
+});
+
+// Without a strict host the route's nodes are discarded and created: three
+// instances were adopted before the mismatch, then all six are created.
+const fixed = mount(bad, false);
+assert.equal(serializeSimDOM(fixed.doc.body), serializeSimDOM(parseFullSsrBody(html)));
+assert.equal(fixed.renders(), 3 + 6);
+assert.ok(fixed.doc.domOps > 0);
+"#
+    );
+    run_bundle_script("v07_surgical_client", &bundle, &script);
 }

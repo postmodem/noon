@@ -19,4 +19,4 @@ route /tasks -> TaskList
 derives (1):
   - TasksByPriority: incremental (relational filter/sort)
 
-css: 2 atomic rules, 301 bytes
+css: 1 atomic rules, 240 bytes

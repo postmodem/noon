@@ -51,4 +51,4 @@ route / -> Home
 derives (1):
   - AllNotes: incremental (relational filter/sort)
 
-css: 2 atomic rules, 301 bytes
+css: 1 atomic rules, 240 bytes

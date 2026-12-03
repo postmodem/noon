@@ -1,0 +1,39 @@
+seed 1
+clock 1700000000000
+
+sql INSERT INTO board(id, title) VALUES ('k', 'Kanban')
+sql INSERT INTO card(id, _scope, rank, label) VALUES ('a', 'k', 1, 'A')
+sql INSERT INTO card(id, _scope, rank, label) VALUES ('b', 'k', 2, 'B')
+sql INSERT INTO card(id, _scope, rank, label) VALUES ('c', 'k', 3, 'C')
+sql INSERT INTO card(id, _scope, rank, label) VALUES ('d', 'k', 4, 'D')
+
+client c as public
+connect c /boards/k
+assert dom_ops c == 0
+assert ssr_parity c
+
+# A label change writes one text node in each list.
+mutate c SetLabel {"card":"b","label":"Bee"}
+assert dom_ops c == 2
+assert ssr_parity c
+
+# Moving the first card last moves one row in each list.
+mutate c SetRank {"card":"a","rank":5}
+assert dom_ops c == 2
+dom c
+assert ssr_parity c
+
+# Reversing the computed list keeps one row in place and moves the other three.
+click c button
+assert dom_ops c == 3
+dom c
+
+# An insert creates one row in each list, before its successor; a delete
+# removes one row from each.
+mutate c AddCard {"board":"k","id":"e","rank":3,"label":"E"}
+stats c
+dom c
+mutate c RemoveCard {"card":"c"}
+assert dom_ops c == 2
+dom c
+quit
