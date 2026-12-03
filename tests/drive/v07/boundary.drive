@@ -17,3 +17,8 @@ action anon SignUp {"email":"\udc00@x.com","display_name":"x","password":"long-e
 # Undecodable route parameters are rejected before the auth gate.
 connect anon /scripts/%ED%A0%80
 connect anon /scripts/%zz
+
+# A NUL character is rejected in arguments and route parameters.
+mutate alice UpdateBlockText {"block":"$demo.b2","text":"a\u0000b"}
+mutate alice UpdateBlockText {"block":"$demo.b2","text":"still ok"}
+connect anon /scripts/%00

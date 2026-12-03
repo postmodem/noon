@@ -3123,7 +3123,7 @@ pub(super) fn slice_uses_param_col(s: &crate::rir::RouteSlice, p: &str) -> bool 
 }
 
 const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, session, payload) {
-  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "path", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
+  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "path", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || payload.client_id.includes("\u0000") || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
     return { httpStatus: 400, body: { status: "bad_request" } };
   }
   const { client_id, mutation_id, schema_version, path, mutation, args } = payload;

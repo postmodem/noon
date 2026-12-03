@@ -4,3 +4,6 @@ mutate alice UpdateBlockText -> ok
 action anon SignUp -> bad_request
 connect anon /scripts/%ED%A0%80 -> bad_request
 connect anon /scripts/%zz -> bad_request
+mutate alice UpdateBlockText -> bad_request
+mutate alice UpdateBlockText -> ok
+connect anon /scripts/%00 -> bad_request

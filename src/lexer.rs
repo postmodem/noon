@@ -160,6 +160,15 @@ pub fn int_too_large(span: Span) -> Diagnostic {
 
 /// Lexes a complete `.12pm` file into tokens with statement-terminating newlines filtered.
 pub fn lex(file: FileId, text: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    if let Some(p) = text.find('\0') {
+        return Err(vec![
+            Diagnostic::new(
+                "source contains a NUL character",
+                Span::new(file, p as u32, p as u32 + 1),
+            )
+            .label("a `String` never contains U+0000; remove this character"),
+        ]);
+    }
     let mut scanner = Scanner::new(file, text, 0);
     let raw = scanner.scan_all();
     if !scanner.errors.is_empty() {

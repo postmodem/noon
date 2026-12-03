@@ -393,19 +393,19 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   `OrderKey` a non-empty string of `0-9A-Za-z`, unit enums a declared variant
   name, `Option<T>` `null` or a valid `T`, and lists, maps, structs, and
   payload enums their wire encodings, recursively valid. Every string, at any
-  depth, must be well-formed UTF-16 (no unpaired surrogate). Objects (the
-  `args` object, structs, payload enum variants) carry exactly their declared
-  keys.
-- The mutation envelope carries exactly `client_id` (a non-empty string),
-  `mutation_id` (a positive integer), `schema_version`, `mutation` (a declared
-  mutation name), and `args`; the server action envelope carries exactly
+  depth, must be well-formed UTF-16 (no unpaired surrogate) and contain no
+  U+0000. Objects (the `args` object, structs, payload enum variants) carry
+  exactly their declared keys.
+- The mutation envelope carries exactly `client_id` (a non-empty string with
+  no U+0000), `mutation_id` (a positive integer), `schema_version`, `mutation`
+  (a declared mutation name), and `args`; the server action envelope carries exactly
   `schema_version`, `action` (a declared action name), and `args`. Both also
   carry `path`, the client's current route path: `null` or a string that
   starts with `/`, contains no `?`, `#`, or control characters, and is at
   most 2,048 bytes. `null` yields no frames.
 - Route matching decodes parameters before the auth gate; a malformed
-  percent-escape, a decoding that is not valid UTF-8, or a lone surrogate is
-  malformed for public and signed-in requests alike.
+  percent-escape, a decoding that is not valid UTF-8, a lone surrogate, or a
+  U+0000 is malformed for public and signed-in requests alike.
 - Every malformed request answers HTTP `400`: `{"status":"bad_request"}` for
   `POST /_noon/mutate`, `POST /_noon/action`, and snapshot requests, and
   `Bad Request` as `text/plain` for HTML route requests. A malformed envelope

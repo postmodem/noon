@@ -42,7 +42,7 @@ function __checkVal(v, spec) {
     case "int": case "instant": return __isSafeInt(v) ? (v === 0 ? 0 : v) : __BAD;
     case "float": return typeof v === "number" && Number.isFinite(v) ? (v === 0 ? 0 : v) : __BAD;
     case "bool": return typeof v === "boolean" ? v : __BAD;
-    case "string": case "id": case "table": return typeof v === "string" && v.isWellFormed() ? v : __BAD;
+    case "string": case "id": case "table": return typeof v === "string" && v.isWellFormed() && !v.includes("\u0000") ? v : __BAD;
     case "order_key": return typeof v === "string" && __ORDER_KEY_RE.test(v) ? v : __BAD;
     case "unit": return v === null ? null : __BAD;
     case "option": return v === null ? null : __checkVal(v, spec.inner);
@@ -2926,7 +2926,7 @@ impl<'a> JsEmitter<'a> {
         // matchRoute(pathname): decodes parameters and returns `{ badRequest: true }`
         // for a malformed escape, invalid UTF-8, or a lone surrogate.
         out.push_str("const __BAD_ROUTE_PARAM = Symbol(\"bad_route_param\");\n");
-        out.push_str("function __routeParam(seg) {\n  let d;\n  try { d = decodeURIComponent(seg); } catch { throw __BAD_ROUTE_PARAM; }\n  if (!d.isWellFormed()) throw __BAD_ROUTE_PARAM;\n  return d;\n}\n\n");
+        out.push_str("function __routeParam(seg) {\n  let d;\n  try { d = decodeURIComponent(seg); } catch { throw __BAD_ROUTE_PARAM; }\n  if (!d.isWellFormed() || d.includes(\"\\u0000\")) throw __BAD_ROUTE_PARAM;\n  return d;\n}\n\n");
         out.push_str("export function matchRoute(pathname) {\n  try {\n    return __matchRoute(pathname);\n  } catch (err) {\n    if (err === __BAD_ROUTE_PARAM) return { badRequest: true };\n    throw err;\n  }\n}\n\n");
         out.push_str("function __matchRoute(pathname) {\n");
         for route in &self.tir.routes {
