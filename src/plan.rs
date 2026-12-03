@@ -112,6 +112,7 @@ pub fn format_plan(
                 &action.params,
                 func,
             );
+            write_routes(&mut out, tir, rir, func);
         }
     }
 
@@ -149,6 +150,7 @@ pub fn format_plan(
                 &m.params,
                 &nir.functions[nir.mutation_fns[&idx]],
             );
+            write_routes(&mut out, tir, rir, &nir.functions[nir.mutation_fns[&idx]]);
         }
     }
 
@@ -246,6 +248,7 @@ pub fn format_plan(
             out.push_str(&format!("       sql: {}\n", s.sql));
             out.push_str(&format!("       wire: [{}]\n", s.wire_tuple.join(", ")));
             out.push_str(&format!("       index: {}\n", s.index_used));
+            out.push_str(&format!("       maintenance: {}\n", s.maintenance));
         }
 
         out.push_str(&format!(
@@ -464,6 +467,33 @@ fn node_statements(server: &ServerPlan, n: &CountNode) -> Vec<usize> {
     out
 }
 
+/// The `routes:` lines of a mutation or server action: each route slice its
+/// writes route to, with the slice's class and the columns its frames carry.
+fn write_routes(out: &mut String, tir: &TirProgram, rir: &RirProgram, func: &Function) {
+    let writes = crate::routing::writes_of(tir, func);
+    let routes = crate::routing::planned_routes(tir, &rir.routes, &writes);
+    if routes.is_empty() {
+        out.push_str("    routes: none\n");
+        return;
+    }
+    out.push_str("    routes:\n");
+    for r in routes {
+        let extra = if r.requery {
+            " (+1 statement on write)"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "      {} slice {} {}: {}{extra}\n        frame wire: [{}]\n",
+            r.path,
+            r.slice,
+            r.name,
+            r.class,
+            r.frame_wire.join(", ")
+        ));
+    }
+}
+
 /// The `statements:`, body statements, `args wire:`, and `writes:` lines of
 /// a mutation or server action.
 #[allow(clippy::too_many_arguments)]
@@ -518,7 +548,7 @@ fn wire_ty(tir: &TirProgram, ty: &Ty) -> String {
 }
 
 /// Calls `fx` on every expression of `stmts`, outermost first.
-fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
+pub(crate) fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
     fn expr(e: &Expr, fx: &mut dyn FnMut(&Expr)) {
         fx(e);
         match &e.kind {

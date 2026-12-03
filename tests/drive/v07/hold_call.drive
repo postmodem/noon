@@ -1,0 +1,25 @@
+seed 12
+clock 1700000000000
+
+run_seed DemoScreenplay as demo
+
+client alice as $demo.alice
+client bob as $demo.bob
+client anon as public
+
+connect anon /login
+input anon input[aria-label="Email"] "alice@example.com"
+input anon input[aria-label="Password"] "alice-dev-pass"
+
+# The submit handler suspends on `call Login`; the reply is held, so the
+# handler stays suspended into the `release` step.
+hold anon
+click anon button[type="submit"]
+assert requests anon == 1
+dom anon
+
+# `release` resumes the handler, which navigates to the workspace.
+release anon
+stats anon
+dom anon
+assert ssr_parity anon

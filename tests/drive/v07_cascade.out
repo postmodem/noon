@@ -14,6 +14,7 @@ mutate direct DeleteBoard -> ok
 assert statements direct == 9 -> ok
 connect writer /cards -> ok
 mutate writer DeleteBoard -> ok
-stats writer: statements=12 requests=2 wire_up=162 wire_down=143 dom_ops=5 renders=1
+stats writer: statements=9 requests=1 wire_up=178 wire_down=166 dom_ops=5 renders=1
+reply writer: {"status":"ok","frames":[{"s":1,"k":null,"r":["029acc6d-b24b-5f9d-b0ef-028593bfaeb4","392afd28-1590-535a-9aea-44ecb4b82e04","b2f82f1e-3bf0-5c03-adfc-3fcc7dec95fd"]}]}
 dom writer:
   <main class="n0" />

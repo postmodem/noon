@@ -1,0 +1,36 @@
+run_seed DemoScreenplay ok as demo
+connect anon /login -> ok
+assert requests anon == 1 -> ok
+dom anon:
+  <main class="n24 n76 n49 n0 n42 n5 n18 n29 n85">
+    <section class="n24 n78 n39 n8 n14 n11 n72">
+      <h1 class="n34 n37">Sign in</h1>
+      <form class="n24 n40">
+        <input aria-label="Email" class="n5 n18 n14 n12 n71 n54 n61 n65" type="email" value="alice@example.com" />
+        <input aria-label="Password" class="n5 n18 n14 n12 n71 n54 n61 n65" type="password" />
+        <button class="n4 n21 n36 n12 n71 n54 n60 n64 n80" disabled type="submit">Signing in...</button>
+      </form>
+      <a class="n32 n19" href="/signup">Create an account</a>
+    </section>
+  </main>
+stats anon: statements=4 requests=1 wire_up=0 wire_down=1389 dom_ops=53 renders=1
+dom anon:
+  <main class="n24 n76 n49 n5 n18 n29 n85">
+    <header class="n25 n76 n0 n43 n70 n53 n59 n63 n8 n10 n89">
+      <h1 class="n33 n37">Screenplays</h1>
+      <div class="n25 n40 n0">
+        <span class="n32 n19">Alice</span>
+        <button class="n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Sign out</button>
+      </div>
+    </header>
+    <section class="n24 n72 n39 n47">
+      <form class="n25 n40">
+        <input aria-label="New screenplay title" class="n5 n18 n14 n12 n71 n54 n61 n65" placeholder="Title" type="text" value="" />
+        <button class="n4 n21 n36 n12 n71 n54 n60 n64 n80" type="submit">New screenplay</button>
+      </form>
+      <div class="n24 n41 n23">
+        <a href="/scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4">High Noon</a>
+      </div>
+    </section>
+  </main>
+assert ssr_parity anon -> ok

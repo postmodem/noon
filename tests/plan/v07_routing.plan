@@ -1,0 +1,64 @@
+schema_version: 63ecaa272fdad1cc
+tables: 1 scopes, 1 entities, 0 components, 0 tags
+statement table: 27 statements
+
+mutations (3):
+  mutation Retitle(doc: Doc, title: String)
+    statements: 8 (envelope 6, body 2)
+    body:
+      1. SELECT t.id, t.title, 1 AS read_ok, 1 AS update_ok FROM doc AS t WHERE t.id = ?
+      2. UPDATE doc SET title = ? WHERE id = ?
+    args wire: [doc: Id<Doc>, title: String]
+    writes: Doc (update: title)
+    routes: none
+  mutation SetKind(para: Para, kind: Kind)
+    statements: 8 (envelope 6, body 2)
+    body:
+      1. SELECT t.id, t._scope, t.kind, t.note, t.text, 1 AS read_ok, 1 AS update_ok FROM para AS t WHERE t.id = ?
+      2. UPDATE para SET kind = ? WHERE id = ?
+    args wire: [para: Id<Para>, kind: Kind]
+    writes: Para (update: kind)
+    routes:
+      /docs/:doc slice 2 Para: keyed (_scope)
+        frame wire: [id, kind, text]
+      /docs/:doc slice 3 Para (count: BodyCount): requery (+1 statement on write)
+        frame wire: [count]
+  mutation SetNote(para: Para, note: Option<String>)
+    statements: 8 (envelope 6, body 2)
+    body:
+      1. SELECT t.id, t._scope, t.kind, t.note, t.text, 1 AS read_ok, 1 AS update_ok FROM para AS t WHERE t.id = ?
+      2. UPDATE para SET note = ? WHERE id = ?
+    args wire: [para: Id<Para>, note: Option<String>]
+    writes: Para (update: note)
+    routes: none
+
+route /docs/:doc -> DocView
+  statements: 6 (transaction 2, guards 1, slices 3)
+  hoisted guards (1):
+    - Doc.read (doc) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM doc AS t WHERE t.id = ?) AS ok
+  read-revocation deps: Doc
+  write-policy deps: Doc
+  slices (3):
+    1. Doc
+       sql: SELECT t.id FROM doc AS t WHERE t.id = ?
+       wire: [id]
+       index: PRIMARY KEY (doc.id)
+       maintenance: keyed (id)
+    2. Para
+       sql: SELECT t.id, t.kind, t.text FROM para AS t WHERE t._scope = ? AND t.kind = ? ORDER BY t.id COLLATE BINARY ASC
+       wire: [id, kind, text]
+       index: INDEX idx_para__scope (seek only; temp sort on id)
+       maintenance: keyed (_scope)
+    3. Para (count: BodyCount)
+       sql: SELECT COUNT(*) AS count FROM para AS t WHERE t._scope = ? AND t.kind = ?
+       wire: [count]
+       index: INDEX idx_para__scope (count)
+       maintenance: requery
+  index warnings: 0
+
+derives (2):
+  - BodyCount: incremental (relational count)
+  - Headings: incremental (relational filter/sort)
+
+css: 0 atomic rules, 187 bytes

@@ -194,16 +194,68 @@ suites run via `cargo test` and `nix flake check`.
   and a second viewer's SSR shows the stored text.
 - **`v07/counts.drive`:** Route loads (`/scripts/:script` 6 statements, `/` 4,
   the 1-statement signed-in redirect of `/login`, 0 for a request without a
-  session), mutations from a client on no route (`UpdateBlockText` 9,
-  `SplitBlock` 10, `ArchiveScreenplay` 9), and a route load past the renewal
-  threshold (5).
+  session), mutations from a writer on the route (the keystroke's
+  `UpdateBlockText` 9, the `SplitBlock` click 10, the archive click 9) and
+  from a client on no route (`UpdateBlockText` 9, `SplitBlock` 10), and a
+  route load past the renewal threshold (5).
+- **`v07_client_store_frames`:** Reply frames applied to a hand-built store:
+  two slice instances of one table hold the same row, and an `r` frame for
+  one keeps the row in the table and in the other; `u` upserts, `all`
+  replaces an instance, `n` sets a count, `viewer` replaces the viewer, and a
+  batch of frame sets flushes once.
+- **`v07_client_request_queue`:** The client request queue with hand-built
+  replies: one request in flight in issue order with the current path, `run`
+  returning at once, frame sets held while requests are queued and applied
+  in one batch when the queue drains, `call` resolving at once or at the
+  drain (seeing its own writes), a failed `call` canceled, `navigate`
+  discarding held frames and canceling the calls waiting on them, `resync`
+  queueing a snapshot load, and `session_changed` resetting the store with
+  its snapshot load skipped when a navigation is queued behind it.
+- **`v07/replies.drive`:** A keystroke and the archive click each send one
+  request, and the archive reply's frames show the `Archived` badge, the
+  disabled controls, and no `Split` buttons with SSR parity; replaying the
+  last mutation id prints `ok (idempotent)` and loads one snapshot; `action
+  alice Logout` resets the store and loads a snapshot that redirects to
+  `/login`.
+- **`v07/hold.drive` / `v07/hold_call.drive` / `v07_queue`:** Under `hold`,
+  keystrokes queue behind a held reply and `release` sends the rest and
+  applies every frame set at once (the textarea keeps `Sun`, with SSR
+  parity); a held `call Login` keeps its submit handler suspended until
+  `release`, which navigates to `WorkspaceHome`; a click that runs a
+  mutation and navigates sends both writes before the new route's load, and
+  a handler that copies a derive's count after `call`, with a keystroke
+  queued behind it, sees the action's write.
 - **`v07_policy_join` / `v07_cascade`:** `/` lists the same two projects in 4
   statements with 3 and 200 projects, and in 3 for a public request with no
   rows; a `.despawn` of a board runs its fused fetch, one `SELECT` of the
-  cascaded cards, and the `DELETE`. `tests/plan/v07_policy_index` shows the
+  cascaded cards, and the `DELETE`, and the reply to a writer on the
+  policy-filtered card list removes the three cascaded cards (`r`) with no
+  further statement. `tests/plan/v07_policy_index` shows the
   `index warnings` entry of a policy join without a supporting index.
+- **`tests/drive/v07_policy_frames`:** on the policy-filtered list, a server
+  action deleting a document the viewer cannot read under server authority
+  replies with a re-query that never names it; an action that writes a row
+  and returns `Err(…)` carries the row's frame; a mutation whose routed row
+  makes the residual read policy trap returns the trap's error and commits
+  nothing; a mutation that updates the viewer's row and then inserts a row
+  whose insert rule reads that viewer column is allowed or denied by the new
+  value (the reply carries `viewer`); and a write revoking the guard of the
+  writer's route replies with `"route":"not_found"`.
+- **`v07_reply_frames`:** against the screenplay, the `UpdateBlockText`
+  keystroke reply is exactly the 173-byte JSON of the wire format, the
+  `SplitBlock` reply at the end of a block carries only the new block in
+  `u`, the archive reply carries the screenplay row with `has_Archived`, and
+  `CreateScreenplay` for a writer on `/` carries `{"s":1,"k":null,"all":[…]}`
+  with the new screenplay.
+- **`v07_routing_*`** (in-crate, `src/routing.rs`): routing functions run in
+  the NIR interpreter: a row moving between scopes leaves the old key and
+  enters the new one, a delete leaves with the old image's key, a new image
+  failing the pushed predicate leaves, a count re-runs when a row enters or
+  leaves it, and a write to the policy table re-runs the policy-joined slice
+  of `/`. `tests/plan/v07_routing` prints the `maintenance:` classes and
+  `routes:` lines of keyed and count slices.
 - **`v07_plan_statements`:** `noon plan` lists the cascade `SELECT` among
-  `DeleteBoard`'s body statements with its count and `writes:`, and every
+  `DeleteBoard`'s body statements with its count, `writes:`, and `routes:`, and every
   screenplay server action driven through success and failure paths runs no
   more statements than its plan bound. `tests/plan/v07_statement_bounds`
   shows the `+ k*len(p)` and `unbounded` count forms and a mutation whose
@@ -274,16 +326,29 @@ UPDATE_EXPECT=1 nix develop -c cargo test
 | `input <name> <selector> "<text>"` | Set `.value` and dispatch `input` |
 | `focus <name> <selector>` | Dispatch `focus` |
 | `submit <name> <selector>` | Dispatch `submit` |
-| `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Call `/_noon/mutate` directly |
-| `action <name> <ActionName> [<json>]` | Call `/_noon/action` directly, updating cookies and refreshing on `session_changed` |
-| `refresh <name>` | Fetch fresh route snapshot (following redirects) and apply delta diff (`bad_request` for a `400`) |
+| `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Queue the mutation on the client (sent with its current path, or `null` before any `connect`), drain the queue, and print the reply status (`held` when the reply is not delivered in the step) |
+| `action <name> <ActionName> [<json>]` | Queue the server action on the client the same way; `session_changed` resets the store and queues a snapshot load |
+| `refresh <name>` | Queue a snapshot load of the current route (following redirects), drain the queue, and print the status (`bad_request` for a `400`) |
+| `hold <name>` | Hold the replies to the client's requests: a request is served, its reply is not delivered, and later requests wait in the client's queue |
+| `release <name>` | Deliver held replies in order, end the hold, and drain the queue |
 | `dom <name>` | Print canonical `SimDOM` snapshot |
 | `tags <name> <ClientTag>` | Print sorted entity IDs holding `<ClientTag>` |
 | `derive_stats <name> <Derive>` | Print `recomputations=<N> deltas=<M>` from last step |
+| `reply <name>` | Print `reply <name>: <body>`, the client's last mutation or server action response body |
 | `assert ssr_parity <name>` | Verify fresh SSR HTML matches live `SimDOM` |
 | `stats <name>` | Print `stats <name>: statements=<n> requests=<n> wire_up=<n> wire_down=<n> dom_ops=<n> renders=<n>` for the previous step |
 | `assert <counter> <name> == <n>` / `assert <counter> <name> <= <n>` | Check a counter of the previous step; print `assert dom_ops alice == 0 -> ok`, or fail the script with `assert dom_ops alice == 0 failed: dom_ops=3` |
 | `quit` | End simulation |
+
+The input commands (`click`, `input`, `focus`, `submit`) run the dispatch
+until every handler has finished or is suspended on a `call` reply; the
+client's queue is served whenever every handler is finished or suspended,
+and the step ends when the queue is empty and no handler can make progress.
+Under `hold`, a handler suspended on a held reply stays suspended into later
+steps and resumes at `release`, whose step counts its work. A held request
+and its statements count in the step that sends it; its response bytes count
+in the step that delivers it. `connect` loads a page outside the queue: it
+drops queued requests, and its own requests are not held.
 
 A line whose first non-blank character is `#` is a comment; `#` is the only
 comment form. A line starting with `//` fails the script with
@@ -300,7 +365,7 @@ Each script line is a step, and the driver counts per client and per step:
 | `renders` | view and component instances mounted |
 
 `stats` and `assert` read the counters of the most recent step that was not
-itself a `stats`, `assert`, `dom`, `tags`, or `derive_stats` line. The request
+itself a `stats`, `assert`, `dom`, `tags`, `derive_stats`, or `reply` line. The request
 that `assert ssr_parity` makes counts in no step.
 
 Supported `SimDOM` selectors: tag (`button`), attribute presence/equality

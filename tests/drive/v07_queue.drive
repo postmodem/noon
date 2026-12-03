@@ -1,0 +1,37 @@
+seed 7
+clock 1700000000000
+
+sql INSERT INTO board(id, name) VALUES ('b1', 'Launch')
+sql INSERT INTO note(id, _scope, text) VALUES ('n1', 'b1', 'first')
+
+client ann as public
+connect ann /boards/b1
+
+# Under `hold`, a keystroke's mutation is served and its reply waits; a click
+# that runs a mutation and then navigates queues both behind it.
+hold ann
+input ann textarea[aria-label="Note n1"] "first!"
+assert requests ann == 1
+click ann main button:nth-of-type(1)
+assert requests ann == 0
+
+# `release` delivers the reply and drains the queue: the second mutation,
+# then the summary route's load, last.
+release ann
+assert requests ann == 2
+stats ann
+dom ann
+assert ssr_parity ann
+
+# A `call` with a keystroke mutation queued behind it resolves when the queue
+# drains, so the count the handler copies includes the action's write.
+connect ann /boards/b1
+hold ann
+click ann main button:nth-of-type(2)
+assert requests ann == 1
+input ann textarea[aria-label="Note n1"] "first!!"
+assert requests ann == 0
+release ann
+assert requests ann == 1
+dom ann
+quit

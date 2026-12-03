@@ -7,11 +7,13 @@ connect alice /login -> redirect / -> ok
 stats alice: statements=5 requests=2 wire_up=0 wire_down=1223 dom_ops=53 renders=1
 connect anon /login -> ok
 assert statements anon == 0 -> ok
+connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert statements alice == 9 -> ok
+assert statements alice == 10 -> ok
 mutate writer UpdateBlockText -> ok
 assert statements writer == 9 -> ok
 mutate writer SplitBlock -> ok
 assert statements writer == 10 -> ok
-mutate writer ArchiveScreenplay -> ok
-assert statements writer == 9 -> ok
+assert statements alice == 9 -> ok
 connect alice / -> ok
 assert statements alice == 5 -> ok

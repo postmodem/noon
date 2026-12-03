@@ -217,8 +217,11 @@ export class SimElement extends SimNode {
       },
       ...payload,
     };
+    // Listeners start in order without waiting for each other, as in a
+    // browser; the returned promise settles when every handler has finished.
+    const running = [];
     for (const fn of list) {
-      await fn(ev);
+      running.push(fn(ev));
     }
     if (
       type === "click" &&
@@ -229,12 +232,13 @@ export class SimElement extends SimNode {
       let cur = this.parentNode;
       while (cur) {
         if (cur.tagName === "form") {
-          await cur.dispatchEvent("submit");
+          running.push(cur.dispatchEvent("submit"));
           break;
         }
         cur = cur.parentNode;
       }
     }
+    await Promise.all(running);
   }
 
   cloneNode(deep = false) {

@@ -1,0 +1,26 @@
+connect ann /boards/b1 -> ok
+assert requests ann == 1 -> ok
+assert requests ann == 0 -> ok
+assert requests ann == 2 -> ok
+stats ann: statements=13 requests=2 wire_up=200 wire_down=754 dom_ops=16 renders=1
+dom ann:
+  <main class="n0">
+    <h1>Summary of Launch</h1>
+    <p>added</p>
+    <p>first!</p>
+  </main>
+assert ssr_parity ann -> ok
+connect ann /boards/b1 -> ok
+assert requests ann == 1 -> ok
+assert requests ann == 0 -> ok
+assert requests ann == 1 -> ok
+dom ann:
+  <main class="n0">
+    <h1>Launch</h1>
+    <textarea aria-label="Note 018bcfe5-6800-713c-b544-c6b89fe4fbd2" value="added" />
+    <textarea aria-label="Note 018bcfe5-6800-7932-8dd7-f43c661cbab1" value="posted" />
+    <textarea aria-label="Note n1" value="first!!" />
+    <button type="button">Add and open summary</button>
+    <button type="button">Post and count</button>
+    <span>Seen: 3</span>
+  </main>

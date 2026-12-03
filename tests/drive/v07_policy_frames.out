@@ -1,0 +1,26 @@
+run_seed Demo ok as demo
+connect alice / -> ok
+dom alice:
+  <main class="n0">
+    <p>Mine</p>
+  </main>
+action alice Purge -> ok
+reply alice: {"status":"ok","value":null,"frames":[{"s":1,"k":null,"all":[["cf013a0e-fdb3-5ee0-b388-cb587b0641c9"],["Mine"]]}]}
+action alice RenameOrFail -> ok (Err)
+reply alice: {"status":"ok","value":{"__tag":"Err","value":"Refused"},"frames":[{"s":1,"k":null,"u":[["cf013a0e-fdb3-5ee0-b388-cb587b0641c9"],["Renamed"]]}]}
+connect trapper / -> ok
+mutate trapper SetWeight -> error
+reply trapper: {"status":"error","message":"DivByZero"}
+connect trapper / -> ok
+dom trapper:
+  <main class="n0">
+    <p>Renamed</p>
+  </main>
+connect climber / -> ok
+mutate climber PromoteAndCreate -> ok
+reply climber: {"status":"ok","viewer":["018bcfe5-6800-7932-8dd7-f43c661cbab1",1]}
+mutate climber PromoteAndCreate -> denied
+reply climber: {"status":"denied"}
+connect leaver /docs/cf013a0e-fdb3-5ee0-b388-cb587b0641c9 -> ok
+action leaver Leave -> ok
+reply leaver: {"status":"ok","value":null,"route":"not_found"}

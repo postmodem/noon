@@ -96,6 +96,93 @@ pub struct RouteSlice {
     pub candidates: Option<(String, Vec<SliceBind>)>,
     /// A read policy with residuals, decided per row in JavaScript.
     pub residual: Option<SliceResidual>,
+    /// A row slice's statement restricted to one row (`t.id = ?`, bound
+    /// after `binds`) without its order.
+    pub point_sql: Option<String>,
+    /// How the slice is kept current after a write.
+    pub maintenance: Maintenance,
+}
+
+/// A route slice's maintenance class.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Maintenance {
+    /// Changes route by key and pushed predicate alone.
+    Keyed { key: Option<String> },
+    /// Changes to the slice's own table route by key and predicate with a
+    /// read decision per routed image; a write to a table in `requery_on`
+    /// re-runs the slice.
+    PolicyKeyed {
+        key: Option<String>,
+        requery_on: Vec<String>,
+    },
+    /// A count re-run after a write to a table in `on`.
+    Requery { on: Vec<String> },
+}
+
+impl Maintenance {
+    /// The tables whose writes re-run the slice.
+    pub fn requery_on(&self) -> &[String] {
+        match self {
+            Maintenance::Keyed { .. } => &[],
+            Maintenance::PolicyKeyed { requery_on, .. } => requery_on,
+            Maintenance::Requery { on } => on,
+        }
+    }
+}
+
+impl std::fmt::Display for Maintenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keyed = |key: &Option<String>| match key {
+            Some(k) => format!("keyed ({k})"),
+            None => "keyed".to_string(),
+        };
+        match self {
+            Maintenance::Keyed { key } => write!(f, "{}", keyed(key)),
+            Maintenance::PolicyKeyed { key, requery_on } => {
+                write!(f, "{}, policy point check", keyed(key))?;
+                if !requery_on.is_empty() {
+                    write!(f, "; requery on write to {}", requery_on.join(", "))?;
+                }
+                Ok(())
+            }
+            Maintenance::Requery { .. } => write!(f, "requery"),
+        }
+    }
+}
+
+/// The maintenance class of `slice` on its route.
+fn maintenance_of(tir: &TirProgram, slice: &RouteSlice) -> Maintenance {
+    let deps: Vec<String> = slice_read_policy_deps(tir, slice).into_iter().collect();
+    match &slice.kind {
+        RouteSliceKind::Count { .. } => {
+            let mut on: BTreeSet<String> = deps.into_iter().collect();
+            on.insert(slice.table_name.clone());
+            on.extend(slice.joined_tags.iter().cloned());
+            on.extend(slice.joined_components.iter().map(|(c, _)| c.clone()));
+            Maintenance::Requery {
+                on: on.into_iter().collect(),
+            }
+        }
+        RouteSliceKind::Rows => {
+            let scoped =
+                matches!(slice.table, TableRef::Entity(e) if tir.entities[e].scope.is_some());
+            let key = if slice.pk_param.is_some() {
+                Some("id".to_string())
+            } else if scoped && slice.scope_binding.is_some() {
+                Some("_scope".to_string())
+            } else {
+                None
+            };
+            if slice.candidates.is_some() || slice.policy_fallback {
+                Maintenance::PolicyKeyed {
+                    key,
+                    requery_on: deps,
+                }
+            } else {
+                Maintenance::Keyed { key }
+            }
+        }
+    }
 }
 
 /// A slice's read policy with residuals: the statement selects the columns
@@ -1973,8 +2060,9 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     index_warnings.sort();
     index_warnings.dedup();
 
-    for slice in &slices {
+    for slice in &mut slices {
         read_rev_deps.extend(slice_read_policy_deps(tir, slice));
+        slice.maintenance = maintenance_of(tir, slice);
     }
 
     RoutePlan {
@@ -2337,9 +2425,16 @@ fn build_table_slice(
             binds.push(SliceBind::Policy(b));
         }
     }
+    // A slice bound by primary key already selects one row.
+    let point_sql = (pk_param.is_none()).then(|| {
+        let mut parts = where_parts.clone();
+        parts.push("t.id = ?".to_string());
+        format!("{sql} WHERE {}", parts.join(" AND "))
+    });
     if !where_parts.is_empty() {
         sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
     }
+    let point_sql = point_sql.or_else(|| Some(sql.clone()));
 
     if pk_param.is_none() {
         let ends_with_id = order_by.last().is_some_and(|(c, _, _)| c == "id");
@@ -2431,6 +2526,8 @@ fn build_table_slice(
         policy_index_gaps,
         candidates,
         residual,
+        point_sql,
+        maintenance: Maintenance::Keyed { key: None },
     }
 }
 
@@ -2610,6 +2707,8 @@ fn build_count_slice(
         policy_index_gaps,
         candidates,
         residual: None,
+        point_sql: None,
+        maintenance: Maintenance::Requery { on: Vec::new() },
     }
 }
 

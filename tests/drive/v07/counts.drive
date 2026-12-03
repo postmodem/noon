@@ -22,14 +22,23 @@ connect anon /login
 assert statements anon == 0
 
 # Mutations: BEGIN IMMEDIATE, the viewer statement, the client row,
-# SAVEPOINT, the body, RELEASE, the client row upsert, COMMIT.
-# `writer` is on no route, so no snapshot follows the reply.
+# SAVEPOINT, the body, RELEASE, the client row upsert, COMMIT. A writer on
+# the route gets its rows in the reply and sends no snapshot request.
+connect alice /scripts/$demo.script
+input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
+assert statements alice == 9
+click alice section article:nth-of-type(1) button
+assert statements alice == 10
+
+# `writer` is on no route, so its replies carry no frames.
 mutate writer UpdateBlockText {"block": "$demo.b2", "text": "Sunlight hits the counter."}
 assert statements writer == 9
 mutate writer SplitBlock {"block": "$demo.b1", "offset": 4, "new_id": "0190f000-0000-7000-8000-0000000000a1", "new_order_key": "a0V"}
 assert statements writer == 10
-mutate writer ArchiveScreenplay {"script": "$demo.script"}
-assert statements writer == 9
+
+# The archive click.
+click alice header button:nth-of-type(1)
+assert statements alice == 9
 
 # Past the renewal threshold the viewer statement is followed by the
 # sliding-expiry UPDATE, outside the read transaction.

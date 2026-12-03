@@ -18,7 +18,16 @@ export class DriveError extends Error {}
 const STEP_COUNTERS = ["statements", "requests", "wire_up", "wire_down", "dom_ops", "renders"];
 
 // Lines that read the previous step's counters instead of starting a new step.
-const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "tags", "derive_stats"]);
+const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+
+// A promise with its resolve function.
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 function bodyBytes(body) {
   if (body === undefined || body === null) return 0;
@@ -54,8 +63,11 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     return { statements: 0, requests: 0, wire_up: 0, wire_down: 0 };
   }
 
-  // Sends one HTTP request for `client`, counting it in the client's current step.
-  async function send(client, req) {
+  // Sends one HTTP request for `client` and returns its response once
+  // delivered. The request and its statements count in the step that sends
+  // it; while the client is held, the response is delivered at `release`, and
+  // its bytes and cookies count and apply in the step that delivers it.
+  async function send(client, req, { holdable = true } = {}) {
     const step = client.step;
     step.requests += 1;
     step.wire_up += bodyBytes(req.body);
@@ -67,8 +79,77 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     } finally {
       servingStep = outer;
     }
-    step.wire_down += bodyBytes(res.body);
+    if (holdable && client.holding) {
+      await new Promise((resolve) => {
+        client.heldReplies.push(resolve);
+        client.heldSignal.resolve();
+      });
+    }
+    client.step.wire_down += bodyBytes(res.body);
+    if (req.url === "/_noon/mutate" || req.url === "/_noon/action") client.lastReply = res.body;
+    applySetCookie(client, res.headers["set-cookie"]);
     return res;
+  }
+
+  // Sends a JSON POST for `client` and returns the parsed reply.
+  async function post(client, url, envelope) {
+    const res = await send(client, {
+      method: "POST",
+      url,
+      headers: {
+        "content-type": "application/json",
+        "x-noon-request": "1",
+        cookie: cookieHeader(client),
+      },
+      body: JSON.stringify(envelope),
+    });
+    return JSON.parse(res.body);
+  }
+
+  // Lets every handler run until it finishes or waits on a reply.
+  function settle() {
+    return new Promise((resolve) => setImmediate(resolve));
+  }
+
+  // Serves the client's queue between handler runs until the queue is empty
+  // and no handler can make progress, or the request in flight has a held
+  // reply.
+  async function drain(client) {
+    for (;;) {
+      await settle();
+      if (client.serving) {
+        const serving = client.serving;
+        const r = await Promise.race([
+          serving.then(() => "done"),
+          client.heldSignal.promise.then(() => "held"),
+        ]);
+        if (r === "held") break;
+        if (client.serving === serving) client.serving = null;
+        continue;
+      }
+      if (client.session.queue.length === 0) break;
+      const serving = client.session.serveNext();
+      serving.catch(() => {});
+      client.serving = serving;
+    }
+    if (client.handlerErrors.length > 0) throw client.handlerErrors.shift();
+  }
+
+  // Drains the client's queue after a drive command queued `request`; returns
+  // the request's reply, or null when it was not delivered in this step.
+  async function queued(client, request) {
+    let reply = null;
+    request.then((r) => {
+      reply = r;
+    });
+    await drain(client);
+    return reply;
+  }
+
+  // Starts a drive input's event dispatch; handlers that stay suspended on a
+  // held reply resume in a later step.
+  function startDispatch(client, dispatch) {
+    dispatch.catch((err) => client.handlerErrors.push(err));
   }
 
   function stepCounters(client) {
@@ -191,32 +272,6 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     cookies.set("noon_session", token);
   }
 
-  async function refreshClient(client) {
-    if (!client.path) return { status: client.lastStatus, redirects: [] };
-    const res = await send(client, {
-      method: "GET",
-      url: client.path,
-      headers: {
-        accept: "application/vnd.noon+json",
-        cookie: cookieHeader(client),
-      },
-    });
-    applySetCookie(client, res.headers["set-cookie"]);
-    const data = JSON.parse(res.body);
-    if (data.status === "redirect" && data.location) {
-      const conn = await client.connectPath(data.location);
-      return { status: conn.status, redirects: [data.location, ...conn.redirects] };
-    }
-    client.lastStatus = data.status;
-    if (data.status === "ok") {
-      client.store.applyWireSnapshot(data);
-    } else {
-      client.store.awaitingSessionSync = false;
-      client.mountNotFound();
-    }
-    return { status: client.lastStatus, redirects: [] };
-  }
-
   const lines = scriptText.split(/\r?\n/);
   for (let lineNo = 0; lineNo < lines.length; lineNo++) {
     const raw = strTrim(lines[lineNo]);
@@ -333,9 +388,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const client = {
         name,
         user: who,
-        clientId: `client_${name}`,
         clientSeq: 0,
-        nextMutationId: 1,
         cookies,
         doc,
         path: null,
@@ -344,128 +397,34 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         rng,
         mounted: null,
         mountNotFound: () => {},
-        hostObj: null,
         step: newStep(),
         renders: 0,
-        rotateClientId() {
-          client.clientSeq += 1;
-          client.clientId = `client_${client.name}_${client.clientSeq}`;
-          client.nextMutationId = 1;
-        },
-        async dispatchMutation(mutName, args, overrides = {}) {
-          const clientId = overrides.client_id ?? client.clientId;
-          const mutationId =
-            overrides.mutation_id !== undefined
-              ? overrides.mutation_id
-              : client.nextMutationId++;
-          const schemaVersion = overrides.schema_version ?? app.schemaVersion;
-          const res = await send(client, {
-            method: "POST",
-            url: "/_noon/mutate",
-            headers: {
-              "content-type": "application/json",
-              "x-noon-request": "1",
-              cookie: cookieHeader(client),
-            },
-            body: JSON.stringify({
-              client_id: clientId,
-              mutation_id: mutationId,
-              schema_version: schemaVersion,
-              mutation: mutName,
-              args,
-            }),
-          });
-          applySetCookie(client, res.headers["set-cookie"]);
-          const parsed = JSON.parse(res.body);
-          if (parsed.status === "ok" && client.path) {
-            client.store.resetStepStats();
-            await refreshClient(client);
-          }
-          return parsed;
-        },
-        async dispatchAction(actionName, args, inv) {
-          const startGen = client.hostObj ? client.hostObj.routeGeneration : 0;
-          client.store.beginAction(actionName);
-          try {
-            const res = await send(client, {
-              method: "POST",
-              url: "/_noon/action",
-              headers: {
-                "content-type": "application/json",
-                "x-noon-request": "1",
-                cookie: cookieHeader(client),
-              },
-              body: JSON.stringify({
-                schema_version: app.schemaVersion,
-                action: actionName,
-                args,
-              }),
-            });
-            applySetCookie(client, res.headers["set-cookie"]);
-            const data = JSON.parse(res.body);
-            if (data.status !== "ok") {
-              throw clientMod.__NOON_CANCEL;
-            }
-            if (inv) inv.calledAction = true;
-            if (data.session_changed) {
-              if (inv) inv.sessionChanged = true;
-              client.store.resetAll();
-              client.rotateClientId();
-              if (client.hostObj && client.hostObj.routeGeneration !== startGen) {
-                await refreshClient(client);
-                throw clientMod.__NOON_CANCEL;
-              }
-            } else if (client.hostObj && client.hostObj.routeGeneration !== startGen) {
-              throw clientMod.__NOON_CANCEL;
-            }
-            return data.value;
-          } finally {
-            client.store.endAction(actionName);
-          }
-        },
-        async dispatchActionRaw(actionName, args) {
-          const res = await send(client, {
-            method: "POST",
-            url: "/_noon/action",
-            headers: {
-              "content-type": "application/json",
-              "x-noon-request": "1",
-              cookie: cookieHeader(client),
-            },
-            body: JSON.stringify({
-              schema_version: app.schemaVersion,
-              action: actionName,
-              args,
-            }),
-          });
-          applySetCookie(client, res.headers["set-cookie"]);
-          const data = JSON.parse(res.body);
-          if (data.status === "ok" && data.session_changed) {
-            client.store.resetAll();
-            client.rotateClientId();
-          }
-          if (data.status === "ok" && client.path) {
-            client.store.resetStepStats();
-            await refreshClient(client);
-          }
-          return data;
-        },
-        async navigate(path) {
-          if (client.hostObj) client.hostObj.routeGeneration += 1;
-          await client.connectPath(path);
-        },
-        async connectPath(path) {
+        // `hold`: replies to this client's requests wait for `release`
+        holding: false,
+        heldReplies: [],
+        heldSignal: deferred(),
+        // The queue item being served, as a promise
+        serving: null,
+        handlerErrors: [],
+        session: null,
+        // Loads `path` as a new page, following redirects: SSR, a fresh store,
+        // and the route mounted on it. Requests of a page load the user starts
+        // (`connect`) are not held.
+        async connectPath(path, { holdable = true } = {}) {
           let curPath = path;
           const redirects = [];
           let ssrRes = null;
           for (let hop = 0; hop < 8; hop++) {
             client.path = curPath;
-            ssrRes = await send(client, {
-              method: "GET",
-              url: curPath,
-              headers: { cookie: cookieHeader(client) },
-            });
-            applySetCookie(client, ssrRes.headers["set-cookie"]);
+            ssrRes = await send(
+              client,
+              {
+                method: "GET",
+                url: curPath,
+                headers: { cookie: cookieHeader(client) },
+              },
+              { holdable }
+            );
             if (ssrRes.status === 302 && ssrRes.headers["location"]) {
               curPath = ssrRes.headers["location"];
               redirects.push(curPath);
@@ -482,27 +441,29 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           client.lastStatus = init.status;
           client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
+          client.session.store = client.store;
+          client.session.path = client.path;
           if (init.status === "ok") {
             client.store.applyWireSnapshot(init);
           }
+          const session = client.session;
           const clientHost = {
-            routeGeneration: client.hostObj ? client.hostObj.routeGeneration : 0,
             clock: host.clock,
             rng: client.rng,
             doc: client.doc,
-            dispatchMutation: (mName, args) => client.dispatchMutation(mName, args),
-            dispatchAction: (aName, args, inv) => client.dispatchAction(aName, args, inv),
-            refreshRoute: () => refreshClient(client),
-            navigate: (p) => client.navigate(p),
+            dispatchMutation: (mName, args) => session.run(mName, args),
+            dispatchAction: (aName, args) => session.call(aName, args),
+            navigate: (p) => session.navigate(p),
             countRender: () => {
               client.renders += 1;
             },
           };
-          client.hostObj = clientHost;
-          client.mounted = clientMod.mountRoute(client.doc.body, client.store, clientHost, init);
+          const store = client.store;
+          client.mounted = clientMod.mountRoute(client.doc.body, store, clientHost, init);
           client.mountNotFound = () => {
+            client.mounted.unmount();
             client.doc.body.childNodes = [];
-            clientMod.mountRoute(client.doc.body, client.store, clientHost, {
+            client.mounted = clientMod.mountRoute(client.doc.body, store, clientHost, {
               ...init,
               status: "not_found",
               slices: {},
@@ -512,13 +473,45 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           return { status: init.status, redirects };
         },
       };
+      client.session = clientMod.createSession(
+        client.store,
+        {
+          mutate: (envelope) => post(client, "/_noon/mutate", envelope),
+          action: (envelope) => post(client, "/_noon/action", envelope),
+          async snapshot(path) {
+            const res = await send(client, {
+              method: "GET",
+              url: path,
+              headers: {
+                accept: "application/vnd.noon+json",
+                cookie: cookieHeader(client),
+              },
+            });
+            const data = JSON.parse(res.body);
+            if (data.status !== "redirect") client.lastStatus = data.status;
+            return data;
+          },
+          navigate: (path) => client.connectPath(path),
+          notFound: () => client.mountNotFound(),
+        },
+        {
+          schemaVersion: app.schemaVersion,
+          path: null,
+          clientId: `client_${name}`,
+          newClientId: () => {
+            client.clientSeq += 1;
+            return `client_${name}_${client.clientSeq}`;
+          },
+        }
+      );
       clients.set(name, client);
     } else if (cmd === "connect") {
       const expanded = expandBindings(rest, false, lineNo);
       const m = /^(\S+)\s+(\S+)$/.exec(expanded);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`connect <name> <path>\``);
       const client = getClient(m[1]);
-      const { status, redirects } = await client.connectPath(m[2]);
+      client.session.reset(client.store, m[2]);
+      const { status, redirects } = await client.connectPath(m[2], { holdable: false });
       const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
       process.stdout.write(`connect ${m[1]} ${m[2]} -> ${chain.join(" -> ")}\n`);
     } else if (cmd === "click" || cmd === "focus" || cmd === "submit") {
@@ -530,7 +523,8 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: ${cmd} ${cname}: no element matches \`${sel}\``);
       client.store.resetStepStats();
-      await el.dispatchEvent(cmd);
+      startDispatch(client, el.dispatchEvent(cmd));
+      await drain(client);
     } else if (cmd === "input") {
       // input <name> <selector> "<text>"
       const m = /^(\S+)\s+(.+?)\s+"((?:[^"\\]|\\.)*)"$/.exec(rest);
@@ -548,7 +542,8 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       if (!el) throw new Error(`line ${lineNo + 1}: input ${cname}: no element matches \`${sel}\``);
       client.store.resetStepStats();
       el.setValueAsUser(text);
-      await el.dispatchEvent("input", { target: el });
+      startDispatch(client, el.dispatchEvent("input", { target: el }));
+      await drain(client);
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]
       const m = /^(\S+)\s+(\S+)\s+(\{[\s\S]*?\})(.*)$/.exec(rest);
@@ -569,10 +564,14 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           overrides[k] = k === "mutation_id" ? Number(v) : v;
         }
       }
-      const res = await client.dispatchMutation(mutName, args, overrides);
-      let label = res.status;
-      if (res.idempotent) label = "ok (idempotent)";
-      else if (res.already_applied) label = "ok (already_applied)";
+      client.store.resetStepStats();
+      const res = await queued(client, client.session.mutateRaw(mutName, args, overrides));
+      let label = "held";
+      if (res) {
+        label = res.status;
+        if (res.idempotent) label = "ok (idempotent)";
+        else if (res.already_applied) label = "ok (already_applied)";
+      }
       process.stdout.write(`mutate ${cname} ${mutName} -> ${label}\n`);
     } else if (cmd === "action") {
       // action <name> <ActionName> [<json>]
@@ -584,19 +583,37 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const jsonStr = rawJsonStr ? expandBindings(rawJsonStr, true, lineNo) : "";
       const client = getClient(cname);
       const args = jsonStr ? JSON.parse(jsonStr) : {};
-      const res = await client.dispatchActionRaw(actName, args);
-      let label = res.status;
-      if (res.status === "ok" && res.value && typeof res.value === "object") {
-        if (res.value.__tag === "Ok") label = "ok (Ok)";
-        else if (res.value.__tag === "Err") label = "ok (Err)";
+      client.store.resetStepStats();
+      const res = await queued(client, client.session.actionRaw(actName, args));
+      let label = "held";
+      if (res) {
+        label = res.status;
+        if (res.status === "ok" && res.value && typeof res.value === "object") {
+          if (res.value.__tag === "Ok") label = "ok (Ok)";
+          else if (res.value.__tag === "Err") label = "ok (Err)";
+        }
       }
       process.stdout.write(`action ${cname} ${actName} -> ${label}\n`);
     } else if (cmd === "refresh") {
       const client = getClient(rest);
       client.store.resetStepStats();
-      const { status, redirects } = await refreshClient(client);
-      const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
-      process.stdout.write(`refresh ${rest} -> ${chain.join(" -> ")}\n`);
+      let label = "held";
+      if (!client.path) {
+        label = String(client.lastStatus);
+      } else {
+        const res = await queued(client, client.session.loadSnapshot());
+        if (res) label = res.redirects.map((r) => `redirect ${r}`).concat([res.status]).join(" -> ");
+      }
+      process.stdout.write(`refresh ${rest} -> ${label}\n`);
+    } else if (cmd === "hold") {
+      getClient(rest).holding = true;
+    } else if (cmd === "release") {
+      const client = getClient(rest);
+      client.store.resetStepStats();
+      client.holding = false;
+      client.heldSignal = deferred();
+      for (const deliver of client.heldReplies.splice(0)) deliver();
+      await drain(client);
     } else if (cmd === "dom") {
       const client = getClient(rest);
       process.stdout.write(`dom ${rest}:\n${serializeSimDOM(client.doc.body, 1)}\n`);
@@ -614,6 +631,13 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       process.stdout.write(
         `derive_stats ${m[1]} ${m[2]}: recomputations=${st.recomputations} deltas=${st.deltas}\n`
       );
+    } else if (cmd === "reply") {
+      // reply <name>: the body of the client's last mutation or action response
+      const m = /^(\S+)$/.exec(rest);
+      if (!m) throw new Error(`line ${lineNo + 1}: expected \`reply <name>\``);
+      const body = getClient(m[1]).lastReply;
+      const text = body === undefined ? "none" : typeof body === "string" ? body : Buffer.from(body).toString("utf8");
+      process.stdout.write(`reply ${m[1]}: ${text}\n`);
     } else if (cmd === "stats") {
       const m = /^(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`stats <name>\``);

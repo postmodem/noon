@@ -7,6 +7,7 @@ mod link;
 mod nir_js;
 #[cfg(test)]
 mod oracle;
+mod reply;
 mod server;
 mod ssr;
 mod stmts;
@@ -913,7 +914,7 @@ fn temp_bundle_dir(kind: &str) -> PathBuf {
 }
 
 #[cfg(test)]
-mod server_plan_tests {
+pub(crate) mod server_plan_tests {
     use crate::nir::OwnerKind;
     use std::path::Path;
 

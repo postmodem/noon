@@ -25,6 +25,7 @@ mod plan;
 mod policy_sql;
 mod regex_vm;
 mod rir;
+mod routing;
 mod sha256;
 mod source;
 mod sql_pred;

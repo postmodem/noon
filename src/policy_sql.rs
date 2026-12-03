@@ -1150,6 +1150,17 @@ pub fn cols_read(b: &SqlB, r: RowRef) -> BTreeSet<String> {
     out
 }
 
+/// Whether an expression reads a viewer column other than `id`.
+pub fn reads_viewer_cols(b: &SqlB) -> bool {
+    let mut found = false;
+    walk_terms(b, &mut |t| {
+        if matches!(t, Term::ViewerCol(..)) {
+            found = true;
+        }
+    });
+    found
+}
+
 fn reads_cols_other_than_id(b: &SqlB, r: RowRef) -> bool {
     cols_read(b, r).iter().any(|c| c != "id")
 }

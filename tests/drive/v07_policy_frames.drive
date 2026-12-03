@@ -1,0 +1,44 @@
+seed 7
+clock 1700000000000
+
+run_seed Demo as demo
+
+client alice as $demo.alice
+client trapper as $demo.alice
+client climber as $demo.alice
+
+# A server action deletes, under server authority, a document Alice cannot
+# read while she is on the policy-filtered list: her reply never names it.
+connect alice /
+dom alice
+action alice Purge {"doc_id": "$demo.theirs"}
+reply alice
+
+# An action that writes a synced row and returns `Err(…)` still carries the
+# row's frame.
+action alice RenameOrFail {"doc": "$demo.mine", "title": "Renamed"}
+reply alice
+
+# The routed row's new image makes the residual read policy trap: the request
+# fails with the trap and commits nothing.
+connect trapper /
+mutate trapper SetWeight {"doc": "$demo.mine", "title": "Changed", "weight": 0}
+reply trapper
+connect trapper /
+dom trapper
+
+# The viewer's own row changes first; the insert check that reads the viewer
+# column sees the new value, so the first insert is allowed and the second
+# is denied.
+connect climber /
+mutate climber PromoteAndCreate {"me": "$demo.alice", "level": 1, "id": "0190f000-0000-7000-8000-0000000000d1", "title": "New"}
+reply climber
+mutate climber PromoteAndCreate {"me": "$demo.alice", "level": 0, "id": "0190f000-0000-7000-8000-0000000000d2", "title": "Newer"}
+reply climber
+
+# A write that revokes the guard of the writer's route: the reply says the
+# route is not found and carries no frames.
+client leaver as $demo.alice
+connect leaver /docs/$demo.mine
+action leaver Leave {"member_id": "$demo.membership"}
+reply leaver

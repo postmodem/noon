@@ -1,0 +1,40 @@
+run_seed DemoScreenplay ok as demo
+connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert requests alice == 1 -> ok
+assert requests alice == 0 -> ok
+assert requests alice == 2 -> ok
+stats alice: statements=18 requests=2 wire_up=465 wire_down=447 dom_ops=97 renders=6
+dom alice:
+  <main class="n24 n76 n49 n5 n18 n29 n85">
+    <header class="n25 n76 n0 n43 n70 n53 n59 n63 n8 n10 n89">
+      <div class="n25 n39 n0">
+        <h1 class="n33 n37">High Noon</h1>
+        <span class="n31 n19">1 scenes, 2 blocks</span>
+      </div>
+      <div class="n25 n40 n0">
+        <span class="n31 n19">Alice</span>
+        <span class="n31 n36 n12 n69 n52 n61 n65 n7 n20">Saved</span>
+        <button class="n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Archive</button>
+        <button class="n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Sign out</button>
+      </div>
+    </header>
+    <div class="n25 n76 n26">
+      <aside class="n24 n77 n41 n73 n8 n13 n89">
+        <h2 class="n31 n37 n19">SCENES</h2>
+        <button class="n76 n1 n32 n12 n71 n54 n61 n65 n3 n19 n83 n84" type="button">INT. CAFE - DAY</button>
+      </aside>
+      <section class="n24 n26 n72 n0">
+        <div class="n24 n76 n48 n23 n8 n14 n12 n28 n30 n44 n67 n62 n51 n56 n91 n90 n88 n87">
+          <article class="n24 n76 n12 n3 n75 n38 n68 n50 n16 n86">
+            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n27 n35 n3 n17 n15 n82 n81" value="INT. CAFE - DAY" />
+            <button class="n2 n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Split</button>
+          </article>
+          <article class="n24 n76 n12 n3 n50 n86">
+            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n27 n35 n3 n17 n15 n82 n81" value="Sun" />
+            <button class="n2 n3 n19 n31 n12 n71 n54 n61 n65 n83 n84 n79 n89" type="button">Split</button>
+          </article>
+        </div>
+      </section>
+    </div>
+  </main>
+assert ssr_parity alice -> ok

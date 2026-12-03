@@ -35,8 +35,8 @@ INT. NIGHT</button>
     </div>
   </main>
 assert ssr_parity alice -> ok
-stats alice: statements=15 requests=2 wire_up=188 wire_down=531 dom_ops=97 renders=6
-assert wire_up alice == 188 -> ok
+stats alice: statements=9 requests=1 wire_up=243 wire_down=166 dom_ops=97 renders=6
+assert wire_up alice == 243 -> ok
 connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 dom bob:
   <main class="n24 n76 n49 n5 n18 n29 n85">

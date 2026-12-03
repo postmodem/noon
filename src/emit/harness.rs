@@ -714,7 +714,6 @@ const __store = {
 };
 const __ctx = {
   store: __store,
-  inv: null,
   get instant() { return __take("now", []); },
   host: {
     dispatchMutation: async (m, a) => __take("enqueue:" + m, [a]),

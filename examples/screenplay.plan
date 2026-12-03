@@ -2,7 +2,7 @@ schema_version: 05cd4028eaaf7937
 tables: 1 scopes, 4 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 viewer wire: [id, email, display_name]
-statement table: 47 statements
+statement table: 48 statements
 
 server actions (5):
   - ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> (policy: Viewer) [Password, Session]
@@ -13,6 +13,7 @@ server actions (5):
       3. UPDATE user SET password_hash = ? WHERE id = ?
     args wire: [current_password: String, new_password: String]
     writes: AuditLog (insert: actor, event, created_at), User (update: password_hash)
+    routes: none
   - CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError> (policy: Viewer)
     statements: at most 6 (viewer 1, transaction at most 2, body at most 3)
     body:
@@ -21,6 +22,11 @@ server actions (5):
       3. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
     args wire: [title: String]
     writes: AuditLog (insert: actor, event, created_at), Membership (insert: screenplay, user, role), Screenplay (insert: title, updated_at)
+    routes:
+      / slice 1 Screenplay: keyed, policy point check; requery on write to Membership (+1 statement on write)
+        frame wire: [id, title]
+      /scripts/:script slice 1 Screenplay + Archived: keyed (id)
+        frame wire: [id, title, updated_at, has_Archived]
   - Login(email: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
     statements: at most 8 (viewer 1, transaction at most 5, body at most 2)
     body:
@@ -28,11 +34,13 @@ server actions (5):
       2. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
     args wire: [email: String, password: String]
     writes: AuditLog (insert: actor, event, created_at)
+    routes: none
   - Logout -> Unit (policy: Viewer) [Session]
     statements: 4 (viewer 1, transaction 3)
     body: none
     args wire: []
     writes: none
+    routes: none
   - SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
     statements: at most 9 (viewer 1, transaction at most 5, body at most 3)
     body:
@@ -41,6 +49,7 @@ server actions (5):
       3. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
     args wire: [email: String, display_name: String, password: String]
     writes: AuditLog (insert: actor, event, created_at), User (insert: email, display_name, password_hash)
+    routes: none
 
 mutations (3):
   mutation ArchiveScreenplay(script: Screenplay)
@@ -50,6 +59,9 @@ mutations (3):
       2. INSERT OR IGNORE INTO archived(entity_id) VALUES (?)
     args wire: [script: Id<Screenplay>]
     writes: Archived (insert)
+    routes:
+      /scripts/:script slice 1 Screenplay + Archived: keyed (id)
+        frame wire: [id, title, updated_at, has_Archived]
   mutation SplitBlock(block: Block, offset: Int, new_id: Id<Block>, new_order_key: OrderKey)
     statements: 10 (viewer 1, envelope 6, body 3)
     body:
@@ -58,6 +70,9 @@ mutations (3):
       3. INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES (?, ?, ?, ?, ?, ?)
     args wire: [block: Id<Block>, offset: Int, new_id: Id<Block>, new_order_key: OrderKey]
     writes: Block (insert: order_key, kind, text, updated_at; update: text, updated_at)
+    routes:
+      /scripts/:script slice 2 Block: keyed (_scope)
+        frame wire: [id, order_key, kind, text]
   mutation UpdateBlockText(block: Block, text: String)
     statements: 9 (viewer 1, envelope 6, body 2)
     body:
@@ -65,6 +80,9 @@ mutations (3):
       2. UPDATE block SET text = ?, updated_at = ? WHERE id = ?
     args wire: [block: Id<Block>, text: String]
     writes: Block (update: text, updated_at)
+    routes:
+      /scripts/:script slice 2 Block: keyed (_scope)
+        frame wire: [id, order_key, kind, text]
 
 route / -> WorkspaceHome
   auth gate: unauthenticated -> /login
@@ -77,6 +95,7 @@ route / -> WorkspaceHome
        sql: SELECT t.id, t.title FROM membership AS p1 JOIN screenplay AS t ON t.id = p1.screenplay WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC
        wire: [id, title]
        index: INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)
+       maintenance: keyed, policy point check; requery on write to Membership
   index warnings: 0
 
 route /login -> LoginPage
@@ -102,10 +121,12 @@ route /scripts/:script -> ScriptWorkspace
        sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
        wire: [id, title, updated_at, has_Archived]
        index: PRIMARY KEY (screenplay.id)
+       maintenance: keyed (id)
     2. Block
        sql: SELECT t.id, t.order_key, t.kind, t.text FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
        index: INDEX idx_block_by_script_order (seek + ordered)
+       maintenance: keyed (_scope)
   index warnings: 0
 
 route /signup -> SignUpPage

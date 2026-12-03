@@ -233,7 +233,8 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   / `navigate`.
 - `mutation Name[(params...)] [-> Type] ... end`: `PascalCase` pure
   deterministic synced write operation (dispatched with `run Name` or
-  `run Name(args...)`).
+  `run Name(args...)`). `run` queues the mutation and returns at once; it has
+  no result in handlers, and no handler code observes the reply.
   - Operations: `Table.get(id)`, `Table.get!(id)`,
     `spawn T(id: ..., ..., scope: sc)`, `target.update(...)`,
     `target.add(Tag)`, `target.add(Comp(...))`, `target.remove(CompOrTag)`,
@@ -247,8 +248,10 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 - `server action Name[(params...)] -> RetType ... end`: `PascalCase`
   server-only RPC invoked from event handlers and `client def`s via
   `call Name` / `call Name(args...)` (result is must-use when `Result<T, E>`).
-  `Name.pending? -> Bool` tracks in-flight calls in views, compute derives, and
-  handlers.
+  `call` resolves after the action's confirmed writes are applied to the
+  client, so code after it sees them. `Name.pending? -> Bool` is true from the
+  call until then, in views, compute derives, and handlers. `navigate` runs
+  after every request issued before it has its reply.
   - Requires a top-level `policy Name` using `Action::Call` only. Synced
     entity/scope parameters resolve with `Action::Read` (`NotFound` on missing
     or denied) before evaluating `Action::Call` (`Denied` on policy failure).
@@ -438,14 +441,22 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     selected columns (`id` first), `has_<Tag>` per joined tag, and per joined
     component `has_<Component>` followed by `<Component>.<column>` for each
     column read; a count slice prints `[count]`.
+  - Each slice's `maintenance:` line prints how it is kept current after a
+    write: `keyed (<key>)` (`_scope` or `id`) or `keyed`; `keyed[ (<key>)],
+    policy point check` for a slice filtered by a read policy, followed by
+    `; requery on write to <Table>, …` for the other tables that policy
+    reads; `requery` for a count.
   - Mutations (sorted by name) and server actions list their numbered body
     statements (including the `SELECT` of each table a `.despawn` cascades
     to), `args wire:` (each parameter with its wire type, rows as
     `Id<Table>`), and `writes:` (each table with its operations and assigned
     columns, `stamped` columns included, and `cascade delete` for tables a
-    delete cascades to). A server action's `transaction` part counts
-    `BEGIN IMMEDIATE`, `COMMIT`, the session check after a suspension, and
-    its `Session.*` statements.
+    delete cascades to), then `routes:` (`none`, or each route slice its
+    writes route to as `<path> slice <n> <name>: <maintenance class>`, with
+    ` (+1 statement on write)` when the write re-runs the slice, and on the
+    next line `frame wire:` with the columns its frames carry). A server
+    action's `transaction` part counts `BEGIN IMMEDIATE`, `COMMIT`, the
+    session check after a suspension, and its `Session.*` statements.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
 - `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22.16+

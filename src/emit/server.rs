@@ -352,7 +352,7 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
-    fn slice_bind_js(&self, b: &SliceBind, scope_js: &str) -> String {
+    pub(super) fn slice_bind_js(&self, b: &SliceBind, scope_js: &str) -> String {
         match b {
             SliceBind::PkParam(p) => format!("matched.params[{p:?}]"),
             SliceBind::Scope => scope_js.to_string(),
@@ -552,11 +552,17 @@ impl<'a> JsEmitter<'a> {
 
     /// The point check of a route parameter's read policy: `ok` (and, when
     /// slices bind its columns, the row as `__param_<p>`).
-    fn route_guard_js(&mut self, t: TableRef, p: &str, need_row: bool, ind: &str) -> String {
+    pub(super) fn route_guard_js(
+        &mut self,
+        t: TableRef,
+        p: &str,
+        need_row: bool,
+        ind: &str,
+        fail: &str,
+    ) -> String {
         let name = self.tir.table_name(t).to_string();
         let tsql = sql_table_name(&name);
         let q = Translator::new(self.tir).question(t, PolicyAction::Read);
-        let fail = "{ __host.sql.exec(__S_COMMIT); return { status: \"not_found\" }; }";
         match q {
             Some(q) if !need_row => {
                 let mut r = policy_sql::Render::new(
@@ -766,7 +772,13 @@ impl<'a> JsEmitter<'a> {
             out.push_str(&format!("    __host.sql.exec({begin});\n    try {{\n"));
             for (p, t) in &guarded {
                 let need_row = rp.slices.iter().any(|s| slice_uses_param_col(s, p));
-                out.push_str(&self.route_guard_js(*t, p, need_row, "      "));
+                out.push_str(&self.route_guard_js(
+                    *t,
+                    p,
+                    need_row,
+                    "      ",
+                    "{ __host.sql.exec(__S_COMMIT); return { status: \"not_found\" }; }",
+                ));
             }
             for (p, t) in &route.params {
                 if !matches!(t, Ty::Scope(_) | Ty::Entity(_)) {
@@ -791,7 +803,7 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    fn emit_slice_load(&mut self, slice: &crate::rir::RouteSlice, k: usize) -> String {
+    pub(super) fn emit_slice_load(&mut self, slice: &crate::rir::RouteSlice, k: usize) -> String {
         let mut out = String::from("      {\n");
         let mut ind = "        ".to_string();
         let mut scope_js = String::new();
@@ -955,7 +967,7 @@ impl<'a> JsEmitter<'a> {
     /// A row slice in the snapshot wire shape: one array per `wire:` column,
     /// filled by position from the positional rows, with tag and component
     /// presence decided per row and component columns `null` when absent.
-    fn emit_rows_slice(
+    pub(super) fn emit_rows_slice(
         &mut self,
         slice: &crate::rir::RouteSlice,
         k: usize,
@@ -1477,15 +1489,25 @@ impl<'a> JsEmitter<'a> {
     /// columns it reads (every column of `subj` when a residual uses the row
     /// whole).
     fn key_deps(&self, kq: &KeyQ, subj: TableRef) -> (BTreeSet<String>, BTreeSet<String>) {
-        match kq {
-            KeyQ::Sql(q) => deps(q),
+        let (mut tables, cols, viewer_cols) = match kq {
+            KeyQ::Sql(q) => {
+                let (t, c) = deps(q);
+                (t, c, policy_sql::reads_viewer_cols(q))
+            }
             KeyQ::Mixed(m) => {
                 let (tables, cols) = m.deps();
                 let cols = cols
                     .unwrap_or_else(|| self.row_cols(subj).into_iter().map(|(c, _)| c).collect());
-                (tables, cols)
+                let viewer = m.atoms().iter().any(policy_sql::reads_viewer_cols)
+                    || m.residuals.iter().any(|r| r.binds.iter().any(|(_, v)| *v));
+                (tables, cols, viewer)
             }
+        };
+        // Answers that read viewer columns change with the viewer's own row.
+        if viewer_cols && let Some(u) = self.tir.auth_user {
+            tables.insert(sql_table_name(&self.tir.entities[u].name));
         }
+        (tables, cols)
     }
 
     fn answer_of(&self, k: &QKey) -> Option<String> {
@@ -1735,6 +1757,7 @@ impl<'a> JsEmitter<'a> {
                     self.record_answer(*k, format!("({ok})"), &q, t);
                 }
             }
+            out.push_str(&self.memo_record_js(t, &keys[..nread], &oks[..nread], name, ind));
         }
         out
     }
@@ -2053,6 +2076,186 @@ impl<'a> JsEmitter<'a> {
         format!("{{ {} }}", parts.join(", "))
     }
 
+    /// The tags and components of `t` whose writes enter the change list.
+    fn synced_members(&self, t: TableRef) -> (Vec<usize>, Vec<usize>) {
+        let tags = (0..self.tir.tags.len())
+            .filter(|&i| {
+                self.tir.tags[i].target == t
+                    && crate::routing::is_synced(self.tir, TableRef::Tag(i))
+            })
+            .collect();
+        let comps = (0..self.tir.components.len())
+            .filter(|&i| {
+                self.tir.components[i].target == t
+                    && crate::routing::is_synced(self.tir, TableRef::Component(i))
+            })
+            .collect();
+        (tags, comps)
+    }
+
+    /// The synced columns of component `c` an image carries.
+    fn comp_wire_cols(&self, c: usize) -> Vec<String> {
+        self.tir.components[c]
+            .columns
+            .iter()
+            .filter(|ci| ci.modifier != crate::ast::ColumnModifier::Server)
+            .map(|ci| ci.name.clone())
+            .collect()
+    }
+
+    /// The presence flags (and component columns) of a newly inserted row of
+    /// `t`: no tags and no components.
+    fn fresh_extras_js(&self, t: TableRef) -> String {
+        let (tags, comps) = self.synced_members(t);
+        let mut parts = Vec::new();
+        for i in tags {
+            parts.push(format!("has_{}: false", self.tir.tags[i].name));
+        }
+        for c in comps {
+            let name = &self.tir.components[c].name;
+            parts.push(format!("has_{name}: false"));
+            for col in self.comp_wire_cols(c) {
+                parts.push(format!("\"{name}.{col}\": null"));
+            }
+        }
+        if parts.is_empty() {
+            "null".into()
+        } else {
+            format!("{{ {} }}", parts.join(", "))
+        }
+    }
+
+    /// Records a write in the transaction's write log with the columns of
+    /// existing rows it assigns (none for an insert, `None` for every column).
+    fn log_write_js(&self, t: TableRef, cols: Option<&[String]>) -> String {
+        let tsql = sql_table_name(self.tir.table_name(t));
+        let cs = match cols {
+            Some(cs) => {
+                let q: Vec<String> = cs.iter().map(|c| format!("{c:?}")).collect();
+                format!("[{}]", q.join(", "))
+            }
+            None => "null".into(),
+        };
+        format!("__tx.w.push([{tsql:?}, {cs}]);")
+    }
+
+    /// After a write to the viewer's own row, later statements bind its new
+    /// values.
+    fn rebind_viewer_js(&self, t: TableRef, cur: &str, img: &str) -> String {
+        if self.tir.auth_user.map(TableRef::Entity) != Some(t) {
+            return String::new();
+        }
+        let fields: Vec<String> = self
+            .viewer_cols()
+            .iter()
+            .map(|c| format!("{c}: {img}.{c}"))
+            .collect();
+        format!(
+            "if (__viewer && {cur}.id === __viewer.id) __viewer.user = {{ {} }};\n",
+            fields.join(", ")
+        )
+    }
+
+    /// The transaction-memory key of question `k` about the row with id
+    /// `id_js` (whose scope is `scope_js`), as JavaScript; `None` when the
+    /// scope is not known.
+    pub(super) fn memo_key_js(
+        &self,
+        k: &QKey,
+        id_js: &str,
+        scope_js: Option<&str>,
+    ) -> Option<String> {
+        let a = action_name(k.action);
+        Some(match (k.q, k.subj) {
+            (QTable::Scope(s), SubjSym::Row(_)) => {
+                format!("\"S:{}:{a}:\" + {id_js}", self.tir.scopes[s].name)
+            }
+            (QTable::Scope(s), SubjSym::ScopeOf(_)) => {
+                format!("\"S:{}:{a}:\" + {}", self.tir.scopes[s].name, scope_js?)
+            }
+            (QTable::Own(t), _) => format!("\"O:{}:{a}:\" + {id_js}", self.tir.table_name(t)),
+        })
+    }
+
+    /// The transaction-memory keys of the read question of `t` on a row;
+    /// `None` when a part has no translation or its scope is not known.
+    pub(super) fn read_memo_keys(
+        &self,
+        t: TableRef,
+        id_js: &str,
+        scope_js: Option<&str>,
+    ) -> Option<Vec<String>> {
+        self.base_keys(t, PolicyAction::Read, usize::MAX)
+            .iter()
+            .map(|k| {
+                self.key_q(k)?;
+                self.memo_key_js(k, id_js, scope_js)
+            })
+            .collect()
+    }
+
+    /// Records in transaction memory the read answers of a fetched row local.
+    fn memo_record_js(
+        &self,
+        t: TableRef,
+        keys: &[QKey],
+        oks: &[Option<String>],
+        name: &str,
+        ind: &str,
+    ) -> String {
+        let mut out = String::new();
+        for (k, ok) in keys.iter().zip(oks) {
+            if k.action != PolicyAction::Read {
+                continue;
+            }
+            let (Some(ok), Some(q)) = (ok, self.key_q(k)) else {
+                continue;
+            };
+            let Some(key) =
+                self.memo_key_js(k, &format!("{name}.id"), Some(&format!("{name}._scope")))
+            else {
+                continue;
+            };
+            let (subj, scope_of) = match (k.q, k.subj) {
+                (QTable::Scope(s), SubjSym::Row(_)) => (TableRef::Scope(s), false),
+                (QTable::Scope(s), SubjSym::ScopeOf(_)) => (TableRef::Scope(s), true),
+                _ => (t, false),
+            };
+            let (tables, mut cols) = self.key_deps(&q, if scope_of { t } else { subj });
+            // A scope question over `_scope` reads no column of the scope row
+            // itself; only the scope row's removal changes it.
+            if scope_of {
+                cols.clear();
+            }
+            let tables: Vec<String> = tables.iter().map(|x| format!("{x:?}")).collect();
+            let cols: Vec<String> = cols.iter().map(|x| format!("{x:?}")).collect();
+            out.push_str(&format!(
+                "{ind}__txAns(__tx, {key}, ({ok}), [{}], {:?}, [{}]);\n",
+                tables.join(", "),
+                sql_table_name(self.tir.table_name(subj)),
+                cols.join(", ")
+            ));
+        }
+        out
+    }
+
+    /// The read decision of `t` on the image `img` and the tables it reads
+    /// besides the image (SQL names; `None` when not known).
+    pub(super) fn read_image_check(
+        &mut self,
+        t: TableRef,
+        img: &str,
+    ) -> (String, Option<Vec<String>>) {
+        let q = self.full_question(t, PolicyAction::Read);
+        let deps = q
+            .as_ref()
+            .map(|kq| self.key_deps(kq, t).0.into_iter().collect());
+        (
+            self.image_check_js_full(t, PolicyAction::Read, q, img),
+            deps,
+        )
+    }
+
     /// A row write in a mutation or server action body.
     #[allow(clippy::too_many_arguments)]
     pub fn tx_row_write(
@@ -2208,8 +2411,15 @@ impl<'a> JsEmitter<'a> {
                 );
                 let run = self.sql_run_js(&sql, &binds);
                 out.push_str(&format!(
-                    "{p}{run};\n{p}__tx.changes.push([{tname:?}, null, {img}]);\n"
+                    "{p}{run};\n{p}{}\n",
+                    self.log_write_js(table, Some(&[]))
                 ));
+                if crate::routing::is_synced(tir, table) {
+                    out.push_str(&format!(
+                        "{p}__tx.changes.push([{tname:?}, null, {img}, null, {}]);\n",
+                        self.fresh_extras_js(table)
+                    ));
+                }
                 self.invalidate(table, None);
                 if stmt_write
                     && let Sym::Local(l) = self.sym_of(&ops[0])
@@ -2289,8 +2499,15 @@ impl<'a> JsEmitter<'a> {
                     let sql = format!("UPDATE {tsql} SET {} WHERE id = ?", sets.join(", "));
                     let run = self.sql_run_js(&sql, &binds);
                     out.push_str(&format!(
-                        "{p}{run};\n{p}__tx.changes.push([{tname:?}, {cur}, {img}]);\n"
+                        "{p}{run};\n{p}{}\n",
+                        self.log_write_js(table, Some(cols))
                     ));
+                    if crate::routing::is_synced(tir, table) {
+                        out.push_str(&format!(
+                            "{p}__tx.changes.push([{tname:?}, {cur}, {img}, null, null]);\n"
+                        ));
+                    }
+                    out.push_str(&format!("{p}{}", self.rebind_viewer_js(table, &cur, &img)));
                     if let Sym::Local(l) = self.sym_of(&ops[0])
                         && let Some((_, var)) = self.held_var(l)
                     {
@@ -2305,15 +2522,28 @@ impl<'a> JsEmitter<'a> {
                         let s = self.stmt(sql);
                         let ctor = self.row_ctor(*child);
                         let cname = tir.table_name(*child);
-                        out.push_str(&format!(
-                            "{p}for (const __c of __host.sql.all({s}, [{cur}.id])) __tx.changes.push([{cname:?}, {ctor}(__c), null]);\n"
-                        ));
+                        if crate::routing::is_synced(tir, *child) {
+                            out.push_str(&format!(
+                                "{p}for (const __c of __host.sql.all({s}, [{cur}.id])) __tx.changes.push([{cname:?}, {ctor}(__c), null, null, null]);\n"
+                            ));
+                        } else {
+                            out.push_str(&format!("{p}__host.sql.all({s}, [{cur}.id]);\n"));
+                        }
                     }
                     let sql = format!("DELETE FROM {tsql} WHERE id = ?");
                     let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
                     out.push_str(&format!(
-                        "{p}{run};\n{p}__tx.changes.push([{tname:?}, {cur}, null]);\n"
+                        "{p}{run};\n{p}{}\n",
+                        self.log_write_js(table, None)
                     ));
+                    for (child, _, _) in &chain {
+                        out.push_str(&format!("{p}{}\n", self.log_write_js(*child, None)));
+                    }
+                    if crate::routing::is_synced(tir, table) {
+                        out.push_str(&format!(
+                            "{p}__tx.changes.push([{tname:?}, {cur}, null, null, null]);\n"
+                        ));
+                    }
                     self.invalidate(table, None);
                     for (child, _, _) in &chain {
                         self.invalidate(*child, None);
@@ -2369,9 +2599,22 @@ impl<'a> JsEmitter<'a> {
                 };
                 let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
                 let tn = tir.table_name(target);
+                // The statement's change count tells whether the tag was present before.
                 out.push_str(&format!(
-                    "{p}{run};\n{p}__tx.changes.push([{tn:?}, {cur}, {cur}]);\n"
+                    "{p}const __tc = {run}.changes;\n{p}{}\n",
+                    self.log_write_js(table, None)
                 ));
+                if crate::routing::is_synced(tir, table) && crate::routing::is_synced(tir, target) {
+                    let flag = format!("has_{}", tir.tags[t_idx].name);
+                    let (old, new) = if kind == WriteKind::Delete {
+                        ("__tc === 1", "false")
+                    } else {
+                        ("__tc === 0", "true")
+                    };
+                    out.push_str(&format!(
+                        "{p}__tx.changes.push([{tn:?}, {cur}, {cur}, {{ {flag}: {old} }}, {{ {flag}: {new} }}]);\n"
+                    ));
+                }
                 self.invalidate(table, None);
             }
             (TableRef::Component(c_idx), _) => {
@@ -2381,6 +2624,20 @@ impl<'a> JsEmitter<'a> {
                 out.push_str(&format!("{p}{ensure}"));
                 out.push_str(cur_setup.trim_start());
                 let existing = self.get_comp_js(c_idx, &format!("{cur}.id"));
+                let cname = tir.components[c_idx].name.clone();
+                let wire_cols = self.comp_wire_cols(c_idx);
+                // The presence flag and columns before the write, when the
+                // body fetched the existing component.
+                let old_x = {
+                    let mut parts = vec![format!("has_{cname}: __existing !== null")];
+                    for c in &wire_cols {
+                        parts.push(format!(
+                            "\"{cname}.{c}\": __existing === null ? null : __existing.{c}"
+                        ));
+                    }
+                    format!("{{ {} }}", parts.join(", "))
+                };
+                let mut new_x = vec![format!("has_{cname}: {}", kind == WriteKind::Insert)];
                 if kind == WriteKind::Insert {
                     let mut names = vec!["entity_id".to_string()];
                     let mut binds = vec![format!("{cur}.id")];
@@ -2391,6 +2648,9 @@ impl<'a> JsEmitter<'a> {
                         binds.push(bind(k + 1, c));
                         obj.push(format!("{c}: {}", val(k + 1)));
                         ups.push(format!("{c} = excluded.{c}"));
+                        if wire_cols.contains(c) {
+                            new_x.push(format!("\"{cname}.{c}\": {}", val(k + 1)));
+                        }
                     }
                     if mutation {
                         out.push_str(&format!(
@@ -2425,7 +2685,19 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
                 let tn = tir.table_name(target);
-                out.push_str(&format!("{p}__tx.changes.push([{tn:?}, {cur}, {cur}]);\n"));
+                out.push_str(&format!("{p}{}\n", self.log_write_js(table, None)));
+                if crate::routing::is_synced(tir, table) && crate::routing::is_synced(tir, target) {
+                    if kind == WriteKind::Delete {
+                        for c in &wire_cols {
+                            new_x.push(format!("\"{cname}.{c}\": null"));
+                        }
+                    }
+                    let old = if mutation { old_x } else { "null".into() };
+                    out.push_str(&format!(
+                        "{p}__tx.changes.push([{tn:?}, {cur}, {cur}, {old}, {{ {} }}]);\n",
+                        new_x.join(", ")
+                    ));
+                }
                 self.invalidate(table, None);
             }
         }
@@ -2841,7 +3113,7 @@ fn ty_mentions(tir: &crate::tir::TirProgram, ty: &Ty, u: usize, seen: &mut Vec<u
 
 /// Whether a slice binds a column of route parameter `p` (so the guard
 /// fetches the parameter's row).
-fn slice_uses_param_col(s: &crate::rir::RouteSlice, p: &str) -> bool {
+pub(super) fn slice_uses_param_col(s: &crate::rir::RouteSlice, p: &str) -> bool {
     let uses = |v: &SqlVal| matches!(v, SqlVal::RouteParam { param_name, col: Some(_), .. } if param_name == p);
     s.binds
         .iter()
@@ -2851,10 +3123,10 @@ fn slice_uses_param_col(s: &crate::rir::RouteSlice, p: &str) -> bool {
 }
 
 const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, session, payload) {
-  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
+  if (!__checkEnvelope(payload, ["client_id", "mutation_id", "schema_version", "path", "mutation", "args"]) || typeof payload.client_id !== "string" || payload.client_id.length === 0 || !payload.client_id.isWellFormed() || !Number.isSafeInteger(payload.mutation_id) || payload.mutation_id < 1 || typeof payload.mutation !== "string" || payload.args === null || typeof payload.args !== "object" || Array.isArray(payload.args)) {
     return { httpStatus: 400, body: { status: "bad_request" } };
   }
-  const { client_id, mutation_id, schema_version, mutation, args } = payload;
+  const { client_id, mutation_id, schema_version, path, mutation, args } = payload;
   if (schema_version !== SCHEMA_VERSION) {
     return { httpStatus: 409, body: { status: "schema_mismatch" } };
   }
@@ -2872,11 +3144,11 @@ const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, se
     if (mutation_id === lastId) {
       const cached = JSON.parse(clientRow[1]);
       __host.sql.exec("COMMIT");
-      return { httpStatus: cached.httpStatus ?? 200, body: { ...cached.body, idempotent: true }, viewer: __viewer };
+      return { httpStatus: cached.httpStatus ?? 200, body: { ...cached.body, idempotent: true, resync: true }, viewer: __viewer };
     }
     if (mutation_id < lastId) {
       __host.sql.exec("COMMIT");
-      return { httpStatus: 200, body: { status: "ok", already_applied: true }, viewer: __viewer };
+      return { httpStatus: 200, body: { status: "ok", already_applied: true, resync: true }, viewer: __viewer };
     }
     if (mutation_id > lastId + 1) {
       __host.sql.exec("COMMIT");
@@ -2885,13 +3157,15 @@ const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, se
 
     const checkedArgs = __checkArgs(args, desc.params);
     let result;
+    let reply = null;
     if (checkedArgs === __BAD) {
       result = { httpStatus: 400, body: { status: "bad_request" } };
     } else {
       __host.sql.exec("SAVEPOINT m_body");
-      const __tx = { changes: [] };
+      const __tx = __txNew();
       try {
         const val = desc.fn(__host, __viewer, __tx, checkedArgs);
+        reply = __replyFrames(__host, __viewer, __tx, path);
         __host.sql.exec("RELEASE m_body");
         result = { httpStatus: 200, body: val === undefined ? { status: "ok" } : { status: "ok", result: val } };
       } catch (err) {
@@ -2913,9 +3187,13 @@ const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, se
 
     __host.sql.run("INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id, last_response_json = excluded.last_response_json", [client_id, mutation_id, JSON.stringify(result)]);
     __host.sql.exec("COMMIT");
-    return { ...result, viewer: __viewer };
+    return { httpStatus: result.httpStatus, body: __withReply(result.body, reply), viewer: __viewer };
   } catch (err) {
     try { __host.sql.exec("ROLLBACK"); } catch {}
+    // A trap aborts the request: nothing commits.
+    if (err && (err.noonTrap || err.name === "NoonTrap")) {
+      return { httpStatus: 500, body: { status: "error", message: err.noonTrap || err.code }, viewer: __viewer };
+    }
     throw err;
   }
 }

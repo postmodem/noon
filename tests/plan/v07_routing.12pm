@@ -1,0 +1,60 @@
+enum Kind
+  Heading
+  Body
+end
+
+scope Doc
+  title: String
+end
+
+policy Doc
+  allow Action::Read, for: Public
+  allow Action::Update, for: Public
+end
+
+synced entity Para, in: Doc
+  kind: Kind
+  note: Option<String>
+  text: String
+end
+
+derive Headings(doc: Doc)
+  Para.in(doc)
+    .where do |p| p.kind == Kind::Heading end
+end
+
+derive BodyCount(doc: Doc)
+  Para.in(doc)
+    .where do |p| p.kind == Kind::Body end
+    .count
+end
+
+route "/docs/:doc" -> DocView(doc: Doc)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view DocView(doc: Doc)
+  Main do
+    P("#{BodyCount(doc)} paragraphs")
+    Headings(doc).each do |p|
+      P(p.text)
+    end
+  end
+end
+
+mutation SetKind(para: Para, kind: Kind)
+  para.update(kind: kind)
+end
+
+mutation SetNote(para: Para, note: Option<String>)
+  para.update(note: note)
+end
+
+mutation Retitle(doc: Doc, title: String)
+  doc.update(title: title)
+end

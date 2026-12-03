@@ -1,0 +1,150 @@
+enum Problem
+  Refused
+end
+
+synced entity User
+  email: String
+  level: Int = 0
+
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+  allow Action::Update, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+auth User
+
+scope Doc
+  title: String
+  weight: Int = 1
+end
+
+policy Doc
+  allow Action::Read, for: Viewer do |user, d|
+    is_member(user, d) && balanced(d.weight)
+  end
+  allow Action::Insert, for: Viewer do |user, d|
+    user.level > d.weight - 1
+  end
+  allow Action::Update, for: Viewer do |user, d|
+    is_member(user, d)
+  end
+end
+
+synced entity Member
+  doc: Doc
+  user: User
+
+  unique index by_doc_user(doc, user)
+  index by_user(user)
+end
+
+policy Member
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id
+  end
+end
+
+predicate is_member(user: Viewer, doc: Doc) -> Bool
+  Member.all
+    .where do |m| m.doc == doc && m.user == user.id end
+    .any?
+end
+
+def balanced(weight: Int) -> Bool
+  10 / weight > 0
+end
+
+derive AllDocs
+  Doc.all
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  Main do
+    AllDocs.each do |d|
+      P(d.title)
+    end
+  end
+end
+
+mutation SetWeight(doc: Doc, title: String, weight: Int)
+  doc.update(title: title, weight: weight)
+end
+
+mutation PromoteAndCreate(me: User, level: Int, id: Id<Doc>, title: String)
+  me.update(level: level)
+  spawn Doc(id: id, title: title)
+end
+
+server action Purge(doc_id: Id<Doc>)
+  case Doc.get(doc_id)
+  when Some(d)
+    d.despawn
+  when None
+  end
+end
+
+policy Purge
+  allow Action::Call, for: Viewer
+end
+
+server action RenameOrFail(doc: Doc, title: String) -> Result<Unit, Problem>
+  doc.update(title: title)
+  Err(Problem::Refused)
+end
+
+policy RenameOrFail
+  allow Action::Call, for: Viewer
+end
+
+server action Leave(member_id: Id<Member>)
+  case Member.get(member_id)
+  when Some(m)
+    m.despawn
+  when None
+  end
+end
+
+policy Leave
+  allow Action::Call, for: Viewer
+end
+
+route "/docs/:doc" -> DocPage(doc: Doc)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Gone")
+  end
+end
+
+view DocPage(doc: Doc)
+  Main do
+    P(doc.title)
+  end
+end
+
+seed Demo -> (alice: User, bob: User, mine: Doc, theirs: Doc, membership: Member)
+  alice = ensure User(by: by_email, email: "alice@example.com")
+  bob = ensure User(by: by_email, email: "bob@example.com")
+  mine = ensure Doc(by: id, id: Id.named("mine"), title: "Mine")
+  theirs = ensure Doc(by: id, id: Id.named("theirs"), title: "Theirs")
+  membership = ensure Member(by: by_doc_user, doc: mine, user: alice)
+  ensure Member(by: by_doc_user, doc: theirs, user: bob)
+  (alice: alice, bob: bob, mine: mine, theirs: theirs, membership: membership)
+end

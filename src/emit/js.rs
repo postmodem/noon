@@ -103,8 +103,9 @@ function __checkEnvelope(p, keys) {
   if (p === null || typeof p !== "object" || Array.isArray(p)) return false;
   let n = 0;
   for (const k of Object.keys(p)) {
-    if (k === "path") {
+    if (k === "path" && keys.includes(k)) {
       if (!__checkPath(p.path)) return false;
+      n += 1;
     } else if (keys.includes(k)) {
       n += 1;
     } else {
@@ -1760,6 +1761,9 @@ impl<'a> JsEmitter<'a> {
         out.push_str(&self.emit_route_auth_gates());
         out.push_str(&self.emit_route_loaders());
 
+        // 7. Write routing and reply frames.
+        out.push_str(&self.emit_reply_builders());
+
         out
     }
 
@@ -2460,7 +2464,7 @@ impl<'a> JsEmitter<'a> {
         self.begin_owner(crate::nir::OwnerKind::System, "");
         let envelope = self.subst_sql(
             r#"export async function executeServerAction(__host, __viewer, payload, reqOpts = {}) {
-  if (!__checkEnvelope(payload, ["schema_version", "action", "args"]) || typeof payload.action !== "string") {
+  if (!__checkEnvelope(payload, ["schema_version", "path", "action", "args"]) || typeof payload.action !== "string") {
     return { httpStatus: 400, body: { status: "bad_request" } };
   }
   const { schema_version, action, args } = payload;
@@ -2586,17 +2590,20 @@ impl<'a> JsEmitter<'a> {
     }
   }
 
-  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll, tx: { changes: [] } };
+  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll, tx: __txNew() };
   try {
     const rawVal = await desc.fn(actHost, __viewer, resolvedArgs, rt);
+    const reply = txOpen && !sessionChanged ? __replyFrames(__host, __viewer, rt.tx, payload.path) : null;
     if (txOpen) {
       __host.sql.exec("COMMIT");
       txOpen = false;
     }
     const value = __projectVal(rawVal === undefined ? null : rawVal, desc.ret);
+    const body = { status: "ok", value };
+    if (sessionChanged) body.session_changed = true;
     return {
       httpStatus: 200,
-      body: { status: "ok", value, session_changed: sessionChanged },
+      body: __withReply(body, reply),
       sessionEffect,
     };
   } catch (err) {
@@ -2759,7 +2766,7 @@ impl<'a> JsEmitter<'a> {
     txOpen = true;
   }
   function markAwait() {}
-  const rt = { ensureTx, markAwait, tx: { changes: [] } };
+  const rt = { ensureTx, markAwait, tx: __txNew() };
   try {
     const rawVal = await desc.fn(__host, rt, resolvedArgs);
     if (txOpen) {

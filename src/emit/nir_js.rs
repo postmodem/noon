@@ -358,13 +358,6 @@ impl JsEmitter<'_> {
                     out.push('\n');
                     return;
                 }
-                if let ExprKind::Effect(Effect::Navigate, args) = &e.kind {
-                    let t = self.nir_expr(f, &args[0], ctx);
-                    out.push_str(&format!(
-                        "{p}if (__ctx.inv) __ctx.inv.navigated = true;\n{p}await __ctx.host.navigate({t});\n"
-                    ));
-                    return;
-                }
                 if let ExprKind::Lit(_) | ExprKind::Local(_) = e.kind {
                     return;
                 }
@@ -648,7 +641,7 @@ impl JsEmitter<'_> {
                     .collect();
                 let info = &self.tir.server_actions[*action];
                 let call = format!(
-                    "(await __ctx.host.dispatchAction({:?}, {{ {} }}, __ctx.inv))",
+                    "(await __ctx.host.dispatchAction({:?}, {{ {} }}))",
                     info.name,
                     pairs.join(", ")
                 );

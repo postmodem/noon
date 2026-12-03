@@ -457,7 +457,7 @@ const base = {base_url:?};
 const rLogin = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "alice@example.com", password: "alice-dev-pass" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "Login", args: {{ email: "alice@example.com", password: "alice-dev-pass" }} }}),
 }});
 assert.equal(rLogin.status, 200);
 const loginCookie = (rLogin.headers.get("set-cookie") ?? "").split(";")[0];
@@ -471,7 +471,7 @@ const cookie = loginCookie;
 const rXss = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ client_id: "c_xss", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "INT. LAB </script> - DAY" }} }}),
+  body: JSON.stringify({{ client_id: "c_xss", mutation_id: 1, schema_version: {schema_ver:?}, path: null, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "INT. LAB </script> - DAY" }} }}),
 }});
 assert.equal(rXss.status, 200);
 
@@ -498,7 +498,7 @@ assert.ok((await r3.text()).includes("@layer reset"));
 const r4 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "nope" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, path: null, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "nope" }} }}),
 }});
 assert.equal(r4.status, 403);
 
@@ -506,7 +506,7 @@ assert.equal(r4.status, 403);
 const r5 = await fetch(`${{base}}/_noon/mutate`, {{
   method: "POST",
   headers: {{ cookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "EXT. ROOFTOP - NIGHT" }} }}),
+  body: JSON.stringify({{ client_id: "c_smoke", mutation_id: 1, schema_version: {schema_ver:?}, path: null, mutation: "UpdateBlockText", args: {{ block: b1Id, text: "EXT. ROOFTOP - NIGHT" }} }}),
 }});
 assert.equal(r5.status, 200);
 const j5 = await r5.json();
@@ -537,14 +537,14 @@ assert.equal(j7b.location, "/login");
 const r8a = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
 }});
 assert.equal(r8a.status, 403);
 
 const r8b = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1", "sec-fetch-site": "cross-site" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "SignUp", args: {{ email: "x@example.com", display_name: "X", password: "password123" }} }}),
 }});
 assert.equal(r8b.status, 403);
 
@@ -552,7 +552,7 @@ assert.equal(r8b.status, 403);
 const r9 = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "SignUp", args: {{ email: "Live@Example.com", display_name: "Live User", password: "live-password-1" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "SignUp", args: {{ email: "Live@Example.com", display_name: "Live User", password: "live-password-1" }} }}),
 }});
 assert.equal(r9.status, 200);
 const setCookie9 = r9.headers.get("set-cookie") ?? "";
@@ -570,7 +570,7 @@ assert.equal("password_hash" in j9.value.value, false);
 const r10 = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ cookie: liveCookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "CreateScreenplay", args: {{ title: "Live Script" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "CreateScreenplay", args: {{ title: "Live Script" }} }}),
 }});
 assert.equal(r10.status, 200);
 const j10 = await r10.json();
@@ -589,7 +589,7 @@ assert.ok(!html10.includes("$scrypt$"));
 const r11a = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ cookie: liveCookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "ChangePassword", args: {{ current_password: "live-password-1", new_password: "live-password-2" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "ChangePassword", args: {{ current_password: "live-password-1", new_password: "live-password-2" }} }}),
 }});
 assert.equal(r11a.status, 200);
 const rotatedCookie = (r11a.headers.get("set-cookie") ?? "").split(";")[0];
@@ -598,7 +598,7 @@ assert.ok(rotatedCookie.startsWith("noon_session=") && rotatedCookie !== liveCoo
 const r11b = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ cookie: rotatedCookie, "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Logout", args: {{}} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "Logout", args: {{}} }}),
 }});
 assert.equal(r11b.status, 200);
 assert.ok((r11b.headers.get("set-cookie") ?? "").includes("Max-Age=0"));
@@ -612,7 +612,7 @@ assert.equal(r11c.headers.get("location"), "/login");
 const r11d = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "live@example.com", password: "live-password-1" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "Login", args: {{ email: "live@example.com", password: "live-password-1" }} }}),
 }});
 assert.equal(r11d.status, 200);
 const j11d = await r11d.json();
@@ -621,7 +621,7 @@ assert.equal(j11d.value.__tag, "Err");
 const r11e = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
-  body: JSON.stringify({{ schema_version: {schema_ver:?}, action: "Login", args: {{ email: "live@example.com", password: "live-password-2" }} }}),
+  body: JSON.stringify({{ schema_version: {schema_ver:?}, path: null, action: "Login", args: {{ email: "live@example.com", password: "live-password-2" }} }}),
 }});
 assert.equal(r11e.status, 200);
 const j11e = await r11e.json();
@@ -3705,15 +3705,15 @@ const schemaSql = readFileSync({sql_path:?}, "utf8");
 const host = createSqliteHost(":memory:", schemaSql, {{ stmts: app.__STMTS, seed: 7, startTimeMs: 1764500000000 }});
 await app.executeSeed(host, "Demo", {{}});
 
-const r1 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 1, take: 2 }}, schema_version: app.schemaVersion }});
+const r1 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 1, take: 2 }}, schema_version: app.schemaVersion, path: null }});
 assert.equal(r1.body.status, "ok", JSON.stringify(r1));
 assert.equal(r1.body.value, "p1=2:Beta|p2=3|p3=1:Alpha|cn=2|cb=1|co=3");
 
-const r2 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 99, take: 2 }}, schema_version: app.schemaVersion }});
+const r2 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: 99, take: 2 }}, schema_version: app.schemaVersion, path: null }});
 assert.equal(r2.body.status, "ok", JSON.stringify(r2));
 assert.equal(r2.body.value, "p1=0:empty|p2=0|p3=1:Alpha|cn=2|cb=1|co=3");
 
-const r3 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: -1, take: 2 }}, schema_version: app.schemaVersion }});
+const r3 = await app.executeServerAction(host, null, {{ action: "RunQueries", args: {{ skip: -1, take: 2 }}, schema_version: app.schemaVersion, path: null }});
 assert.ok(
   r3.body.status !== "ok" && JSON.stringify(r3).includes("InvalidOffset"),
   "expected InvalidOffset trap on negative offset, got: " + JSON.stringify(r3)
@@ -4031,6 +4031,7 @@ const okRes = await app.executeServerAction(host, null, {{
   action: "InspectAndReturnMap",
   args: {{ counts: [["z", 3], ["a", 4]] }},
   schema_version: app.schemaVersion,
+  path: null,
 }});
 assert.equal(okRes.httpStatus, 200);
 assert.equal(okRes.body.value.total, 7);
@@ -4045,6 +4046,7 @@ const dupRes = await app.executeServerAction(host, null, {{
   action: "InspectAndReturnMap",
   args: {{ counts: [["a", 1], ["a", 2]] }},
   schema_version: app.schemaVersion,
+  path: null,
 }});
 assert.equal(dupRes.httpStatus, 400);
 
@@ -4053,6 +4055,7 @@ const mutRes = app.executeMutation(host, null, {{
   client_id: "c1",
   mutation_id: 1,
   schema_version: app.schemaVersion,
+  path: null,
   mutation: "ApplyMapArg",
   args: {{ m: [["k1", 10], ["k2", 20]] }},
 }});
@@ -4064,6 +4067,7 @@ const mutBad = app.executeMutation(host, null, {{
   client_id: "c1",
   mutation_id: 2,
   schema_version: app.schemaVersion,
+  path: null,
   mutation: "ApplyMapArg",
   args: {{ m: [["k1", 10], ["k1", 20]] }},
 }});
@@ -4873,7 +4877,7 @@ async function mutate(mutation, args) {
   mutationId += 1;
   clockReads.length = 0;
   const res = await request("POST", "/_noon/mutate", JSON.stringify({
-    client_id: "c_instants", mutation_id: mutationId, schema_version: app.schemaVersion, mutation, args,
+    client_id: "c_instants", mutation_id: mutationId, schema_version: app.schemaVersion, path: null, mutation, args,
   }), aliceCookie);
   assert.equal(res.status, 200, res.body);
   assert.equal(JSON.parse(res.body).status, "ok", res.body);
@@ -4895,7 +4899,7 @@ assert.deepEqual(blockRow(newId), { text: "nder.", updated_at: splitReads[0] });
 // SignUp suspends for Password.hash: the second reading is the transaction instant.
 clockReads.length = 0;
 const signUp = await request("POST", "/_noon/action", JSON.stringify({
-  schema_version: app.schemaVersion, action: "SignUp",
+  schema_version: app.schemaVersion, path: null, action: "SignUp",
   args: { email: "carol@example.com", display_name: "Carol", password: "long-enough" },
 }));
 assert.equal(signUp.status, 200, signUp.body);
@@ -4970,7 +4974,7 @@ const lastMutationId = () => {
 };
 const b2Text = () => host.sql.raw.get("SELECT text FROM block WHERE id = ?", [demo.b2]).text;
 const envelope = (mutationId, mutation, args, extra = {}) => JSON.stringify({
-  client_id: "c_boundary", mutation_id: mutationId, schema_version: app.schemaVersion, mutation, args, ...extra,
+  client_id: "c_boundary", mutation_id: mutationId, schema_version: app.schemaVersion, path: null, mutation, args, ...extra,
 });
 async function post(url, body) {
   const res = await fetch(base + url, {
@@ -6797,7 +6801,7 @@ for (const m of ["get", "all", "run", "exec"]) {
 const server = createServerHandler(app, host, { css: "", modules: {} });
 const headers = { "content-type": "application/json", "x-noon-request": "1", cookie: "noon_session=tok" };
 const mutate = (id, text) => server.handleRequest({ method: "POST", url: "/_noon/mutate", headers, body: JSON.stringify({
-  client_id: "c1", mutation_id: id, schema_version: app.schemaVersion, mutation: "UpdateBlockText", args: { block: demo.b2, text },
+  client_id: "c1", mutation_id: id, schema_version: app.schemaVersion, path: null, mutation: "UpdateBlockText", args: { block: demo.b2, text },
 }) });
 
 // One UpdateBlockText request: BEGIN IMMEDIATE, then the viewer statement under the write lock.
@@ -6968,7 +6972,7 @@ fn v07_plan_statements() {
     let plan = String::from_utf8_lossy(&out.stdout);
     for needle in [
         "  mutation DeleteBoard(board: Board)\n    statements: 9 (envelope 6, body 3)\n",
-        "      2. SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?\n      3. DELETE FROM board WHERE id = ?\n    args wire: [board: Id<Board>]\n    writes: Board (delete), Card (cascade delete)\n",
+        "      2. SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?\n      3. DELETE FROM board WHERE id = ?\n    args wire: [board: Id<Board>]\n    writes: Board (delete), Card (cascade delete)\n    routes:\n      /cards slice 1 Card: keyed, policy point check\n        frame wire: [id, text]\n",
     ] {
         assert!(plan.contains(needle), "missing {needle:?} in:\n{plan}");
     }
@@ -7180,5 +7184,348 @@ process.stdout.write(snap.body + "\n" + notFound + "\n");
     assert_golden(
         Path::new("tests/wire/screenplay_not_found.json"),
         &format!("{not_found}\n"),
+    );
+}
+
+/// Frame application per slice instance: `u`, `r`, `all`, `n`, and `viewer`;
+/// a table keeps a row while any slice instance holds it.
+#[test]
+fn v07_client_store_frames() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { ClientStore } from "./runtime/client_store.mjs";
+
+const row = (c, i) => ({ id: c[0][i], text: c[1][i] });
+const wire = {
+  R: [
+    { table: "Block", cols: ["id", "text"], row },
+    { table: "Block", cols: ["id", "text"], row },
+    { table: "Block", cols: [], count: (params) => ["Blocks", params.x].join(":") },
+  ],
+};
+const store = new ClientStore({}, wire, (v) => (v === null ? null : { id: v[0], name: v[1] }));
+let flushes = 0;
+store.subscribe(() => (flushes += 1));
+store.applyWireSnapshot({
+  status: "ok",
+  route: "R",
+  params: { x: "p" },
+  viewer: ["u1", "Ann"],
+  slices: [[["b1"], ["one"]], [["b1", "b2"], ["one", "two"]], 2],
+});
+assert.equal(flushes, 1);
+assert.deepEqual(store.getRows("Block").map((r) => r.id), ["b1", "b2"]);
+assert.equal(store.getAggregate("Blocks:p"), 2);
+assert.deepEqual(store.getViewer(), { id: "u1", name: "Ann" });
+
+// Two slice instances hold b1; removing it from one keeps it in the table and the other.
+store.applyBatch([{ frames: [{ s: 1, k: null, r: ["b1"] }] }]);
+assert.equal(store.instances.get(1).rows.has("b1"), false);
+assert.equal(store.instances.get(2).rows.has("b1"), true);
+assert.deepEqual(store.getRow("Block", "b1"), { id: "b1", text: "one" });
+store.applyBatch([{ frames: [{ s: 2, k: "p", r: ["b1"] }] }]);
+assert.equal(store.getRow("Block", "b1"), null);
+assert.deepEqual(store.getRows("Block").map((r) => r.id), ["b2"]);
+
+// `u` upserts by id, `n` sets a count, `viewer` replaces the viewer, and one
+// batch of several frame sets flushes once.
+flushes = 0;
+store.applyBatch([
+  { frames: [{ s: 2, k: "p", u: [["b2", "b3"], ["TWO", "three"]] }] },
+  { frames: [{ s: 3, k: "p", n: 3 }], viewer: ["u1", "Annie"] },
+]);
+assert.equal(flushes, 1);
+assert.deepEqual(store.getRow("Block", "b2"), { id: "b2", text: "TWO" });
+assert.deepEqual(store.getRow("Block", "b3"), { id: "b3", text: "three" });
+assert.equal(store.getAggregate("Blocks:p"), 3);
+assert.deepEqual(store.getViewer(), { id: "u1", name: "Annie" });
+
+// `all` replaces the instance's rows.
+store.applyBatch([{ frames: [{ s: 2, k: "p", all: [["b9"], ["nine"]] }] }]);
+assert.deepEqual(store.getRows("Block").map((r) => r.id), ["b9"]);
+
+// Table changes reach relational derives as row deltas.
+const node = store.evalRelationalDerive("All", "All", {
+  sourceTable: "Block",
+  matches: () => true,
+  compare: (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+  computeFull: (s) => s.getRows("Block"),
+});
+assert.deepEqual(node.map((r) => r.id), ["b9"]);
+store.resetStepStats();
+store.applyBatch([{ frames: [{ s: 1, k: null, u: [["b0"], ["zero"]] }] }]);
+assert.deepEqual(store.evalRelationalDerive("All", "All", {}).map((r) => r.id), ["b0", "b9"]);
+assert.deepEqual(store.getDeriveStats("All"), { recomputations: 1, deltas: 1 });
+
+// `route: "not_found"` is reported to the caller.
+assert.equal(store.applyBatch([{ route: "not_found" }]).notFound, true);
+"#;
+    run_node_script("v07_client_store_frames", script);
+}
+
+/// The client request queue: issue order with one request in flight, `run`
+/// returning at once, held frame sets applied in one batch when the queue
+/// drains, `call` resolution, `navigate` discarding held frames, and the
+/// snapshot loads that follow `resync` and `session_changed`.
+#[test]
+fn v07_client_request_queue() {
+    let script = r#"
+import assert from "node:assert/strict";
+import { ClientStore, ClientSession } from "./runtime/client_store.mjs";
+
+const CANCEL = Symbol("cancel");
+const row = (c, i) => ({ id: c[0][i], text: c[1][i] });
+const wire = { R: [{ table: "Block", cols: ["id", "text"], row }] };
+const snap = (rows) => ({
+  status: "ok",
+  route: "R",
+  params: {},
+  viewer: null,
+  slices: [[rows.map((r) => r[0]), rows.map((r) => r[1])]],
+});
+const frame = (id, text) => ({ status: "ok", frames: [{ s: 1, k: null, u: [[id], [text]] }] });
+const tick = () => new Promise((r) => setImmediate(r));
+
+function setup() {
+  const store = new ClientStore({}, wire, (v) => v);
+  store.applyWireSnapshot(snap([["b1", "one"]]));
+  const log = [];
+  const replies = [];
+  const reply = () => new Promise((resolve) => replies.push(resolve));
+  const transport = {
+    mutate: (m) => (log.push(["mutate", m.mutation, m.mutation_id, m.path]), reply()),
+    action: (a) => (log.push(["action", a.action, a.path]), reply()),
+    snapshot: (path) => (log.push(["snapshot", path]), reply()),
+    navigate: async (path) => (log.push(["navigate", path]), { status: "ok", redirects: [] }),
+    notFound: () => log.push(["notFound"]),
+  };
+  let ids = 0;
+  const session = new ClientSession(store, transport, {
+    cancel: CANCEL,
+    schemaVersion: "v",
+    path: null,
+    newClientId: () => `c${++ids}`,
+  });
+  let flushes = 0;
+  store.subscribe(() => (flushes += 1));
+  // Serves the next request and answers it with `data`.
+  async function answer(data) {
+    const serving = session.serveNext();
+    await tick();
+    assert.equal(replies.length, 1, "one request in flight");
+    assert.equal(await session.serveNext(), false, "nothing else is sent while a request is in flight");
+    replies.shift()(data);
+    assert.equal(await serving, true);
+    await tick();
+  }
+  return { store, session, log, answer, flushes: () => flushes };
+}
+
+{
+  // `run` returns at once; requests go out in issue order with the current path.
+  const { store, session, log, answer, flushes } = setup();
+  assert.equal(session.run("A", {}), undefined);
+  session.path = "/r";
+  session.run("B", {});
+  assert.deepEqual(log, []);
+  await answer(frame("b1", "A"));
+  // B is still queued, so A's frames are held.
+  assert.equal(store.getRow("Block", "b1").text, "one");
+  assert.equal(flushes(), 0);
+  await answer(frame("b2", "B"));
+  // The queue drained: both frame sets apply, in arrival order, in one batch.
+  assert.equal(flushes(), 1);
+  assert.equal(store.getRow("Block", "b1").text, "A");
+  assert.equal(store.getRow("Block", "b2").text, "B");
+  assert.deepEqual(log, [["mutate", "A", 1, "/r"], ["mutate", "B", 2, "/r"]]);
+  assert.equal(await session.serveNext(), false);
+}
+
+{
+  // `call` resolves at once when nothing else is queued.
+  const { store, session, answer } = setup();
+  let value = null;
+  const p = session.call("X", {}).then((v) => (value = v));
+  assert.equal(store.isActionPending("X"), true);
+  await answer({ status: "ok", value: 7, frames: [{ s: 1, k: null, u: [["b1"], ["X"]] }] });
+  await p;
+  assert.equal(value, 7);
+  assert.equal(store.isActionPending("X"), false);
+  assert.equal(store.getRow("Block", "b1").text, "X");
+}
+
+{
+  // A `call` with a request queued behind it resolves when the queue drains,
+  // and code after it sees the action's writes.
+  const { store, session, answer } = setup();
+  let seen = null;
+  const p = session.call("X", {}).then(() => (seen = store.getRow("Block", "b1").text));
+  session.run("B", {});
+  await answer({ status: "ok", value: null, frames: [{ s: 1, k: null, u: [["b1"], ["X"]] }] });
+  assert.equal(seen, null);
+  assert.equal(store.isActionPending("X"), true);
+  assert.equal(store.getRow("Block", "b1").text, "one");
+  await answer(frame("b2", "B"));
+  await p;
+  assert.equal(seen, "X");
+  assert.equal(store.isActionPending("X"), false);
+}
+
+{
+  // A failed action rejects its call with the cancel value.
+  const { store, session, answer } = setup();
+  const p = session.call("X", {});
+  p.catch(() => {});
+  await answer({ status: "denied" });
+  await assert.rejects(p, (e) => e === CANCEL);
+  assert.equal(store.isActionPending("X"), false);
+}
+
+{
+  // `navigate` runs after earlier replies and discards held frames; a call
+  // waiting on them is canceled.
+  const { store, session, log, answer } = setup();
+  session.run("A", {});
+  const p = session.call("X", {});
+  p.catch(() => {});
+  session.navigate("/next");
+  session.run("C", {});
+  await answer(frame("b1", "A"));
+  await answer({ status: "ok", value: 1, frames: [{ s: 1, k: null, u: [["b1"], ["X"]] }] });
+  assert.equal(await session.serveNext(), true);
+  await assert.rejects(p, (e) => e === CANCEL);
+  assert.equal(store.isActionPending("X"), false);
+  assert.equal(store.getRow("Block", "b1").text, "one");
+  // Requests queued after the navigation still go out, in order.
+  await answer(frame("b3", "C"));
+  assert.deepEqual(
+    log.map((e) => e[0] + ":" + e[1]),
+    ["mutate:A", "action:X", "navigate:/next", "mutate:C"]
+  );
+}
+
+{
+  // `resync` queues a snapshot load of the current route.
+  const { store, session, log, answer } = setup();
+  session.path = "/r";
+  session.run("A", {});
+  await answer({ status: "ok", idempotent: true, resync: true });
+  assert.equal(session.queue.length, 1);
+  await answer(snap([["b1", "fresh"]]));
+  assert.equal(store.getRow("Block", "b1").text, "fresh");
+  assert.deepEqual(log.map((e) => e[0]), ["mutate", "snapshot"]);
+}
+
+{
+  // `session_changed` resets the store, rotates the client id, and queues a
+  // snapshot load, which a navigation queued behind it makes unnecessary.
+  const { store, session, log, answer } = setup();
+  session.path = "/r";
+  store.addLocalTag("T", "b1");
+  const p = session.call("Login", {}).then(() => session.navigate("/home"));
+  await answer({ status: "ok", value: null, session_changed: true });
+  await p;
+  assert.equal(store.getRow("Block", "b1"), null);
+  assert.equal(store.hasLocalTag("T", "b1"), false);
+  assert.equal(session.clientId, "c2");
+  assert.equal(session.nextMutationId, 1);
+  assert.deepEqual(session.queue.map((i) => i.kind), ["snapshot", "navigate"]);
+  assert.equal(await session.serveNext(), true);
+  assert.equal(await session.serveNext(), true);
+  assert.deepEqual(log.map((e) => e[0]), ["action", "navigate"]);
+}
+
+{
+  // A snapshot load that finds no route mounts the `not_found` block.
+  const { session, log, answer } = setup();
+  session.path = "/r";
+  session.loadSnapshot();
+  await answer({ status: "not_found" });
+  assert.deepEqual(log.map((e) => e[0]), ["snapshot", "notFound"]);
+}
+"#;
+    run_node_script("v07_client_request_queue", script);
+}
+
+/// Mutation and server action replies carry row deltas for the writer's
+/// route: the `UpdateBlockText` keystroke reply is the exact 173 bytes of
+/// the wire format, `SplitBlock` at the end of a block sends only the new
+/// block, and `CreateScreenplay` on `/` re-runs the policy-joined slice.
+#[test]
+fn v07_reply_frames() {
+    let script = r#"seed 12
+clock 1700000000000
+run_seed DemoScreenplay as demo
+client alice as $demo.alice
+client home as $demo.alice
+connect alice /scripts/$demo.script
+input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
+reply alice
+mutate alice SplitBlock {"block": "$demo.b1", "offset": 15, "new_id": "0190f000-0000-7000-8000-0000000000a1", "new_order_key": "a0V"}
+reply alice
+mutate alice ArchiveScreenplay {"script": "$demo.script"}
+reply alice
+connect home /
+action home CreateScreenplay {"title": "Second"}
+assert requests home == 1
+reply home
+"#;
+    let mut child = Command::new(noon_bin())
+        .args(["drive", "examples/screenplay.12pm", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "drive failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let replies: Vec<&str> = stdout
+        .lines()
+        .filter_map(|l| l.split_once(": ").filter(|(h, _)| h.starts_with("reply ")))
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(replies.len(), 4, "{stdout}");
+    let keystroke = r#"{"status":"ok","frames":[{"s":2,"k":"ac5252e2-d818-5f84-9a77-c21b5d0513e4","u":[["59fa3ea6-12ed-54ee-964f-e113731ca7fe"],["a1"],["Action"],["Sunlight hits the counter."]]}]}"#;
+    assert_eq!(replies[0], keystroke);
+    assert_eq!(replies[0].len(), 173);
+    // The split block's text is unchanged on the wire, so only the new block is upserted.
+    assert_eq!(
+        replies[1],
+        r#"{"status":"ok","frames":[{"s":2,"k":"ac5252e2-d818-5f84-9a77-c21b5d0513e4","u":[["0190f000-0000-7000-8000-0000000000a1"],["a0V"],["Action"],[""]]}]}"#
+    );
+    // The tag write is the screenplay row's change with its presence flag.
+    assert_eq!(
+        replies[2],
+        r#"{"status":"ok","frames":[{"s":1,"k":"ac5252e2-d818-5f84-9a77-c21b5d0513e4","u":[["ac5252e2-d818-5f84-9a77-c21b5d0513e4"],["High Noon"],[1700000000000],[true]]}]}"#
+    );
+    // The Membership write re-runs the policy-joined `Screenplay` slice of `/`.
+    let create = replies[3];
+    assert!(
+        create.starts_with(r#"{"status":"ok","value":{"__tag":"Ok","value":{"id":""#),
+        "{create}"
+    );
+    let (_, frames) = create.split_once(r#","frames":"#).expect("frames");
+    assert!(
+        frames.starts_with(r#"[{"s":1,"k":null,"all":[["#),
+        "{frames}"
+    );
+    assert!(
+        frames.contains(r#"["Second","High Noon"]"#)
+            || frames.contains(r#"["High Noon","Second"]"#),
+        "{frames}"
     );
 }

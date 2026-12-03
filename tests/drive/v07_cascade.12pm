@@ -19,14 +19,8 @@ end
 
 policy Card
   allow Action::Read, for: Public do |c|
-    visible(c.board)
+    c.text != ""
   end
-end
-
-predicate visible(board: Board) -> Bool
-  Board.all
-    .where do |b| b == board && !b.hidden end
-    .any?
 end
 
 derive AllCards

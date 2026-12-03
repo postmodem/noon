@@ -17,8 +17,10 @@ dom reader
 mutate direct DeleteBoard {"board": "$demo.one"}
 assert statements direct == 9
 
-# The writer on the policy-filtered card list loads its route again after the reply.
+# The writer is on the policy-filtered card list: the reply removes the three
+# cascaded cards it could read, with no statement beyond the plan's.
 connect writer /cards
 mutate writer DeleteBoard {"board": "$demo.two"}
 stats writer
+reply writer
 dom writer

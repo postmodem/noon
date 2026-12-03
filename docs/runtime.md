@@ -97,8 +97,68 @@ policies, queries, and seeds.
 - A `.despawn` first runs one `SELECT` per synced child table its delete
   cascades to (recursively, by the parent key), collecting the child rows'
   images.
-- Each write records `(table, old image, new image)` in the transaction's
-  change list. Transaction memory is dropped at `COMMIT` or `ROLLBACK`.
+- Each write to a synced table records `(table, old image, new image)` in the
+  transaction's change list: cascaded deletes their collected images, and a
+  tag or component write the owning row's image with the presence flag (and
+  component columns) before and after; the old tag flag comes from the
+  write's change count. Every write, `server` tables included, also enters a
+  write log of `(table, assigned columns)`.
+- A mutation's fused fetch also records each read answer in transaction
+  memory by question and row id; an answer stays valid until the write log
+  holds a write to a table it reads (or to a subject column it reads), and an
+  answer recorded before any such write is the row's readability before the
+  transaction. Questions that read viewer columns depend on the `auth` table.
+- After a write to the viewer's own row, later statements bind its new
+  values. Transaction memory is dropped at `COMMIT` or `ROLLBACK`.
+
+## Write routing and replies
+
+- RIR gives every route slice a maintenance class, printed on its
+  `maintenance:` line: `keyed (<key>)` (or `keyed` for an unbound slice) when
+  its rows need no read decision after the hoisted guards; `keyed[ (<key>)],
+  policy point check[; requery on write to <T>, …]` for a slice filtered by a
+  read policy; `requery` for a count. The key is `_scope` for a scoped slice
+  and `id` for a slice bound by primary key.
+- For each route and each synced table a slice reads, `server.mjs` carries a
+  routing function printed from NIR: `(old | null, new | null) →
+  [{ s, k, e }]` with the slice number, the instance key taken from the image,
+  and `enter`, `leave`, `update`, or `requery`. Membership is the slice's
+  pushed predicate evaluated with SQL semantics (a `NULL` operand makes a
+  comparison false; `IS` / `IS NOT` are `NULL`-safe; text compares by code
+  point) plus the key match. A row moving between scopes leaves the old key
+  and enters the new one. A `requery` from a write to a table the slice's
+  read policy reads has key `null` and applies to every instance; a count
+  re-runs when a row enters or leaves it.
+- Reply construction runs inside the transaction, after the body and before
+  `RELEASE m_body` (mutations) or `COMMIT` (server actions). The change list
+  is folded per `(table, id)` in write order. With a non-`null` `path` that
+  matches a route whose auth gate passes, the route's hoisted guards are
+  answered from transaction memory or by one point check each (a failure
+  adds `"route":"not_found"`); each change runs through the route's routing
+  functions, effects whose key is not the writer's instance are dropped, and
+  each re-queried slice runs its statement once (`all` frame, or `n` for a
+  count). In a keyed slice an update whose `wire:` columns are unchanged has
+  no effect. In a policy slice an entered or updated image is upserted only
+  when the viewer can read it (transaction memory, else a check on the
+  image); a leave names an id only when the old image was readable before
+  the transaction (transaction memory, or a check on the old image when the
+  transaction wrote nothing the policy reads), and re-queries the slice when
+  that is not known. Upserted rows are built from the image in `wire:` order;
+  when an image lacks a presence flag the slice sends, or presence needs a
+  read decision, the row is read with the slice's statement restricted to
+  `t.id = ?`.
+- Frames are ordered by slice number, upserts and removals by id code-point
+  order: `{"s":2,"k":"…","u":[[…],…],"r":["…"]}`, `{"s":1,"k":null,"all":[…]}`,
+  `{"s":3,"k":"…","n":4}`. When the viewer's own user row changed, the reply
+  adds `viewer` (the `viewer wire:` tuple, or `null` if the row was deleted).
+  A trap during reply construction aborts the request like a trap in the
+  body.
+- A mutation reply is
+  `{"status":"ok"[,"result":…][,"frames":[…]][,"viewer":…][,"route":"not_found"]}`;
+  a server action reply is
+  `{"status":"ok","value":…[,"session_changed":true][,"frames":[…]][,"viewer":…][,"route":"not_found"]}`.
+  An action that sets `session_changed` carries no frames, and a non-ok
+  reply carries none.
 
 ## Route loads
 
@@ -339,9 +399,10 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 - The mutation envelope carries exactly `client_id` (a non-empty string),
   `mutation_id` (a positive integer), `schema_version`, `mutation` (a declared
   mutation name), and `args`; the server action envelope carries exactly
-  `schema_version`, `action` (a declared action name), and `args`. Either may
-  also carry `path`: `null` or a string that starts with `/`, contains no
-  `?`, `#`, or control characters, and is at most 2,048 bytes.
+  `schema_version`, `action` (a declared action name), and `args`. Both also
+  carry `path`, the client's current route path: `null` or a string that
+  starts with `/`, contains no `?`, `#`, or control characters, and is at
+  most 2,048 bytes. `null` yields no frames.
 - Route matching decodes parameters before the auth gate; a malformed
   percent-escape, a decoding that is not valid UTF-8, or a lone surrogate is
   malformed for public and signed-in requests alike.
@@ -392,7 +453,8 @@ Every `server action` request carries `(schema_version, action, args)`:
    `Clear-Site-Data: "cookies", "storage"` on revoke over HTTPS /
    `--secure-cookies`) and set `session_changed: true` so the client wipes
    cached rows, derives, `client tag`s, and `client resource`s via
-   `ClientStore.resetAll()` and rotates `client_id`.
+   `ClientStore.resetAll()`, rotates `client_id`, and loads a fresh snapshot
+   of its route.
 
 ## Idempotent mutations & `SAVEPOINT` recovery
 
@@ -407,15 +469,19 @@ applies to it:
 1. A malformed envelope returns HTTP `400` (`bad_request`) and mismatched
    `schema_version` HTTP `409` (`schema_mismatch`), both without changes.
 2. `mutation_id == last_mutation_id` returns the cached response from
-   `noon_clients` idempotently without re-executing.
-3. `mutation_id < last_mutation_id` returns `{ status: "ok", already_applied: true }`.
+   `noon_clients` (stored without `frames`, `viewer`, and `route`, keeping
+   `result`) with `"idempotent":true,"resync":true`, without re-executing.
+3. `mutation_id < last_mutation_id` returns
+   `{"status":"ok","already_applied":true,"resync":true}`.
 4. `mutation_id > last_mutation_id + 1` returns HTTP `409` (`out_of_order`) without changes.
 5. `mutation_id == last_mutation_id + 1` checks the arguments, then runs the
    body inside `SAVEPOINT m_body`. If the arguments are rejected
    (`bad_request`, `400`, no body runs), a `read` check fails (`not_found`,
    `404`), or a write policy denies the change (`denied`, `403`), domain
    tables stay unchanged (`ROLLBACK TO m_body`) while `last_mutation_id` in
-   `noon_clients` advances so subsequent mutations never stall.
+   `noon_clients` advances so subsequent mutations never stall. A trap in the
+   body or in reply construction rolls back the whole transaction (the client
+   row included) and returns HTTP `500` `{"status":"error","message":"<trap>"}`.
 
 ## Server rendering
 
@@ -450,9 +516,30 @@ applies to it:
 
 ## Client reactivity & `SimDOM`
 
-`ClientStore` applies incoming snapshots via structural row diffing, emitting
-row-level deltas to incremental `derive` nodes (unaffected downstream derives do
-zero recomputations and emit zero deltas). `SimDOM` implements the same DOM
+`ClientStore` keeps each route slice's rows as a slice instance (one per slice
+of the loaded route) and holds a row in its table while any instance holds
+it. Route loads and reply frames apply in batches: `u` upserts rows by id,
+`r` removes ids, `all` replaces an instance's rows, `n` sets a count, and
+`viewer` replaces the viewer; table changes are computed from the resulting
+rows and reach incremental `derive` nodes as row-level deltas (unaffected
+downstream derives do zero recomputations and emit zero deltas), flushed once
+per batch. A relational derive keeps its row array in place, so a value a
+handler read before an `await` holds the current rows after it.
+
+Each client has one request queue for mutations (`run`), server actions
+(`call`), snapshot loads, and navigations, served in issue order with at most
+one request in flight. Mutation and server action envelopes carry `path`,
+the client's current route path. `run` queues the mutation and returns at
+once. A reply's frames apply when it arrives with nothing else queued;
+otherwise they are held, and every held frame set applies in arrival order in
+one batch when the queue drains. `call` resolves once its reply's frames have
+applied (`Name.pending?` is true until then) and is canceled when the action
+fails. `navigate` is a queue item: it runs after every earlier reply,
+discards held frames, and cancels the calls waiting on them. A successful
+mutation or action never triggers a snapshot load; `resync` and
+`session_changed` (after `ClientStore.resetAll()`) queue one, which is
+skipped when a navigation is queued behind it. `route: "not_found"` mounts
+the route's `not_found` block. `SimDOM` implements the same DOM
 surface headlessly for `noon drive` and verifies `assert ssr_parity` against
 fresh SSR HTML. Each client's `SimDOM` document counts the mutations the client
 runtime makes, and the driver counts each client's requests, body bytes,

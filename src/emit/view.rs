@@ -49,26 +49,11 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str("export const __NOON_CANCEL = Symbol(\"noon_cancel\");\n\n");
     out.push_str(
         r#"async function __runHandler(__ctx, fn) {
-  const inv = {
-    calledAction: false,
-    sessionChanged: false,
-    navigated: false,
-    routeGen: __ctx.host.routeGeneration ?? 0,
-  };
-  const hCtx = { ...__ctx, inv, instant: __ctx.host.clock.now() };
+  const hCtx = { ...__ctx, instant: __ctx.host.clock.now() };
   try {
     await fn(hCtx);
   } catch (err) {
     if (err !== __NOON_CANCEL) throw err;
-  } finally {
-    if (
-      (inv.calledAction || inv.sessionChanged) &&
-      !inv.navigated &&
-      inv.routeGen === (__ctx.host.routeGeneration ?? 0) &&
-      typeof __ctx.host.refreshRoute === "function"
-    ) {
-      await __ctx.host.refreshRoute();
-    }
   }
 }
 
@@ -76,6 +61,9 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     );
     out.push_str(
         "export function createStore() {\n  return new ClientStore(INITIAL_RESOURCES, __WIRE, __wireViewer);\n}\n\n",
+    );
+    out.push_str(
+        "export function createSession(store, transport, opts) {\n  return new ClientSession(store, transport, { ...opts, cancel: __NOON_CANCEL });\n}\n\n",
     );
     out.push_str("export function mountRoute(__root, __store, __host, __init) {\n");
     out.push_str("  const __ctx = { store: __store, host: __host, doc: __host.doc };\n");
@@ -172,99 +160,52 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     const init = JSON.parse(initEl.textContent || "{}");
     const store = createStore();
     if (init.status === "ok") store.applyWireSnapshot(init);
-    let clientId = "browser_" + Math.random().toString(36).slice(2, 10);
-    let nextMutId = 1;
+    const post = async (url, body) => {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-noon-request": "1" },
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    };
+    let mounted = null;
+    const session = createSession(
+      store,
+      {
+        mutate: (envelope) => post("/_noon/mutate", envelope),
+        action: (envelope) => post("/_noon/action", envelope),
+        async snapshot(path) {
+          const res = await fetch(path, { headers: { accept: "application/vnd.noon+json" } });
+          return res.json();
+        },
+        async navigate(path) {
+          window.location.assign(path);
+          return { status: "ok", redirects: [] };
+        },
+        notFound() {
+          mounted.unmount();
+          mounted = mountRoute(document.body, store, host, { ...init, status: "not_found" });
+        },
+        reload() {
+          window.location.reload();
+        },
+      },
+      {
+        schemaVersion: init.schema_version,
+        path: init.path ?? null,
+        newClientId: () => "browser_" + Math.random().toString(36).slice(2, 10),
+        autoServe: true,
+      }
+    );
     const host = {
-      routeGeneration: 0,
       clock: { now: () => Date.now() },
       rng: { nextU32: () => (Math.random() * 0xffffffff) >>> 0 },
       doc: document,
-      async refreshRoute() {
-        const snapRes = await fetch(window.location.pathname, {
-          headers: { accept: "application/vnd.noon+json" },
-        });
-        const snap = await snapRes.json();
-        if (snap.status === "redirect" && snap.location) {
-          await host.navigate(snap.location);
-          return;
-        }
-        if (snap.status === "ok") {
-          store.applyWireSnapshot(snap);
-        } else {
-          store.awaitingSessionSync = false;
-          window.location.reload();
-        }
-      },
-      async dispatchMutation(mutation, args) {
-        const res = await fetch("/_noon/mutate", {
-          method: "POST",
-          headers: { "content-type": "application/json", "x-noon-request": "1" },
-          body: JSON.stringify({
-            client_id: clientId,
-            mutation_id: nextMutId++,
-            schema_version: init.schema_version,
-            mutation,
-            args,
-          }),
-        });
-        const data = await res.json();
-        if (res.status === 409 && data.status === "schema_mismatch") {
-          window.location.reload();
-          return data;
-        }
-        if (data.status === "ok") {
-          await host.refreshRoute();
-        }
-        return data;
-      },
-      async dispatchAction(action, args, inv) {
-        const startGen = host.routeGeneration;
-        store.beginAction(action);
-        try {
-          const res = await fetch("/_noon/action", {
-            method: "POST",
-            headers: { "content-type": "application/json", "x-noon-request": "1" },
-            body: JSON.stringify({
-              schema_version: init.schema_version,
-              action,
-              args,
-            }),
-          });
-          const data = await res.json();
-          if (res.status === 409 && data.status === "schema_mismatch") {
-            window.location.reload();
-            throw __NOON_CANCEL;
-          }
-          if (data.status !== "ok") {
-            throw __NOON_CANCEL;
-          }
-          if (inv) inv.calledAction = true;
-          if (data.session_changed) {
-            if (inv) inv.sessionChanged = true;
-            store.resetAll();
-            clientId = "browser_" + Math.random().toString(36).slice(2, 10);
-            nextMutId = 1;
-            if (host.routeGeneration !== startGen) {
-              await host.refreshRoute();
-              throw __NOON_CANCEL;
-            }
-          } else if (host.routeGeneration !== startGen) {
-            throw __NOON_CANCEL;
-          }
-          return data.value;
-        } catch (err) {
-          if (err === __NOON_CANCEL) throw err;
-          throw __NOON_CANCEL;
-        } finally {
-          store.endAction(action);
-        }
-      },
-      async navigate(path) {
-        host.routeGeneration += 1;
-        window.location.assign(path);
-      },
+      dispatchMutation: (mutation, args) => session.run(mutation, args),
+      dispatchAction: (action, args) => session.call(action, args),
+      navigate: (path) => session.navigate(path),
     };
-    mountRoute(document.body, store, host, init);
+    mounted = mountRoute(document.body, store, host, init);
   }
 }
 "#,

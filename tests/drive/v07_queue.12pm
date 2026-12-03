@@ -1,0 +1,97 @@
+# Requests during in-flight replies: one queue per client, held frames,
+# `call` resolution, and `navigate` as a queue item.
+
+scope Board
+  name: String
+end
+
+policy Board
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+synced entity Note, in: Board
+  text: String
+end
+
+client resource Tally
+  seen: Int = 0
+end
+
+derive BoardNotes(b: Board)
+  Note.in(b)
+end
+
+mutation EditNote(note: Note, text: String)
+  note.update(text: text)
+end
+
+mutation AddNote(board: Board, id: Id<Note>, text: String)
+  spawn Note(id: id, text: text, scope: board)
+end
+
+server action PostNote(board: Board, text: String)
+  spawn Note(id: Id.new, text: text, scope: board)
+end
+
+policy PostNote
+  allow Action::Call, for: Public
+end
+
+route "/boards/:board" -> BoardView(board: Board)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+route "/boards/:board/summary" -> SummaryView(board: Board)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view BoardView(board: Board)
+  notes = BoardNotes(board)
+  Main(Layout::Column) do
+    H1(board.name)
+    notes.each do |n|
+      TextArea(
+        value: n.text,
+        label: "Note #{n.id}",
+        on_input: do |val|
+          run EditNote(note: n, text: val)
+        end,
+      )
+    end
+    Button(
+      "Add and open summary",
+      on_click: do
+        id: Id<Note> = Id.new
+        run AddNote(board: board, id: id, text: "added")
+        navigate(Routes.SummaryView(board))
+      end,
+    )
+    Button(
+      "Post and count",
+      on_click: do
+        _ = call PostNote(board: board, text: "posted")
+        Tally.seen = notes.length
+      end,
+    )
+    Span("Seen: #{Tally.seen}")
+  end
+end
+
+view SummaryView(board: Board)
+  Main(Layout::Column) do
+    H1("Summary of #{board.name}")
+    BoardNotes(board).each do |n|
+      P(n.text)
+    end
+  end
+end

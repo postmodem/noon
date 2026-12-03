@@ -9,6 +9,9 @@ server actions (1):
       1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
     args wire: [count: Int]
     writes: Note (insert: text, edited_at)
+    routes:
+      / slice 1 Note: keyed
+        frame wire: [id, text]
 
 mutations (2):
   mutation AddNotes(ids: [Id<Note>], text: String)
@@ -17,6 +20,9 @@ mutations (2):
       1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
     args wire: [ids: [Id<Note>], text: String]
     writes: Note (insert: text, edited_at)
+    routes:
+      / slice 1 Note: keyed
+        frame wire: [id, text]
   mutation EditOrDrop(note: Note, text: String)
     statements: 8 (envelope 6, body 2)
     body:
@@ -25,6 +31,9 @@ mutations (2):
       3. UPDATE note SET text = ?, edited_at = ? WHERE id = ?
     args wire: [note: Id<Note>, text: String]
     writes: Note (update: text, edited_at; delete)
+    routes:
+      / slice 1 Note: keyed
+        frame wire: [id, text]
 
 route / -> Home
   statements: 3 (transaction 2, slices 1)
@@ -36,6 +45,7 @@ route / -> Home
        sql: SELECT t.id, t.text FROM note AS t ORDER BY t.id COLLATE BINARY ASC
        wire: [id, text]
        index: PRIMARY KEY (note.id)
+       maintenance: keyed
   index warnings: 0
 
 derives (1):

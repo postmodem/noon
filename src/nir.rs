@@ -840,6 +840,8 @@ pub enum OwnerKind {
     Def,
     Policy,
     Seed,
+    /// Mutation and server action reply frames for the writer's route.
+    Reply,
 }
 
 /// Where an unbounded loop is: its source span, and the function it is in
