@@ -24,7 +24,7 @@ mutations (2):
       / slice 1 Note: keyed
         frame wire: [id, text]
   mutation EditOrDrop(note: Note, text: String)
-    statements: 8 (envelope 6, body 2)
+    statements: at most 8 (envelope 6, body at most 2)
     body:
       1. SELECT t.id, t.text, t.edited_at, 1 AS read_ok, 1 AS delete_ok, 1 AS update_ok FROM note AS t WHERE t.id = ?
       2. DELETE FROM note WHERE id = ?

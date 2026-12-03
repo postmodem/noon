@@ -10,6 +10,12 @@ Both production (`noon run`) and deterministic simulation (`noon drive`) execute
 the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
 `sql`, `clock`, `rng`, `net`, `crypto`, and `dom`.
 
+The compiler lowers every function body, derive, policy rule, view, and
+routing function to NIR, a typed first-order IR, and `server.mjs` and
+`client.mjs` print it. A reference interpreter of NIR in the compiler folds
+constant expressions and is the oracle the emitted code is tested against
+(`docs/testing.md`).
+
 Each pure `def` compiles to one function over hydrated rows, emitted
 byte-for-byte identically for SSR views, compute derives, and the client, plus a
 server variant that reads through `Host.sql` for mutations, server actions,
@@ -259,31 +265,44 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   residual predicates). Routes reading a table solely via `.count` emit scalar
   `SELECT COUNT(*) AS count` slices (`wire: [count]`, transferring zero rows)
   and cache them in `ClientStore.aggregates` (cleared on `session_changed`).
+- `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
+  declaration-order-independent canonical schema descriptor (sorted tables,
+  columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,
+  `auth`, and sorted unit enum variants).
+
+## Values and primitives (`runtime/core.mjs`)
+
+- Emitted code calls type-specialized primitives. `Int` arithmetic is
+  plain JS arithmetic with range and divisor checks and no `BigInt` (`intMul`
+  returns `0`, never `-0`); `Float` operations trap non-finite results and
+  canonicalize `-0.0`, skipping the canonicalization where the result cannot
+  be `-0.0`. Scalar equality is `===`, and composite equality a comparator
+  generated per type. `strCmp` compares UTF-16 code units with a surrogate
+  fix-up, which equals code-point order and allocates nothing; `strLen`,
+  `strSlice`, and `strIndexOf` take the UTF-16 path for a string with no
+  surrogates. `escapeHtml` is one `replace` pass behind a `/[&<>"']/` test.
 - `NoonMap` is a B-tree of order 32 ordered by the canonical key comparator:
   `.get`, `.has?`, `.set`, and `.remove` cost O(log n) key comparisons, and
   `.keys`, `.values`, `.entries`, `==`, and wire encoding walk the leaves in
   key order without comparing keys. Emitted code updates maps only through
   `setOwned` and `removeOwned` (in place) and `copy`: the compiler's ownership
-  pass copies a map once before updating it exactly when another live binding,
-  container, constant, effect, or the caller's argument may hold it, and
-  applies the same rule to `[T].push` (copying with `slice`). It counts copies and key comparisons in `NoonMap.copies` and
-  `NoonMap.comparisons` for tests, and implements duplicate-key wire
-  validation, recursive `__projectVal` server-column stripping, and recursive
-  `hydrateWireVal` hydration. `NoonRegex` executes
-  compiler-emitted PikeVM bytecode (`__NOON_REGEXES`) over Unicode scalar code
-  points in guaranteed linear time.
+  pass copies a map once before updating it exactly when another live
+  binding, container, constant, effect, or the caller's argument may hold it,
+  and applies the same rule to `[T].push` (copying with `slice`). It counts
+  copies and key comparisons in `NoonMap.copies` and `NoonMap.comparisons`
+  for tests, and implements duplicate-key wire validation, recursive
+  `__projectVal` server-column stripping, and recursive `hydrateWireVal`
+  hydration.
+- `NoonRegex` executes compiler-emitted PikeVM bytecode (`__NOON_REGEXES`)
+  over Unicode scalar code points in guaranteed linear time.
 - `NoonCaseTable` implements `.to_lower` / `.to_upper` over the Unicode 17.0
   case table (`__NOON_CASE`, generated into `src/emit/case_table.js`) that the
   emitter embeds only in modules that call them; `strTrim` removes the fixed
   `.trim` set. No emitted or shipped runtime module calls `toLowerCase`,
   `toUpperCase`, or `trim`.
-- `OrderKey.first` / `.after` / `.before` / `.between` in `core.mjs` implement
-  the logarithmic-growth key arithmetic of `docs/language.md`; every non-empty
+- `OrderKey.first` / `.after` / `.before` / `.between` implement the
+  logarithmic-growth key arithmetic of `docs/language.md`; every non-empty
   base-62 string stays a valid input.
-- `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
-  declaration-order-independent canonical schema descriptor (sorted tables,
-  columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,
-  `auth`, and sorted unit enum variants).
 
 ## Migrations, 12-step rebuilds, backups & fail-closed startup (`runtime/migrator.mjs`)
 
@@ -315,6 +334,10 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   (applying all migrations in `migrated` mode or `app.ddl` in `direct` mode),
   and refuses to start on populated databases with pending migrations, checksum
   mismatches, mode mismatches, or live structural drift.
+- **Server lifetime (`noon run`):** The Node server that `noon run` starts
+  exits within half a second of the `noon` process ending, however it ends
+  (including `SIGKILL`), and removes its temporary bundle. A bundle started
+  directly with `node dist/run.mjs` runs until it is stopped.
 
 ## Deterministic seeding (`seed_entry.mjs`)
 
@@ -339,10 +362,11 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   `GET /_noon/` path, including `/_noon/client.mjs` and `/_noon/app.css`,
   returns `404`.
 - `client.mjs` is one self-contained module: the compiled client program
-  plus only the runtime declarations it reaches (client store, `NoonMap`,
-  `OrderKey`, the regex VM, the case table, and the primitives these name),
-  with no imports. The compiler links it by splitting `runtime/core.mjs` and
-  `runtime/client_store.mjs` into top-level declarations and including every
+  plus only the runtime declarations it reaches (client store, view walker,
+  `NoonMap`, `OrderKey`, the regex VM, the case table, and the primitives
+  these name), with no imports. The compiler links it by splitting
+  `runtime/core.mjs`, `runtime/client_store.mjs`, and
+  `runtime/client_view.mjs` into top-level declarations and including every
   declaration the program names, directly or through an included
   declaration; the runtime part is scoped in one function that returns the
   names the program uses. `noon drive` imports the same `client.mjs`.
@@ -432,7 +456,7 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 
 ## Server actions (`POST /_noon/action`)
 
-Every `server action` request carries `(schema_version, action, args)`:
+Every `server action` request carries `(schema_version, action, args, path)`:
 
 1. A malformed envelope or argument returns HTTP `400` (`bad_request`);
    mismatched `schema_version` returns HTTP `409` (`schema_mismatch`).

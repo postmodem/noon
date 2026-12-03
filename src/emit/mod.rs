@@ -108,6 +108,11 @@ pub fn emit_oracle_bundle(
     write_file(out_dir, "server.mjs", &server)?;
     write_file(
         out_dir,
+        "driver.mjs",
+        &oracle::driver_with_step_hook(DRIVER_MJS),
+    )?;
+    write_file(
+        out_dir,
         "oracle.mjs",
         &oracle::build_oracle_mjs(tir, rir, nir),
     )
@@ -160,6 +165,7 @@ fn build_server(
     #[cfg(test)]
     if js.oracle {
         out.push_str("import * as __ORACLE from \"./oracle.mjs\";\n");
+        out.push_str("export { step as __oracleStep } from \"./oracle.mjs\";\n");
     }
     out.push_str(
         "import { SESSION_IDLE_TTL_MS, SESSION_ABSOLUTE_TTL_MS, formatSessionCookie, formatClearSessionCookie, sessionRenewal } from \"./server_host.mjs\";\n\n",
@@ -428,6 +434,21 @@ const { createSqliteHost, startHttpServer } = await import("./server_host.mjs");
 const { prepareRuntimeDb } = await import("./migrator.mjs");
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
+
+// Under `noon run`, exit (and remove this temporary bundle) once the `noon`
+// process that started this server is gone, so a killed `noon run` leaves no
+// server behind.
+const parentPid = Number(process.env.NOON_PARENT_PID ?? "0");
+if (parentPid > 0 && process.ppid === parentPid) {
+  setInterval(() => {
+    if (process.ppid === parentPid) return;
+    if (/^noon_run_\d+_\d+$/.test(path.basename(dir))) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    process.exit(1);
+  }, 500).unref();
+}
+
 const port = Number(process.argv[2] ?? "3000");
 const dbPath = process.argv[3] ?? ":memory:";
 const rest = process.argv.slice(4);
@@ -768,6 +789,7 @@ pub fn run_server(
     if let Some(s) = opts.seed {
         cmd.arg("--seed").arg(s);
     }
+    cmd.env("NOON_PARENT_PID", std::process::id().to_string());
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
@@ -993,6 +1015,37 @@ pub(crate) mod server_plan_tests {
         assert_eq!(mutation("UpdateBlockText"), "9");
         assert_eq!(mutation("SplitBlock"), "10");
         assert_eq!(mutation("ArchiveScreenplay"), "9");
+    }
+
+    /// A count is exact only when every path runs the same statements:
+    /// branches with equal counts over different statements print `at most`.
+    #[test]
+    fn v07_exact_counts_need_the_same_statements() {
+        use crate::nir::{CountNode, ServerPlan};
+        let plan = ServerPlan::default();
+        let alt = |a: CountNode, b: CountNode| {
+            plan.count_tree(&CountNode::Seq(vec![
+                CountNode::Stmt(0),
+                CountNode::Alt(vec![a, b]),
+            ]))
+            .to_string()
+        };
+        assert_eq!(alt(CountNode::Stmt(1), CountNode::Stmt(2)), "at most 2");
+        assert_eq!(alt(CountNode::Stmt(1), CountNode::Stmt(1)), "2");
+        assert_eq!(
+            alt(
+                CountNode::Seq(vec![CountNode::Stmt(1), CountNode::Stmt(2)]),
+                CountNode::Seq(vec![CountNode::Stmt(2), CountNode::Stmt(1)])
+            ),
+            "at most 3"
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let (tir, rir, _, nir) = compile(&root.join("tests/plan/v07_statement_bounds.12pm"));
+        let plan = super::server_plan(&tir, &rir, &nir);
+        assert_eq!(
+            plan.count(OwnerKind::Mutation, "EditOrDrop").to_string(),
+            "at most 2"
+        );
     }
 
     /// A loop that issues statements makes the count unbounded, located at

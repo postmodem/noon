@@ -389,15 +389,164 @@ impl<'a> JsEmitter<'a> {
         }
         body.push_str("};\n\n");
         body.push_str(HOOKS_JS);
+        body.push_str(DERIVE_STEP_JS);
         body.push_str(&self.emit_nir_helpers());
         let mut out = String::new();
         out.push_str(super::CORE_IMPORTS);
         out.push_str(super::TEXT_IMPORTS);
+        out.push_str("import { readSessionCookie } from \"./server_host.mjs\";\n");
         out.push_str(self.emit_case_table());
         out.push_str(&body);
         out
     }
 }
+
+/// The drive script loop's end, where the oracle's step check runs.
+const DRIVER_LOOP_END: &str = "      throw new Error(`line ${lineNo + 1}: unknown drive command \\`${cmd}\\``);\n    }\n  }\n";
+
+/// `driver.mjs` with the oracle's derive check after every script step.
+pub fn driver_with_step_hook(driver: &str) -> String {
+    assert!(
+        driver.matches(DRIVER_LOOP_END).count() == 1,
+        "drive loop end not found in driver.mjs"
+    );
+    driver.replacen(
+        DRIVER_LOOP_END,
+        "      throw new Error(`line ${lineNo + 1}: unknown drive command \\`${cmd}\\``);\n    }\n    await app.__oracleStep({ app, host, clients, raw, lineNo });\n  }\n",
+        1,
+    )
+}
+
+/// The relational derive check after each drive step: for every client, each
+/// relational derive's incrementally maintained rows equal a full evaluation
+/// over the client's rows and, while the client is in sync with the
+/// database, the server's derive evaluator over a fresh load of the client's
+/// route (statement text and the session row restored, so no counter or
+/// later request sees it).
+const DERIVE_STEP_JS: &str = r#"
+let __lastReader = null;
+export function reader(r) {
+  __lastReader = r;
+}
+const __CLIENT_CMDS = new Set(["connect", "click", "input", "focus", "submit", "mutate", "action", "refresh", "hold", "release"]);
+const __INSPECT_CMDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+const __clientState = new Map();
+const __checked = { full: new Set(), server: new Set() };
+let __fp = null;
+process.on("exit", () => {
+  const names = (s) => [...s].sort().join(" ");
+  process.stderr.write(`oracle: derives full=[${names(__checked.full)}] server=[${names(__checked.server)}]\n`);
+});
+function canon(v) {
+  if (v === undefined) return "undefined";
+  if (v === null) return "null";
+  if (typeof v === "number") return Object.is(v, -0) ? "-0" : String(v);
+  if (typeof v === "bigint") return `${v}n`;
+  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v !== "object") return String(v);
+  if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+  if (v instanceof NoonMap) return `Map{${v.entries().map((e) => `${canon(e.key)}:${canon(e.value)}`).join(",")}}`;
+  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${canon(v[k])}`).join(",")}}`;
+}
+function __deriveFail(name, client, lineNo, what, a, b) {
+  const cut = (s) => (s.length > 400 ? `${s.slice(0, 400)}...` : s);
+  process.stderr.write(`noon: oracle: derive \`${name}\` disagrees for client \`${client}\` after line ${lineNo + 1} (${what}: ${cut(a)} vs ${cut(b)})\n`);
+  process.exit(1);
+}
+function fingerprint(host) {
+  const raw = host.sql.raw;
+  const tables = raw.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'noon\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name");
+  let out = "";
+  for (const t of tables) {
+    out += `${t.name}:${canon(raw.all(`SELECT * FROM "${t.name}" ORDER BY rowid`))};`;
+  }
+  return out;
+}
+function settled(c) {
+  const s = c.session;
+  return !c.holding && c.heldReplies.length === 0 && c.serving === null &&
+    s.queue.length === 0 && s.inFlight === null && s.held.length === 0;
+}
+// Counts route loads applied to `store`.
+function watch(store) {
+  if (store.__oracleLoads !== undefined) return;
+  store.__oracleLoads = 0;
+  const apply = store.applyBatch;
+  store.applyBatch = function (items) {
+    if (items.some((i) => i.snapshot)) this.__oracleLoads += 1;
+    return apply.call(this, items);
+  };
+}
+// The server's derive values for the client's route, by derive key, or null.
+function serverDerives(app, host, c) {
+  if (!c.path || c.lastStatus !== "ok") return null;
+  const raw = host.sql.raw;
+  const h = Object.create(host, { instant: { value: host.clock.now() } });
+  const cookie = [...c.cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+  const session = readSessionCookie(app, h, cookie);
+  const saved = session ? raw.get("SELECT token_hash, expires_at FROM noon_sessions WHERE token_hash = ?", [session.tokenHash]) : null;
+  try {
+    const viewer = app.resolveViewer(h, session);
+    const matched = app.matchRoute(new URL(c.path, "http://127.0.0.1").pathname);
+    if (!matched || matched.badRequest) return null;
+    if (typeof app.checkRouteAuthGate === "function" && app.checkRouteAuthGate(matched, viewer) != null) return null;
+    const snap = app.loadRouteSnapshot(h, viewer, matched);
+    if (snap.status !== "ok" || snap.route !== c.store.route) return null;
+    __lastReader = null;
+    app.renderRouteSSR(matched, snap);
+    return __lastReader === null ? null : __lastReader.memos;
+  } finally {
+    if (saved) raw.run("UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?", [saved.expires_at, saved.token_hash]);
+  }
+}
+export async function step({ app, host, clients, raw, lineNo }) {
+  const sp = raw.search(/\s/);
+  const cmd = sp < 0 ? raw : raw.slice(0, sp);
+  if (__INSPECT_CMDS.has(cmd)) return;
+  const actor = __CLIENT_CMDS.has(cmd) ? raw.slice(sp + 1).trim().split(/\s+/)[0] : null;
+  const fp = fingerprint(host);
+  const unchanged = fp === __fp && cmd !== "clock" && cmd !== "advance";
+  __fp = fp;
+  for (const c of clients.values()) {
+    let st = __clientState.get(c.name);
+    // A new store is a page load in this step.
+    const fresh = !st || st.store !== c.store;
+    const loaded = fresh || c.store.__oracleLoads !== st.loads;
+    watch(c.store);
+    const ok = settled(c);
+    // The acting client's own writes reach it in reply frames; any other
+    // client is in sync only while the database is unchanged.
+    let synced;
+    if (c.name === actor) synced = ok && (loaded || st.synced);
+    else synced = ok && !fresh && st.synced && unchanged;
+    __clientState.set(c.name, (st = { store: c.store, loads: c.store.__oracleLoads, synced }));
+
+    const nodes = [...c.store.derives.values()].filter((n) => n.kind === "relational" || n.kind === "relational_count");
+    for (const node of nodes) {
+      const mine = node.kind === "relational" ? node.rows : node.count;
+      let full;
+      if (node.kind === "relational") {
+        full = node.spec.computeFull(c.store);
+      } else {
+        full = 0;
+        for (const r of node.spec.fetchSource(c.store)) if (node.spec.matches(r, c.store)) full += 1;
+      }
+      if (canon(mine) !== canon(full)) __deriveFail(node.name, c.name, lineNo, "incremental vs full", canon(mine), canon(full));
+      __checked.full.add(node.name);
+    }
+    if (!synced || nodes.length === 0) continue;
+    const memos = serverDerives(app, host, c);
+    if (memos === null) continue;
+    for (const node of nodes) {
+      if (node.spec.usesLocal || !memos.has(node.key)) continue;
+      const mine = node.kind === "relational" ? node.rows : node.count;
+      const theirs = memos.get(node.key);
+      if (canon(mine) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(mine), canon(theirs));
+      __checked.server.add(node.name);
+    }
+  }
+}
+"#;
 
 /// `oracle.mjs` of a program.
 pub fn build_oracle_mjs(tir: &TirProgram, rir: &RirProgram, nir: &NirProgram) -> String {
@@ -472,6 +621,8 @@ mod tests {
         runs.sort();
         let node = std::env::var("NOON_NODE").unwrap_or_else(|_| "node".into());
         let mut built: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut full = std::collections::BTreeSet::new();
+        let mut server = std::collections::BTreeSet::new();
         for (prog, mig, script, golden) in &runs {
             let dir = match built.iter().find(|(p, _)| p == prog) {
                 Some((_, d)) => d.clone(),
@@ -500,7 +651,30 @@ mod tests {
             );
             let want = std::fs::read_to_string(golden).unwrap();
             assert_eq!(stdout, want, "`{}` under the oracle", script.display());
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let line = stderr
+                .lines()
+                .find_map(|l| l.strip_prefix("oracle: derives full=["))
+                .unwrap_or_else(|| panic!("`{}`: no derive summary", script.display()));
+            let (f, s) = line.split_once("] server=[").unwrap();
+            full.extend(f.split_whitespace().map(String::from));
+            server.extend(s.trim_end_matches(']').split_whitespace().map(String::from));
         }
+        // Every relational derive of the corpus was compared, incremental
+        // against full and client against server, in some step.
+        let mut corpus = std::collections::BTreeSet::new();
+        for (_, d) in &built {
+            let client = std::fs::read_to_string(d.join("client.mjs")).unwrap();
+            for pat in ["evalRelationalDerive(\"", "evalRelationalCountDerive(\""] {
+                for (i, _) in client.match_indices(pat) {
+                    let rest = &client[i + pat.len()..];
+                    corpus.insert(rest[..rest.find('"').unwrap()].to_string());
+                }
+            }
+        }
+        assert!(corpus.len() >= 20, "{corpus:?}");
+        assert_eq!(full, corpus);
+        assert_eq!(server, corpus);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -508,15 +682,29 @@ mod tests {
     /// `oracle.mjs` (breaking a general definition), runs `script`, and
     /// returns its stderr; the run must fail.
     fn broken_oracle_run(program: &str, script: &str, from: &str, to: &str, tag: &str) -> String {
+        broken_bundle_run(program, script, "oracle.mjs", from, to, tag)
+    }
+
+    /// Builds `program` with the oracle, replaces `from` with `to` in the
+    /// bundle's `file`, runs `script`, and returns its stderr; the run must
+    /// fail.
+    fn broken_bundle_run(
+        program: &str,
+        script: &str,
+        file: &str,
+        from: &str,
+        to: &str,
+        tag: &str,
+    ) -> String {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = std::env::temp_dir().join(format!("noon_oracle_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (tir, rir, vir, nir, migs) = compile(&root.join(program), None);
         super::super::emit_oracle_bundle(&tir, &rir, &vir, &nir, migs.as_ref(), &dir).unwrap();
-        let oracle = std::fs::read_to_string(dir.join("oracle.mjs")).unwrap();
-        let broken = oracle.replacen(from, to, 1);
-        assert_ne!(oracle, broken, "`{from}` not in oracle.mjs");
-        std::fs::write(dir.join("oracle.mjs"), broken).unwrap();
+        let text = std::fs::read_to_string(dir.join(file)).unwrap();
+        let broken = text.replacen(from, to, 1);
+        assert_ne!(text, broken, "`{from}` not in {file}");
+        std::fs::write(dir.join(file), broken).unwrap();
         let node = std::env::var("NOON_NODE").unwrap_or_else(|_| "node".into());
         let out = std::process::Command::new(&node)
             .arg("--disable-warning=ExperimentalWarning")
@@ -528,6 +716,45 @@ mod tests {
         assert!(!out.status.success());
         let _ = std::fs::remove_dir_all(&dir);
         String::from_utf8_lossy(&out.stderr).into_owned()
+    }
+
+    /// A relational derive whose incremental maintenance drops its row
+    /// changes disagrees with its full evaluation.
+    #[test]
+    fn v07_oracle_reports_incremental_derive_disagreement() {
+        let stderr = broken_bundle_run(
+            "examples/screenplay.12pm",
+            "examples/screenplay.drive",
+            "client.mjs",
+            "for (const d of outDeltas) applySorted(node.rows, d, cmp);",
+            "",
+            "incremental",
+        );
+        assert!(
+            stderr.starts_with("noon: oracle: derive `OrderedBlocks` disagrees for client `")
+                && stderr.contains("(incremental vs full: "),
+            "{stderr}"
+        );
+    }
+
+    /// A server derive evaluator that loses its order disagrees with the
+    /// client's rows.
+    #[test]
+    fn v07_oracle_reports_server_derive_disagreement() {
+        let stderr = broken_bundle_run(
+            "tests/drive/v07_policy_join.12pm",
+            "tests/drive/v07_policy_join.drive",
+            "server.mjs",
+            "      const __rows = __store.getRows(\"Project\");\n      return __rows;",
+            "      const __rows = __store.getRows(\"Project\");\n      return [...__rows].reverse();",
+            "server_derive",
+        );
+        assert!(
+            stderr.starts_with(
+                "noon: oracle: derive `AllProjects` disagrees for client `alice` after line 11 (client vs server: "
+            ),
+            "{stderr}"
+        );
     }
 
     /// A tag's presence column, decided by the tag's own read rule in the

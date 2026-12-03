@@ -1,0 +1,16 @@
+seed 7
+clock 1700000000000
+
+client c1 as public
+connect c1 /items
+
+# The first send returns the mutation's result with its frames.
+mutate c1 AddItem {"id":"i1","title":"First"} client_id=c1 mutation_id=1
+reply c1
+
+# A replay of the same mutation_id returns the stored reply: the same
+# result, no frames, and a resync.
+mutate c1 AddItem {"id":"i1","title":"First"} client_id=c1 mutation_id=1
+reply c1
+dom c1
+quit

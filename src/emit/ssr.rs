@@ -57,6 +57,10 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     out.push_str(
         "  const __store = new SliceReader(snap, INITIAL_RESOURCES, __WIRE, __wireViewer);\n",
     );
+    #[cfg(test)]
+    if js.oracle {
+        out.push_str("  __ORACLE.reader(__store);\n");
+    }
     let mut routes: Vec<ast::RouteDecl> = js
         .tir
         .ast

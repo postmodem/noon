@@ -950,11 +950,19 @@ fn add(paths: &mut Vec<(TxState, CountForm)>, st: TxState, f: CountForm) {
     }
 }
 
-/// The count of exactly one of several paths.
+/// The count of exactly one of several paths: exact only when every path
+/// runs the same statements.
 fn join(forms: Vec<CountForm>) -> CountForm {
     let mut out = CountForm::stmts(0);
     out.base = forms.iter().map(|f| f.base).max().unwrap_or(0);
-    out.exact = forms.iter().all(|f| f.exact && f.base == out.base);
+    out.exact = forms
+        .iter()
+        .all(|f| f.exact && f.base == out.base && f.run == forms[0].run);
+    if out.exact
+        && let Some(f) = forms.first()
+    {
+        out.run = f.run.clone();
+    }
     for f in &forms {
         for (p, k) in &f.per_param {
             match out.per_param.iter_mut().find(|(q, _)| q == p) {
@@ -1028,13 +1036,34 @@ pub struct CountForm {
     pub per_param: Vec<(String, usize)>,
     /// The loop that makes the count unbounded.
     pub unbounded: Option<String>,
+    /// The statements an exact count runs, in order: statement-table ids,
+    /// or one of the `RUN_*` markers for statements outside the table's
+    /// owner code. Empty when the count is not exact.
+    run: Vec<usize>,
 }
+
+/// A statement counted without naming it (the viewer, the envelope).
+const RUN_ANY: usize = usize::MAX;
+/// A server action's `BEGIN IMMEDIATE`, `COMMIT`, and session recheck.
+const RUN_TX_BEGIN: usize = usize::MAX - 1;
+const RUN_TX_COMMIT: usize = usize::MAX - 2;
+const RUN_TX_RECHECK: usize = usize::MAX - 3;
+/// `noon_sessions` statements.
+const RUN_SESSION_INSERT: usize = usize::MAX - 4;
+const RUN_SESSION_DELETE: usize = usize::MAX - 5;
+const RUN_SESSION_DELETE_ALL: usize = usize::MAX - 6;
 
 impl CountForm {
     pub fn stmts(n: usize) -> CountForm {
+        CountForm::running(vec![RUN_ANY; n])
+    }
+
+    /// An exact count of the statements `run` names.
+    fn running(run: Vec<usize>) -> CountForm {
         CountForm {
-            base: n,
+            base: run.len(),
             exact: true,
+            run,
             ..CountForm::default()
         }
     }
@@ -1042,6 +1071,11 @@ impl CountForm {
     pub fn then(mut self, o: CountForm) -> CountForm {
         self.base += o.base;
         self.exact &= o.exact;
+        if self.exact {
+            self.run.extend(o.run);
+        } else {
+            self.run.clear();
+        }
         for (p, k) in o.per_param {
             match self.per_param.iter_mut().find(|(q, _)| *q == p) {
                 Some(e) => e.1 += k,
@@ -1186,13 +1220,25 @@ impl ServerPlan {
         let tx = part != CountPart::Body;
         let go = |n: usize| Paths::go(st, CountForm::stmts(n));
         match n {
-            CountNode::Stmt(_) => go(usize::from(body)),
+            CountNode::Stmt(i) => {
+                if body {
+                    Paths::go(st, CountForm::running(vec![*i]))
+                } else {
+                    go(0)
+                }
+            }
             CountNode::TxOpen => {
                 if st.open {
                     return go(0);
                 }
-                let k = if tx { 2 + usize::from(st.awaited) } else { 0 };
-                Paths::go(TxState { open: true, ..st }, CountForm::stmts(k))
+                let mut run = Vec::new();
+                if tx {
+                    run.extend([RUN_TX_BEGIN, RUN_TX_COMMIT]);
+                    if st.awaited {
+                        run.push(RUN_TX_RECHECK);
+                    }
+                }
+                Paths::go(TxState { open: true, ..st }, CountForm::running(run))
             }
             CountNode::Await => Paths::go(
                 TxState {
@@ -1203,15 +1249,17 @@ impl ServerPlan {
             ),
             CountNode::Session(op, viewer) => {
                 // Statements, and whether the request still has a session token after.
-                let (k, no_token) = match op {
-                    SessionOp::Create => (1 + usize::from(!st.no_token), false),
-                    SessionOp::Revoke => (usize::from(!st.no_token), true),
-                    SessionOp::RevokeAll => (1, st.no_token || *viewer),
+                let (mut run, no_token) = match op {
+                    SessionOp::Create if st.no_token => (vec![RUN_SESSION_INSERT], false),
+                    SessionOp::Create => (vec![RUN_SESSION_DELETE, RUN_SESSION_INSERT], false),
+                    SessionOp::Revoke if st.no_token => (Vec::new(), true),
+                    SessionOp::Revoke => (vec![RUN_SESSION_DELETE], true),
+                    SessionOp::RevokeAll => (vec![RUN_SESSION_DELETE_ALL], st.no_token || *viewer),
                 };
-                Paths::go(
-                    TxState { no_token, ..st },
-                    CountForm::stmts(if tx { k } else { 0 }),
-                )
+                if !tx {
+                    run.clear();
+                }
+                Paths::go(TxState { no_token, ..st }, CountForm::running(run))
             }
             CountNode::Exit => Paths {
                 cont: Vec::new(),
@@ -1283,6 +1331,7 @@ impl ServerPlan {
                             exact: ib.exact,
                             per_param: vec![(name.clone(), ib.base)],
                             unbounded: ib.unbounded,
+                            run: Vec::new(),
                         },
                         CountNode::LoopParam(name, _) => CountForm {
                             unbounded: Some(name.clone()),

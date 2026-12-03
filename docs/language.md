@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.6`)
+# Noon Language Reference (`0.7`)
 
 Noon (`.12pm`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, relational
@@ -14,7 +14,7 @@ authentication, compiler-owned styling, and compiled reactive views.
   diamond DAGs deduplicate; cycles are compile errors). Splitting declarations
   across files or reordering `require` lines produces byte-for-byte identical
   build outputs.
-- Line comments begin with `#`. `//` and `/* ... */` are rejected with a hint.
+- A `#` starts a comment that runs to the end of the line.
 - Newlines terminate statements unless:
   - inside `(...)` or `[...]` (nested `do ... end`, `if ... end`, `unless ...
     end`, `case ... end`, and `while ... end` inside `(...)` still terminate
@@ -78,7 +78,7 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 |---|---|
 | `Unit` | Singleton value `Unit` (e.g. `Ok(Unit)`) |
 | `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_f` |
-| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero) |
+| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero); `.to_s` is ECMAScript number text (Section 1) |
 | `Bool` | `true` or `false` |
 | `String` | Valid UTF-8 with no U+0000 (a NUL in source text is a compile error, and client input containing one is `bad_request`); `.length`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim`, `.to_lower`, `.to_upper`, `.contains(sub)`, `.starts_with(prefix)`, `.ends_with(suffix)`, `.parse_int -> Option<Int>` (strict 53-bit), `.parse_float -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`); `.to_lower`, `.to_upper`, and `.trim` as defined below |
 | `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
@@ -88,7 +88,7 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 | `Result<T, E>` | `Ok(T) \| Err(E)` |
 | `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
 | `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only), `.first -> Option<T>`, `.last -> Option<T>`, `.contains(x)`, `.join(sep)` (on `[String]`), `.any? do \|x\| ... end`, `.all? do \|x\| ... end`, `.filter do \|x\| ... end`, `.map do \|x\| ... end`, `.group_by do \|x\| ... end -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] do \|x\| ... end` |
-| `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals |
+| `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals; an update copies the map only when another binding, container, or caller may still hold it, so passing a map to a `def` that only reads it copies nothing |
 | `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
 | `(a: T, b: U)` | Named tuple (at least 2 fields) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
@@ -267,6 +267,16 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     or `Session.*` call on every control-flow path (statically verified).
   - Returning `Err(...)` commits database writes made in the action (e.g. audit
     logs); traps and policy denials roll back.
+- **One instant per run:** Each server request reads the clock once, on entry,
+  and every `Instant.now`, `Id.new` timestamp, and `stamped` column value in
+  its transaction is that instant, as are session expiry, renewal, and
+  creation. A server action that suspends for `Password.hash` or
+  `Password.verify` before its first write reads the clock a second time, at
+  its first use of the instant after the suspension and at the latest when
+  its transaction opens, and uses that instant from then on, so `stamped`
+  values follow commit order. Each event-handler run reads the clock once for
+  every `Instant.now` and `Id.new` in the handler and in the `client def`s it
+  calls. Seeds, backfills, and migrations read it once per run.
 
 ## 5. Styling, routes & views
 

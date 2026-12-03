@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.starts_with("noon 0.6.1"));
+    assert_eq!(stdout, "noon 0.7.0\n");
 }
 
 #[test]
@@ -344,15 +344,20 @@ fn build_determinism() {
             );
         }
 
-        for file in [
-            "schema.sql",
-            "app.css",
-            "server.mjs",
-            "client.mjs",
-            "migrator.mjs",
-            "migrate_entry.mjs",
-            "seed_entry.mjs",
-        ] {
+        // Every file of both bundles: the same set, byte for byte.
+        let files1 = bundle_files(&d1);
+        let files2 = bundle_files(&d2);
+        assert_eq!(
+            files1, files2,
+            "build of `{prog}` wrote different file sets"
+        );
+        for file in ["server.mjs", "client.mjs", "schema.sql", "app.css"] {
+            assert!(
+                files1.iter().any(|f| f == file),
+                "build of `{prog}` has no `{file}`"
+            );
+        }
+        for file in &files1 {
             let a = std::fs::read(d1.join(file)).unwrap();
             let b = std::fs::read(d2.join(file)).unwrap();
             assert_eq!(
@@ -363,6 +368,29 @@ fn build_determinism() {
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Every file under `dir`, as sorted relative paths with `/` separators.
+fn bundle_files(dir: &Path) -> Vec<String> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap();
+                let parts: Vec<String> = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect();
+                out.push(parts.join("/"));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
 }
 
 #[test]
@@ -6830,6 +6858,72 @@ host.sql.close();
     let _ = std::fs::remove_dir_all(&bundle);
 }
 
+/// A policy-filtered slice is one statement-table entry: the public and the
+/// signed-in load of `/` run the same `StmtId`.
+#[test]
+fn v07_policy_join_one_statement() {
+    let bundle = std::env::temp_dir().join(format!("noon_v07_policy_join_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bundle);
+    let out = Command::new(noon_bin())
+        .args([
+            "build",
+            "tests/drive/v07_policy_join.12pm",
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+const slice = "SELECT t.id, t.title FROM member AS p1 JOIN project AS t ON t.id = p1.project WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC";
+const ids = app.__STMTS.flatMap((text, id) => (text === slice ? [id] : []));
+assert.equal(ids.length, 1, `slice statement entries: ${ids}`);
+assert.equal(app.__STMTS.filter((t) => t.includes("FROM member AS p1 JOIN project AS t")).length, 1);
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 3n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+const demo = (await app.executeSeed(host, "Demo", {})).result;
+host.sql.raw.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+  [host.crypto.sha256Hex("tok"), demo.alice, 1700000000000, 1700000000000 + SESSION_IDLE_TTL_MS]
+);
+const log = [];
+for (const m of ["get", "all", "run", "exec"]) {
+  const inner = host.sql[m];
+  host.sql[m] = (id, ...rest) => { log.push(id); return inner(id, ...rest); };
+}
+const server = createServerHandler(app, host, { css: "", modules: {} });
+const load_ = async (cookie) => {
+  log.length = 0;
+  const res = await server.handleRequest({ method: "GET", url: "/", headers: cookie ? { cookie } : {} });
+  assert.equal(res.status, 200, res.body);
+  return { body: res.body, ids: [...log] };
+};
+const signedIn = await load_("noon_session=tok");
+const pub = await load_(null);
+assert.ok(signedIn.body.includes("Alpha") && signedIn.body.includes("Beta"), signedIn.body);
+assert.ok(!pub.body.includes("Alpha"), pub.body);
+assert.ok(signedIn.ids.includes(ids[0]), signedIn.ids.join(","));
+assert.ok(pub.ids.includes(ids[0]), pub.ids.join(","));
+// The two loads differ only in the viewer statement.
+assert.deepEqual(signedIn.ids.slice(1), pub.ids, `${signedIn.ids} vs ${pub.ids}`);
+host.sql.close();
+"#;
+    run_bundle_script("v07_policy_join_one_statement", &bundle, script);
+    let _ = std::fs::remove_dir_all(&bundle);
+}
+
 const PREPARED_MIGRATIONS_PROGRAM: &str = r##"synced entity Note
   title: String
   tag: String
@@ -7769,4 +7863,55 @@ assert.ok(fixed.doc.domOps > 0);
 "#
     );
     run_bundle_script("v07_surgical_client", &bundle, &script);
+}
+
+/// Killing `noon run` (even with SIGKILL) stops its Node server and removes the
+/// temporary bundle, so no server outlives the command.
+#[cfg(target_os = "linux")]
+#[test]
+fn v07_noon_run_leaves_no_orphan_server() {
+    let mut child = Command::new(noon_bin())
+        .args(["run", "examples/screenplay.12pm", "--port", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn noon run");
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listening line");
+    assert!(
+        line.starts_with("listening "),
+        "unexpected first line `{line}`"
+    );
+
+    let noon_pid = child.id();
+    let children = std::fs::read_to_string(format!("/proc/{noon_pid}/task/{noon_pid}/children"))
+        .expect("read noon's child list");
+    let node_pid: u32 = children
+        .split_whitespace()
+        .next()
+        .expect("noon run has a node child")
+        .parse()
+        .unwrap();
+    let cmdline = std::fs::read(format!("/proc/{node_pid}/cmdline")).expect("read node cmdline");
+    let bundle_dir = cmdline
+        .split(|b| *b == 0)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .find(|a| a.ends_with("run.mjs"))
+        .map(|a| PathBuf::from(a).parent().unwrap().to_path_buf())
+        .expect("node runs the bundle's run.mjs");
+    assert!(bundle_dir.is_dir());
+
+    child.kill().expect("kill noon run");
+    child.wait().expect("reap noon run");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Path::new(&format!("/proc/{node_pid}")).exists() || bundle_dir.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node server {node_pid} or bundle {} outlived `noon run`",
+            bundle_dir.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
 }

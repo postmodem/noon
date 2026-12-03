@@ -41,7 +41,7 @@ develop`:
 # Check types, policies, styles, and HTML5 nesting
 nix run . -- check examples/screenplay.12pm
 
-# Inspect schema_version, hoisted guards, SQL slices, derives, and CSS budget
+# Inspect statement counts, policy SQL, slices, wire columns, and CSS budget
 nix run . -- plan examples/screenplay.12pm
 
 # Emit SQLite DDL + route queries or atomic CSS
@@ -78,6 +78,35 @@ by `Accept-Encoding` (see `docs/runtime.md`).
 `PATH`) and strips `LD_LIBRARY_PATH` before spawning child processes. Bundles
 need Node 22.16 or newer (`StatementSync.setReturnArrays`); every bundle entry
 module checks the version first and refuses older ones.
+
+## Benchmarks
+
+```sh
+nix develop -c node bench/run.mjs
+```
+
+`bench/run.mjs` uses only Node built-ins. It runs `cargo build --release` and
+uses `target/release/noon` (or the binary named by `NOON_BIN`), builds
+`examples/screenplay.12pm` into a temporary directory, initializes a database
+there through the bundle's own startup, and fills it with direct SQL from a
+fixed seed: 1,000 users, 2,000 screenplays with two memberships each, 3,000
+blocks in one screenplay owned by `alice@example.com`, and a session row per
+client. It starts `run.mjs` on port 0 and measures, with 8 concurrent
+keep-alive clients, a warm-up of 10 requests each, and the median of three
+3-second rounds: `ssr_rps` and `snapshot_rps` (`GET` of the 3,000-block
+`/scripts/:script` as HTML or `application/vnd.noon+json`, no
+`Accept-Encoding`) and `mutation_rps` (`UpdateBlockText` keystrokes, one
+block and `client_id` per client, each reply checked for the block's row).
+`home_ms` is the median of 200 sequential `GET /` requests after 20 warm-up
+requests. `first_load_bytes` gives the HTML, `client.mjs`, and `app.css` bytes
+of `/scripts/:script` for `identity`, `gzip`, and `brotli`.
+`drive_steps_per_s` runs a drive script that adds the same 3,000 blocks to the
+`DemoScreenplay` seed, connects, and types 300 keystrokes into one block; it
+is the keystroke count over the difference between the median full run and
+the median setup-only run (three runs each). The script prints one JSON
+object to stdout and its progress to stderr, stops every process it starts,
+and removes its temporary directory on exit. Benchmark numbers depend on the
+machine; compare runs on the same idle machine.
 
 ## Regenerating the Unicode case tables
 

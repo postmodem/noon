@@ -5,9 +5,9 @@
 You write scopes, entities, components, tags, authorization policies,
 derivations, mutations, visual styles, routes, and reactive views in one
 language. Noon enforces the trust boundary between database, server, and
-browser at compile time, prints every SQL slice, policy dependency, wire tuple,
-and atomic CSS rule before you run, and simulates server and multiple browser
-clients together deterministically.
+browser at compile time, prints every SQL statement, statement count, policy
+dependency, wire tuple, and atomic CSS rule before you run, and simulates
+server and multiple browser clients together deterministically.
 
 [`docs/principles.md`](docs/principles.md) has the whole idea.
 
@@ -68,12 +68,31 @@ Ask the compiler what a program will query, guard, and style before running it
 (`noon plan examples/screenplay.12pm`):
 
 ```
-schema_version: ebe3bd8940def4d1
+schema_version: 05cd4028eaaf7937
 tables: 1 scopes, 4 entities, 2 components, 2 tags
+auth: User (noon_sessions)
+viewer wire: [id, email, display_name]
+statement table: 48 statements
+
+mutations (3):
+  …
+  mutation UpdateBlockText(block: Block, text: String)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t.id, t._scope, t.order_key, t.kind, t.text, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t._scope AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM membership AS p2 WHERE p2.screenplay = t._scope AND p2.user = ? AND p2.role IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM archived AS p3 WHERE p3.entity_id = t._scope LIMIT 1)) AS update_ok FROM block AS t WHERE t.id = ?
+      2. UPDATE block SET text = ?, updated_at = ? WHERE id = ?
+    args wire: [block: Id<Block>, text: String]
+    writes: Block (update: text, updated_at)
+    routes:
+      /scripts/:script slice 2 Block: keyed (_scope)
+        frame wire: [id, order_key, kind, text]
 
 route /scripts/:script -> ScriptWorkspace
+  auth gate: unauthenticated -> /login
+  statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
     - Screenplay.read (script) via is_member
+      sql: SELECT EXISTS (SELECT 1 FROM screenplay AS t WHERE t.id = ? AND EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t.id AND p1.user = ? LIMIT 1)) AS ok
   read-revocation deps: Membership, Screenplay
   write-policy deps: Archived, Membership, Screenplay
   pruned unused components: BeatNote
@@ -82,18 +101,21 @@ route /scripts/:script -> ScriptWorkspace
        sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
        wire: [id, title, updated_at, has_Archived]
        index: PRIMARY KEY (screenplay.id)
+       maintenance: keyed (id)
     2. Block
-       sql: SELECT t.id, t.order_key, t.kind, t.text, t.updated_at FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
-       wire: [id, order_key, kind, text, updated_at]
-       index: idx_block_by_script_order
+       sql: SELECT t.id, t.order_key, t.kind, t.text FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, order_key, kind, text]
+       index: INDEX idx_block_by_script_order (seek + ordered)
+       maintenance: keyed (_scope)
   index warnings: 0
 
-derives (3):
+derives (4):
+  - AllScreenplays: incremental (relational filter/sort)
   - OrderedBlocks: incremental (relational filter/sort)
   - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
-css: 82 atomic rules, 3069 bytes
+css: 91 atomic rules, 3277 bytes
 ```
 
 Schemas, policies, queries, mutations, styles, and views are all part of the
@@ -116,9 +138,12 @@ Stamped::Confirmed(T)`).
 Every `scope` and global `synced entity` requires a top-level `policy Target`
 block with default-deny semantics where `forbid` always dominates `allow`.
 Scoped entities, components, and tags inherit their parent's policy and may
-narrow it further. On route loads, read guards execute once at the route
-boundary inside a single SQLite read transaction, returning `404` on both
-missing and unauthorized rows so protected routes never leak existence.
+narrow it further. Policies compile into the SQL that reads or checks each
+row (a join, or an `EXISTS … LIMIT 1` point check), so listing the
+screenplays a user can open costs the same statements however many exist.
+On route loads, read guards execute once at the route boundary inside a
+single SQLite read transaction, returning `404` on both missing and
+unauthorized rows so protected routes never leak existence.
 
 ### Route-coalesced queries and incremental derives
 
@@ -144,6 +169,19 @@ view ScriptOutline(script: Screenplay)
   end
 end
 ```
+
+### Row deltas and surgical DOM updates
+
+A mutation's reply carries the rows it changed on the writer's current route,
+and the client applies them without refetching. On load the client adopts the
+server-rendered HTML as it is; after that it updates only the DOM nodes whose
+inputs changed, with no virtual DOM and no re-render, so focus, selection,
+and text composition stay where they are. Every route load, mutation, and
+server action has a statement count in `noon plan`, and `noon drive` checks
+it: a keystroke in the screenplay editor runs 9 statements in 1 request,
+receives 173 bytes, and touches no DOM node. The browser loads one
+self-contained client module and one stylesheet from content-hashed URLs
+cached as immutable, and responses are compressed with brotli or gzip.
 
 ### Compiler-owned styling and HTML5 checks
 
@@ -209,9 +247,9 @@ Every Noon program runs headless in a single deterministic process with
 migrations (`migrate_to`, `migrate_up`) and seeds (`run_seed ... as alias`),
 connects authenticated and anonymous browser clients, dispatches DOM clicks and
 inputs, inspects incremental `derive_stats`, checks per-step cost counters
-(`stats`, `assert statements alice <= 9`), verifies zero-mismatch SSR parity
-(`assert ssr_parity`), and prints canonical DOM snapshots — producing
-byte-for-byte identical output on every run.
+(`stats`, `assert statements alice == 9`, `assert dom_ops alice == 0`),
+verifies zero-mismatch SSR parity (`assert ssr_parity`), and prints canonical
+DOM snapshots — producing byte-for-byte identical output on every run.
 
 ## Try it
 
@@ -222,7 +260,7 @@ else needs to be installed.
 # Check types, policies, migrations, styles, and HTML5 nesting
 nix run . -- check examples/screenplay.12pm
 
-# Inspect schema_version, hoisted guards, SQL slices, derives, seeds, and CSS budget
+# Inspect statement counts, policy SQL, slices, wire columns, seeds, and CSS budget
 nix run . -- plan examples/screenplay.12pm
 
 # Run the deterministic multi-client screenplay simulation
@@ -252,7 +290,7 @@ collaborative screenplay workspace, paired with
 
 ```
 noon check FILE [--migrations DIR]                  report errors without generating code
-noon plan FILE [--migrations DIR]                   print guards, SQL slices, derives, migrations, seeds, and CSS budget
+noon plan FILE [--migrations DIR]                   print statement counts, SQL, wire columns, migrations, seeds, and CSS budget
 noon emit-sql FILE                                  print generated SQLite DDL and route slice SQL
 noon emit-css FILE                                  print generated @layer atomic CSS
 noon build FILE [-o DIR] [--migrations DIR]         emit a self-contained Node 22.16+ ESM bundle
@@ -284,17 +322,17 @@ self-contained ESM targeting Node 22.16+ (using built-in `node:sqlite`,
 
 | Read this | For |
 | --- | --- |
-| [`docs/language.md`](docs/language.md) | The `0.6` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.7` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
-| [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire protocol, idempotency, and `SimDOM` |
+| [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire format, replies, client views, and `SimDOM` |
 | [`docs/testing.md`](docs/testing.md) | Golden test suites and `noon drive` commands |
 | [`tests/COVERAGE.md`](tests/COVERAGE.md) | Section-by-section coverage map |
 | [`specs/`](specs/) | One spec per change, with acceptance criteria and outcome |
 
 ## Status
 
-Noon is at `0.6` and young. Until `1.0`, a cleaner syntax is worth a breaking
+Noon is at `0.7` and young. Until `1.0`, a cleaner syntax is worth a breaking
 change, and every spec that changes the language raises the minor version.
 
 It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,

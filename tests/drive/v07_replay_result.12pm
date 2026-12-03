@@ -1,0 +1,34 @@
+synced entity Item
+  title: String
+end
+
+policy Item
+  allow Action::Read, Action::Insert, for: Public
+end
+
+derive AllItems
+  Item.all
+    .order do |i| i.id end
+end
+
+mutation AddItem(id: Id<Item>, title: String) -> String
+  spawn Item(id: id, title: title)
+  "added #{title}"
+end
+
+route "/items" -> ItemsView
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view ItemsView
+  Main do
+    AllItems.each do |item|
+      P(item.title)
+    end
+  end
+end

@@ -1,6 +1,6 @@
 # 0007 — NIR, plan-driven server, row deltas, and surgical DOM
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0006-modules-queries-and-stdlib.md`
 
 ## Goal
@@ -1829,3 +1829,273 @@ printed line. Each starts with the setup lines of `examples/screenplay.drive`
       `cargo test` or `nix flake check`.
     - `noon --version` prints `noon 0.7.0`, and the documentation changes of
       Section 8 are present.
+
+---
+
+## Outcome
+
+Implemented in `0.7.0`:
+
+- **NIR, the interpreter, and number text (`src/nir.rs`, `src/nir_lower.rs`, `src/nir_interp.rs`, `src/nir_own.rs`, `src/num_fmt.rs`, `src/emit/nir_js.rs`, `src/emit/harness.rs`):**
+  The checker records every expression's type (`TirProgram::expr_types`) and
+  emit-time inference is gone. `def`s, `client def`s, compute and relational
+  derive evaluators, constants, styles, mutation, action, seed, query, and
+  predicate bodies, policy rules, routing functions, and view templates are
+  NIR, folded by the interpreter (100,000-step budget, constant-trap
+  diagnostic) and printed with the type-specialized primitives of Section
+  1.4; ECMAScript number text is generated in Rust; the ownership pass
+  covers maps and lists; the test-only harness compares the interpreter with
+  the emitted JS on 114 functions × 5,000 inputs.
+- **Correctness fixes (`src/rir.rs`, `src/order_key.rs`, `src/case_map.rs`, `src/case_tables.rs`, `tools/gen_case_tables.rs`, `src/migrate/fold.rs`, `runtime/core.mjs`, `runtime/migrator.mjs`):**
+  One instant per transaction and per handler run; derive order inheritance
+  and join tie-breakers; logarithmic `OrderKey`; `NoonMap` as an order-32
+  B-tree with copy and comparison counters; guarded migration arithmetic and
+  the `Float` interpolation diagnostic; Unicode 17.0 case tables and the
+  fixed `.trim` set; fatal UTF-8 decoding, typed argument validation, and
+  `bad_request` at the trust boundary.
+- **Plan-driven server (`src/emit/server.rs`, `src/emit/stmts.rs`, `src/policy_sql.rs`, `src/emit/ssr.rs`, `src/nir_view.rs`, `src/emit/oracle.rs`, `src/plan.rs`, `runtime/server_host.mjs`):**
+  The statement table (`__STMTS`, 48 statements for the screenplay),
+  prepare-on-first-use positional `Host.sql` with a raw path, the Node 22.16
+  check in every entry module, policies as SQL with joins, point checks,
+  and residuals, transaction memory with cascades, the fixed mutation
+  sequence with the viewer statement under the write lock, SSR from slice
+  rows through static chunks, the test-only oracle drive run (every SQL
+  policy decision against the general definition, and every relational
+  derive's incremental rows against a full re-evaluation and the server's
+  slice plus evaluator after each step), and `noon plan` statement counts, guard SQL, and mutation and action sections. The
+  screenplay example gains `index by_user(user)` on `Membership`.
+- **Wire, routing, and replies (`src/emit/wire.rs`, `src/routing.rs`, `src/emit/reply.rs`, `src/emit/reply.js`, `src/emit/link.rs`):**
+  Columnar snapshots and init payloads, maintenance classes, NIR routing
+  functions, reply frames with stored replies and replays, `path` in
+  envelopes, `Accept-Encoding` compression, content-hashed immutable assets,
+  one linked self-contained `client.mjs`, and the document shell.
+- **Surgical client (`src/emit/view.rs`, `runtime/client_view.mjs`, `runtime/client_store.mjs`, `runtime/sim_dom.mjs`, `runtime/driver.mjs`):**
+  Adoption of the SSR DOM, per-batch slot dispatch, regions, keyed lists
+  with LIS moves, binary-search sorted derive arrays, delegated events, the
+  client request queue with `run`/`call`/`navigate` and held frames, `SimDOM`
+  identity, bubbling, and `focusin`, and the `noon drive` counters, `stats`,
+  `assert <counter>`, `hold`, `release`, `reply`, and `#`-only comments.
+
+**Measured counts** (`examples/screenplay.plan`, `tests/drive/v07/`):
+
+- Route loads: `/` 4 statements, `/scripts/:script` 6, `/login` and
+  `/signup` 1 signed in (0 without a session), and 5 for a load past the
+  renewal threshold.
+- Mutations: `UpdateBlockText` 9, `SplitBlock` 10, `ArchiveScreenplay` 9.
+- Server actions: `SignUp` at most 9, `Login` at most 8, `ChangePassword` at
+  most 9, `CreateScreenplay` at most 6, `Logout` 4 (each driven path runs
+  within its bound).
+- The `UpdateBlockText` keystroke: 9 statements, 1 request, 256 bytes up, 173
+  bytes down, 0 renders, 0 DOM operations; `OrderedBlocks`
+  `recomputations=1 deltas=1`, `Scenes` `recomputations=0 deltas=0`.
+- `connect alice /scripts/$demo.script`: 0 DOM operations, 6 renders. Focus
+  with nothing selected: 1 DOM operation; focus on another block: 3. The
+  `SplitBlock` click: 1 render, 17 DOM operations (the new row's 16 plus one
+  `ScriptStats` text). The archive click: 1 request, 10 DOM operations.
+- Clock reads: `UpdateBlockText` and `SplitBlock` 1 per request, `SignUp` 2.
+
+**Deviations from the text above:**
+
+- **Strings never contain U+0000.** `node:sqlite` reads a `TEXT` value only
+  up to its first NUL (the stored bytes stay intact), and SQLite's text
+  functions stop there too, so a string with a NUL would not round-trip
+  through the database. The trust boundary rejects U+0000 in every argument
+  string at any depth, in `client_id`, and in decoded route parameters
+  (`bad_request`), and a NUL byte in source is a compile error
+  (`` source contains a NUL character ``, `tests/fail/v07_nul_in_source`).
+  `docs/language.md` states that a `String` never contains U+0000; the wire
+  test encodes U+0000 through the encoder directly.
+- **Instants.** A server action that suspends reads the clock a second time
+  at its first use of the instant after the suspension, and at the latest
+  when its transaction opens. `SignUp` computes `Id.new` after
+  `Password.hash` and before its first write, and criterion 2 requires that
+  id to carry the second reading; the read count stays two. `noon migrate
+  baseline` reads the clock once in its own entry point.
+- **Migration case mapping and `trim`.** `.to_lower`, `.to_upper`, and
+  `.trim` in `fill:`/`using:` lower to `noon_lower(x)`, `noon_upper(x)`, and
+  `noon_trim(x)`, deterministic direct-only SQLite functions that `migrateUp`
+  registers from the Noon case table and `.trim` set (SQLite's `lower()` and
+  `trim()` map ASCII and spaces only). The table travels in `server.mjs` as
+  `migrationCaseTable`, only when a migration calls case mapping, because
+  `noon run`, `seed`, `drive`, and `migrate` all apply migrations through it.
+- **Migration guards** also cover `Float.to_i` (`IntOverflow`) and carry the
+  branch and short-circuit conditions of the row's path, so an operation
+  Noon would not evaluate does not trap. Components and tags key the guard
+  query by `entity_id`. The trap line uses the `error:` prefix while other
+  migrate errors keep `noon:`. `noon drive`'s `migrate_to` also runs after an
+  earlier `migrate_to` (forward only), so a script can insert rows at `0001`
+  and then abort `0002`. SQLite already stores a whole-number `REAL` `-0.0`
+  as `0` in a `STRICT` column, so criterion 6's stored-`0.0` check passes
+  with or without the `+ 0.0` wrap; the wrap still matters for a value read
+  back within the same expression.
+- **Case tables** read `DerivedCoreProperties.txt` (`Cased`,
+  `Case_Ignorable`) as a third input for `Final_Sigma`, which treats a
+  character that is both cased and case-ignorable as ignorable, as ICU and
+  Node do.
+- **Argument validation** is one emitted `__checkVal` over per-parameter
+  type descriptors instead of a generated validator per type, with the
+  behavior of Section 2.7. Structs and payload enum variants require exact
+  key sets like `args`; an unknown mutation name is `400 bad_request`; a
+  server action envelope requires `args`.
+- **NIR fragments.** View holes and bindings, event handlers, relational
+  stage closures, route-load residuals, seed parameter defaults, and
+  backfill bodies lower to NIR at their emission site from the emitter's
+  variables in scope, rather than being stored as program functions. The
+  client's incremental derive maintenance (`matches`, `compare`, counts) is
+  runtime template code with NIR-printed closures; full recomputation and
+  server evaluation run the NIR evaluator.
+- **Primitives.** `IntAdd` and `IntSub` always carry the range check.
+  Folding inlines scalar constants; a composite constant stays a reference
+  to its folded value. Parameterized style class tables fold up to 4,096
+  entries; a larger parameter product keeps the style function.
+- **Ownership** works per allocation site with shallow copies: it can copy
+  where no copy is needed, never the reverse. Row-write arguments are
+  evaluated once, `[T]` aliasing has value semantics in JS as in the
+  interpreter, and `Float` arithmetic traps `NonFiniteFloat` in every module.
+- **Policy answers** are reused by static subject (a parameter, a `get!`
+  local, an inserted id, or the scope of one); a write to another row
+  fetches it with one fused statement. A rule atom outside SQL is a residual
+  when it reads only the subject row, the viewer, literals, value methods,
+  and `def`s that read no table, for scope, entity, and tag own rules;
+  component own rules, policy-filtered count slices, tag and component
+  presence with such rules, and residuals that read another row use the
+  general row-at-a-time definition. Component writes in mutations check the
+  general component policy. `query` and `derive` calls evaluated inside
+  server actions keep the 0.6 behavior and apply no read policy.
+- **Viewer columns** come from a type-directed read analysis, so a column
+  read from any user row is selected by the viewer statement; when a
+  mutation or action result can carry a user row, every non-`server` column
+  is selected.
+- **Replays.** `idempotent`, `already_applied`, and `out_of_order` replies
+  `COMMIT` the envelope transaction, keeping a session renewal. A trap in a
+  body or in reply construction rolls back everything and answers HTTP `500`
+  `{"status":"error","message":"<trap>"}`. Action replies omit
+  `session_changed` unless it is `true`.
+- **Statement counts** charge a transaction opened inside a loop per
+  iteration, ignore failure exits (`denied`, `not_found`), and exclude reply
+  construction, whose re-queries `routes:` prints as `+1 statement on
+  write`. The fused-fetch SQL has `LIMIT 1` inside each `EXISTS`, the
+  Section 3.3 form that the Goal's example omits, and `/scripts/:script`
+  prints the breakdown `(viewer 1, transaction 2, guards 1, slices 2)`.
+- **Routing and replies.** A re-query caused by a write to another table
+  carries key `null` (every instance of the slice). Routing functions take
+  the route's parameter values when a pushed predicate reads them; a
+  predicate atom routing cannot evaluate (a query parameter, a non-scalar
+  constant) counts as true. Reply guards are re-checked when a table their
+  memoized answer reads was written since, instead of on any write to a
+  read-revocation dependency. An old-image presence flag the transaction
+  does not know makes routing re-read the row with the slice's statement
+  restricted to `t.id = ?`. Cascade `SELECT`s of `server` child tables run
+  and are counted but record no change. `tests/drive/v07_cascade` uses a card
+  read policy over the card's own columns, so its frame is the `r` of
+  criterion 9 rather than the re-query a policy reading `Board` gets.
+- **Wire.** The `wire:` tuple lists `has_<Component>` before each joined
+  component's columns, and component columns are `null` when the component
+  is absent (the 0.6 snapshot sent hidden component values).
+- **`Accept-Encoding` `*`** covers only codings the header does not list
+  (RFC 9110), so `br;q=0, *` selects `gzip`. `Vary: Accept-Encoding` is sent
+  on every response of at least 1,024 bytes, compressed or not.
+- **SSR** separates a text hole from a region, list, or child that may start
+  or end with text, and repeats the separator in a list whose body starts
+  and ends with text, so no two text slots merge (a superset of Section
+  6.1's rule). SSR folds only client tags and pending actions; resource
+  defaults are read at run time. Derive sort elision is decided per derive
+  across all routes.
+- **View template emission.** Each view prints as a template table
+  (`__V.<View>`: static markup runs, slots with an evaluation function and
+  dependency list, ranges with subtree summaries) that one runtime walker in
+  `runtime/client_view.mjs` adopts, creates, and updates, instead of three
+  printed functions per view; static subtrees are markup data only.
+- **Client.** An adoption mismatch in the browser recreates the whole route,
+  since the mismatched instance's extent is unknown. The store publishes
+  per-source change keys, client tag ids, and in-place-changed derive
+  arrays, and changed columns are computed where a binding, child
+  parameter, or list row receives a new image. A list of non-row values
+  without `key:` is keyed by position. `Name.pending?` publishes a change
+  only when it turns on or off. Slice instances are keyed by slice number (a
+  client holds one route). Relational derive arrays change in place, so a
+  value a handler read before `call` holds the current rows after it. A
+  queued snapshot load is skipped when a navigation is queued behind it, and
+  `call` resolves at once when nothing else is queued at its reply's
+  arrival. The drive host queues `navigate` for every internal `Link` click.
+- **Containment removal** (Section 6.7) drops one atomic class from each
+  program that had a list, which renumbers the classes after it (see
+  below); the screenplay stylesheet goes from 92 rules and 3,339 bytes to 91
+  and 3,277.
+- **`noon drive`** prints the `//` comment error after the CLI prefix every
+  runtime error carries: `` noon: line 3: `//` is not a comment: use `#` for
+  line comments ``. It adds `reply <client>`, an inspection line that
+  `stats` and `assert` skip like `dom`. `v07/counts.drive` checks the
+  mutation counts on the route (the keystroke 9, the `SplitBlock` click 10,
+  the archive click 9) and also through `mutate` from a second client of
+  the same user, `writer`, which is on no route (`UpdateBlockText` 9,
+  `SplitBlock` 10).
+- **`noon run` server lifetime.** The Node server that `noon run` starts
+  watches its parent and exits within half a second of `noon` ending, however
+  it ends, removing its temporary bundle, so no server outlives the command
+  (`v07_noon_run_leaves_no_orphan_server`).
+
+**Changed goldens.** Every golden under `tests/drive/v07/`,
+`tests/drive/v07_*`, `tests/plan/v07_*`, `tests/fail/v07_*`, and
+`tests/wire/` is new. The goldens that existed before changed only as
+follows:
+
+- **`OrderKey` values:** no golden line. `tests/drive/v03_cleanup.drive`
+  seeds its key as `'b'` instead of `'W'`, so it still sorts after
+  `OrderKey.first` (`a0`) and its golden is unchanged.
+- **Derive order (Section 2.2):** no golden line.
+- **Classes** (containment removal, Section 6.7): 60 `dom` lines in six
+  goldens change only in their `class` attribute. In each, class `n<k>`, the
+  `content-visibility` rule, is dropped where a list container carried it,
+  and every `n<i>` with `i > k` becomes `n<i-1>`; a `class` attribute left
+  empty is omitted (`<main class="n0">` becomes `<main>`):
+  `examples/screenplay.out` (23 lines, k = 23),
+  `tests/drive/every_and_combinators.out` (18, k = 3),
+  `tests/drive/idempotency_and_savepoint.out` (1, k = 1),
+  `tests/drive/reactivity_and_ssr.out` (5, k = 4),
+  `tests/drive/v04_auth_and_actions.out` (10, k = 0), and
+  `tests/drive/v06_def_component_reads.out` (3, k = 0). Text, attributes
+  other than `class`, element structure, and every `ssr_parity` line are
+  unchanged.
+- **CSS budget lines** (containment removal): `examples/screenplay.plan`
+  `css: 92 atomic rules, 3339 bytes` → `91, 3277`;
+  `tests/plan/index_warning.plan` `2, 301` → `1, 240`;
+  `tests/plan/screenplay_plan.plan` `27, 1349` → `26, 1287`.
+- **Lines this spec adds to `noon plan`:** `viewer wire:`, `statement table:`,
+  `statements:`, guard `sql:`, `maintenance:`, and the server action
+  `statements:`/`body:`/`args wire:`/`writes:`/`routes:` and `mutations (3):`
+  sections, in `examples/screenplay.plan`, `tests/plan/index_warning.plan`,
+  `tests/plan/screenplay_plan.plan`, and
+  `tests/plan/v06_pushdown_pruning_and_count.plan`.
+- **Other changed lines:**
+  - `examples/screenplay.plan` `schema_version: a2c9ad12bcb610fc` →
+    `05cd4028eaaf7937` (the `Membership` index).
+  - `examples/screenplay.plan` `/` `read-revocation deps: none` →
+    `Membership` (Section 7.1).
+  - `examples/screenplay.plan` `/` slice `sql:` → the policy join form and
+    `index: PRIMARY KEY (screenplay.id)` →
+    `INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)`.
+  - `tests/plan/v06_pushdown_pruning_and_count.plan` slice 2 `sql: SELECT
+    t.id FROM private_note AS t` → `SELECT COUNT(*) AS count FROM
+    private_note AS t WHERE ? IS NOT NULL AND t.owner = ?` (the
+    policy-filtered count as one statement).
+  - `tests/plan/v06_pushdown_pruning_and_count.plan` slice `Task + Details +
+    Flagged` `wire:` gains `has_Details` before `Details.summary`.
+
+**Benchmarks:** `nix develop -c node bench/run.mjs` on an idle machine,
+with 1,000 users, 2,000 screenplays, and one 3,000-block script; medians of
+three 3-second rounds with 8 keep-alive clients:
+
+```json
+{"ssr_rps":387.8,"snapshot_rps":738.2,"home_ms":0.16,"mutation_rps":19846.2,"first_load_bytes":{"identity":{"html":1262263,"client":112241,"css":3277,"total":1377781},"gzip":{"html":210778,"client":25664,"css":1219,"total":237661},"brotli":{"html":142545,"client":22429,"css":1018,"total":165992}},"drive_steps_per_s":908.3}
+```
+
+**Acceptance criteria:** criteria 1–15 hold, each checked by the tests
+`tests/COVERAGE.md` maps to it, with the deviations listed above. In
+particular: the replay of a mutation that returns a value keeps its `result`
+(`tests/drive/v07_replay_result`); public and signed-in loads of a
+policy-joined route share one statement-table entry
+(`v07_policy_join_one_statement`); `build_determinism` compares every file
+of two builds; a count is exact only when every path runs the same
+statements (otherwise `at most`); and a release `noon` binary contains no
+oracle code.

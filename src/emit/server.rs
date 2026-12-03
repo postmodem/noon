@@ -1100,10 +1100,12 @@ impl<'a> JsEmitter<'a> {
 
     /// The oracle's check of a SQL decision on the stored row `id_js` (test
     /// builds that print the oracle; empty otherwise).
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_row(&self, t: TableRef, action: PolicyAction, id_js: &str, ok_js: &str) -> String {
         self.oracle_row_as(t, action, id_js, ok_js, "__viewer")
     }
 
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_row_as(
         &self,
         t: TableRef,
@@ -1127,6 +1129,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// The oracle's check of a decision of `t`'s own rules on an image.
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_own(&self, t: TableRef, action: PolicyAction, img_js: &str, ok_js: &str) -> String {
         #[cfg(test)]
         if self.oracle {
@@ -1144,6 +1147,7 @@ impl<'a> JsEmitter<'a> {
     /// The oracle's check of a point check of `keys` on the row with id
     /// `id_js` (image `img` when held); empty when a key needs an image
     /// that is not there.
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_keys(&self, keys: &[QKey], id_js: &str, img: Option<&str>, ok_js: &str) -> String {
         #[cfg(test)]
         if self.oracle {
@@ -1172,6 +1176,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// The oracle's check of a slice row's tag or component presence column.
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_member(&self, m: TableRef, table: &str, id_js: &str, ok_js: &str) -> String {
         #[cfg(test)]
         if self.oracle {
@@ -1193,6 +1198,7 @@ impl<'a> JsEmitter<'a> {
         String::new()
     }
 
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_image(&self, t: TableRef, action: PolicyAction, img_js: &str, ok_js: &str) -> String {
         #[cfg(test)]
         if self.oracle {
@@ -1209,6 +1215,7 @@ impl<'a> JsEmitter<'a> {
 
     /// The oracle's check of a policy-filtered slice: `got_js` is the ids
     /// (rows) or the count.
+    #[cfg_attr(not(test), inline(always))]
     fn oracle_slice(
         &self,
         slice: &crate::rir::RouteSlice,
@@ -1234,6 +1241,21 @@ impl<'a> JsEmitter<'a> {
     /// The oracle's checks of a fused fetch: each whole question (a table
     /// and an action) whose parts all came back from `r` (`oks` holds each
     /// key's decision over `r`).
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn oracle_fused(
+        &self,
+        _t: TableRef,
+        _l: LocalId,
+        _keys: &[QKey],
+        _oks: &[Option<String>],
+        _r: &str,
+        _ind: &str,
+    ) -> String {
+        String::new()
+    }
+
+    #[cfg(test)]
     fn oracle_fused(
         &self,
         t: TableRef,

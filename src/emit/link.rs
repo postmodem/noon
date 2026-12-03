@@ -1,10 +1,11 @@
 //! Links the compiled client program with the runtime declarations it
 //! reaches into one self-contained ES module.
 //!
-//! The runtime sources (`runtime/core.mjs`, `runtime/client_store.mjs`) are
-//! split into top-level declarations: each starts at a column-0
-//! `function`, `class`, `const`, or `let` line (optionally `export`ed) and
-//! owns the column-0 `//` comment lines directly above it. A declaration is
+//! The runtime sources (`runtime/core.mjs`, `runtime/client_store.mjs`,
+//! `runtime/client_view.mjs`) are split into top-level declarations: each
+//! starts at a column-0 `function`, `class`, `const`, or `let` line
+//! (optionally `export`ed) and owns the column-0 `//` comment lines directly
+//! above it. A declaration is
 //! included when the program, or an included declaration, names it. Names
 //! are identifier tokens outside full-line comments that are not property
 //! accesses (`a.name`); identifiers inside strings count, so the set of

@@ -10,9 +10,8 @@ suites run via `cargo test` and `nix flake check`.
   compilation, full screenplay semantic checking, and NIR constant folding,
   constant traps, and strict number parsing in the interpreter. Two unit tests
   compare the compiler's Rust implementations with Node in one `node` run each:
-  number
-  text (`num_fmt`) against `String(x)` on the edge set (powers of ten from
-  1e-7 to 1e21 and their neighbors, subnormals, `Number.MAX_VALUE`,
+  number text (`num_fmt`) against `String(x)` on the edge set (powers of ten
+  from 1e-7 to 1e21 and their neighbors, subnormals, `Number.MAX_VALUE`,
   `Number.MIN_VALUE`, 2^53 ± 1, and their negations) and 200,000 seeded random
   finite values, passed as hex bit patterns; and `OrderKey` (`order_key`)
   against `runtime/core.mjs` on the 100,000 seeded key pairs of
@@ -21,8 +20,9 @@ suites run via `cargo test` and `nix flake check`.
 - **`tests/fail/` (`NAME.12pm` + `NAME.err`):** Exact `noon check` diagnostic
   output for trust-boundary leaks, missing policies, mutation purity rules,
   derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors,
-  constants that always trap, and type errors. A `NAME/migrations/` directory, when present, is passed as
-  `--migrations`.
+  constants that always trap, migration `fill:`/`using:` text that cannot
+  lower exactly, a NUL byte in source, and type errors. A `NAME/migrations/`
+  directory, when present, is passed as `--migrations`.
 - **`tests/plan/` & `examples/` (`NAME.12pm` + `NAME.plan`):** Exact `noon plan`
   output and byte-for-byte determinism checks.
 - **`tests/drive/` & `examples/` (`NAME.12pm` + `NAME.drive` + `NAME.out`):**
@@ -50,7 +50,7 @@ suites run via `cargo test` and `nix flake check`.
 - **`primitive_exactness`:** Verifies 53-bit `Int` overflow/division/remainder,
   `-0.0` canonicalization, `NonFiniteFloat`, half-away-from-zero `.round`,
   Unicode scalar-value `.length`/`.slice`, `COLLATE BINARY` string comparison,
-  and `OrderKey.between` invariants in Node 22+.
+  and `OrderKey.between` invariants in Node 22.16+.
 - **`v07_primitive_fast_paths`:** Compares each fast path in
   `runtime/core.mjs` with its general definition on 200,000 seeded random
   inputs, results under `Object.is` and trap names included: `Int`
@@ -121,6 +121,45 @@ suites run via `cargo test` and `nix flake check`.
   `{"status":"bad_request"}` (or `text/plain` `Bad Request` for HTML routes),
   that argument rejections advance `last_mutation_id`, and that envelope
   rejections change nothing.
+- **`v07/boundary.drive`:** A lone surrogate or a U+0000 in a mutation or
+  server action argument prints `-> bad_request` and the next mutation id is
+  accepted; undecodable route parameters (`%ED%A0%80`, `%zz`, `%00`) print
+  `bad_request` for a public client instead of the `/login` redirect.
+- **`v07/counters.drive`:** Every counter on the screenplay route: the
+  `connect` (6 statements, 1 request, 0 DOM operations, 6 renders), the
+  keystroke (9 statements, 1 request, 173 bytes down, nothing rendered or
+  written), the `SplitBlock` click (10 statements, 1 render), and a public
+  client's redirect to `/login`.
+- **`v07/derive_order.drive` / `v07_join_order`:** `Scenes`, a derive over
+  `OrderedBlocks`, lists three headings inserted with ids opposite to their
+  `order_key` order in `order_key` order; a `.join` with two right rows per
+  left row lists tuples by left order, then right `id`, in SSR, after
+  `connect`, and after a mutation adds a third right row, with SSR parity.
+  `v07_slice1_derive_order_bundle` checks that the built `Scenes` evaluators
+  compare by the inherited `order_key` and do not sort.
+- **`v07_slice1_migration_guards`:** A `fill:` dividing by a zero column makes
+  `noon migrate up` exit 1 with the `DivByZero` abort line, leaves the
+  migration pending and the table unchanged, and `noon migrate plan` prints
+  the guard query before the statement; `noon drive` prints `migrate_to 0002
+  -> aborted (DivByZero in fill: for Item.ratio)`. Products past ±(2⁵³−1)
+  (including one equal to −2⁶³) abort with `IntOverflow`, an overflowing
+  `Float` product and a division by `0.0` with `NonFiniteFloat`, a guarded
+  branch does not trap, and `row.x * -1.0` over `0.0` stores `0`.
+- **`v07_case_and_trim`:** The Unicode 17.0 case examples (`ǅ`, `ß`, `ΑΣ`,
+  `Σ`, `ΑΣ.`, `ΑΣΑ`, U+16EA0) through compiled code in SSR, the client, and
+  a mutation, and `.trim` on a seeded row removing U+FEFF, U+3000, and U+2028
+  and keeping U+0085, with SSR parity.
+- **`v07_sim_dom_events`:** `SimDOM`'s event walk: bubbling innermost first
+  with `currentTarget` and `eventPhase`, `focus` not bubbling and `focusin`
+  bubbling, `preventDefault` on `submit` and on a submit button's `click`,
+  a throwing listener not stopping the others, and `insertBefore` moving a
+  node as one operation.
+- **`v07_noon_run_leaves_no_orphan_server`** (Linux): Kills `noon run` with
+  `SIGKILL` and checks that its Node server exits and its temporary bundle
+  directory is removed.
+- **`v07_drive_slash_comment`:** A drive script with a `// note` line 3
+  fails with exactly
+  ``noon: line 3: `//` is not a comment: use `#` for line comments``.
 - **`v07_order_key`:** Verifies the exact `OrderKey.first` / `.after` /
   `.before` / `.between` values, a 100,000-pair seeded property test over
   existing-format and new-format keys, and the append length bound.
@@ -244,10 +283,9 @@ suites run via `cargo test` and `nix flake check`.
   applies every frame set at once (the textarea keeps `Sun` with no DOM
   operation, with SSR parity); a held `call Login` keeps its submit handler
   suspended until `release`, which navigates to `WorkspaceHome`; a click
-  that runs a
-  mutation and navigates sends both writes before the new route's load, and
-  a handler that copies a derive's count after `call`, with a keystroke
-  queued behind it, sees the action's write.
+  that runs a mutation and navigates sends both writes before the new
+  route's load, and a handler that copies a derive's count after `call`,
+  with a keystroke queued behind it, sees the action's write.
 - **`v07_policy_join` / `v07_cascade`:** `/` lists the same two projects in 4
   statements with 3 and 200 projects, and in 3 for a public request with no
   rows; a `.despawn` of a board runs its fused fetch, one `SELECT` of the
@@ -278,11 +316,12 @@ suites run via `cargo test` and `nix flake check`.
   of `/`. `tests/plan/v07_routing` prints the `maintenance:` classes and
   `routes:` lines of keyed and count slices.
 - **`v07_plan_statements`:** `noon plan` lists the cascade `SELECT` among
-  `DeleteBoard`'s body statements with its count, `writes:`, and `routes:`, and every
-  screenplay server action driven through success and failure paths runs no
-  more statements than its plan bound. `tests/plan/v07_statement_bounds`
-  shows the `+ k*len(p)` and `unbounded` count forms and a mutation whose
-  branches run the same number of statements.
+  `DeleteBoard`'s body statements with its count, `writes:`, and `routes:`,
+  and every screenplay server action driven through success and failure
+  paths runs no more statements than its plan bound.
+  `tests/plan/v07_statement_bounds` shows the `+ k*len(p)` and `unbounded`
+  count forms and a mutation whose branches run the same number of
+  statements.
 - **`v07_screenplay_statement_counts` / `v07_cascade_statements`** (in-crate,
   `src/emit/mod.rs`): the statement table and count trees of the screenplay and
   cascade programs give the counts above and the statements of each body.
@@ -324,6 +363,12 @@ suites run via `cargo test` and `nix flake check`.
   `v07_oracle_reports_residual_disagreement` break a tag's read and insert
   rules, a component's read rule, and a residual read rule
   (`tests/drive/v07_oracle_members`, `tests/drive/v07_policy_residual`).
+  After each step the run also checks every relational derive of every
+  client: the incrementally maintained rows must equal a full re-evaluation,
+  and, while the client is in sync with the database, the server's SQL slice
+  plus derive evaluator, order included;
+  `v07_oracle_reports_incremental_derive_disagreement` and
+  `v07_oracle_reports_server_derive_disagreement` break each side.
   `v07_no_oracle_in_cli` checks that `noon drive --oracle` is an unknown option
   and that the `noon` binary contains no oracle emitter.
 
@@ -332,6 +377,12 @@ To regenerate expected golden files for review:
 ```sh
 UPDATE_EXPECT=1 nix develop -c cargo test
 ```
+
+`bench/run.mjs` is a benchmark, not a test: neither `cargo test` nor
+`nix flake check` runs it, and it gates nothing. `nix develop -c node
+bench/run.mjs` prints one JSON object (`ssr_rps`, `snapshot_rps`, `home_ms`,
+`mutation_rps`, `first_load_bytes`, `drive_steps_per_s`) for the screenplay
+example over a generated database; `docs/building.md` describes the run.
 
 ## `noon drive` script commands
 
@@ -375,8 +426,8 @@ and its statements count in the step that sends it; its response bytes count
 in the step that delivers it. `connect` loads a page outside the queue: it
 drops queued requests, and its own requests are not held.
 
-A line whose first non-blank character is `#` is a comment; `#` is the only
-comment form. A line starting with `//` fails the script with
+Drive scripts take `#` comment lines only: a line whose first non-blank
+character is `#` is a comment. A line starting with `//` fails the script with
 ``line 3: `//` is not a comment: use `#` for line comments``.
 
 Each script line is a step, and the driver counts per client and per step:
@@ -390,8 +441,8 @@ Each script line is a step, and the driver counts per client and per step:
 | `renders` | view instances created or adopted |
 
 `stats` and `assert` read the counters of the most recent step that was not
-itself a `stats`, `assert`, `dom`, `tags`, `derive_stats`, or `reply` line. The request
-that `assert ssr_parity` makes counts in no step.
+itself a `stats`, `assert`, `dom`, `tags`, `derive_stats`, or `reply` line.
+The request that `assert ssr_parity` makes counts in no step.
 
 Supported `SimDOM` selectors: tag (`button`), attribute presence/equality
 (`[disabled]`, `[aria-label="..."]`, `[href="..."]`), descendant (`aside
