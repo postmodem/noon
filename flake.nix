@@ -262,14 +262,16 @@
                 chmod -R u+w work
                 cd work/proofs
 
-                if grep -rnE '\bsorry\b|^\s*(private |protected )?axiom\b|native_decide|\bunsafe\b|implemented_by|@\[extern' --include='*.lean' .; then
+                if grep -rnE '\bsorry\b|^\s*(private |protected )?axiom\b|native_decide|\bunsafe\b|implemented_by|@\[extern' --include='*.lean' --exclude-dir=Mutants .; then
                   echo "proofs: forbidden construct" >&2
                   exit 1
                 fi
 
-                lake build --wfail
+                lake build --wfail Noon Examples
 
                 lake env lean Audit.lean > audit.txt
+                printf 'import Examples.Tiny\n#print axioms guarantees\n' > $TMPDIR/ExampleAudit.lean
+                lake env lean $TMPDIR/ExampleAudit.lean >> audit.txt
                 if grep -v -E "^'[^']+' (depends on axioms: \[[^]]*\]|does not depend on any axioms)$" audit.txt; then
                   echo "proofs: unexpected axiom audit line" >&2
                   exit 1
@@ -281,6 +283,9 @@
                 fi
 
                 lake env leanchecker Noon
+                lake env leanchecker Examples.Tiny
+
+                bash Mutants/run.sh $TMPDIR/mutants
 
                 lake build orderkey-diff
                 rustc --edition 2024 -O -o $TMPDIR/orderkey-harness Diff/orderkey/harness.rs
@@ -290,6 +295,14 @@
                 lake build sql-diff js-diff
                 bash Diff/sql/run.sh .lake/build/bin/sql-diff $TMPDIR/sql
                 bash Diff/js/run.sh .lake/build/bin/js-diff ../runtime/core.mjs $TMPDIR/js
+
+                lake build meaning-diff
+                bash Diff/meaning/dump.sh Examples/Tiny.lean $TMPDIR/tiny.dump
+                .lake/build/bin/meaning-diff $TMPDIR/tiny.dump 1000 > $TMPDIR/tiny.meaning.jsonl
+                if ! tail -n 1 $TMPDIR/tiny.meaning.jsonl | grep -q '^{"done":true,"databases":1000,'; then
+                  echo "proofs: the meaning differential did not finish on the example" >&2
+                  exit 1
+                fi
 
                 touch $out
               '';

@@ -5,7 +5,11 @@ import Noon.Stmt
 import Noon.Select
 import Noon.Lower
 import Noon.LowerSound
+import Noon.Order
 import Noon.Join
 import Noon.Js
+import Noon.Route
+import Noon.Cert
+import Noon.Explain
 import Noon.OrderKey
 import Noon.OrderKeyProps

@@ -1,4 +1,5 @@
 import Noon.LowerSound
+import Noon.Order
 
 /-
 The join form of a slice read filter. A filter that is one `EXISTS` on a
@@ -208,21 +209,23 @@ theorem mergeSort_eq_of_perm {α} {le : α → α → Bool}
   · exact List.pairwise_mergeSort trans total l₂
   · exact (List.mergeSort_perm l₁ le).trans (hp.trans (List.mergeSort_perm l₂ le).symm)
 
-/-- **Join slice, ordered.** Under an `ORDER BY` that is a total order
-telling the slice rows apart (its last key is the primary key), the join
-form and the filter form return the same rows in the same order, so `LIMIT`
-and `OFFSET` return the same rows too. -/
+/-- **Join slice, ordered.** Under an `ORDER BY` that tells the slice rows
+apart (its last key is the primary key), the join form and the filter form
+return the same rows in the same order, so `LIMIT` and `OFFSET` return the
+same rows too. The slice row is source 1 of the keys, as in the join form. -/
 theorem join_slice_ordered {S : Schema} {db : DB} (hwf : S.WF db) {env : QEnv} {P T : Table}
     {jc sc vc : Col} {rest : SqlB} {td : TableDef} (htd : S.table? P = some td) {idx : Index}
     (hidx : idx ∈ td.indexes) (huniq : idx.unique = true)
     (hcols : ∀ c ∈ idx.cols, c = jc ∨ c = vc) (hpin : rest.pins vc = true)
-    {le : Row → Row → Bool} (trans : ∀ a b c : Row, le a b → le b c → le a c)
-    (total : ∀ a b : Row, le a b || le b a)
-    (anti : ∀ a b, a ∈ db T → b ∈ db T → le a b → le b a → a = b) :
-    (joinSelect db env P T jc sc rest).mergeSort le
-      = (existsSelect db env P T jc sc rest).mergeSort le := by
+    (ks : List OrderKey)
+    (anti : ∀ a b, a ∈ db T → b ∈ db T → orderLe ks [[], a] [[], b] = true →
+      orderLe ks [[], b] [[], a] = true → a = b) :
+    (joinSelect db env P T jc sc rest).mergeSort (fun a b => orderLe ks [[], a] [[], b])
+      = (existsSelect db env P T jc sc rest).mergeSort
+          (fun a b => orderLe ks [[], a] [[], b]) := by
   have hp := join_slice hwf (env := env) (T := T) (sc := sc) htd hidx huniq hcols hpin
-  apply mergeSort_eq_of_perm trans total hp
+  apply mergeSort_eq_of_perm (le := fun a b => orderLe ks [[], a] [[], b])
+    (fun _ _ _ => orderLe_trans ks) (fun a b => orderLe_total ks [[], a] [[], b]) hp
   intro a b ha hb
   have hsub : ∀ x, x ∈ joinSelect db env P T jc sc rest → x ∈ db T := by
     intro x hx
@@ -232,3 +235,4 @@ theorem join_slice_ordered {S : Schema} {db : DB} (hwf : S.WF db) {env : QEnv} {
   exact anti a b (hsub a ha) (hsub b hb)
 
 end Noon
+

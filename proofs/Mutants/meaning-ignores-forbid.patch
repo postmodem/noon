@@ -1,0 +1,10 @@
+--- a/Noon/Policy.lean
++++ b/Noon/Policy.lean
+@@ -300,7 +300,6 @@
+ /-- A policy's own rules: allowed by some `allow` and by no `forbid`. -/
+ def PolicyDef.allows (S : Schema) (w : World) (p : PolicyDef) (a : Action) (row : Row) : Bool :=
+   p.rules.any (fun r => r.effect = .allow && r.fires S w a row)
+-    && !p.rules.any (fun r => r.effect = .forbid && r.fires S w a row)
+
+ /-- The own rules of table `t`; a table without a policy allows nothing. -/
+ def own (S : Schema) (R : Rules) (w : World) (t : Table) (a : Action) (row : Row) : Bool :=

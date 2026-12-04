@@ -1205,6 +1205,57 @@ theorem emitted_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : 
   obtain ⟨g, hg, he⟩ := check_sound hc
   rw [he, lower_sound hf hg hrow hag hsubj hloc]
 
+theorem Schema.isRowTable_of_byId {S : Schema} {t : Table} {qf : VBind → Nat → Option SqlB}
+    {id : Term} {d : Nat} {b : SqlB} (h : byId S t qf id d = some b) : S.isRowTable t = true := by
+  simp only [byId] at h
+  split at h
+  · assumption
+  · cases h
+
+/-- The meaning of a question on a scope or entity. -/
+theorem meaning_of_isRowTable {S : Schema} {R : Rules} {w : World} {q : Question}
+    (h : S.isRowTable q.table = true) (row : Row) :
+    meaning S R w q row
+      = if q.own then own S R w q.table q.action row else tableQ S R w q.table q.action row := by
+  simp only [Schema.isRowTable] at h
+  split at h
+  · rename_i td htd
+    cases hk : td.kind <;> simp [hk] at h <;> simp [meaning, htd, hk]
+  · cases h
+
+/-- **Question by id.** The lowering of a question asked of the row with a
+given id is definite and equals the question's meaning on that row, when the
+row exists. -/
+theorem lowerById_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
+    {b : SqlB} (h : lowerById S R q = .sql b) {ρ : BEnv} (hag : Agree S w ρ)
+    (hloc : ρ.locals = []) (hnn : ρ.subj.col S.idCol ≠ .null)
+    (hpar : ∃ p ∈ w.db q.table, p.col S.idCol = ρ.subj.col S.idCol) :
+    b.eval w.db ρ
+      = .ofBool (rowQ S w.db q.table (ρ.subj.col S.idCol) (meaning S R w q)) := by
+  have hq : byId S q.table
+      (if q.own then ownSql S R q.table q.action else tableSql S R q.table q.action)
+      (.subj S.idCol) ρ.locals.length = some b := by
+    simp only [lowerById] at h
+    rw [hloc]
+    split at h
+    · rename_i b' hb'
+      cases h
+      exact hb'
+    · cases h
+  have hirt := Schema.isRowTable_of_byId hq
+  have hmean : meaning S R w q = fun row =>
+      if q.own then own S R w q.table q.action row else tableQ S R w q.table q.action row :=
+    funext (meaning_of_isRowTable hirt)
+  rw [hmean]
+  apply byId_sound hf (id := .subj S.idCol) _ hag rfl hnn hpar hq
+  intro bnd row ρ' b' hbt hag' hok' hq'
+  by_cases hown : q.own = true
+  · simp only [hown, ite_true] at hq' ⊢
+    exact ownSql_sound hf hag' hok' hq'
+  · have hown' : q.own = false := by simpa using hown
+    simp only [hown', Bool.false_eq_true, ite_false] at hq' ⊢
+    exact tableSql_sound hf hbt hag' hok' hq'
+
 /-! ## Policy positions
 
 Each statement shape that holds a policy boolean returns what the question
@@ -1302,6 +1353,70 @@ theorem Select.tuples_head {db : DB} {sel : Select} {s : Source} (hsrc : sel.sou
     obtain ⟨r, hr, rfl⟩ := htup
     exact ⟨r, [], rfl, hr⟩) tup htup
   simpa using hr
+
+theorem foldl_joins_inv {db : DB} : ∀ (rest done : List Join) (tups : List (List Row)),
+    (∀ tup ∈ tups, tup.length = done.length + 1 ∧ ∀ k j, done[k]? = some j →
+      (tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl)) →
+    ∀ tup ∈ rest.foldl (fun tups j => joinStep db j tups) tups, ∀ k j,
+      (done ++ rest)[k]? = some j →
+      (tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl) := by
+  intro rest
+  induction rest with
+  | nil =>
+    intro done tups h tup htup k j hk
+    rw [List.append_nil] at hk
+    exact (h tup htup).2 k j hk
+  | cons j0 rest ih =>
+    intro done tups h tup htup k j hk
+    have hk' : ((done ++ [j0]) ++ rest)[k]? = some j := by simpa using hk
+    refine ih (done ++ [j0]) (joinStep db j0 tups) ?_ tup htup k j hk'
+    intro t1 ht1
+    simp only [joinStep, List.mem_flatMap] at ht1
+    obtain ⟨t0, ht0, hin⟩ := ht1
+    obtain ⟨hlen, hold⟩ := h t0 ht0
+    have key : ∀ x : Row, (x = [] ∨ x ∈ db j0.tbl) →
+        (t0 ++ [x]).length = (done ++ [j0]).length + 1 ∧ ∀ k j, (done ++ [j0])[k]? = some j →
+          ((t0 ++ [x]).getD (k + 1) [] = [] ∨ (t0 ++ [x]).getD (k + 1) [] ∈ db j.tbl) := by
+      intro x hx
+      refine ⟨by simp [hlen], ?_⟩
+      intro k j hkj
+      by_cases hlt : k < done.length
+      · rw [List.getElem?_append_left hlt] at hkj
+        have hget : (t0 ++ [x]).getD (k + 1) [] = t0.getD (k + 1) [] := by
+          simp [List.getD_eq_getElem?_getD, List.getElem?_append_left (by omega : k + 1 < t0.length)]
+        rw [hget]
+        exact hold k j hkj
+      · have hkeq : k = done.length := by
+          have : k < (done ++ [j0]).length := (List.getElem?_eq_some_iff.mp hkj).1
+          simp at this
+          omega
+        subst hkeq
+        simp at hkj
+        subst hkj
+        have hget : (t0 ++ [x]).getD (done.length + 1) [] = x := by
+          simp [List.getD_eq_getElem?_getD, ← hlen]
+        rw [hget]
+        exact hx
+    split at hin
+    · simp only [List.mem_singleton] at hin
+      subst hin
+      exact key [] (Or.inl rfl)
+    · simp only [List.mem_map, List.mem_filter] at hin
+      obtain ⟨x, ⟨hx, _⟩, rfl⟩ := hin
+      exact key x (Or.inr hx)
+
+/-- A row of a tuple of a `SELECT` after the first is a row of its join's
+table, or the all-`NULL` row of a `LEFT JOIN` without a match. -/
+theorem Select.tuples_join {db : DB} {sel : Select} {s : Source} (hsrc : sel.source = some s)
+    {tup : List Row} (htup : tup ∈ sel.tuples db) {k : Nat} {j : Join}
+    (hj : sel.joins[k]? = some j) :
+    tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl := by
+  simp only [Select.tuples, hsrc] at htup
+  refine foldl_joins_inv sel.joins [] _ ?_ tup htup k j (by simpa using hj)
+  intro t0 ht0
+  simp only [List.mem_map] at ht0
+  obtain ⟨r, _, rfl⟩ := ht0
+  exact ⟨rfl, fun k j hk => by simp at hk⟩
 
 /-- **Filter slice and count slice.** With the question's boolean as a part
 of the `WHERE` of a `SELECT` from the question's table, the kept tuples are

@@ -928,63 +928,77 @@ def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
   | some t => [(t, c)]
   | none => []
 
+/-- What a policy boolean of a `SELECT`, asked of source `subj`, reads. -/
+def Select.boolReads (S : Schema) (sel : Select) (subj : Nat) (b : SqlB) : Reads :=
+  match sel.tctx subj with
+  | some cx => b.reads S cx
+  | none => .none
+
+/-- What the policy boolean of a result column reads. -/
+def Proj.policyReads (S : Schema) (sel : Select) : Proj → Reads
+  | .present _ _ subj b _ => sel.boolReads S subj b
+  | .named b _ => sel.boolReads S sel.subj b
+  | _ => .none
+
+def WherePart.policyReads (S : Schema) (sel : Select) : WherePart → Reads
+  | .policy b => sel.boolReads S sel.subj b
+  | .pred _ => .none
+
 /-- What the policy booleans of a statement read. -/
 def Stmt.policyReads (S : Schema) : Stmt → Reads
   | .select s =>
-    let policy (subj : Nat) (b : SqlB) : Reads :=
-      match s.tctx subj with
-      | some cx => b.reads S cx
-      | none => .none
-    Reads.all (s.projs.map fun p =>
-        match p with
-        | .present _ _ subj b _ => policy subj b
-        | .named b _ => policy s.subj b
-        | _ => .none)
-      ++ Reads.all (s.wheres.map fun w =>
-        match w with
-        | .policy b => policy s.subj b
-        | .pred _ => .none)
+    Reads.all (s.projs.map (·.policyReads S s)) ++ Reads.all (s.wheres.map (·.policyReads S s))
   | .guard tbl _ b _ => b.reads S { subj := tbl, locals := [] }
   | .image tbl cols => Reads.all (cols.map fun p => p.1.reads S { subj := tbl, locals := [] })
   | .viewer v => Reads.all (v.extra.map fun p => p.1.reads S { subj := v.user, locals := [] })
   | _ => .none
 
+/-- The source column of a result column, outside its policy boolean. -/
+def Proj.plainCols (tables : List Table) : Proj → List (Table × Col)
+  | .col src c | .colAs src c _ | .present src c _ _ _ => srcCol tables src c
+  | _ => []
+
+/-- The columns a relational filter reads. -/
+def WherePart.plainCols (tables : List Table) : WherePart → List (Table × Col)
+  | .pred p => p.cols tables
+  | .policy _ => []
+
+def Proj.isPolicy : Proj → Bool
+  | .present .. | .named .. => true
+  | _ => false
+
+/-- The result columns of a `SELECT` that what a client sees can depend on:
+the wire-projected columns and the policy columns. For a policy statement,
+every column. -/
+def Select.outIdx (sel : Select) (policy : Bool) : List Nat :=
+  (List.range sel.projs.length).filter fun i =>
+    policy || sel.wire.contains i
+      || (match sel.projs[i]? with
+          | some p => p.isPolicy
+          | none => false)
+
 /-- What a statement reads outside its policy booleans: the tables of `FROM`
-and `JOIN`, and the columns of `ON`, relational filters, `ORDER BY`, and the
-plain result columns. -/
-def Stmt.plainReads : Stmt → Reads
+and `JOIN`, the columns of `ON`, relational filters, and `ORDER BY`, and the
+source columns of the result columns of `outIdx`. -/
+def Stmt.plainReads (policy : Bool) : Stmt → Reads
   | .select s =>
     let tables := s.tables
     ⟨s.joins.flatMap (fun j => (j.tbl, j.col) :: srcCol tables j.onSrc j.onCol)
-        ++ s.projs.flatMap (fun p =>
-          match p with
-          | .col src c | .colAs src c _ | .present src c _ _ _ => srcCol tables src c
-          | _ => [])
-        ++ s.wheres.flatMap (fun w =>
-          match w with
-          | .pred p => p.cols tables
-          | .policy _ => [])
-        ++ s.order.flatMap (fun k => srcCol tables k.src k.col),
+        ++ s.wheres.flatMap (·.plainCols tables)
+        ++ s.order.flatMap (fun k => srcCol tables k.src k.col)
+        ++ (s.outIdx policy).flatMap (fun i =>
+          match s.projs[i]? with
+          | some p => p.plainCols tables
+          | none => []),
       tables⟩
   | .guard tbl key _ _ => ⟨[(tbl, key)], [tbl]⟩
-  | .viewer v => ⟨v.cols.map (fun c => (v.user, c)), [v.user]⟩
+  | .viewer v =>
+    ⟨(v.user, v.idCol) :: v.wire.flatMap (fun i =>
+        match v.cols[i]? with
+        | some c => [(v.user, c)]
+        | none => []),
+      [v.user]⟩
   | _ => .none
 
-/-- The source columns of the result columns that reach the wire. A policy
-column is not a source column. -/
-def Stmt.wireCols : Stmt → List (Table × Col)
-  | .select s =>
-    let tables := s.tables
-    s.wire.flatMap fun i =>
-      match s.projs[i]? with
-      | some (Proj.col src c) => srcCol tables src c
-      | some (Proj.colAs src c _) => srcCol tables src c
-      | _ => []
-  | .viewer v =>
-    v.wire.flatMap fun i =>
-      match v.cols[i]? with
-      | some c => [(v.user, c)]
-      | none => []
-  | _ => []
-
 end Noon
+

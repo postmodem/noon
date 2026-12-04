@@ -4,6 +4,10 @@ defaultTargets = ["Noon"]
 [[lean_lib]]
 name = "Noon"
 
+[[lean_lib]]
+name = "Examples"
+roots = ["Examples.Tiny"]
+
 [[lean_exe]]
 name = "orderkey-diff"
 root = "Diff.OrderKey"
@@ -15,3 +19,15 @@ root = "Diff.Sql"
 [[lean_exe]]
 name = "js-diff"
 root = "Diff.Js"
+
+[[lean_exe]]
+name = "meaning-diff"
+root = "Diff.Meaning"
+
+[[lean_lib]]
+name = "Diff"
+roots = ["Diff.MeaningData"]
+
+[[lean_lib]]
+name = "Mutants"
+globs = ["Mutants.+"]

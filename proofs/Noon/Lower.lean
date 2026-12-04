@@ -393,6 +393,15 @@ def lower (S : Schema) (R : Rules) (q : Question) : Lowered :=
   | some b => .sql b
   | none => .residual
 
+/-- A question on a scope or entity asked of the row with a given id: the
+subject holds only that id, in its `id` column. -/
+def lowerById (S : Schema) (R : Rules) (q : Question) : Lowered :=
+  match byId S q.table
+      (if q.own then ownSql S R q.table q.action else tableSql S R q.table q.action)
+      (.subj S.idCol) 0 with
+  | some b => .sql b
+  | none => .residual
+
 /-- Whether an emitted boolean is the lowering, up to the normal form. -/
 def check (l : Lowered) (emitted : SqlB) : Bool :=
   match l with
