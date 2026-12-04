@@ -1,92 +1,196 @@
 import Noon.Stmt
 
 /-
-Evaluation of scalar terms, SQL booleans with correlated
-`EXISTS (SELECT 1 FROM t AS a WHERE … LIMIT 1)`, and the statement shapes a
-policy boolean appears in: a standalone guard, a fused point check, the
-policy-join slice, and the filter slice.
+What statements return: evaluation of policy booleans with correlated
+`EXISTS`, of relational filters, and of `SELECT` (joins, `WHERE`, `ORDER BY`,
+`LIMIT`, `OFFSET`, projections, `COUNT`), and of the guard, image, and viewer
+statements.
 -/
 namespace Noon
 
-/-- A positional row: column 0 is `id` (or `entity_id`). -/
-abbrev Row := List Val
+/-- What a policy boolean reads: the subject row, the rows of the enclosing
+`EXISTS` (outermost first), the viewer id (`NULL` for a public request), the
+viewer's columns, and the constants. -/
+structure BEnv where
+  subj : Row
+  locals : List Row
+  viewerId : Val
+  viewerRow : Row
+  consts : Nat → Val
 
-/-- A finite database: each table is a list of rows. -/
-abbrev DB := Table → List Row
+def BEnv.push (ρ : BEnv) (r : Row) : BEnv := { ρ with locals := ρ.locals ++ [r] }
 
-def Row.col (r : Row) (c : Col) : Val := r.getD c .null
+def Term.eval (ρ : BEnv) : Term → Val
+  | .subj c => ρ.subj.col c
+  | .loc k c => (ρ.locals.getD k []).col c
+  | .viewer => ρ.viewerId
+  | .viewerCol c => ρ.viewerRow.col c
+  | .lit x => x.val
+  | .const i => ρ.consts i
 
-/-- What a statement can see: the rows bound by enclosing `FROM` clauses
-(outermost first; alias `k` is `rows[k]`), the viewer id bind (`NULL` for a
-public request), and the other binds. -/
-structure SEnv where
-  rows : List Row
-  viewer : Val
-  params : List Val
-
-def SEnv.push (ρ : SEnv) (r : Row) : SEnv := { ρ with rows := ρ.rows ++ [r] }
-
-def Term.eval (ρ : SEnv) : Term → Val
-  | .col a c => (ρ.rows.getD a []).col c
-  | .viewer => ρ.viewer
-  | .param i => ρ.params.getD i .null
-  | .lit x => x
-
-def CmpOp.eval (op : CmpOp) (a b : Val) : TV :=
-  match op with
-  | .eq => Val.eq3 a b
-  | .ne => (Val.eq3 a b).not
-  | .is => .ofBool (a = b)
-  | .isNot => .ofBool (a ≠ b)
-  | .lt => Val.lt3 a b
-  | .le => (Val.lt3 b a).not
-  | .gt => Val.lt3 b a
-  | .ge => (Val.lt3 a b).not
-
-/-- `x IN (a, b, …)` is `x = a OR x = b OR …`. -/
-def inEval (x : Val) : List Val → TV
-  | [] => .ff
-  | y :: ys => (Val.eq3 x y).or (inEval x ys)
-
-def SqlB.eval (db : DB) : SqlB → SEnv → TV
+def SqlB.eval (db : DB) : SqlB → BEnv → TV
   | .tt, _ => .tt
   | .ff, _ => .ff
   | .cmp a op b, ρ => op.eval (a.eval ρ) (b.eval ρ)
-  | .inList a xs, ρ => inEval (a.eval ρ) (xs.map (·.eval ρ))
-  | .isNull a neg, ρ => .ofBool ((a.eval ρ = .null) != neg)
+  | .inList a xs, ρ => Val.in3 (a.eval ρ) (xs.map (·.eval ρ))
   | .truthy a, ρ => Val.eq3 (a.eval ρ) (.int 1)
-  | .viewerPresent, ρ => .ofBool (ρ.viewer ≠ .null)
+  | .isNull a neg, ρ => .ofBool (decide (a.eval ρ = .null) != neg)
   | .exist t c, ρ =>
     -- the subquery returns at most one row (`LIMIT 1`); `EXISTS` asks whether it returned any
     .ofBool (!(((db t).filter (fun r => (c.eval db (ρ.push r)).isTrue)).take 1).isEmpty)
+  | .viewerPresent, ρ => .ofBool (decide (ρ.viewerId ≠ .null))
   | .and a b, ρ => (a.eval db ρ).and (b.eval db ρ)
   | .or a b, ρ => (a.eval db ρ).or (b.eval db ρ)
   | .not a, ρ => (a.eval db ρ).not
 
-/-! ## Statement shapes -/
+/-- A boolean as a result column: `1`, `0`, or `NULL`. -/
+def TV.toVal : TV → Val
+  | .tt => .int 1
+  | .ff => .int 0
+  | .unk => .null
 
-/-- `SELECT <b> AS ok` with no `FROM`: a standalone guard. -/
-def guardSelect (db : DB) (b : SqlB) (viewer : Val) (params : List Val) : TV :=
-  b.eval db ⟨[], viewer, params⟩
+/-! ## Statements -/
 
-/-- `SELECT t.*, <b₁> AS …, <b₂> AS … FROM tbl AS t WHERE t.id = ?`: the fused
-point check. Each returned row carries one truth value per question. -/
-def pointSelect (db : DB) (tbl : Table) (id : Val) (qs : List SqlB) (viewer : Val) :
-    List (Row × List TV) :=
-  ((db tbl).filter (fun r => (Val.eq3 (r.col 0) id).isTrue)).map
-    (fun r => (r, qs.map (fun q => q.eval db ⟨[r], viewer, []⟩)))
+/-- What a statement runs with: its parameters, the viewer binds, the
+constants, and, for an image statement, the row its binds describe. -/
+structure QEnv where
+  params : List Val
+  viewerId : Val
+  viewerRow : Row
+  consts : Nat → Val
+  image : Row
 
-/-- `SELECT t.* FROM pt AS p1 JOIN tbl AS t ON t.<sc> = p1.<jc> WHERE <w>`: the
-policy-join slice, as the bag of `t` rows in nested-loop order (`p1` is alias
-0 and `t` is alias 1 in `w`). `ORDER BY` is applied afterwards. -/
-def joinSelect (db : DB) (pt tbl : Table) (jc sc : Col) (w : SqlB) (viewer : Val) : List Row :=
-  (db pt).flatMap (fun p =>
-    (db tbl).filter (fun t =>
-      (Val.eq3 (t.col sc) (p.col jc)).isTrue && (w.eval db ⟨[p, t], viewer, []⟩).isTrue))
+def QEnv.benv (env : QEnv) (subj : Row) (locals : List Row) : BEnv :=
+  { subj, locals, viewerId := env.viewerId, viewerRow := env.viewerRow, consts := env.consts }
 
-/-- `SELECT t.* FROM tbl AS t WHERE <w>`: the correlated-`EXISTS` slice. -/
-def filterSelect (db : DB) (tbl : Table) (w : SqlB) (viewer : Val) : List Row :=
-  (db tbl).filter (fun t => (w.eval db ⟨[t], viewer, []⟩).isTrue)
+def PVal.val (params : List Val) : PVal → Val
+  | .bind i => params.getD i .null
+  | .lit x => x.val
+
+/-- A relational filter over one row per source. -/
+def SqlPred.eval (srcs : List Row) (params : List Val) : SqlPred → TV
+  | .tt => .tt
+  | .ff => .ff
+  | .cmp src c op v => op.eval ((srcs.getD src []).col c) (v.val params)
+  | .inList src c vs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val params))
+  | .isNull src c neg => .ofBool (decide ((srcs.getD src []).col c = .null) != neg)
+  | .and a b => (a.eval srcs params).and (b.eval srcs params)
+  | .or a b => (a.eval srcs params).or (b.eval srcs params)
+
+/-- One join: each tuple with every matching row of the joined table, or,
+for a `LEFT JOIN` without a match, with an all-`NULL` row. -/
+def joinStep (db : DB) (j : Join) (tups : List (List Row)) : List (List Row) :=
+  tups.flatMap fun tup =>
+    let ms := (db j.tbl).filter fun r =>
+      (Val.eq3 (r.col j.col) ((tup.getD j.onSrc []).col j.onCol)).isTrue
+    if j.left && ms.isEmpty then [tup ++ [[]]] else ms.map (fun r => tup ++ [r])
+
+/-- The joined rows of a `SELECT`, one row per source, in nested-loop order.
+A `SELECT` without `FROM` has one empty tuple. -/
+def Select.tuples (db : DB) (sel : Select) : List (List Row) :=
+  sel.joins.foldl (fun tups j => joinStep db j tups)
+    (match sel.source with
+     | none => [[]]
+     | some s => (db s.tbl).map (fun r => [r]))
+
+def Select.benv (sel : Select) (env : QEnv) (subj : Nat) (tup : List Row) : BEnv :=
+  env.benv (tup.getD subj []) (sel.locals.map (fun k => tup.getD k []))
+
+def WherePart.holds (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : WherePart → Bool
+  | .pred p => (p.eval tup env.params).isTrue
+  | .policy b => (b.eval db (sel.benv env sel.subj tup)).isTrue
+
+/-- The tuples the `WHERE` keeps. -/
+def Select.kept (db : DB) (env : QEnv) (sel : Select) : List (List Row) :=
+  (sel.tuples db).filter fun tup => sel.wheres.all (·.holds db env sel tup)
+
+/-- One `ORDER BY` key on two values: `NULL` sorts first under `ASC` and last
+under `DESC` unless `NULLS FIRST` or `NULLS LAST` says otherwise. -/
+def OrderKey.cmp (k : OrderKey) (a b : Val) : Ordering :=
+  let nullsFirst := k.nulls.getD (!k.desc)
+  match decide (a = .null), decide (b = .null) with
+  | true, true => .eq
+  | true, false => if nullsFirst then .lt else .gt
+  | false, true => if nullsFirst then .gt else .lt
+  | false, false =>
+    let o := if a.lt b then Ordering.lt else if b.lt a then Ordering.gt else Ordering.eq
+    if k.desc then o.swap else o
+
+/-- Whether tuple `x` sorts at or before tuple `y`. -/
+def orderLe : List OrderKey → List Row → List Row → Bool
+  | [], _, _ => true
+  | k :: ks, x, y =>
+    match k.cmp ((x.getD k.src []).col k.col) ((y.getD k.src []).col k.col) with
+    | .lt => true
+    | .gt => false
+    | .eq => orderLe ks x y
+
+/-- The number of a `LIMIT` or `OFFSET`: a literal, or a bind holding a
+non-negative whole number. -/
+def Lim.count (params : List Val) : Lim → Option Nat
+  | .lit n => some n
+  | .bind i =>
+    match (params.getD i .null).key with
+    | .num d => if 0 ≤ d.e ∧ 0 ≤ d.m then some (d.m.toNat * 2 ^ d.e.toNat) else none
+    | _ => none
+
+/-- `LIMIT` and `OFFSET`; a bind that is not a count leaves the rows as they are. -/
+def Select.window {α} (sel : Select) (params : List Val) (rows : List α) : List α :=
+  let rows :=
+    match sel.offset.bind (·.count params) with
+    | some n => rows.drop n
+    | none => rows
+  match sel.limit.bind (·.count params) with
+  | some n => rows.take n
+  | none => rows
+
+def Proj.eval (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : Proj → Val
+  | .col src c | .colAs src c _ => (tup.getD src []).col c
+  | .present src c subj b _ =>
+    ((TV.ofBool (decide ((tup.getD src []).col c ≠ .null))).and
+      (b.eval db (sel.benv env subj tup))).toVal
+  | .named b _ => (b.eval db (sel.benv env sel.subj tup)).toVal
+  | .one _ => .int 1
+  | .count _ => .null
+
+def Proj.isCount : Proj → Bool
+  | .count _ => true
+  | _ => false
+
+/-- The result rows of a `SELECT`. `COUNT(*)` returns one row holding the
+number of kept tuples. -/
+def Select.eval (db : DB) (env : QEnv) (sel : Select) : List (List Val) :=
+  if sel.projs.any Proj.isCount then
+    sel.window env.params [[.int (sel.kept db env).length]]
+  else
+    (sel.window env.params ((sel.kept db env).mergeSort (orderLe sel.order))).map fun tup =>
+      sel.projs.map (·.eval db env sel tup)
+
+/-- The `ok` of a guard statement: whether a row with the bound id passes `b`. -/
+def guardEval (db : DB) (env : QEnv) (tbl : Table) (key : Col) (b : SqlB) : Val :=
+  (TV.ofBool ((db tbl).any fun r =>
+    (Val.eq3 (r.col key) (env.params.getD 0 .null)).isTrue
+      && (b.eval db (env.benv r [])).isTrue)).toVal
+
+/-- The columns of an image statement. -/
+def imageEval (db : DB) (env : QEnv) (cols : List (SqlB × Name)) : List Val :=
+  cols.map fun p => (p.1.eval db (env.benv env.image [])).toVal
+
+/-- The policy columns of the viewer statement for the session's user row
+`u`: the subject and the viewer are both `u`. -/
+def ViewerStmt.extraVals (db : DB) (consts : Nat → Val) (v : ViewerStmt) (u : Row) : List Val :=
+  v.extra.map fun p =>
+    (p.1.eval db { subj := u, locals := [], viewerId := u.col v.idCol, viewerRow := u,
+                   consts }).toVal
+
+/-- The result rows of the statements that answer policy questions and load
+rows. The viewer statement and the runtime's statements read the runtime's
+tables and are not evaluated here. -/
+def Stmt.rows (db : DB) (env : QEnv) : Stmt → Option (List (List Val))
+  | .select s => some (s.eval db env)
+  | .guard tbl key b _ => some [[guardEval db env tbl key b]]
+  | .image _ cols => some [imageEval db env cols]
+  | _ => none
 
 /-! ## Evaluation equations -/
 
@@ -100,40 +204,33 @@ theorem exists_limit_one {α} (l : List α) (p : α → Bool) :
     · simp [List.filter, h]
     · simpa [List.filter, h] using ih
 
-@[simp] theorem SqlB.eval_exist (db : DB) (t : Table) (c : SqlB) (ρ : SEnv) :
-    (SqlB.exist t c).eval db ρ
-      = .ofBool ((db t).any (fun r => (c.eval db (ρ.push r)).isTrue)) := by
-  simp only [SqlB.eval]
-  rw [exists_limit_one]
-
-/-- `x IN (…)` is true exactly when `x` is non-`NULL` and equal to a member. -/
-@[simp] theorem isTrue_inEval (x : Val) (ys : List Val) :
-    (inEval x ys).isTrue = (x ≠ .null && ys.contains x) := by
-  induction ys with
-  | nil => simp [inEval]
-  | cons y ys ih =>
-    simp only [inEval, TV.isTrue_or, ih, Val.isTrue_eq3, List.contains_cons]
-    by_cases hx : x = Val.null <;> by_cases hxy : x = y <;> simp_all
-
 section
-variable (db : DB) (ρ : SEnv)
+variable (db : DB) (ρ : BEnv)
 @[simp] theorem SqlB.eval_tt : SqlB.tt.eval db ρ = .tt := rfl
 @[simp] theorem SqlB.eval_ff : SqlB.ff.eval db ρ = .ff := rfl
 @[simp] theorem SqlB.eval_cmp (a b : Term) (op : CmpOp) :
     (SqlB.cmp a op b).eval db ρ = op.eval (a.eval ρ) (b.eval ρ) := rfl
 @[simp] theorem SqlB.eval_inList (a : Term) (xs : List Term) :
-    (SqlB.inList a xs).eval db ρ = inEval (a.eval ρ) (xs.map (·.eval ρ)) := rfl
-@[simp] theorem SqlB.eval_isNull (a : Term) (neg : Bool) :
-    (SqlB.isNull a neg).eval db ρ = .ofBool ((a.eval ρ = .null) != neg) := rfl
+    (SqlB.inList a xs).eval db ρ = Val.in3 (a.eval ρ) (xs.map (·.eval ρ)) := rfl
 @[simp] theorem SqlB.eval_truthy (a : Term) :
     (SqlB.truthy a).eval db ρ = Val.eq3 (a.eval ρ) (.int 1) := rfl
+@[simp] theorem SqlB.eval_isNull (a : Term) (neg : Bool) :
+    (SqlB.isNull a neg).eval db ρ = .ofBool (decide (a.eval ρ = .null) != neg) := rfl
+@[simp] theorem SqlB.eval_exist (t : Table) (c : SqlB) :
+    (SqlB.exist t c).eval db ρ
+      = .ofBool ((db t).any (fun r => (c.eval db (ρ.push r)).isTrue)) := by
+  simp only [SqlB.eval]
+  rw [exists_limit_one]
 @[simp] theorem SqlB.eval_viewerPresent :
-    SqlB.viewerPresent.eval db ρ = .ofBool (ρ.viewer ≠ .null) := rfl
+    SqlB.viewerPresent.eval db ρ = .ofBool (decide (ρ.viewerId ≠ .null)) := rfl
 @[simp] theorem SqlB.eval_and (a b : SqlB) :
     (SqlB.and a b).eval db ρ = (a.eval db ρ).and (b.eval db ρ) := rfl
 @[simp] theorem SqlB.eval_or (a b : SqlB) :
     (SqlB.or a b).eval db ρ = (a.eval db ρ).or (b.eval db ρ) := rfl
 @[simp] theorem SqlB.eval_not (a : SqlB) : (SqlB.not a).eval db ρ = (a.eval db ρ).not := rfl
 end
+
+@[simp] theorem TV.toVal_ofBool (b : Bool) : (TV.ofBool b).toVal = .int (if b then 1 else 0) := by
+  cases b <;> rfl
 
 end Noon

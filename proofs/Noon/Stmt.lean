@@ -1,50 +1,990 @@
-import Noon.Value
+import Noon.Policy
 
 /-
-Statement terms: scalar terms and the SQL booleans of policy positions.
-Tables and columns are interned names, and a row alias is its depth in the
-enclosing `FROM` clauses.
+Statement terms and their printed forms. `render` prints a statement as SQL
+text and `renderDDL` prints a schema as the program's DDL, both as byte
+lists. A statement's text is checked against `render` of its term by kernel
+evaluation, so every printer here builds its output right to left onto an
+accumulator and reads names from the name table.
 -/
 namespace Noon
 
-/-- A table, as an interned name. -/
-abbrev Table := Nat
+/-! ## Scalars and SQL booleans -/
 
-/-- A column, as its position in the table's rows; column 0 is `id` (or
-`entity_id`). -/
-abbrev Col := Nat
-
-/-- A scalar term. -/
+/-- A scalar term of a policy boolean. -/
 inductive Term where
-  /-- A column of the row under an alias. -/
-  | col (alias : Nat) (c : Col)
-  /-- The viewer id bind, `NULL` for a public request. -/
+  /-- A column of the subject: the row the question is about. -/
+  | subj (c : Col)
+  /-- A column of the row of the `k`-th enclosing `EXISTS`, outermost first. -/
+  | loc (k : Nat) (c : Col)
+  /-- The viewer id: a bind that is `NULL` for a public request, or the id
+  column of the viewer row. -/
   | viewer
-  | param (i : Nat)
-  | lit (x : Val)
+  | viewerCol (c : Col)
+  | lit (x : Lit)
+  /-- A named constant, bound as a parameter. -/
+  | const (i : Nat)
   deriving DecidableEq, Repr
 
-inductive CmpOp where
-  | eq | ne | is | isNot | lt | le | gt | ge
-  deriving DecidableEq, Repr
-
-/-- A SQL boolean. -/
+/-- A SQL boolean of a policy position. -/
 inductive SqlB where
   | tt
   | ff
   | cmp (a : Term) (op : CmpOp) (b : Term)
   | inList (a : Term) (xs : List Term)
+  /-- A `Bool` term that is true: `a = 1`. -/
+  | truthy (a : Term)
   /-- `a IS NULL`, or `a IS NOT NULL` when `neg`. -/
   | isNull (a : Term) (neg : Bool)
-  /-- A `Bool` term that is true. -/
-  | truthy (a : Term)
+  /-- `EXISTS (SELECT 1 FROM t AS pN WHERE c LIMIT 1)`, binding the next
+  local row; a condition of `tt` prints no `WHERE`. -/
+  | exist (t : Table) (c : SqlB)
   /-- `? IS NOT NULL` on the viewer id. -/
   | viewerPresent
-  /-- `EXISTS (SELECT 1 FROM t AS p WHERE c LIMIT 1)`; `p` is the next alias. -/
-  | exist (t : Table) (c : SqlB)
   | and (a b : SqlB)
   | or (a b : SqlB)
   | not (a : SqlB)
   deriving DecidableEq, Repr
+
+/-- The number of `EXISTS` in a boolean: the aliases `p1`, `p2`, … it uses. -/
+def SqlB.existsCount : SqlB → Nat
+  | .exist _ c => 1 + c.existsCount
+  | .and a b | .or a b => a.existsCount + b.existsCount
+  | .not a => a.existsCount
+  | _ => 0
+
+/-- Whether a boolean needs no statement: it reads only the subject, the
+viewer, and constants. -/
+def SqlB.pure : SqlB → Bool
+  | .exist _ _ => false
+  | .and a b | .or a b => a.pure && b.pure
+  | .not a => a.pure
+  | _ => true
+
+/-! ## Aliases and the pieces of a `SELECT` -/
+
+/-- A table alias: `t`, `u`, `s`, `pN`, `tag_<table>`, or `comp_<table>`. -/
+inductive Alias where
+  | t
+  | u
+  | s
+  | p (n : Nat)
+  | tag (tbl : Table)
+  | comp (tbl : Table)
+  deriving DecidableEq, Repr
+
+/-- A statement parameter or an inline literal. -/
+inductive PVal where
+  | bind (i : Nat)
+  | lit (x : Lit)
+  deriving DecidableEq, Repr
+
+/-- A relational filter over the sources of a `SELECT`: source 0 is the
+`FROM` table and source `k` is the `k`-th join. -/
+inductive SqlPred where
+  /-- `1 = 1`. -/
+  | tt
+  /-- `0 = 1`. -/
+  | ff
+  | cmp (src : Nat) (c : Col) (op : CmpOp) (v : PVal)
+  | inList (src : Nat) (c : Col) (vs : List PVal)
+  | isNull (src : Nat) (c : Col) (neg : Bool)
+  | and (a b : SqlPred)
+  | or (a b : SqlPred)
+  deriving DecidableEq, Repr
+
+structure Source where
+  tbl : Table
+  alias : Option Alias
+  deriving DecidableEq, Repr
+
+/-- `JOIN tbl AS alias ON alias.col = <source onSrc>.onCol`, or `LEFT JOIN`. -/
+structure Join where
+  left : Bool
+  tbl : Table
+  alias : Alias
+  col : Col
+  onSrc : Nat
+  onCol : Col
+  deriving DecidableEq, Repr
+
+/-- A result column. -/
+inductive Proj where
+  /-- `a.c`, or `c` when the source has no alias. -/
+  | col (src : Nat) (c : Col)
+  /-- `a.c AS name`. -/
+  | colAs (src : Nat) (c : Col) (name : Name)
+  /-- `(a.c IS NOT NULL AND b) AS name`: whether the row joined as source
+  `src` exists and passes `b`, asked of source `subj`; `b = tt` prints no
+  `AND`. -/
+  | present (src : Nat) (c : Col) (subj : Nat) (b : SqlB) (name : Name)
+  /-- `b AS name`: a policy boolean about the subject source. -/
+  | named (b : SqlB) (name : Name)
+  /-- `1`, or `1 AS name`. -/
+  | one (name : Option Name)
+  /-- `COUNT(*) AS name`. -/
+  | count (name : Name)
+  deriving DecidableEq, Repr
+
+inductive WherePart where
+  | pred (p : SqlPred)
+  /-- A policy boolean about the subject source. -/
+  | policy (b : SqlB)
+  deriving DecidableEq, Repr
+
+/-- `a.c [COLLATE BINARY] ASC|DESC [NULLS FIRST|NULLS LAST]`. -/
+structure OrderKey where
+  src : Nat
+  col : Col
+  collate : Bool
+  desc : Bool
+  /-- `some true` is `NULLS FIRST`, `some false` is `NULLS LAST`. -/
+  nulls : Option Bool
+  deriving DecidableEq, Repr
+
+inductive Lim where
+  | lit (n : Nat)
+  | bind (i : Nat)
+  deriving DecidableEq, Repr
+
+structure Select where
+  projs : List Proj
+  source : Option Source
+  joins : List Join
+  /-- The source whose row is the subject of the policy booleans. -/
+  subj : Nat
+  /-- The sources that are local rows of the policy booleans, outermost
+  first: the policy table of a join slice. -/
+  locals : List Nat
+  wheres : List WherePart
+  order : List OrderKey
+  limit : Option Lim
+  offset : Option Lim
+  /-- The result columns that reach a snapshot, a frame, or the viewer wire. -/
+  wire : List Nat
+  deriving DecidableEq, Repr
+
+/-! ## Statements -/
+
+inductive TxCmd where
+  | beginImmediate
+  | beginDeferred
+  | commit
+  | rollback
+  | savepoint (n : Name)
+  | release (n : Name)
+  | rollbackTo (n : Name)
+  deriving DecidableEq, Repr
+
+inductive InsertMode where
+  | plain
+  | orIgnore
+  /-- `ON CONFLICT(key) DO UPDATE SET c = excluded.c, …`. -/
+  | upsert (key : Col) (set : List Col)
+  deriving DecidableEq, Repr
+
+/-- The viewer statement: the session's user row with its policy columns,
+`SELECT u.c…, s.created_at, s.expires_at, b AS name… FROM noon_sessions AS s
+JOIN user AS u ON u.id = s.user_id WHERE s.token_hash = ?`. The subject and
+the viewer of each boolean are the row `u`. -/
+structure ViewerStmt where
+  user : Table
+  idCol : Col
+  cols : List Col
+  extra : List (SqlB × Name)
+  wire : List Nat
+  deriving DecidableEq, Repr
+
+/-- The fixed statements of the runtime over its own tables. -/
+inductive RuntimeStmt where
+  | sessionGet
+  | sessionDelete
+  | sessionInsert
+  | sessionDeleteUser
+  | sessionRenew
+  | clientGet
+  | clientUpsert
+  | metaProbe
+  | metaEnv
+  deriving DecidableEq, Repr
+
+inductive Stmt where
+  | tx (c : TxCmd)
+  | select (s : Select)
+  /-- `SELECT EXISTS (SELECT 1 FROM tbl AS t WHERE t.key = ? AND b) AS name`:
+  whether the row with a given id exists and passes `b`; `b = tt` prints no
+  `AND`. -/
+  | guard (tbl : Table) (key : Col) (b : SqlB) (name : Name)
+  /-- `SELECT b AS name, …` with no `FROM`: booleans about an image of a row
+  of `tbl` whose columns are binds. -/
+  | image (tbl : Table) (cols : List (SqlB × Name))
+  | viewer (v : ViewerStmt)
+  /-- `INSERT INTO tbl(cols) VALUES (?, …)`. -/
+  | insert (mode : InsertMode) (tbl : Table) (cols : List Col)
+  /-- `UPDATE tbl SET c = ?, … WHERE key = ?`. -/
+  | update (tbl : Table) (set : List Col) (key : Col)
+  /-- `DELETE FROM tbl WHERE key = ?`. -/
+  | delete (tbl : Table) (key : Col)
+  | runtime (r : RuntimeStmt)
+  deriving DecidableEq, Repr
+
+/-! ## Printing -/
+
+/-- `s` with `'` doubled, a closing `'`, then `acc`. -/
+def quoteInto : Bytes → Bytes → Bytes
+  | [], acc => 39 :: acc
+  | b :: bs, acc => if b = 39 then 39 :: 39 :: quoteInto bs acc else b :: quoteInto bs acc
+
+def Lit.into : Lit → Bytes → Bytes
+  | .str s, acc => 39 :: quoteInto s acc
+  | .int n, acc => Bytes.intInto n acc
+  | .bool b, acc => (if b then 49 else 48) :: acc
+
+def Alias.into (names : Names) : Alias → Bytes → Bytes
+  | .t, acc => 116 :: acc
+  | .u, acc => 117 :: acc
+  | .s, acc => 115 :: acc
+  | .p n, acc => 112 :: Bytes.natInto n acc
+  | .tag tbl, acc => b!"tag_" ++ (names.text tbl ++ acc)
+  | .comp tbl, acc => b!"comp_" ++ (names.text tbl ++ acc)
+
+/-- `alias.col`. -/
+def colInto (names : Names) (a : Alias) (c : Col) (acc : Bytes) : Bytes :=
+  a.into names (46 :: (names.text c ++ acc))
+
+def CmpOp.sql : CmpOp → Bytes
+  | .eq => b!" = "
+  | .ne => b!" != "
+  | .is => b!" IS "
+  | .isNot => b!" IS NOT "
+  | .lt => b!" < "
+  | .le => b!" <= "
+  | .gt => b!" > "
+  | .ge => b!" >= "
+
+/-- How a policy boolean is printed in its statement: the alias of the
+subject (`none` when its columns are binds of a row image), the alias and id
+column of the viewer row (`none` when the viewer id and columns are binds),
+and the aliases of the enclosing local rows. -/
+structure RCtx where
+  names : Names
+  subj : Option Alias
+  viewer : Option (Alias × Col)
+  locals : List Alias
+
+def Term.into (cx : RCtx) : Term → Bytes → Bytes
+  | .subj c, acc =>
+    match cx.subj with
+    | some a => colInto cx.names a c acc
+    | none => 63 :: acc
+  | .loc k c, acc =>
+    match cx.locals[k]? with
+    | some a => colInto cx.names a c acc
+    | none => 63 :: acc
+  | .viewer, acc =>
+    match cx.viewer with
+    | some (a, idCol) => colInto cx.names a idCol acc
+    | none => 63 :: acc
+  | .viewerCol c, acc =>
+    match cx.viewer with
+    | some (a, _) => colInto cx.names a c acc
+    | none => 63 :: acc
+  | .lit x, acc => x.into acc
+  | .const _, acc => 63 :: acc
+
+/-- `f` in parentheses when `p`. -/
+def parenInto (p : Bool) (f : Bytes → Bytes) (acc : Bytes) : Bytes :=
+  if p then 40 :: f (41 :: acc) else f acc
+
+/-- A policy boolean as SQL. `prec` is 0 at top level, 1 for an operand of
+`AND`, and 2 for the operand of `NOT`; `next` numbers the next `EXISTS`
+alias, in text order. -/
+def SqlB.into (cx : RCtx) : SqlB → Nat → Nat → Bytes → Bytes
+  | .tt, _, _, acc => 49 :: acc
+  | .ff, _, _, acc => 48 :: acc
+  | .cmp a op b, prec, _, acc =>
+    parenInto (decide (2 ≤ prec)) (fun acc => a.into cx (op.sql ++ b.into cx acc)) acc
+  | .inList a xs, prec, _, acc =>
+    parenInto (decide (2 ≤ prec))
+      (fun acc => a.into cx (b!" IN (" ++ Bytes.joinInto b!", " (Term.into cx) xs (41 :: acc))) acc
+  | .truthy a, prec, _, acc =>
+    parenInto (decide (2 ≤ prec)) (fun acc => a.into cx (b!" = 1" ++ acc)) acc
+  | .isNull a neg, prec, _, acc =>
+    parenInto (decide (2 ≤ prec))
+      (fun acc => a.into cx ((if neg then b!" IS NOT NULL" else b!" IS NULL") ++ acc)) acc
+  | .exist t c, _, next, acc =>
+    b!"EXISTS (SELECT 1 FROM " ++ (cx.names.text t ++ (b!" AS " ++
+      (Alias.p next).into cx.names
+        (match c with
+         | .tt => b!" LIMIT 1)" ++ acc
+         | c => b!" WHERE " ++
+            c.into { cx with locals := cx.locals ++ [.p next] } 1 (next + 1)
+              (b!" LIMIT 1)" ++ acc))))
+  | .viewerPresent, prec, _, acc =>
+    match cx.viewer with
+    | some _ => 49 :: acc
+    | none => parenInto (decide (2 ≤ prec)) (fun acc => b!"? IS NOT NULL" ++ acc) acc
+  | .and a b, prec, next, acc =>
+    parenInto (decide (2 ≤ prec))
+      (fun acc => a.into cx 1 next (b!" AND " ++ b.into cx 1 (next + a.existsCount) acc)) acc
+  | .or a b, prec, next, acc =>
+    parenInto (decide (1 ≤ prec))
+      (fun acc => a.into cx 0 next (b!" OR " ++ b.into cx 0 (next + a.existsCount) acc)) acc
+  | .not a, _, next, acc => b!"NOT " ++ a.into cx 2 next acc
+
+/-- A policy boolean as a result column: in parentheses unless it is a
+constant or one `EXISTS`. -/
+def SqlB.columnInto (cx : RCtx) (b : SqlB) (next : Nat) (acc : Bytes) : Bytes :=
+  match b with
+  | .tt | .ff | .exist _ _ => b.into cx 0 next acc
+  | b => 40 :: b.into cx 0 next (41 :: acc)
+
+def PVal.into : PVal → Bytes → Bytes
+  | .bind _, acc => 63 :: acc
+  | .lit x, acc => x.into acc
+
+/-- `alias.col` of a source, or `col` when the source has no alias. -/
+def refInto (names : Names) (aliases : List (Option Alias)) (src : Nat) (c : Col)
+    (acc : Bytes) : Bytes :=
+  match aliases.getD src none with
+  | some a => colInto names a c acc
+  | none => names.text c ++ acc
+
+/-- A relational filter as SQL. An `OR` is in parentheses unless it is an
+operand of another `OR`. -/
+def SqlPred.into (names : Names) (aliases : List (Option Alias)) :
+    SqlPred → Bool → Bytes → Bytes
+  | .tt, _, acc => b!"1 = 1" ++ acc
+  | .ff, _, acc => b!"0 = 1" ++ acc
+  | .cmp src c op v, _, acc => refInto names aliases src c (op.sql ++ v.into acc)
+  | .inList src c vs, _, acc =>
+    match vs with
+    | [] => b!"0 = 1" ++ acc
+    | vs => refInto names aliases src c
+        (b!" IN (" ++ Bytes.joinInto b!", " PVal.into vs (41 :: acc))
+  | .isNull src c neg, _, acc =>
+    refInto names aliases src c ((if neg then b!" IS NOT NULL" else b!" IS NULL") ++ acc)
+  | .and a b, _, acc =>
+    a.into names aliases false (b!" AND " ++ b.into names aliases false acc)
+  | .or a b, inOr, acc =>
+    parenInto (!inOr)
+      (fun acc => a.into names aliases true (b!" OR " ++ b.into names aliases true acc)) acc
+
+def Select.aliases (sel : Select) : List (Option Alias) :=
+  (match sel.source with
+   | some s => [s.alias]
+   | none => []) ++ sel.joins.map (fun j => some j.alias)
+
+/-- The number of the first free `pN` alias: one more than the largest among
+the sources. -/
+def firstFree : List (Option Alias) → Nat
+  | [] => 1
+  | some (.p n) :: as => max (n + 1) (firstFree as)
+  | _ :: as => firstFree as
+
+def Select.rctx (names : Names) (sel : Select) (subj : Nat) : RCtx :=
+  let aliases := sel.aliases
+  { names
+    subj := aliases.getD subj none
+    viewer := none
+    locals := sel.locals.filterMap (fun k => aliases.getD k none) }
+
+def Proj.existsCount : Proj → Nat
+  | .present _ _ _ b _ => b.existsCount
+  | .named b _ => b.existsCount
+  | _ => 0
+
+def Proj.into (names : Names) (sel : Select) : Proj → Nat → Bytes → Bytes
+  | .col src c, _, acc => refInto names sel.aliases src c acc
+  | .colAs src c name, _, acc =>
+    refInto names sel.aliases src c (b!" AS " ++ (names.text name ++ acc))
+  | .present src c subj b name, next, acc =>
+    40 :: refInto names sel.aliases src c (b!" IS NOT NULL" ++
+      (match b with
+       | .tt => b!") AS " ++ (names.text name ++ acc)
+       | b => b!" AND " ++ b.into (sel.rctx names subj) 1 next
+          (b!") AS " ++ (names.text name ++ acc))))
+  | .named b name, next, acc =>
+    b.columnInto (sel.rctx names sel.subj) next (b!" AS " ++ (names.text name ++ acc))
+  | .one none, _, acc => 49 :: acc
+  | .one (some name), _, acc => b!"1 AS " ++ (names.text name ++ acc)
+  | .count name, _, acc => b!"COUNT(*) AS " ++ (names.text name ++ acc)
+
+def projsInto (names : Names) (sel : Select) : List Proj → Nat → Bytes → Bytes
+  | [], _, acc => acc
+  | [p], next, acc => p.into names sel next acc
+  | p :: ps, next, acc =>
+    p.into names sel next (b!", " ++ projsInto names sel ps (next + p.existsCount) acc)
+
+def WherePart.existsCount : WherePart → Nat
+  | .pred _ => 0
+  | .policy b => b.existsCount
+
+def WherePart.into (names : Names) (sel : Select) : WherePart → Nat → Bytes → Bytes
+  | .pred p, _, acc => p.into names sel.aliases false acc
+  | .policy b, next, acc => b.into (sel.rctx names sel.subj) 1 next acc
+
+def wheresInto (names : Names) (sel : Select) : List WherePart → Nat → Bytes → Bytes
+  | [], _, acc => acc
+  | [w], next, acc => w.into names sel next acc
+  | w :: ws, next, acc =>
+    w.into names sel next (b!" AND " ++ wheresInto names sel ws (next + w.existsCount) acc)
+
+def Join.into (names : Names) (aliases : List (Option Alias)) (j : Join) (acc : Bytes) : Bytes :=
+  (if j.left then b!" LEFT JOIN " else b!" JOIN ") ++ (names.text j.tbl ++ (b!" AS " ++
+    j.alias.into names (b!" ON " ++ colInto names j.alias j.col
+      (b!" = " ++ refInto names aliases j.onSrc j.onCol acc))))
+
+def joinsInto (names : Names) (aliases : List (Option Alias)) : List Join → Bytes → Bytes
+  | [], acc => acc
+  | j :: js, acc => j.into names aliases (joinsInto names aliases js acc)
+
+def OrderKey.into (names : Names) (aliases : List (Option Alias)) (k : OrderKey)
+    (acc : Bytes) : Bytes :=
+  refInto names aliases k.src k.col
+    ((if k.collate then b!" COLLATE BINARY" else []) ++
+      ((if k.desc then b!" DESC" else b!" ASC") ++
+        ((match k.nulls with
+          | none => []
+          | some true => b!" NULLS FIRST"
+          | some false => b!" NULLS LAST") ++ acc)))
+
+def Lim.into : Lim → Bytes → Bytes
+  | .lit n, acc => Bytes.natInto n acc
+  | .bind _, acc => 63 :: acc
+
+def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
+  let aliases := sel.aliases
+  let next := firstFree aliases
+  let tail :=
+    (match sel.order with
+     | [] => id
+     | ks => fun acc => b!" ORDER BY " ++ Bytes.joinInto b!", " (OrderKey.into names aliases) ks acc)
+      ((match sel.limit with
+        | none => id
+        | some l => fun acc => b!" LIMIT " ++ l.into acc)
+        ((match sel.offset with
+          | none => id
+          | some o => fun acc => b!" OFFSET " ++ o.into acc) acc))
+  b!"SELECT " ++ projsInto names sel sel.projs next
+    ((match sel.source with
+      | none => id
+      | some s => fun acc =>
+        b!" FROM " ++ (names.text s.tbl ++
+          ((match s.alias with
+            | none => id
+            | some a => fun acc => b!" AS " ++ a.into names acc)
+            (joinsInto names aliases sel.joins acc))))
+      ((match sel.wheres with
+        | [] => id
+        | ws => fun acc =>
+          b!" WHERE " ++
+            wheresInto names sel ws (next + (sel.projs.map Proj.existsCount).sum) acc)
+        tail))
+
+def TxCmd.into (names : Names) : TxCmd → Bytes → Bytes
+  | .beginImmediate, acc => b!"BEGIN IMMEDIATE" ++ acc
+  | .beginDeferred, acc => b!"BEGIN DEFERRED" ++ acc
+  | .commit, acc => b!"COMMIT" ++ acc
+  | .rollback, acc => b!"ROLLBACK" ++ acc
+  | .savepoint n, acc => b!"SAVEPOINT " ++ (names.text n ++ acc)
+  | .release n, acc => b!"RELEASE " ++ (names.text n ++ acc)
+  | .rollbackTo n, acc => b!"ROLLBACK TO " ++ (names.text n ++ acc)
+
+def namesInto (names : Names) (cs : List Col) (acc : Bytes) : Bytes :=
+  Bytes.joinInto b!", " (fun c acc => names.text c ++ acc) cs acc
+
+/-- `b AS name, …`, each boolean printed as a result column. -/
+def namedInto (cx : RCtx) : List (SqlB × Name) → Nat → Bytes → Bytes
+  | [], _, acc => acc
+  | [(b, name)], next, acc => b.columnInto cx next (b!" AS " ++ (cx.names.text name ++ acc))
+  | (b, name) :: rest, next, acc =>
+    b.columnInto cx next (b!" AS " ++ (cx.names.text name ++
+      (b!", " ++ namedInto cx rest (next + b.existsCount) acc)))
+
+def ViewerStmt.rctx (names : Names) (v : ViewerStmt) : RCtx :=
+  { names, subj := some .u, viewer := some (.u, v.idCol), locals := [] }
+
+def ViewerStmt.into (names : Names) (v : ViewerStmt) (acc : Bytes) : Bytes :=
+  b!"SELECT " ++ Bytes.joinInto b!", " (fun c acc => colInto names .u c acc) v.cols
+    (b!", s.created_at, s.expires_at" ++
+      ((match v.extra with
+        | [] => id
+        | extra => fun acc => b!", " ++ namedInto (v.rctx names) extra 1 acc)
+        (b!" FROM noon_sessions AS s JOIN " ++ (names.text v.user ++
+          (b!" AS u ON " ++ colInto names .u v.idCol
+            (b!" = s.user_id WHERE s.token_hash = ?" ++ acc))))))
+
+def RuntimeStmt.text : RuntimeStmt → Bytes
+  | .sessionGet =>
+    b!"SELECT token_hash, created_at, expires_at FROM noon_sessions WHERE token_hash = ?"
+  | .sessionDelete => b!"DELETE FROM noon_sessions WHERE token_hash = ?"
+  | .sessionInsert =>
+    b!"INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)"
+  | .sessionDeleteUser => b!"DELETE FROM noon_sessions WHERE user_id = ?"
+  | .sessionRenew => b!"UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?"
+  | .clientGet =>
+    b!"SELECT last_mutation_id, last_response_json FROM noon_clients WHERE client_id = ?"
+  | .clientUpsert =>
+    b!"INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES (?, ?, ?) ON CONFLICT(client_id) DO UPDATE SET last_mutation_id = excluded.last_mutation_id, last_response_json = excluded.last_response_json"
+  | .metaProbe => b!"SELECT 1 AS ok FROM sqlite_schema WHERE type = 'table' AND name = 'noon_meta'"
+  | .metaEnv => b!"SELECT value FROM noon_meta WHERE key = 'env'"
+
+/-- `?, ?, …`, one per column. -/
+def marksInto : List Col → Bytes → Bytes
+  | [], acc => acc
+  | [_], acc => 63 :: acc
+  | _ :: cs, acc => 63 :: (b!", " ++ marksInto cs acc)
+
+def Stmt.into (names : Names) : Stmt → Bytes → Bytes
+  | .tx c, acc => c.into names acc
+  | .select s, acc => s.into names acc
+  | .guard tbl key b name, acc =>
+    let cx : RCtx := { names, subj := some .t, viewer := none, locals := [] }
+    b!"SELECT EXISTS (SELECT 1 FROM " ++ (names.text tbl ++ (b!" AS t WHERE " ++
+      colInto names .t key (b!" = ?" ++
+        (match b with
+         | .tt => b!") AS " ++ (names.text name ++ acc)
+         | b => b!" AND " ++ b.into cx 1 1 (b!") AS " ++ (names.text name ++ acc))))))
+  | .image _ cols, acc =>
+    b!"SELECT " ++ namedInto { names, subj := none, viewer := none, locals := [] } cols 1 acc
+  | .viewer v, acc => v.into names acc
+  | .insert mode tbl cols, acc =>
+    (match mode with
+     | .orIgnore => b!"INSERT OR IGNORE INTO "
+     | _ => b!"INSERT INTO ") ++ (names.text tbl ++ (40 :: namesInto names cols
+      (b!") VALUES (" ++ marksInto cols (41 ::
+        (match mode with
+         | .upsert key set =>
+           b!" ON CONFLICT(" ++ (names.text key ++ (b!") DO UPDATE SET " ++
+             Bytes.joinInto b!", "
+               (fun c acc => names.text c ++ (b!" = excluded." ++ (names.text c ++ acc))) set acc))
+         | _ => acc)))))
+  | .update tbl set key, acc =>
+    b!"UPDATE " ++ (names.text tbl ++ (b!" SET " ++
+      Bytes.joinInto b!", " (fun c acc => names.text c ++ (b!" = ?" ++ acc)) set
+        (b!" WHERE " ++ (names.text key ++ (b!" = ?" ++ acc)))))
+  | .delete tbl key, acc =>
+    b!"DELETE FROM " ++ (names.text tbl ++ (b!" WHERE " ++ (names.text key ++ (b!" = ?" ++ acc))))
+  | .runtime r, acc => r.text ++ acc
+
+/-- The SQL text of a statement. -/
+def render (names : Names) (s : Stmt) : Bytes := s.into names []
+
+/-! ## Binds -/
+
+/-- What one `?` of a statement is bound to. -/
+inductive Bind where
+  | viewerId
+  | viewerCol (c : Col)
+  | const (i : Nat)
+  /-- A column of the row image. -/
+  | img (c : Col)
+  /-- A statement parameter. -/
+  | param (i : Nat)
+  deriving DecidableEq, Repr
+
+/-- The binds of a term, given whether the subject is an image and whether
+the viewer is bound. -/
+def Term.binds (img viewerBound : Bool) : Term → List Bind
+  | .subj c => if img then [.img c] else []
+  | .loc _ _ => []
+  | .viewer => if viewerBound then [.viewerId] else []
+  | .viewerCol c => if viewerBound then [.viewerCol c] else []
+  | .lit _ => []
+  | .const i => [.const i]
+
+/-- The binds of a policy boolean in text order. -/
+def SqlB.binds (img viewerBound : Bool) : SqlB → List Bind
+  | .tt | .ff => []
+  | .cmp a _ b => a.binds img viewerBound ++ b.binds img viewerBound
+  | .inList a xs => a.binds img viewerBound ++ xs.flatMap (·.binds img viewerBound)
+  | .truthy a | .isNull a _ => a.binds img viewerBound
+  | .exist _ c => c.binds img viewerBound
+  | .viewerPresent => if viewerBound then [.viewerId] else []
+  | .and a b | .or a b => a.binds img viewerBound ++ b.binds img viewerBound
+  | .not a => a.binds img viewerBound
+
+def PVal.binds : PVal → List Bind
+  | .bind i => [.param i]
+  | .lit _ => []
+
+def SqlPred.binds : SqlPred → List Bind
+  | .tt | .ff | .isNull _ _ _ => []
+  | .cmp _ _ _ v => v.binds
+  | .inList _ _ vs => vs.flatMap PVal.binds
+  | .and a b | .or a b => a.binds ++ b.binds
+
+def Lim.binds : Lim → List Bind
+  | .lit _ => []
+  | .bind i => [.param i]
+
+def Proj.binds : Proj → List Bind
+  | .present _ _ _ b _ | .named b _ => b.binds false true
+  | _ => []
+
+def WherePart.binds : WherePart → List Bind
+  | .pred p => p.binds
+  | .policy b => b.binds false true
+
+/-- The binds of a statement in text order: what the server passes for each
+`?`. The parameters of an insert, update, or delete are its columns in order,
+then its key. -/
+def Stmt.binds : Stmt → List Bind
+  | .tx _ => []
+  | .select s =>
+    s.projs.flatMap Proj.binds ++ s.wheres.flatMap WherePart.binds
+      ++ (match s.limit with
+          | some l => l.binds
+          | none => [])
+      ++ (match s.offset with
+          | some o => o.binds
+          | none => [])
+  | .guard _ _ b _ => .param 0 :: b.binds false true
+  | .image _ cols => cols.flatMap (fun p => p.1.binds true true)
+  | .viewer v => v.extra.flatMap (fun p => p.1.binds false false) ++ [.param 0]
+  | .insert _ _ cols => (List.range cols.length).map .param
+  | .update _ set _ => (List.range (set.length + 1)).map .param
+  | .delete _ _ => [.param 0]
+  | .runtime r =>
+    match r with
+    | .sessionGet | .sessionDelete | .sessionDeleteUser | .clientGet => [.param 0]
+    | .sessionRenew => [.param 0, .param 1]
+    | .clientUpsert => [.param 0, .param 1, .param 2]
+    | .sessionInsert => [.param 0, .param 1, .param 2, .param 3]
+    | .metaProbe | .metaEnv => []
+
+/-! ## DDL -/
+
+def Column.ddlInto (names : Names) (S : Schema) (col : Column) (acc : Bytes) : Bytes :=
+  let name := names.text col.name
+  let nn : Bytes := if col.notNull then b!" NOT NULL" else []
+  b!"  " ++ (name ++
+    (match col.kind with
+     | .int =>
+       b!" INTEGER" ++ (nn ++ (b!" CHECK(" ++ (name ++ (b!" >= -9007199254740991 AND " ++
+        (name ++ (b!" <= 9007199254740991)" ++ acc))))))
+     | .real => b!" REAL" ++ (nn ++ acc)
+     | .bool => b!" INTEGER" ++ (nn ++ (b!" CHECK(" ++ (name ++ (b!" IN (0, 1))" ++ acc))))
+     | .text | .id => b!" TEXT" ++ (nn ++ acc)
+     | .ref t =>
+       b!" TEXT" ++ (nn ++ (b!" REFERENCES " ++ (names.text t ++ (40 :: (names.text S.idCol ++
+        (b!") ON DELETE CASCADE" ++ acc))))))
+     | .enum variants =>
+       b!" TEXT" ++ (nn ++ (b!" CHECK(" ++ (name ++ (b!" IN (" ++
+        Bytes.joinInto b!", " (fun v acc => 39 :: (v ++ (39 :: acc))) variants
+          (b!"))" ++ acc)))))))
+
+def Index.ddlInto (names : Names) (tbl : Bytes) (idx : Index) (acc : Bytes) : Bytes :=
+  (if idx.unique then b!"CREATE UNIQUE INDEX IF NOT EXISTS idx_"
+   else b!"CREATE INDEX IF NOT EXISTS idx_") ++ (tbl ++ (95 :: (names.text idx.name ++
+    (b!" ON " ++ (tbl ++ (40 :: namesInto names idx.cols (b!");\n" ++ acc)))))))
+
+def indexesInto (names : Names) (tbl : Bytes) : List Index → Bytes → Bytes
+  | [], acc => acc
+  | idx :: rest, acc => idx.ddlInto names tbl (indexesInto names tbl rest acc)
+
+def columnsInto (names : Names) (S : Schema) : List Column → Bytes → Bytes
+  | [], acc => acc
+  | col :: rest, acc => b!",\n" ++ col.ddlInto names S (columnsInto names S rest acc)
+
+/-- The `REFERENCES target(id) ON DELETE CASCADE` of a `_scope` or
+`entity_id` column. -/
+def cascadeInto (names : Names) (S : Schema) (target : Table) (acc : Bytes) : Bytes :=
+  b!" REFERENCES " ++ (names.text target ++ (40 :: (names.text S.idCol ++
+    (b!") ON DELETE CASCADE" ++ acc))))
+
+def TableDef.ddlInto (names : Names) (S : Schema) (td : TableDef) (acc : Bytes) : Bytes :=
+  let tbl := names.text td.name
+  let close (acc : Bytes) : Bytes :=
+    columnsInto names S td.cols (b!"\n) STRICT;\n" ++ acc)
+  b!"CREATE TABLE IF NOT EXISTS " ++ (tbl ++ (b!" (\n  " ++
+    (match td.kind with
+     | .scope | .entity none =>
+       names.text S.idCol ++ (b!" TEXT PRIMARY KEY" ++
+        close (indexesInto names tbl td.indexes (10 :: acc)))
+     | .entity (some s) =>
+       names.text S.idCol ++ (b!" TEXT PRIMARY KEY,\n  " ++ (names.text S.scopeCol ++
+        (b!" TEXT NOT NULL" ++ cascadeInto names S s
+          (close (b!"CREATE INDEX IF NOT EXISTS idx_" ++ (tbl ++ (95 :: (names.text S.scopeCol ++
+            (b!" ON " ++ (tbl ++ (40 :: (names.text S.scopeCol ++ (b!");\n" ++
+              indexesInto names tbl td.indexes (10 :: acc))))))))))))))
+     | .component target | .tag target =>
+       names.text S.entityIdCol ++ (b!" TEXT PRIMARY KEY" ++ cascadeInto names S target
+        (close (indexesInto names tbl td.indexes (10 :: acc)))))))
+
+def tablesInto (names : Names) (S : Schema) : List TableDef → Bytes → Bytes
+  | [], acc => acc
+  | td :: rest, acc => td.ddlInto names S (tablesInto names S rest acc)
+
+/-- The program's DDL: its tables in order, then the runtime's tables. -/
+def renderDDL (names : Names) (S : Schema) : Bytes :=
+  tablesInto names S S.tables
+    (b!"CREATE TABLE IF NOT EXISTS noon_clients (\n  client_id TEXT PRIMARY KEY,\n  last_mutation_id INTEGER NOT NULL,\n  last_response_json TEXT NOT NULL\n) STRICT;\n" ++
+      (match S.authUser with
+       | none => []
+       | some u =>
+         b!"\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES " ++
+          (names.text u ++ (40 :: (names.text S.idCol ++
+            b!") ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n")))))
+
+/-! ## Typing
+
+A statement is well-typed when every table and column it names exists and
+every comparison is between values of one storage-class family, so SQLite's
+affinity conversions never apply. -/
+
+/-- A storage-class family: numbers (`INTEGER` and `REAL`) or `TEXT`. -/
+inductive Fam where
+  | num
+  | text
+  deriving DecidableEq, Repr
+
+def ColKind.fam : ColKind → Fam
+  | .int | .real | .bool => .num
+  | _ => .text
+
+def Lit.fam : Lit → Fam
+  | .str _ => .text
+  | _ => .num
+
+/-- The tables a policy boolean reads rows of: its subject and local rows. -/
+structure TCtx where
+  subj : Table
+  locals : List Table
+
+def Term.fam (S : Schema) (cx : TCtx) : Term → Option Fam
+  | .subj c => (S.colInfo cx.subj c).map (·.2.fam)
+  | .loc k c =>
+    match cx.locals[k]? with
+    | some t => (S.colInfo t c).map (·.2.fam)
+    | none => none
+  | .viewer => some .text
+  | .viewerCol c =>
+    match S.authUser with
+    | some u => (S.colInfo u c).map (·.2.fam)
+    | none => none
+  | .lit x => some x.fam
+  | .const i => (S.consts[i]?).map (·.kind.fam)
+
+def SqlB.typed (S : Schema) : SqlB → TCtx → Bool
+  | .tt, _ | .ff, _ | .viewerPresent, _ => true
+  | .cmp a _ b, cx =>
+    match a.fam S cx, b.fam S cx with
+    | some x, some y => decide (x = y)
+    | _, _ => false
+  | .inList a xs, cx =>
+    match a.fam S cx with
+    | some x => xs.all fun y => decide (y.fam S cx = some x)
+    | none => false
+  | .truthy a, cx => decide (a.fam S cx = some .num)
+  | .isNull a _, cx => (a.fam S cx).isSome
+  | .exist t c, cx => (S.table? t).isSome && c.typed S { cx with locals := cx.locals ++ [t] }
+  | .and a b, cx | .or a b, cx => a.typed S cx && b.typed S cx
+  | .not a, cx => a.typed S cx
+
+/-- The table of each source of a `SELECT`. -/
+def Select.tables (sel : Select) : List Table :=
+  (match sel.source with
+   | some s => [s.tbl]
+   | none => []) ++ sel.joins.map (·.tbl)
+
+def hasCol (S : Schema) (tables : List Table) (src : Nat) (c : Col) : Bool :=
+  match tables[src]? with
+  | some t => (S.colInfo t c).isSome
+  | none => false
+
+def SqlPred.typed (S : Schema) (tables : List Table) : SqlPred → Bool
+  | .tt | .ff => true
+  | .cmp src c _ v =>
+    match tables[src]? with
+    | some t =>
+      match S.colInfo t c, v with
+      | some p, .lit x => decide (p.2.fam = x.fam)
+      | some _, .bind _ => true
+      | none, _ => false
+    | none => false
+  | .inList src c vs =>
+    match tables[src]? with
+    | some t =>
+      match S.colInfo t c with
+      | some p => vs.all fun v =>
+          match v with
+          | .lit x => decide (p.2.fam = x.fam)
+          | .bind _ => true
+      | none => false
+    | none => false
+  | .isNull src c _ => hasCol S tables src c
+  | .and a b | .or a b => a.typed S tables && b.typed S tables
+
+/-- The typing context of the policy booleans of a `SELECT` asked of source
+`subj`. -/
+def Select.tctx (sel : Select) (subj : Nat) : Option TCtx :=
+  let tables := sel.tables
+  match tables[subj]? with
+  | some t => some { subj := t, locals := sel.locals.filterMap (tables[·]?) }
+  | none => none
+
+def Select.typed (S : Schema) (sel : Select) : Bool :=
+  let tables := sel.tables
+  let policy (subj : Nat) (b : SqlB) : Bool :=
+    match sel.tctx subj with
+    | some cx => b.typed S cx
+    | none => false
+  tables.all (fun t => (S.table? t).isSome)
+    && sel.locals.all (fun k => decide (k < tables.length))
+    && sel.joins.all (fun j => (S.colInfo j.tbl j.col).isSome && hasCol S tables j.onSrc j.onCol)
+    && sel.projs.all (fun p =>
+        match p with
+        | .col src c | .colAs src c _ => hasCol S tables src c
+        | .present src c subj b _ => hasCol S tables src c && policy subj b
+        | .named b _ => policy sel.subj b
+        | .one _ | .count _ => true)
+    && sel.wheres.all (fun w =>
+        match w with
+        | .pred p => p.typed S tables
+        | .policy b => policy sel.subj b)
+    && sel.order.all (fun k => hasCol S tables k.src k.col)
+
+/-- Whether a statement is well-typed against the schema. The runtime's
+statements name only the runtime's tables. -/
+def Stmt.typed (S : Schema) : Stmt → Bool
+  | .tx _ | .runtime _ => true
+  | .select s => s.typed S
+  | .guard tbl key b _ => (S.colInfo tbl key).isSome && b.typed S { subj := tbl, locals := [] }
+  | .image tbl cols =>
+    (S.table? tbl).isSome && cols.all fun p => p.1.typed S { subj := tbl, locals := [] }
+  | .viewer v =>
+    decide (S.authUser = some v.user) && decide (v.idCol = S.idCol)
+      && v.cols.all (fun c => (S.colInfo v.user c).isSome)
+      && v.extra.all (fun p => p.1.typed S { subj := v.user, locals := [] })
+  | .insert mode tbl cols =>
+    cols.all (fun c => (S.colInfo tbl c).isSome)
+      && (match mode with
+          | .upsert key set => (S.colInfo tbl key).isSome && set.all (fun c => cols.contains c)
+          | _ => true)
+  | .update tbl set key => (set ++ [key]).all (fun c => (S.colInfo tbl c).isSome)
+  | .delete tbl key => (S.colInfo tbl key).isSome
+
+/-! ## Read sets and wire projections -/
+
+/-- The columns and tables a part of a statement reads. A table is read when
+its rows are: their existence, number, and order. -/
+structure Reads where
+  cols : List (Table × Col)
+  tables : List Table
+  deriving Repr
+
+def Reads.append (a b : Reads) : Reads := ⟨a.cols ++ b.cols, a.tables ++ b.tables⟩
+
+instance : Append Reads := ⟨Reads.append⟩
+
+def Reads.none : Reads := ⟨[], []⟩
+
+def Reads.all : List Reads → Reads
+  | [] => .none
+  | r :: rs => r ++ Reads.all rs
+
+/-- The columns a term of a policy boolean reads. The viewer id and columns
+are columns of the `auth` entity. -/
+def Term.reads (S : Schema) (cx : TCtx) : Term → List (Table × Col)
+  | .subj c => [(cx.subj, c)]
+  | .loc k c =>
+    match cx.locals[k]? with
+    | some t => [(t, c)]
+    | none => []
+  | .viewer =>
+    match S.authUser with
+    | some u => [(u, S.idCol)]
+    | none => []
+  | .viewerCol c =>
+    match S.authUser with
+    | some u => [(u, c)]
+    | none => []
+  | .lit _ | .const _ => []
+
+/-- What a policy boolean reads: the columns of its terms and the table of
+each `EXISTS`. -/
+def SqlB.reads (S : Schema) : SqlB → TCtx → Reads
+  | .tt, _ | .ff, _ => .none
+  | .cmp a _ b, cx => ⟨a.reads S cx ++ b.reads S cx, []⟩
+  | .inList a xs, cx => ⟨a.reads S cx ++ xs.flatMap (·.reads S cx), []⟩
+  | .truthy a, cx | .isNull a _, cx => ⟨a.reads S cx, []⟩
+  | .exist t c, cx => ⟨[], [t]⟩ ++ c.reads S { cx with locals := cx.locals ++ [t] }
+  | .viewerPresent, _ => ⟨Term.reads S ⟨0, []⟩ .viewer, []⟩
+  | .and a b, cx | .or a b, cx => a.reads S cx ++ b.reads S cx
+  | .not a, cx => a.reads S cx
+
+def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
+  | .tt | .ff => []
+  | .cmp src c _ _ | .inList src c _ | .isNull src c _ =>
+    match tables[src]? with
+    | some t => [(t, c)]
+    | none => []
+  | .and a b | .or a b => a.cols tables ++ b.cols tables
+
+def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
+  match tables[src]? with
+  | some t => [(t, c)]
+  | none => []
+
+/-- What the policy booleans of a statement read. -/
+def Stmt.policyReads (S : Schema) : Stmt → Reads
+  | .select s =>
+    let policy (subj : Nat) (b : SqlB) : Reads :=
+      match s.tctx subj with
+      | some cx => b.reads S cx
+      | none => .none
+    Reads.all (s.projs.map fun p =>
+        match p with
+        | .present _ _ subj b _ => policy subj b
+        | .named b _ => policy s.subj b
+        | _ => .none)
+      ++ Reads.all (s.wheres.map fun w =>
+        match w with
+        | .policy b => policy s.subj b
+        | .pred _ => .none)
+  | .guard tbl _ b _ => b.reads S { subj := tbl, locals := [] }
+  | .image tbl cols => Reads.all (cols.map fun p => p.1.reads S { subj := tbl, locals := [] })
+  | .viewer v => Reads.all (v.extra.map fun p => p.1.reads S { subj := v.user, locals := [] })
+  | _ => .none
+
+/-- What a statement reads outside its policy booleans: the tables of `FROM`
+and `JOIN`, and the columns of `ON`, relational filters, `ORDER BY`, and the
+plain result columns. -/
+def Stmt.plainReads : Stmt → Reads
+  | .select s =>
+    let tables := s.tables
+    ⟨s.joins.flatMap (fun j => (j.tbl, j.col) :: srcCol tables j.onSrc j.onCol)
+        ++ s.projs.flatMap (fun p =>
+          match p with
+          | .col src c | .colAs src c _ | .present src c _ _ _ => srcCol tables src c
+          | _ => [])
+        ++ s.wheres.flatMap (fun w =>
+          match w with
+          | .pred p => p.cols tables
+          | .policy _ => [])
+        ++ s.order.flatMap (fun k => srcCol tables k.src k.col),
+      tables⟩
+  | .guard tbl key _ _ => ⟨[(tbl, key)], [tbl]⟩
+  | .viewer v => ⟨v.cols.map (fun c => (v.user, c)), [v.user]⟩
+  | _ => .none
+
+/-- The source columns of the result columns that reach the wire. A policy
+column is not a source column. -/
+def Stmt.wireCols : Stmt → List (Table × Col)
+  | .select s =>
+    let tables := s.tables
+    s.wire.flatMap fun i =>
+      match s.projs[i]? with
+      | some (Proj.col src c) => srcCol tables src c
+      | some (Proj.colAs src c _) => srcCol tables src c
+      | _ => []
+  | .viewer v =>
+    v.wire.flatMap fun i =>
+      match v.cols[i]? with
+      | some c => [(v.user, c)]
+      | none => []
+  | _ => []
 
 end Noon

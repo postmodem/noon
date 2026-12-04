@@ -7,3 +7,11 @@ name = "Noon"
 [[lean_exe]]
 name = "orderkey-diff"
 root = "Diff.OrderKey"
+
+[[lean_exe]]
+name = "sql-diff"
+root = "Diff.Sql"
+
+[[lean_exe]]
+name = "js-diff"
+root = "Diff.Js"

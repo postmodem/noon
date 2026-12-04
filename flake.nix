@@ -287,6 +287,10 @@
                 bash Diff/orderkey/run.sh .lake/build/bin/orderkey-diff $TMPDIR/orderkey-harness \
                   ../runtime/core.mjs $TMPDIR/orderkey
 
+                lake build sql-diff js-diff
+                bash Diff/sql/run.sh .lake/build/bin/sql-diff $TMPDIR/sql
+                bash Diff/js/run.sh .lake/build/bin/js-diff ../runtime/core.mjs $TMPDIR/js
+
                 touch $out
               '';
         }

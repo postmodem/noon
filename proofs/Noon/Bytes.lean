@@ -23,4 +23,32 @@ def Names.text (names : Names) (n : Name) : Bytes :=
 /-- The UTF-8 bytes of a string. -/
 def Bytes.ofString (s : String) : Bytes := s.toUTF8.toList
 
+/-- `b!"text"` is the byte list of a string literal, written out when the
+file is elaborated. -/
+macro:max "b!" s:str : term => do
+  let elems ← s.getString.toUTF8.toList.toArray.mapM fun b =>
+    `(($(Lean.quote b.toNat) : UInt8))
+  `(([$elems,*] : Bytes))
+
+def decimalAux : Nat → Nat → Bytes → Bytes
+  | 0, _, acc => acc
+  | fuel + 1, n, acc =>
+    if n < 10 then (48 + n).toUInt8 :: acc
+    else decimalAux fuel (n / 10) ((48 + n % 10).toUInt8 :: acc)
+
+/-- The decimal digits of `n` followed by `acc`. -/
+def Bytes.natInto (n : Nat) (acc : Bytes) : Bytes := decimalAux (n + 1) n acc
+
+/-- The decimal form of `i` followed by `acc`. -/
+def Bytes.intInto (i : Int) (acc : Bytes) : Bytes :=
+  match i with
+  | .ofNat n => Bytes.natInto n acc
+  | .negSucc n => 45 :: Bytes.natInto (n + 1) acc
+
+/-- `sep`-separated concatenation of `f x` for each `x`, followed by `acc`. -/
+def Bytes.joinInto {α} (sep : Bytes) (f : α → Bytes → Bytes) : List α → Bytes → Bytes
+  | [], acc => acc
+  | [x], acc => f x acc
+  | x :: xs, acc => f x (sep ++ Bytes.joinInto sep f xs acc)
+
 end Noon

@@ -2,19 +2,35 @@ import Noon
 
 /- The axioms each exported theorem depends on. -/
 open Noon
-
 #print axioms exists_limit_one
-#print axioms getRow_of_fk
-#print axioms tr_sound
-#print axioms ruleSql_sound
-#print axioms ownSql_sound
-#print axioms scopeSql_sound
-#print axioms scopedSql_sound
+#print axioms getRow_some
+#print axioms Schema.WF.rowOK
 #print axioms norm_sound
 #print axioms check_sound
-#print axioms scope_valid
-#print axioms scoped_valid
-#print axioms joinSelect_perm
+#print axioms checkViewer_sound
+#print axioms tr_sound
+#print axioms ownSql_sound
+#print axioms byId_sound
+#print axioms tableSql_sound
+#print axioms lower_sound
+#print axioms emitted_sound
+#print axioms guard_bridge
+#print axioms named_bridge
+#print axioms image_bridge
+#print axioms where_bridge
+#print axioms filter_slice
+#print axioms count_slice
+#print axioms present_bridge
+#print axioms viewer_bridge
+#print axioms join_slice
+#print axioms kept_join_form
+#print axioms join_slice_ordered
+#print axioms norm_sound2
+#print axioms tr_sound2
+#print axioms lower_sound2
+#print axioms enc_eq
+#print axioms evalJs_eq_eval2
+#print axioms js_bridge
 
 #print axioms OrderKey.first_isKey
 #print axioms OrderKey.after_isKey
