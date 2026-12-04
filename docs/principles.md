@@ -80,9 +80,9 @@ tries to hide the network or the trust boundary:
 A web application needs both instant local interactivity and strict server
 authority:
 
-- Synced tables and deterministic mutations execute with identical semantics on
-  the client (0ms optimistic updates, offline queues) and authoritatively on
-  the server (reconciling and rebasing on conflict).
+- Synced tables and deterministic mutations execute authoritatively on the
+  server (streaming row deltas back to reactive clients); matching client-side
+  optimistic execution and offline queues are planned on the roadmap.
 - Server-only tables and server actions never leave the server, handling
   secrets, external APIs, webhooks, and large queries with explicit loading and
   error states on the client.

@@ -1,4 +1,4 @@
--- noon 0.8.0 certificate for v08_nullable_forbid.noon
+-- noon 0.8.1 certificate for v08_nullable_forbid.noon
 -- schema_version 6beecc57d1304969, statements 18, stmt_table_sha256 482e4f52e8680c6bd2b4807b652c0c60678829d8178f70ddd1642eb02d8e07ee
 import Noon
 open Noon

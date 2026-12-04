@@ -1,4 +1,4 @@
--- noon 0.8.0 certificate for v07_queue.noon
+-- noon 0.8.1 certificate for v07_queue.noon
 -- schema_version 8134d3e5c3e73f51, statements 24, stmt_table_sha256 fd93124947c1613a6eae36fe8b14fbc286494879644a8e803996322bb74c3dfd
 import Noon
 open Noon

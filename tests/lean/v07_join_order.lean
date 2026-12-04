@@ -1,4 +1,4 @@
--- noon 0.8.0 certificate for v07_join_order.noon
+-- noon 0.8.1 certificate for v07_join_order.noon
 -- schema_version 676daabbcab58e55, statements 24, stmt_table_sha256 da13828255d610fb35b46f9d8f27a8867ada0dfa0004642865f38cfc07602990
 import Noon
 open Noon

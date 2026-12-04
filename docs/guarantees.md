@@ -1,5 +1,10 @@
 # Guarantees
 
+> **Experimental — work in progress.** Noon is actively being built out and
+> should not be used for anything besides experimentation yet. Certificates
+> and goldens in this repository are work in progress and should not be
+> trusted until readiness is announced.
+
 What Noon claims about a program, how each claim is known, and what it rests
 on. `noon prove FILE` prints the same four groups for one program; this page
 explains each line.
@@ -49,19 +54,19 @@ Every claim has one status:
 | Every policy position in every statement, and every JavaScript decision site, is labeled with a question that is checked, or is an atom or policy statement of a question listed as decided row by row; every listed question lowers to `residual` | proved |
 | A join slice keeps exactly the rows (as a bag) of the filter form, given a unique index over the join and viewer columns; its order needs the order keys to tell rows apart | proved |
 | On any two databases that agree outside the `server` data a route's reveal points list, a route load observes the same results, for the same request (viewer, constants, bind lists). It observes each statement's wire columns and every policy column, whole guard, image, and policy-statement results, and the viewer's wire columns, session columns, and policy columns | proved |
-| A route load holds no write, its `auth` entity and id are not `server`, and its stated reveal points equal those the certificate computes (as sets) | proved |
+| A route load holds no write (sliding `SessionRenew` runs outside the read transaction), its `auth` entity and id are not `server`, and its stated reveal points equal those the certificate computes (as sets) | proved |
 | Each statement's text and each JavaScript decision's text is the printed form of its term, every term is well-typed against the schema (comparisons stay within one storage-class family: numbers with numbers, text with text), and the schema prints to the program's DDL | proved |
 | `OrderKey` model: results of `first`, `between`, `after`, and `before` are valid keys, ordered as specified, and the operations trap exactly on the documented inputs | proved |
 | The certificate's statement texts and DDL are the bundle's `__STMTS` and schema, byte for byte, and each JavaScript decision text appears in the server module | tested (`v08_certificate_matches_bundle`) |
 | Every statement of every golden program has a certificate term | tested (`v08_statement_shapes`) |
 | Route loads run the statements their certificate entry lists, snapshot only wire-projected columns, start with the viewer statement, and bind only route parameters, the viewer id, constants, or observed viewer columns (the confinement theorem assumes the same bind lists on both databases) | tested (`v08_route_statements_match_plan`) |
-| Every policy decision the server module makes comes from a labeled statement position, a labeled JavaScript decision site, or a listed row-by-row question | tested (`v08_question_coverage`, oracle drive run) |
+| Every policy decision the server module makes comes from a labeled statement position, a labeled JavaScript decision site, a listed row-by-row question, or an audited deny-by-default `server action` `call` policy checked at entry and re-checked inside `ensureTx` after `await` | tested (`v08_question_coverage`, `v08_http_security_and_runtime_hardening`, oracle drive run) |
 | Each statement's binds are passed in the order and with the meaning its term gives them | tested (oracle drive run) |
 | Policy questions decided row by row, and atoms of mixed questions, agree with the general definition | tested (oracle drive run) |
 | The Lean `meaning` of every question agrees with the general definition the oracle runs, on generated databases satisfying the DDL (1,000 per golden program, 10,000 for the screenplay) | tested (meaning differential) |
 | The Lean SQL model agrees with SQLite on the modeled fragment, including `INTEGER` columns compared with `REAL` binds | tested (SQLite differential, 100,000 cases) |
 | The Lean model of the printed JavaScript fragment (`===`, `!==`, `includes`, `idOf`, `&&`, `\|\|`, `!`, `null`) agrees with Node | tested (JavaScript differential, 100,000 cases) |
-| The Rust and JavaScript `OrderKey` agree with the Lean model | tested (`OrderKey` differential, 8,910,936 results) |
+| The Rust and JavaScript `OrderKey` agree with the Lean model | tested (`OrderKey` differential, 1,485,300 key pairs / 8,911,800 results) |
 | Server actions send `server` data to client-visible output only through `reveals:` entries and built-in reveal points | tested (`tests/fail/v08_*`, `v08_confinement_*` drive programs) |
 | The reveal points `noon plan` prints are those the certificate computes | tested (`v08_reveal_points_match_certificate`) |
 | Emitted JavaScript runs the statements the plan prints, checks policies before writes, and matches NIR | tested (Spec 0007 oracle and drive suites) |

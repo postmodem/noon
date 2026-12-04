@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout, "noon 0.8.0\n");
+    assert_eq!(stdout, "noon 0.8.1\n");
 }
 
 #[test]

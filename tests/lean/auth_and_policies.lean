@@ -1,4 +1,4 @@
--- noon 0.8.0 certificate for auth_and_policies.noon
+-- noon 0.8.1 certificate for auth_and_policies.noon
 -- schema_version b72e4ac31541d1e0, statements 40, stmt_table_sha256 d9dcf03ecd7de31e9cedd6b7a7cc689d5faa2f2d3d64d9beb50078c32dc6c526
 import Noon
 open Noon

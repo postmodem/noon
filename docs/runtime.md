@@ -323,7 +323,8 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   command checks empty-DB status, `noon_meta` mode/env consistency (refusing
   `prod -> dev` downgrades and `direct`/`migrated` mismatches), contiguous
   `noon_migrations` SHA-256 checksums, and live `PRAGMA`-based structural drift
-  (`sqlite_schema` `STRICT` + enum `CHECK`s, `PRAGMA table_info`, `PRAGMA
+  (`sqlite_schema` `STRICT`, enum/`Bool`/53-bit `Int` `CHECK`s, unexpected
+  inline `UNIQUE` constraints, `PRAGMA table_info`, `PRAGMA
   index_list`/`index_info`, `PRAGMA foreign_key_list`) against the
   compiler-embedded expected catalog snapshot.
 - **SQL functions:** Before applying migrations, `migrateUp` registers the
@@ -395,8 +396,16 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   The module script is deferred, so it runs after the init payload is parsed,
   and no second module request follows it. The init payload is escaped in one
   pass: `<`, `>`, `&`, U+2028, and U+2029 become `\uXXXX` escapes.
-- HTML and JSON responses carry `Cache-Control: private, no-store` and
-  `Vary: Cookie`.
+- HTML and JSON responses carry `Cache-Control: private, no-store`,
+  `Vary: Cookie`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  and `Referrer-Policy: same-origin`; HTML SSR responses also set a baseline
+  `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src
+  'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`), and
+  static assets carry `X-Content-Type-Options: nosniff`.
+- The HTTP server caps request bodies at 1 MiB (`413` `payload_too_large`),
+  sets `headersTimeout`, `requestTimeout`, and `keepAliveTimeout`, returns
+  `400` on malformed request URLs, and uses first-match prototype-safe cookie
+  parsing.
 - `noon run` compresses responses of at least 1,024 bytes by the request's
   `Accept-Encoding`: `br` when it accepts `br`, otherwise `gzip` when it
   accepts `gzip`, otherwise identity. A coding is accepted when it is listed,
@@ -456,23 +465,29 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)` stores opaque
   32-byte base64url session tokens hashed with SHA-256 (`Cookie:
   noon_session=<token>; Path=/; HttpOnly; SameSite=Lax`, plus `Secure` when
-  started with `--secure-cookies` or behind `X-Forwarded-Proto: https`).
+  started with `--secure-cookies`).
 - Production sessions use `node:crypto.randomBytes`; deterministic simulations
   use the seeded host PRNG.
 - Sessions use a 30-day idle TTL with extend-at-half-life sliding renewal
-  capped at 90 days from `created_at`. Expired rows are pruned lazily on lookup.
+  capped at 90 days from `created_at`. Expired `noon_sessions` rows are pruned
+  in bounded batches on session writes (`pruneExpiredSessions`), and oldest
+  `noon_clients` rows beyond the configured cap are pruned periodically
+  (`pruneStaleClients`).
 - `Password.hash` and `Password.verify` use RFC 7914 `scrypt` (`N=65536, r=8,
   p=2`, 32-byte key, 16-byte salt, PHC string format, NFKC normalization,
-  256-byte cap, bounded concurrency semaphore of 4, constant-time comparison,
-  and fixed-salt dummy verification on `None`/malformed hashes). Deterministic
-  simulation uses `N=1024` with deterministic host salts.
+  256-byte cap, bounded concurrency semaphore of 4 with a bounded wait queue
+  that returns HTTP `503` + `Retry-After` when saturated, constant-time
+  comparison, and asynchronous fixed-salt dummy verification on
+  `None`/malformed hashes). Deterministic simulation uses `N=1024` with
+  deterministic host salts.
 
 ## Server actions (`POST /_noon/action`)
 
 Every `server action` request carries `(schema_version, action, args, path)`:
 
-1. A malformed envelope or argument returns HTTP `400` (`bad_request`);
-   mismatched `schema_version` returns HTTP `409` (`schema_mismatch`).
+1. A malformed envelope or mismatched `schema_version` returns HTTP `400`
+   (`bad_request`) or HTTP `409` (`schema_mismatch`) before touching the
+   database; malformed arguments return HTTP `400`.
 2. Synced entity/scope parameters resolve with `Action::Read`, each in one
    statement that fetches the row with its read check (`404` `not_found` on
    missing or denied), before checking `policy ActionName` (`403` `denied`).
@@ -480,18 +495,21 @@ Every `server action` request carries `(schema_version, action, args, path)`:
 3. Password crypto executes outside SQLite locks (enforced statically before
    any write or `Session.*` call). The write transaction (`BEGIN IMMEDIATE`)
    opens lazily on the first write or `Session.*` call; if the action suspended
-   for crypto while authenticated, the active session row is re-verified inside
-   the transaction before any write commits.
+   before opening the transaction, `ensureTx` re-fetches the viewer, re-resolves
+   entity/scope arguments, and re-checks `policy ActionName` inside the
+   transaction before any write commits.
 4. Returning `Ok(...)` or `Err(...)` commits database writes and projects
    returned values through fail-closed wire projectors (stripping all `server`
    columns). Traps, policy denials, and unhandled SQLite constraint errors
-   roll back cleanly (`409` on `UNIQUE`/foreign-key constraint conflict).
+   roll back cleanly (`409` on `UNIQUE`/foreign-key constraint conflict; `500`
+   reports only Noon trap codes or `"internal error"`, never raw internal
+   error messages).
 5. Session changes emit a consolidated `Set-Cookie` header (plus
-   `Clear-Site-Data: "cookies", "storage"` on revoke over HTTPS /
-   `--secure-cookies`) and set `session_changed: true` so the client wipes
-   cached rows, derives, `client tag`s, and `client resource`s via
-   `ClientStore.resetAll()`, rotates `client_id`, and loads a fresh snapshot
-   of its route.
+   `Clear-Site-Data: "cache", "storage"` on revoke over `--secure-cookies`)
+   and set `session_changed: true` so the client wipes cached rows, derives,
+   `client tag`s, and `client resource`s via `ClientStore.resetAll()`, rotates
+   `client_id` (via `crypto.randomUUID`), and loads a fresh snapshot of its
+   route.
 
 ## Idempotent mutations & `SAVEPOINT` recovery
 
@@ -583,7 +601,8 @@ applies to it:
   argument when it runs.
 - A region whose branch changes removes the old branch's nodes and creates
   the new branch. Lists are keyed by row id (or `key:`; by position for
-  other values): a new key is created before its successor's nodes, a removed
+  other values, disambiguating duplicate keys so repeated keys never orphan
+  nodes): a new key is created before its successor's nodes, a removed
   key's nodes are removed, kept rows outside the longest run of rows already
   in order move with one `insertBefore` per top-level node, and a kept row
   whose item changed updates only its slots. A client tag change visits only
@@ -616,7 +635,8 @@ binary search on its order (sort keys, then `id`): one search and one splice
 per row change, never a full re-sort. The array changes in place, so a value
 a handler read before an `await` holds the current rows after it. A compute
 derive recomputes only when a derive, table, client tag, client resource, or
-the viewer that its body reads changes.
+the viewer that its body reads changes. Unreferenced parameterized derives are
+swept after route snapshots and bounded by LRU eviction (`maxDerives`).
 
 Each client has one request queue for mutations (`run`), server actions
 (`call`), snapshot loads, and navigations, served in issue order with at most

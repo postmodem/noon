@@ -370,7 +370,8 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   literal segments before `:param` segments) regardless of file or declaration
   order; structurally ambiguous routes are compile errors. Typed URLs are
   constructed via `Routes.ViewName` (zero parameters) or `Routes.ViewName(...)`
-  (parameterized).
+  (parameterized), assembling segments individually and trapping `InvalidRoute`
+  if any parameter encodes to an empty segment.
 - `view Name[(params...)] ... end`: Transitively read-only UI component.
   - All 27 built-in elements are `PascalCase`: containers (`Main`, `Header`,
     `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`,
@@ -391,7 +392,8 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   - `Input` and `TextArea` require `label: String` or an enclosing `Label`.
     `Input` accepts optional `kind: InputKind::Text | InputKind::Email |
     InputKind::Password` (default `InputKind::Text`; `InputKind::Password`
-    never serializes `value` into SSR HTML). A `TextArea` value survives
+    never serializes `value` into SSR HTML while keeping client-side controlled
+    `value` updates). A `TextArea` value survives
     server rendering exactly, including a leading line feed and CRs.
   - Iteration in views:
     - `collection.each[(key: |item| expr)] do |item| ... end` (auto-keyed on
@@ -455,7 +457,7 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   `drop_table`, `rename_table`, `change_tier`, `add_column` (with optional
   `fill:`), `drop_column`, `rename_column`, `alter_column ... using:`,
   `change_column_modifier`, `add_index`, `add_unique_index`, `drop_index`,
-  `set_auth`, `clear_auth`, and `backfill ... end`.
+  `set_auth`, `drop_auth`, and `backfill ... end`.
 - Inline `fill:` / `using:` expressions lower directly to SQL and trap like
   Noon. Before each statement that evaluates one over existing rows, the
   migrator runs a guard query that returns the first row (by `id`) whose

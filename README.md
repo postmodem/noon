@@ -3,6 +3,12 @@
 **A full-stack web language that proves what it can about your app, and says
 plainly what it can't.**
 
+> **Experimental — work in progress.** Noon is actively being built out and
+> should **not** be used for anything besides experimentation at this point.
+> Any goldens, certificates, or proof reports currently in this repository are
+> part of work in progress and should **not** be trusted until we explicitly
+> announce that Noon has reached that point.
+
 You write the whole application in one language: tables, authorization
 policies, queries, mutations, server actions, styles, routes, and reactive
 views. Because the compiler sees all of it at once, it can prove properties of
@@ -19,14 +25,14 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.8.0, Lean 4.35.0, SQLite 3.54.0
-  schema_version 05cd4028eaaf7937, statements 48, stmt_table_sha256 3ec6fb875b9e…
+  noon 0.8.1, Lean 4.35.0, SQLite 3.54.0
+  schema_version 05cd4028eaaf7937, statements 47, stmt_table_sha256 4b312db39108…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
   …
   every policy position is checked: 0 decided row by row
   route loads send server data only through reveal points: 4 of 4 routes
-  statement texts and DDL are the printed forms of the proved terms: 48 statements
+  statement texts and DDL are the printed forms of the proved terms: 47 statements
   OrderKey model: results are valid and ordered; traps exactly as documented
 tested:
   server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
@@ -144,14 +150,14 @@ route /scripts/:script -> ScriptWorkspace
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
     - Screenplay.read (script) via is_member
-      sql: SELECT EXISTS (SELECT 1 FROM screenplay AS t WHERE t.id = ? AND EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t.id AND p1.user = ? LIMIT 1)) AS ok
+      sql: SELECT EXISTS (SELECT 1 FROM "screenplay" AS t WHERE t."id" = ? AND EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1)) AS ok
   …
   slices (2):
     1. Screenplay + Archived
-       sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
+       sql: SELECT t."id", t."title", t."updated_at", (tag_archived."entity_id" IS NOT NULL) AS has_Archived FROM "screenplay" AS t LEFT JOIN "archived" AS tag_archived ON tag_archived."entity_id" = t."id" WHERE t."id" = ?
        wire: [id, title, updated_at, has_Archived]
     2. Block
-       sql: SELECT t.id, t.order_key, t.kind, t.text FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."order_key", t."kind", t."text" FROM "block" AS t WHERE t."_scope" = ? ORDER BY t."order_key" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
        index: INDEX idx_block_by_script_order (seek + ordered)
 ```
@@ -302,8 +308,11 @@ Lean's core library only.
 
 ## Status
 
-Noon is young. Until `1.0`, a cleaner syntax is worth a breaking change, and
-every spec that changes the language raises the minor version.
+Noon is experimental and under active development. Do not use it for anything
+other than experimentation right now, and do not trust the goldens or
+certificates in this repository as production guarantees until we explicitly
+announce readiness. Until `1.0`, a cleaner syntax is worth a breaking change,
+and every spec that changes the language raises the minor version.
 
 It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,
 `x86_64-darwin`, and `aarch64-darwin`.

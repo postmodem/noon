@@ -1,4 +1,4 @@
--- noon 0.8.0 certificate for reactivity_and_ssr.noon
+-- noon 0.8.1 certificate for reactivity_and_ssr.noon
 -- schema_version 03eca930170bb884, statements 23, stmt_table_sha256 68225415f07a249f933984cd11b3c8033668d9439450232b17e8fddb652a462c
 import Noon
 open Noon
