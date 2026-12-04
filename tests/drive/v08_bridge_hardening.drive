@@ -1,0 +1,34 @@
+seed 7
+clock 1700000000000
+
+run_seed Demo as demo
+
+client alice as $demo.alice
+client low as $demo.low
+
+# `/counts/:ws` exercises server-side Count slices (P5: SQL tag, residual tag,
+# residual component) and P4 (`const MIN_LEVEL` in `User.read` viewer binds).
+connect alice /counts/$demo.ws
+dom alice
+connect low /counts/$demo.ws
+dom low
+
+# `/w/:ws` exercises P6 (scoped entity with mixed own policy + join-eligible
+# parent policy) and client-side incremental count derives over joined members.
+connect alice /w/$demo.ws
+dom alice
+connect low /w/$demo.ws
+dom low
+
+# RenameItem exercises P7 (residual inside `.where` / `.any?` falls back cleanly).
+mutate alice RenameItem {"item": "$demo.a", "title": "Alpha 2"}
+
+# SetNote exercises H5 (component write policy evaluated row-by-row with entity_id).
+mutate alice SetNote {"item": "$demo.a", "body": "good note"}
+mutate alice SetNote {"item": "$demo.a", "body": "bad:nope"}
+mutate low SetNote {"item": "$demo.a", "body": "denied"}
+
+connect alice /w/$demo.ws
+dom alice
+connect alice /counts/$demo.ws
+dom alice

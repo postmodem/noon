@@ -15,6 +15,46 @@ use crate::tir::{TableRef, Ty};
 const PH_OPEN: char = '\u{FDD0}';
 const PH_CLOSE: char = '\u{FDD1}';
 
+/// Whether two entries have identical terms (ignoring wire projections) and
+/// join metadata, so they can share one statement-table slot safely.
+fn entries_compatible(a: &Entry, b: &Entry) -> bool {
+    if a.join != b.join {
+        return false;
+    }
+    match (&a.stmt, &b.stmt) {
+        (Stmt::Select(x), Stmt::Select(y)) => {
+            x.projs == y.projs
+                && x.source == y.source
+                && x.joins == y.joins
+                && x.subj == y.subj
+                && x.locals == y.locals
+                && x.wheres == y.wheres
+                && x.order == y.order
+                && x.limit == y.limit
+                && x.offset == y.offset
+        }
+        (Stmt::Viewer(x), Stmt::Viewer(y)) => {
+            x.user == y.user && x.cols == y.cols && x.extra == y.extra
+        }
+        (x, y) => x == y,
+    }
+}
+
+/// Unions wire-projected column indices from `from` into `into` (sorted).
+fn merge_wire(into: &mut Stmt, from: &Stmt) {
+    let (dst, src) = match (into, from) {
+        (Stmt::Select(x), Stmt::Select(y)) => (&mut x.wire, &y.wire),
+        (Stmt::Viewer(x), Stmt::Viewer(y)) => (&mut x.wire, &y.wire),
+        _ => return,
+    };
+    for &i in src {
+        if !dst.contains(&i) {
+            dst.push(i);
+        }
+    }
+    dst.sort_unstable();
+}
+
 /// An owner of statements: a declaration kind and name.
 pub type OwnerKey = (OwnerKind, String);
 
@@ -27,7 +67,7 @@ pub struct StmtRegistry {
     pub decisions: Vec<crate::sqlterm::Decision>,
     /// The `(table, action)` questions decided with the general definition.
     pub general: Vec<(String, crate::ast::PolicyAction)>,
-    index: HashMap<String, usize>,
+    index: HashMap<String, Vec<usize>>,
     /// The first owner and position of each interned text.
     first: Vec<(OwnerKey, usize)>,
     owner: Option<OwnerKey>,
@@ -61,18 +101,24 @@ impl StmtRegistry {
     }
 
     /// Interns statement `e` for the current owner and returns its
-    /// placeholder. The same text interned again keeps its first term; the
-    /// row-by-row questions of its policy statements accumulate.
+    /// placeholder. Identical SQL texts share an entry only when their terms
+    /// (up to wire projections) and join metadata agree, unioning their wire
+    /// projections and row-by-row policy questions.
     pub fn intern(&mut self, e: Entry) -> String {
         let text = e.stmt.sql();
-        let text = text.as_str();
         let owner = self
             .owner
             .clone()
             .unwrap_or((OwnerKind::System, String::new()));
         let pos = self.positions.entry(owner.clone()).or_insert(0);
-        let k = match self.index.get(text) {
-            Some(&k) => {
+        let found = self.index.get(&text).and_then(|ids| {
+            ids.iter()
+                .copied()
+                .find(|&k| entries_compatible(&self.entries[k], &e))
+        });
+        let k = match found {
+            Some(k) => {
+                merge_wire(&mut self.entries[k].stmt, &e.stmt);
                 for q in e.policy_of {
                     if !self.entries[k].policy_of.contains(&q) {
                         self.entries[k].policy_of.push(q);
@@ -82,9 +128,9 @@ impl StmtRegistry {
             }
             None => {
                 let k = self.texts.len();
-                self.texts.push(text.to_string());
-                self.entries.push(e.clone());
-                self.index.insert(text.to_string(), k);
+                self.texts.push(text.clone());
+                self.entries.push(e);
+                self.index.entry(text).or_default().push(k);
                 self.first.push((owner.clone(), *pos));
                 *pos += 1;
                 k
@@ -385,5 +431,83 @@ impl<'a> JsEmitter<'a> {
         if let Some(r) = self.stmts.as_mut() {
             r.call(kind, name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ast::PolicyAction;
+    use crate::sqlterm::{B, JoinLabel, Label, Question, Source, WherePart};
+
+    fn base_select(wire: Vec<usize>, label: Option<Label>) -> Entry {
+        let mut wheres = Vec::new();
+        if let Some(l) = label {
+            wheres.push(WherePart::Policy(B::Tt, l));
+        }
+        Entry::new(Stmt::Select(Select {
+            projs: vec![Proj::Col(0, "id".into()), Proj::Col(0, "title".into())],
+            source: Some(Source {
+                tbl: "item".into(),
+                alias: Some(Alias::T),
+            }),
+            joins: Vec::new(),
+            subj: 0,
+            locals: Vec::new(),
+            wheres,
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+            wire,
+        }))
+    }
+
+    #[test]
+    fn intern_unions_wire_columns_on_compatible_entries() {
+        let mut reg = StmtRegistry::default();
+        reg.begin(OwnerKind::Mutation, "M");
+        let a = reg.intern(base_select(vec![], None));
+        reg.end();
+        reg.begin(OwnerKind::Route, "/");
+        let b = reg.intern(base_select(vec![0, 1], None));
+        reg.end();
+        assert_eq!(a, b);
+        let plan = reg.plan();
+        assert_eq!(plan.entries.len(), 1);
+        match &plan.entries[0].stmt {
+            Stmt::Select(sel) => assert_eq!(sel.wire, vec![0, 1]),
+            other => panic!("expected select, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn intern_separates_identical_sql_with_different_labels_or_joins() {
+        let mut reg = StmtRegistry::default();
+        let q_ins = Question {
+            table: "item".into(),
+            action: PolicyAction::Insert,
+            own: false,
+        };
+        let q_upd = Question {
+            table: "item".into(),
+            action: PolicyAction::Update,
+            own: false,
+        };
+        reg.begin(OwnerKind::Mutation, "M");
+        let s1 = reg.intern(base_select(vec![0], Some(Label::Question(q_ins.clone()))));
+        let s2 = reg.intern(base_select(vec![0], Some(Label::Question(q_upd.clone()))));
+        let mut with_join = base_select(vec![0], Some(Label::Question(q_ins.clone())));
+        with_join.join = Some(JoinLabel {
+            q: q_ins,
+            index: "idx".into(),
+            viewer_col: "id".into(),
+        });
+        let s3 = reg.intern(with_join);
+        reg.end();
+        assert_ne!(s1, s2);
+        assert_ne!(s1, s3);
+        assert_ne!(s2, s3);
+        let plan = reg.plan();
+        assert_eq!(plan.entries.len(), 3);
     }
 }

@@ -27,7 +27,7 @@ pub enum QTable {
 
 /// A question in the form a statement asks it.
 #[derive(Clone, Debug)]
-enum KeyQ {
+pub(super) enum KeyQ {
     Sql(SqlB),
     Mixed(policy_sql::MixedQ),
 }
@@ -644,17 +644,20 @@ impl<'a> JsEmitter<'a> {
             .filter(|(_, c)| wire_cols.contains(c))
             .map(|(i, _)| i)
             .collect();
-        let s = self.stmt(sqlterm::Stmt::Viewer(sqlterm::ViewerStmt {
+        let viewer_stmt = sqlterm::Stmt::Viewer(sqlterm::ViewerStmt {
             user: usql,
             cols: vcols.clone(),
             extra,
             wire,
-        }));
+        });
+        let viewer_binds = self.binds_js(&viewer_stmt, &["session.tokenHash".into()], "", None);
+        let s = self.stmt(viewer_stmt);
         let renew = self.stmt(sqlterm::Stmt::Runtime(sqlterm::RuntimeStmt::SessionRenew));
         let vhook = self.oracle_row_as(t, PolicyAction::Read, "user.id", "readOk", "__viewer");
         self.end_owner();
         format!(
-            "export function resolveViewer(__host, session) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [session.tokenHash]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = sessionRenewal(r[{c}], r[{e}], now);\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return [{}]; }}\n\n",
+            "export function resolveViewer(__host, session) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [{}]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = sessionRenewal(r[{c}], r[{e}], now);\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return [{}]; }}\n\n",
+            viewer_binds.join(", "),
             user_fields.join(", "),
             wire_fields.join(", "),
             c = ncols,
@@ -1008,7 +1011,7 @@ impl<'a> JsEmitter<'a> {
                                 let rp = params.first().map(String::as_str).unwrap_or("__r");
                                 self.push_vars();
                                 self.bind_var(rp, row_ty.clone());
-                                let c = self.emit_expr(cond);
+                                let c = self.emit_expr_in(cond, FxCtx::Mutation);
                                 self.pop_vars();
                                 out.push_str(&format!(
                                     "{ind}  if (!(({rp}) => ({c}))(__fullRow)) continue;\n"
@@ -1022,6 +1025,10 @@ impl<'a> JsEmitter<'a> {
                     out.push_str(&format!(
                         "{ind}  __cnt += 1;\n{ind}}}\n{ind}slices[{k}] = __cnt;\n"
                     ));
+                    let hook = self.oracle_slice(slice, &scope_js, &format!("slices[{k}]"), true);
+                    if !hook.is_empty() {
+                        out.push_str(&format!("{ind}{hook}\n"));
+                    }
                 }
             }
         }
@@ -1052,25 +1059,23 @@ impl<'a> JsEmitter<'a> {
     fn member_filter_js(&mut self, m: TableRef, with: bool, ind: &str) -> String {
         let (has, policy) = match m {
             TableRef::Tag(t) => {
-                let name = self.tir.tags[t].name.clone();
                 let has = self.has_tag_js(t, "__fullRow.id");
                 let pol = if self.tir.tags[t].has_policy {
-                    format!(
-                        " && policy_{name}(__host, __viewer, \"read\", __fullRow.id, __fullRow)"
-                    )
+                    let q = self.own_q(m, PolicyAction::Read);
+                    let check = self.existing_own_check_js(m, PolicyAction::Read, q, "__fullRow");
+                    format!(" && ({check})")
                 } else {
                     String::new()
                 };
                 (has, pol)
             }
             TableRef::Component(c) => {
-                let name = self.tir.components[c].name.clone();
                 let get = self.get_comp_js(c, "__fullRow.id");
                 if self.tir.components[c].has_policy {
+                    let q = self.own_q(m, PolicyAction::Read);
+                    let check = self.existing_own_check_js(m, PolicyAction::Read, q, "__c");
                     (
-                        format!(
-                            "((__c) => __c !== null && policy_{name}(__host, __viewer, \"read\", __fullRow.id, __c))({get})"
-                        ),
+                        format!("((__c) => __c !== null && ({check}))({get})"),
                         String::new(),
                     )
                 } else {
@@ -1820,8 +1825,11 @@ impl<'a> JsEmitter<'a> {
         self.count_policy_call(&name, &[action]);
         let a = action_name(action);
         match t {
-            TableRef::Tag(_) | TableRef::Component(_) => {
+            TableRef::Tag(_) => {
                 format!("policy_{name}(__host, __viewer, {a:?}, idOf({row_js}), {row_js})")
+            }
+            TableRef::Component(_) => {
+                format!("policy_{name}(__host, __viewer, {a:?}, {row_js}.entity_id, {row_js})")
             }
             _ => format!("policy_{name}(__host, __viewer, {a:?}, {row_js})"),
         }
@@ -2103,7 +2111,7 @@ impl<'a> JsEmitter<'a> {
 
     /// The decision of a question on a row image (a new or updated row):
     /// statement-free rules run in JavaScript, others as one point check.
-    fn image_check_js(
+    pub(super) fn image_check_js(
         &mut self,
         t: TableRef,
         action: PolicyAction,
@@ -2111,6 +2119,74 @@ impl<'a> JsEmitter<'a> {
         img: &str,
     ) -> String {
         self.image_check(t, action, q, img, false)
+    }
+
+    /// Checks `t`'s own policy on an existing database row `img` without
+    /// emitting `Stmt::Image` (which binds row-image columns, forbidden in
+    /// route loads). Pure JS rules run inline; non-JS SQL rules run as a key
+    /// lookup over `img`'s id/entity_id; mixed rules with non-JS atoms use
+    /// `general_js`.
+    pub(super) fn existing_own_check_js(
+        &mut self,
+        t: TableRef,
+        action: PolicyAction,
+        q: Option<KeyQ>,
+        img: &str,
+    ) -> String {
+        match q {
+            None => self.general_js(t, action, img),
+            Some(KeyQ::Sql(b)) => {
+                if is_pure(&b) && B::of(&b, &[]).js_form() {
+                    self.image_check_js(t, action, Some(KeyQ::Sql(b)), img)
+                } else if let TableRef::Component(_) = t {
+                    let tsql = sql_table_name(self.tir.table_name(t));
+                    let mut sel = Select::from(&tsql, Some(sqlterm::Alias::T));
+                    sel.projs.push(Proj::Named(
+                        B::of(&b, &[]),
+                        "ok".into(),
+                        Label::Question(self.qn(t, action, true)),
+                    ));
+                    let stmt = sel.where_eq(0, "entity_id", 0).stmt();
+                    let binds = self.binds_js(&stmt, &[format!("{img}.entity_id")], "", None);
+                    let s = self.stmt(stmt);
+                    let hook = self.oracle_own(t, action, img, "__o");
+                    format!(
+                        "(() => {{ const __r = __host.sql.get({s}, [{}]); const __o = __r !== null && __r[0] === 1; {hook} return __o; }})()",
+                        binds.join(", ")
+                    )
+                } else {
+                    let row_t = match t {
+                        TableRef::Tag(i) => self.tir.tags[i].target,
+                        other => other,
+                    };
+                    let tsql = sql_table_name(self.tir.table_name(row_t));
+                    let stmt = sqlterm::Stmt::Guard(
+                        tsql,
+                        "id".into(),
+                        B::of(&b, &[]),
+                        "ok".into(),
+                        Label::Question(self.qn(t, action, true)),
+                    );
+                    let binds = self.binds_js(&stmt, &[format!("idOf({img})")], "", None);
+                    let s = self.stmt(stmt);
+                    let hook = self.oracle_own(t, action, img, "__o");
+                    format!(
+                        "(() => {{ const __o = __host.sql.get({s}, [{}])[0] === 1; {hook} return __o; }})()",
+                        binds.join(", ")
+                    )
+                }
+            }
+            Some(KeyQ::Mixed(m)) => {
+                if m.atoms()
+                    .iter()
+                    .all(|a| is_pure(a) && B::of(a, &[]).js_form())
+                {
+                    self.image_check_js(t, action, Some(KeyQ::Mixed(m)), img)
+                } else {
+                    self.general_js(t, action, img)
+                }
+            }
+        }
     }
 
     /// An image check of the whole question of `t` (checked by the oracle).
@@ -2239,7 +2315,7 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// The own rules of `t` for `action` as SQL or with residuals.
-    fn own_q(&self, t: TableRef, action: PolicyAction) -> Option<KeyQ> {
+    pub(super) fn own_q(&self, t: TableRef, action: PolicyAction) -> Option<KeyQ> {
         let mut tr = Translator::new(self.tir);
         match tr.own_question(t, action) {
             Some(q) => Some(KeyQ::Sql(q)),
@@ -3314,15 +3390,30 @@ fn ty_mentions(tir: &crate::tir::TirProgram, ty: &Ty, u: usize, seen: &mut Vec<u
     }
 }
 
-/// Whether a slice binds a column of route parameter `p` (so the guard
-/// fetches the parameter's row).
+/// Whether a slice needs route parameter `p`'s row object (so the guard
+/// fetches it as `__param_<p>`).
 pub(super) fn slice_uses_param_col(s: &crate::rir::RouteSlice, p: &str) -> bool {
-    let uses = |v: &SqlVal| matches!(v, SqlVal::RouteParam { param_name, col: Some(_), .. } if param_name == p);
+    let uses_col = |v: &SqlVal| matches!(v, SqlVal::RouteParam { param_name, col: Some(_), .. } if param_name == p);
+    let uses_any =
+        |v: &SqlVal| matches!(v, SqlVal::RouteParam { param_name, .. } if param_name == p);
     s.binds
         .iter()
-        .any(|b| matches!(b, SliceBind::Where(v) if uses(v)))
-        || matches!(&s.scope_binding, Some(SliceScopeBinding::Val { val, .. }) if uses(val))
-        || matches!(&s.kind, RouteSliceKind::Count { arg_vals, .. } if arg_vals.iter().any(uses))
+        .any(|b| matches!(b, SliceBind::Where(v) if uses_col(v)))
+        || matches!(&s.scope_binding, Some(SliceScopeBinding::Val { val, .. }) if uses_col(val))
+        || match &s.kind {
+            RouteSliceKind::Count {
+                arg_vals,
+                residual_filtered,
+                ..
+            } => {
+                if *residual_filtered {
+                    arg_vals.iter().any(uses_any)
+                } else {
+                    arg_vals.iter().any(uses_col)
+                }
+            }
+            _ => false,
+        }
 }
 
 const MUTATION_ENVELOPE_JS: &str = r#"export function executeMutation(__host, session, payload) {

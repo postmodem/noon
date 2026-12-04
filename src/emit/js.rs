@@ -1160,6 +1160,14 @@ impl<'a> JsEmitter<'a> {
     }
 
     pub(super) fn emit_sql_val_bind_js(&self, sv: &SqlVal) -> String {
+        if let SqlVal::RouteParam {
+            param_name,
+            col: None,
+            ty: Ty::Entity(_) | Ty::Scope(_) | Ty::Id(_),
+        } = sv
+        {
+            return format!("matched.params[{param_name:?}]");
+        }
         let raw = self.emit_sql_val_raw_js(sv);
         let ty = match sv {
             SqlVal::Int(_) => return raw,

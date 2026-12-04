@@ -1009,35 +1009,42 @@ impl<'a> Translator<'a> {
         };
         let l = self.fresh();
         let row = RowRef::Local(l);
+        let prev_allow = self.allow_residual;
+        self.allow_residual = false;
         let mut conds = Vec::new();
-        if let Some(sc) = &rq.source.scope {
-            let id = self.row_id(sc, env)?;
-            conds.push(SqlB::Cmp(Term::Col(row, "_scope".into()), CmpOp::Eq, id));
-        }
-        for &wf in &rq.source.with_filters {
-            conds.push(self.member_exists(wf, row)?);
-        }
-        for &wf in &rq.source.without_filters {
-            conds.push(SqlB::Not(Box::new(self.member_exists(wf, row)?)));
-        }
-        for st in &rq.stages {
-            match st {
-                RelStage::Where { params, cond, .. }
-                | RelStage::Any {
-                    params,
-                    cond: Some(cond),
-                    ..
-                } => {
-                    let mut cenv = env.clone();
-                    if let Some(p) = params.first() {
-                        cenv.insert(p.clone(), VBind::Row(row, table));
-                    }
-                    conds.push(self.cond(cond, &cenv)?);
-                }
-                RelStage::Any { cond: None, .. } | RelStage::Order { .. } => {}
-                _ => return None,
+        let build = (|| -> Option<()> {
+            if let Some(sc) = &rq.source.scope {
+                let id = self.row_id(sc, env)?;
+                conds.push(SqlB::Cmp(Term::Col(row, "_scope".into()), CmpOp::Eq, id));
             }
-        }
+            for &wf in &rq.source.with_filters {
+                conds.push(self.member_exists(wf, row)?);
+            }
+            for &wf in &rq.source.without_filters {
+                conds.push(SqlB::Not(Box::new(self.member_exists(wf, row)?)));
+            }
+            for st in &rq.stages {
+                match st {
+                    RelStage::Where { params, cond, .. }
+                    | RelStage::Any {
+                        params,
+                        cond: Some(cond),
+                        ..
+                    } => {
+                        let mut cenv = env.clone();
+                        if let Some(p) = params.first() {
+                            cenv.insert(p.clone(), VBind::Row(row, table));
+                        }
+                        conds.push(self.cond(cond, &cenv)?);
+                    }
+                    RelStage::Any { cond: None, .. } | RelStage::Order { .. } => {}
+                    _ => return None,
+                }
+            }
+            Some(())
+        })();
+        self.allow_residual = prev_allow;
+        build?;
         Some(SqlB::Exists {
             table: sql_table_name(self.tir.table_name(table)),
             local: l,

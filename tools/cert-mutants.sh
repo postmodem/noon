@@ -31,7 +31,7 @@ while read -r name item; do
   esac
   count=$((count + 1))
 done < "$mutants/expected"
-if [ "$count" -lt 10 ]; then
+if [ "$count" -lt 13 ]; then
   echo "cert-mutants: only $count mutants" >&2
   exit 1
 fi

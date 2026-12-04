@@ -1017,15 +1017,11 @@ impl Lean<'_> {
     }
 }
 
-fn right_and(mut xs: Vec<String>) -> String {
-    match xs.len() {
-        0 => ".tt".into(),
-        1 => xs.pop().unwrap(),
-        _ => {
-            let first = xs.remove(0);
-            format!("(.and {first} {})", right_and(xs))
-        }
-    }
+fn right_and(xs: Vec<String>) -> String {
+    xs.into_iter()
+        .rev()
+        .reduce(|acc, x| format!("(.and {x} {acc})"))
+        .unwrap_or_else(|| ".tt".into())
 }
 
 fn is_none(e: &ast::Expr) -> bool {
@@ -1435,6 +1431,8 @@ pub struct Parts {
     pub ddl: String,
     /// Each route's path, statements, and stated reveal points.
     pub routes: Vec<RoutePart>,
+    /// Questions listed as decided row by row.
+    pub row_by_row: Vec<Question>,
 }
 
 /// The certificate module after `edit` changes its parts; a decision's text
@@ -1476,6 +1474,7 @@ pub fn emit_lean_with(
         decisions: server.decisions.clone(),
         ddl: rir.ddl.clone(),
         routes,
+        row_by_row: rbr.questions,
     };
     edit(&mut parts);
     for d in &mut parts.decisions {
@@ -1541,17 +1540,29 @@ pub fn emit_lean_with(
             list(tables)
         ));
     }
-    let row_by_row: Vec<String> = rbr.questions.iter().map(|q| p.question(q)).collect();
+    let row_by_row: Vec<String> = parts.row_by_row.iter().map(|q| p.question(q)).collect();
 
+    let safe_base: String = base
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let mut out = String::new();
     out.push_str(&format!(
-        "-- noon {} certificate for {base}\n-- schema_version {}, statements {}, stmt_table_sha256 {}\nimport Noon\nopen Noon\n\n",
+        "-- noon {} certificate for {safe_base}\n-- schema_version {}, statements {}, stmt_table_sha256 {}\nimport Noon\nopen Noon\n\n",
         env!("CARGO_PKG_VERSION"),
         rir.schema_version,
         server.stmts.len(),
         stmt_table_sha256(&server.stmts)
     ));
-    let depth = 4096usize.max((max_text * 4).div_ceil(1024) * 1024);
+    let max_dec = parts
+        .decisions
+        .iter()
+        .map(|d| d.text.len())
+        .max()
+        .unwrap_or(0);
+    let depth = 4096usize
+        .max((max_text.max(max_dec) * 4).div_ceil(1024) * 1024)
+        .max(parts.ddl.len().div_ceil(1024) * 1024);
     out.push_str(&format!(
         "set_option maxRecDepth {depth}\nset_option maxHeartbeats 0\n\n"
     ));
@@ -1647,8 +1658,9 @@ mod tests {
         }
     }
 
-    fn all() -> Vec<Built> {
-        programs().iter().map(|p| build(p)).collect()
+    fn all() -> &'static [Built] {
+        static CACHE: std::sync::OnceLock<Vec<Built>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| programs().iter().map(|p| build(p)).collect())
     }
 
     /// The `__STMTS` lines of a server module, as printed.
@@ -1678,12 +1690,47 @@ mod tests {
             }
             let cert = emit_lean(&b.tir, &b.rir, &b.plan, "x.noon");
             assert!(cert.contains(&format!("def ddl : Bytes := {}\n", bytes(&b.rir.ddl))));
+            for (i, e) in b.plan.entries.iter().enumerate() {
+                let expected = format!("\ndef s{i} : StmtEntry := {{\n  stmt := ");
+                let start = cert
+                    .find(&expected)
+                    .unwrap_or_else(|| panic!("{}: missing def s{i}", b.name));
+                let tail = &cert[start..];
+                let text_line = format!("  text := {}\n", bytes(&e.stmt.sql()));
+                assert!(
+                    tail.contains(&text_line),
+                    "{}: certificate s{i} text does not match bundle statement {i}",
+                    b.name
+                );
+            }
             for d in &b.plan.decisions {
                 assert!(
                     b.server_js.contains(&d.text),
                     "{}: decision `{}` is not in the server module",
                     b.name,
                     d.text
+                );
+                // Verify decisions appear at a real policy guard or boolean
+                // expression site on a non-comment line, not inside a comment.
+                let patterns = [
+                    format!("({})", d.text),
+                    format!("= {};", d.text),
+                    format!("&& {}", d.text),
+                    format!("{} &&", d.text),
+                    format!("?? {}", d.text),
+                    format!("? {} :", d.text),
+                    format!(": {})", d.text),
+                    format!("return {};", d.text),
+                ];
+                let at_site = b.server_js.lines().any(|line| {
+                    let trimmed = line.trim_start();
+                    !trimmed.starts_with("//")
+                        && patterns.iter().any(|pat| trimmed.contains(pat.as_str()))
+                });
+                assert!(
+                    at_site,
+                    "{}: decision `{}` does not appear at a decision site in server.mjs",
+                    b.name, d.text
                 );
                 let tir = &b.tir;
                 assert_eq!(
@@ -1824,19 +1871,37 @@ mod tests {
                     );
                 }
                 let texts: Vec<&String> = stmts.iter().map(|&i| &b.plan.stmts[i]).collect();
-                // Every slice statement the plan prints is in the load.
+                // Every slice statement the plan prints is in the load, and
+                // the interned entry in `b.plan.entries` (what actually enters
+                // the certificate) preserves its full wire projection.
                 for s in &r.slices {
-                    assert!(
-                        texts.contains(&&s.sql),
-                        "{} {}: slice `{}` is not in the load",
-                        b.name,
-                        r.path,
-                        s.sql
-                    );
-                    // The snapshot holds only wire-projected columns.
-                    if let Stmt::Select(sel) = &s.term.stmt {
+                    let pos = texts.iter().position(|&t| t == &s.sql).unwrap_or_else(|| {
+                        panic!(
+                            "{} {}: slice `{}` is not in the load",
+                            b.name, r.path, s.sql
+                        )
+                    });
+                    let sid = stmts[pos];
+                    if let Stmt::Select(sel) = &b.plan.entries[sid].stmt {
                         if matches!(s.kind, crate::rir::RouteSliceKind::Rows) {
-                            assert_eq!(sel.wire.len(), s.wire_tuple.len(), "{}", b.name);
+                            assert!(
+                                sel.wire.len() >= s.wire_tuple.len(),
+                                "{} {}: certificate entry s{sid} dropped wire columns (got {:?}, need {})",
+                                b.name,
+                                r.path,
+                                sel.wire,
+                                s.wire_tuple.len()
+                            );
+                        }
+                        if let Stmt::Select(raw_sel) = &s.term.stmt {
+                            for &w in &raw_sel.wire {
+                                assert!(
+                                    sel.wire.contains(&w),
+                                    "{} {}: certificate entry s{sid} missing wire column {w}",
+                                    b.name,
+                                    r.path
+                                );
+                            }
                         }
                         for &w in &sel.wire {
                             assert!(
@@ -1851,6 +1916,43 @@ mod tests {
                                 b.name,
                                 s.sql
                             );
+                        }
+                    }
+                }
+                // Every literal statement index executed inside this route's
+                // branch of `loadRouteSnapshot` in server.mjs must be in `stmts`.
+                if let Some(load_start) = b.server_js.find("export function loadRouteSnapshot(") {
+                    let load_body = &b.server_js[load_start..];
+                    let load_end = load_body.find("\n}\n").unwrap_or(load_body.len());
+                    let load_fn = &load_body[..load_end];
+                    let branch_hdr = format!("  if (matched.name === {:?}) {{", r.view_name);
+                    let bstart = load_fn.find(&branch_hdr).unwrap_or_else(|| {
+                        panic!("{} {}: missing loadRouteSnapshot branch", b.name, r.path)
+                    });
+                    let after = &load_fn[bstart + branch_hdr.len()..];
+                    let bend = after.find("\n  }\n").unwrap_or(after.len());
+                    let branch = &after[..bend];
+                    for method in [
+                        "__host.sql.all(",
+                        "__host.sql.get(",
+                        "__host.sql.run(",
+                        "__host.sql.exec(",
+                    ] {
+                        let mut rest = branch;
+                        while let Some(pos) = rest.find(method) {
+                            let tail = &rest[pos + method.len()..];
+                            let digits: String =
+                                tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+                            if !digits.is_empty() {
+                                let id: usize = digits.parse().unwrap();
+                                assert!(
+                                    stmts.contains(&id),
+                                    "{} {}: loadRouteSnapshot calls statement {id} which is absent from route_statements ({stmts:?})",
+                                    b.name,
+                                    r.path
+                                );
+                            }
+                            rest = tail;
                         }
                     }
                 }
@@ -1892,10 +1994,10 @@ mod tests {
     #[test]
     fn v08_reveal_points_match_certificate() {
         for b in all() {
-            let plan_reads: BTreeSet<String> = crate::check::confine::policy_reveal_points(&b.tir)
-                .into_iter()
-                .flat_map(|(_, reads)| reads)
-                .collect();
+            let plan_by_question: BTreeMap<String, Vec<String>> =
+                crate::check::confine::policy_reveal_points(&b.tir)
+                    .into_iter()
+                    .collect();
             let rbr = row_by_row(&b.tir, &b.plan);
             let entries: Vec<Entry> = b
                 .plan
@@ -1910,12 +2012,67 @@ mod tests {
             let names: BTreeMap<String, String> = all_tables(&b.tir);
             for r in &b.rir.routes {
                 let stmts = route_statements(&b.plan, &r.path);
+                // Collect only the questions actually asked by this route's
+                // statements (plus any inherited parent/scope read questions),
+                // so unrelated actions/routes cannot mask a missing reveal.
+                let mut route_qs: BTreeSet<String> = BTreeSet::new();
+                for &sid in &stmts {
+                    let e = &entries[sid];
+                    let stmt_qs = e.stmt.labels().into_iter().filter_map(|l| match l {
+                        crate::sqlterm::Label::Question(q)
+                        | crate::sqlterm::Label::ById(q, _)
+                        | crate::sqlterm::Label::Atom(q, _) => Some(q.clone()),
+                        crate::sqlterm::Label::Join | crate::sqlterm::Label::Plain => None,
+                    });
+                    for q in stmt_qs
+                        .chain(e.join.iter().map(|j| j.q.clone()))
+                        .chain(e.policy_of.iter().cloned())
+                    {
+                        let tname = &names[&q.table];
+                        let act = crate::policy_sql::action_name(q.action);
+                        route_qs.insert(format!("{tname}.{act}"));
+                        if !q.own {
+                            if let Some(ent) = b.tir.entities.iter().find(|x| &x.name == tname)
+                                && let Some(sc) = ent.scope
+                            {
+                                route_qs.insert(format!("{}.read", b.tir.scopes[sc].name));
+                            }
+                            let target = b
+                                .tir
+                                .components
+                                .iter()
+                                .find(|x| &x.name == tname)
+                                .map(|c| c.target)
+                                .or_else(|| {
+                                    b.tir
+                                        .tags
+                                        .iter()
+                                        .find(|x| &x.name == tname)
+                                        .map(|t| t.target)
+                                });
+                            if let Some(tref) = target {
+                                route_qs.insert(format!("{}.read", b.tir.table_name(tref)));
+                                if let TableRef::Entity(ei) = tref
+                                    && let Some(sc) = b.tir.entities[ei].scope
+                                {
+                                    route_qs.insert(format!("{}.read", b.tir.scopes[sc].name));
+                                }
+                            }
+                        }
+                    }
+                }
+                let route_plan_reads: BTreeSet<String> = route_qs
+                    .iter()
+                    .filter_map(|k| plan_by_question.get(k))
+                    .flatten()
+                    .cloned()
+                    .collect();
                 let (cols, tables) = route_reveals(&b.tir, &entries, &stmts);
                 for (t, c) in cols {
                     let shown = format!("{}.{c}", names[&t]);
                     assert!(
-                        plan_reads.contains(&shown),
-                        "{} {}: the certificate reveals `{shown}`, which noon plan does not list",
+                        route_plan_reads.contains(&shown),
+                        "{} {}: the certificate reveals `{shown}`, which route questions {route_qs:?} do not list",
                         b.name,
                         r.path
                     );
@@ -1923,9 +2080,11 @@ mod tests {
                 for t in tables {
                     let n = &names[&t];
                     assert!(
-                        plan_reads.contains(n)
-                            || plan_reads.iter().any(|s| s.starts_with(&format!("{n}."))),
-                        "{} {}: the certificate reveals `{n}`, which noon plan does not list",
+                        route_plan_reads.contains(n)
+                            || route_plan_reads
+                                .iter()
+                                .any(|s| s.starts_with(&format!("{n}."))),
+                        "{} {}: the certificate reveals `{n}`, which route questions {route_qs:?} do not list",
                         b.name,
                         r.path
                     );
@@ -2417,6 +2576,47 @@ mod tests {
                 false
             }),
         ));
+        out.push((
+            "stmt_unknown_col",
+            2,
+            emit(&screenplay, &mut |p| {
+                for e in &mut p.entries {
+                    if let Stmt::Select(sel) = &mut e.stmt
+                        && let Some(Proj::Col(_, c)) = sel.projs.first_mut()
+                    {
+                        *c = "no_such_col".into();
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        out.push((
+            "row_by_row_pure_sql",
+            4,
+            emit(&screenplay, &mut |p| {
+                p.row_by_row.push(Question {
+                    table: "screenplay".into(),
+                    action: PolicyAction::Read,
+                    own: false,
+                });
+                true
+            }),
+        ));
+        out.push((
+            "route_runtime_write",
+            5,
+            emit(&screenplay, &mut |p| {
+                let idx = p.entries.len();
+                p.entries
+                    .push(Entry::new(Stmt::Runtime(RuntimeStmt::SessionInsert)));
+                if let Some(r) = p.routes.first_mut() {
+                    r.1.push(idx);
+                    return true;
+                }
+                false
+            }),
+        ));
         let Ok(dir) = std::env::var("NOON_MUTANTS_DIR") else {
             return;
         };
@@ -2434,7 +2634,7 @@ mod tests {
     fn v08_form_coverage() {
         let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for b in all() {
-            forms(&b, &mut out);
+            forms(b, &mut out);
         }
         let mut required: Vec<String> = Vec::new();
         for c in [

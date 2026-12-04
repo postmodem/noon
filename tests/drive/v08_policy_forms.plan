@@ -2,7 +2,7 @@ schema_version: 06d1954f71bfd840
 tables: 1 scopes, 5 entities, 1 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle, level]
-statement table: 53 statements
+statement table: 54 statements
 
 server actions (3):
   - NoCards(board: Board) -> Int (policy: Public)
@@ -91,7 +91,8 @@ mutations (6):
       2. SELECT 1 AS ok, (? IS NOT NULL AND t.by IS NOT ? AND t.rank <= 5 AND t.rank >= 0) AS ok_2 FROM card AS t WHERE t.id = ?
       3. SELECT t.entity_id, t.body FROM detail AS t WHERE t.entity_id = ?
       4. SELECT EXISTS (SELECT 1 FROM card AS p1 WHERE p1.id = ? AND ? IS NOT NULL AND p1.by IS NOT ? AND p1.rank <= 5 AND p1.rank >= 0 LIMIT 1) AS ok
-      5. INSERT INTO detail(entity_id, body) VALUES (?, ?) ON CONFLICT(entity_id) DO UPDATE SET body = excluded.body
+      5. SELECT EXISTS (SELECT 1 FROM card AS p1 WHERE p1.id = ? AND ? IS NOT NULL AND p1.by IS NOT ? AND p1.rank <= 5 AND p1.rank >= 0 LIMIT 1) AS ok
+      6. INSERT INTO detail(entity_id, body) VALUES (?, ?) ON CONFLICT(entity_id) DO UPDATE SET body = excluded.body
     args wire: [card: Id<Card>, body: String]
     writes: Detail (upsert: body)
     routes:

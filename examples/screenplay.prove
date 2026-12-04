@@ -10,7 +10,7 @@ proved (kernel-checked; re-checked in a separate process):
   OrderKey model: results are valid and ordered; traps exactly as documented
 tested:
   server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
-  the Rust and JavaScript OrderKey agree with the model: 1,485,156 key pairs (OrderKey differential)
+  the Rust and JavaScript OrderKey agree with the model: 1,485,300 key pairs (OrderKey differential)
   questions decided row by row agree with the general definition: none
   the certificate's statement texts and DDL are the bundle's, and each JavaScript decision text is at its site (v08_certificate_matches_bundle)
   the Lean model of the printed JavaScript fragment agrees with Node (JavaScript differential)

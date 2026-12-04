@@ -354,51 +354,35 @@ fn term(t: &policy_sql::Term, stack: &[u32]) -> Term {
 }
 
 /// `a AND b AND …` right-nested; `TRUE` for none.
-pub fn and_list(mut xs: Vec<B>) -> B {
-    match xs.len() {
-        0 => B::Tt,
-        1 => xs.pop().unwrap(),
-        _ => {
-            let first = xs.remove(0);
-            B::and(first, and_list(xs))
-        }
-    }
+pub fn and_list(xs: Vec<B>) -> B {
+    xs.into_iter()
+        .rev()
+        .reduce(|acc, x| B::and(x, acc))
+        .unwrap_or(B::Tt)
 }
 
 /// `a OR b OR …` right-nested; `FALSE` for none.
-pub fn or_list(mut xs: Vec<B>) -> B {
-    match xs.len() {
-        0 => B::Ff,
-        1 => xs.pop().unwrap(),
-        _ => {
-            let first = xs.remove(0);
-            B::or(first, or_list(xs))
-        }
-    }
+pub fn or_list(xs: Vec<B>) -> B {
+    xs.into_iter()
+        .rev()
+        .reduce(|acc, x| B::or(x, acc))
+        .unwrap_or(B::Ff)
 }
 
 /// `a AND b AND …` of relational filters, right-nested; `1 = 1` for none.
-pub fn pred_and(mut xs: Vec<Pred>) -> Pred {
-    match xs.len() {
-        0 => Pred::Tt,
-        1 => xs.pop().unwrap(),
-        _ => {
-            let first = xs.remove(0);
-            Pred::And(Box::new(first), Box::new(pred_and(xs)))
-        }
-    }
+pub fn pred_and(xs: Vec<Pred>) -> Pred {
+    xs.into_iter()
+        .rev()
+        .reduce(|acc, x| Pred::And(Box::new(x), Box::new(acc)))
+        .unwrap_or(Pred::Tt)
 }
 
 /// `a OR b OR …` of relational filters, right-nested; `0 = 1` for none.
-pub fn pred_or(mut xs: Vec<Pred>) -> Pred {
-    match xs.len() {
-        0 => Pred::Ff,
-        1 => xs.pop().unwrap(),
-        _ => {
-            let first = xs.remove(0);
-            Pred::Or(Box::new(first), Box::new(pred_or(xs)))
-        }
-    }
+pub fn pred_or(xs: Vec<Pred>) -> Pred {
+    xs.into_iter()
+        .rev()
+        .reduce(|acc, x| Pred::Or(Box::new(x), Box::new(acc)))
+        .unwrap_or(Pred::Ff)
 }
 
 // ---------------------------------------------------------------------------

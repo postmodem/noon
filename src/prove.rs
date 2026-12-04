@@ -49,16 +49,32 @@ fn version_message() -> String {
     )
 }
 
-/// The directory holding `tool`: `NOON_LEAN`, else the first `PATH` entry
-/// that has it.
+/// Whether `p` is an existing executable file.
+fn is_executable(p: &Path) -> bool {
+    if !p.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// The directory holding `tool`: non-empty `NOON_LEAN`, else the first `PATH`
+/// entry that has it.
 fn find_tool(tool: &str) -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("NOON_LEAN") {
+    if let Some(dir) = std::env::var_os("NOON_LEAN").filter(|d| !d.is_empty()) {
         let p = PathBuf::from(dir).join(tool);
-        return p.is_file().then_some(p);
+        return is_executable(&p).then_some(p);
     }
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|d| d.join(tool))
-        .find(|p| p.is_file())
+        .find(|p| is_executable(p))
 }
 
 fn output(cmd: &mut Command) -> Option<String> {
@@ -120,31 +136,58 @@ fn sqlite_version() -> Option<String> {
     Some(v.trim().to_string())
 }
 
-/// A new temporary directory.
-fn temp_dir() -> std::io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    for i in 0..1000u32 {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.subsec_nanos())
-            .unwrap_or(0);
-        let p = base.join(format!("noon-prove-{}-{nanos}-{i}", std::process::id()));
-        if std::fs::create_dir(&p).is_ok() {
-            return Ok(p);
+/// An owned temporary directory removed automatically on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        for i in 0..1000u32 {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0);
+            let p = base.join(format!("noon-prove-{}-{nanos}-{i}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if builder.create(&p).is_ok() {
+                return Ok(TempDir(p));
+            }
         }
+        Err(std::io::Error::other("cannot create a temporary directory"))
     }
-    Err(std::io::Error::other("cannot create a temporary directory"))
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for e in std::fs::read_dir(from)? {
         let e = e?;
+        let ft = e.file_type()?;
+        if ft.is_symlink() {
+            return Err(std::io::Error::other(format!(
+                "refusing symlink in prebuilt prelude: {}",
+                e.path().display()
+            )));
+        }
         let p = e.path();
         let q = to.join(e.file_name());
-        if p.is_dir() {
+        if ft.is_dir() {
             copy_tree(&p, &q)?;
-        } else {
+        } else if ft.is_file() {
             std::fs::copy(&p, &q)?;
             let mut perm = std::fs::metadata(&q)?.permissions();
             #[allow(clippy::permissions_set_readonly_false)]
@@ -174,7 +217,7 @@ fn write_project(dir: &Path, cert: &str) -> std::io::Result<()> {
     config.push_str("\n[[lean_lib]]\nname = \"Cert\"\n");
     std::fs::write(&lakefile, config)?;
     std::fs::write(dir.join("Cert.lean"), cert)?;
-    if let Some(prebuilt) = std::env::var_os("NOON_LEAN_PRELUDE") {
+    if let Some(prebuilt) = std::env::var_os("NOON_LEAN_PRELUDE").filter(|d| !d.is_empty()) {
         let prebuilt = PathBuf::from(prebuilt);
         let recorded =
             std::fs::read_to_string(prebuilt.join(PRELUDE_HASH_FILE)).unwrap_or_default();
@@ -200,6 +243,10 @@ fn lake(tc: &Toolchain, dir: &Path, args: &[&str]) -> Run {
         .current_dir(dir)
         .env("PATH", &tc.path_env)
         .env_remove("LD_LIBRARY_PATH")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_SRC_PATH")
+        .env_remove("LEAN_SYSROOT")
+        .env_remove("ELAN_TOOLCHAIN")
         .output();
     match out {
         Ok(o) => {
@@ -323,23 +370,26 @@ pub fn run(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, file: &Path,
         );
         return USAGE;
     };
-    let base = file
+    let base: String = file
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
     let cert = lean::emit_lean(tir, rir, server, &base);
-    let dir = match temp_dir() {
+    let dir = match TempDir::new() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("noon: {e}");
             return FAILURE;
         }
     };
-    let result = match write_project(&dir, &cert) {
-        Ok(()) => check(&tc, &dir, &cert),
+    let result = match write_project(dir.path(), &cert) {
+        Ok(()) => check(&tc, dir.path(), &cert),
         Err(e) => Err(format!("noon: {e}\n")),
     };
-    let _ = std::fs::remove_dir_all(&dir);
+    drop(dir);
     if let Err(msg) = result {
         eprint!("{msg}");
         return FAILURE;
@@ -477,7 +527,7 @@ pub fn report(
     if order_key {
         tested.push(format!(
             "the Rust and JavaScript OrderKey agree with the model: {} key pairs (OrderKey differential)",
-            thousands(1_485_156)
+            thousands(1_485_300)
         ));
     }
     let named: Vec<String> = rbr
@@ -532,8 +582,9 @@ pub fn report(
     .map(String::from)
     .to_vec();
 
-    // Reveal points: the server actions', then each policy question whose
-    // reads a route load reveals.
+    // Reveal points: the server actions', then each policy question that a
+    // route load actually asks (including inherited parent questions) and
+    // whose reads appear in that route's certificate reveals.
     let mut reveal_points = crate::plan::action_reveal_points(tir);
     let entries: Vec<crate::sqlterm::Entry> = server
         .entries
@@ -544,9 +595,63 @@ pub fn report(
             ..e.clone()
         })
         .collect();
+    let mut asked_questions: BTreeSet<String> = BTreeSet::new();
     let mut revealed: BTreeSet<String> = BTreeSet::new();
+    let record_q = |q: &Question, out: &mut BTreeSet<String>| {
+        let act = crate::policy_sql::action_name(q.action);
+        out.insert(format!("{}.{act}", table_display(tir, &q.table)));
+        if !q.own {
+            let parent_act = if q.action == crate::ast::PolicyAction::Read {
+                "read"
+            } else {
+                "update"
+            };
+            // Include inherited parent targets (scope of scoped entity, or
+            // target + its scope for tag/component).
+            if let Some(e) = tir
+                .entities
+                .iter()
+                .find(|e| sql_table_name(&e.name) == q.table)
+                && let Some(sc) = e.scope
+            {
+                out.insert(format!("{}.{parent_act}", tir.scopes[sc].name));
+            } else if let Some(t) = tir.tags.iter().find(|t| sql_table_name(&t.name) == q.table) {
+                out.insert(format!("{}.{parent_act}", tir.table_name(t.target)));
+                if let crate::tir::TableRef::Entity(ei) = t.target
+                    && let Some(sc) = tir.entities[ei].scope
+                {
+                    out.insert(format!("{}.{parent_act}", tir.scopes[sc].name));
+                }
+            } else if let Some(c) = tir
+                .components
+                .iter()
+                .find(|c| sql_table_name(&c.name) == q.table)
+            {
+                out.insert(format!("{}.{parent_act}", tir.table_name(c.target)));
+                if let crate::tir::TableRef::Entity(ei) = c.target
+                    && let Some(sc) = tir.entities[ei].scope
+                {
+                    out.insert(format!("{}.{parent_act}", tir.scopes[sc].name));
+                }
+            }
+        }
+    };
     for r in &rir.routes {
         let stmts = lean::route_statements(server, &r.path);
+        for &sid in &stmts {
+            let e = &entries[sid];
+            for l in e.stmt.labels() {
+                if let Label::Question(q) | Label::ById(q, _) | Label::Atom(q, _) = l {
+                    record_q(q, &mut asked_questions);
+                }
+            }
+            if let Some(j) = &e.join {
+                record_q(&j.q, &mut asked_questions);
+            }
+            for q in &e.policy_of {
+                record_q(q, &mut asked_questions);
+            }
+        }
         let (cols, tables) = lean::route_reveals(tir, &entries, &stmts);
         for (t, c) in cols {
             revealed.insert(format!("{}.{c}", table_display(tir, &t)));
@@ -556,9 +661,11 @@ pub fn report(
         }
     }
     for (question, reads) in crate::check::confine::policy_reveal_points(tir) {
-        if reads.iter().any(|r| {
-            revealed.contains(r) || revealed.iter().any(|x| x.starts_with(&format!("{r}.")))
-        }) {
+        if asked_questions.contains(&question)
+            && reads.iter().any(|r| {
+                revealed.contains(r) || revealed.iter().any(|x| x.starts_with(&format!("{r}.")))
+            })
+        {
             reveal_points.push(format!("policy {question}: reads {}", reads.join(", ")));
         }
     }
@@ -692,7 +799,114 @@ mod tests {
 
     #[test]
     fn v08_thousands() {
-        assert_eq!(thousands(1_485_156), "1,485,156");
+        assert_eq!(thousands(1_485_300), "1,485,300");
         assert_eq!(thousands(48), "48");
+    }
+
+    #[test]
+    fn v08_temp_dir_mode_and_drop() {
+        let p = {
+            let dir = TempDir::new().expect("create TempDir");
+            let p = dir.path().to_path_buf();
+            assert!(p.is_dir());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "TempDir must be owner-only (0700)");
+            }
+            p
+        };
+        assert!(!p.exists(), "TempDir must be removed on Drop");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn v08_copy_tree_refuses_symlinks() {
+        let src = TempDir::new().unwrap();
+        let dst = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", src.path().join("link")).unwrap();
+        let err = copy_tree(src.path(), dst.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing symlink"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn v08_report_reveal_points_exclude_unasked_actions() {
+        let src = r#"
+scope S
+  title: String
+end
+
+synced entity E, in: S
+  title: String
+  server secret: String = ""
+end
+
+policy S
+  allow Action::Read, for: Public
+end
+
+policy E
+  allow Action::Read, for: Public
+  allow Action::Delete, for: Public do |e|
+    e.secret == "x"
+  end
+end
+
+derive AllE(s: S)
+  E.in(s)
+end
+
+mutation Del(e: E)
+  e.despawn
+end
+
+route "/s/:s" -> Home(s: S)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home(s: S)
+  es = AllE(s)
+  Main do
+    es.each do |e|
+      P(e.title)
+    end
+  end
+end
+"#;
+        let dir = TempDir::new().unwrap();
+        let entry = dir.path().join("test.noon");
+        std::fs::write(&entry, src).unwrap();
+        let mut sources = crate::source::SourceMap::new();
+        let (program, _) = crate::loader::load_program(&mut sources, &entry, None)
+            .unwrap_or_else(|_| panic!("load test.noon"));
+        let tir = crate::check::check(program).unwrap_or_else(|e| panic!("check test.noon: {e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|_| panic!("lower test.noon"));
+        let rir = crate::rir::build(&tir);
+        let plan = crate::emit::server_plan(&tir, &rir, &nir);
+        let cert = lean::emit_lean(&tir, &rir, &plan, "test.noon\nimport Evil\r");
+        assert!(
+            !cert.contains("\nimport Evil"),
+            "newline in entry filename must not break out of header comment"
+        );
+        assert!(
+            !cert.contains('\r'),
+            "carriage return in entry filename must be sanitized"
+        );
+        let rep = report(&tir, &rir, &plan, "test.noon", &cert);
+        assert!(
+            !rep.reveal_points.iter().any(|r| r.contains("E.delete")),
+            "unasked E.delete policy must not appear in route reveal points: {:?}",
+            rep.reveal_points
+        );
     }
 }

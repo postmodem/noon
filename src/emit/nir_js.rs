@@ -529,13 +529,33 @@ impl JsEmitter<'_> {
             Effect::CompGet(c) => {
                 let cname = self.tir.components[*c].name.clone();
                 if ctx.server() && self.table_mode() {
-                    self.get_comp_js(*c, &a[0])
+                    let get = self.get_comp_js(*c, &a[0]);
+                    if ctx == FxCtx::Mutation && self.tir.components[*c].has_policy {
+                        let tref = TableRef::Component(*c);
+                        let q = self.own_q(tref, crate::ast::PolicyAction::Read);
+                        let check = self.existing_own_check_js(
+                            tref,
+                            crate::ast::PolicyAction::Read,
+                            q,
+                            "__c",
+                        );
+                        format!("((__c) => __c !== null && ({check}) ? __c : null)({get})")
+                    } else {
+                        get
+                    }
                 } else if ctx.server() {
-                    format!(
+                    let get = format!(
                         "__srvGetComp(__host, {:?}, {cname:?}, idOf({}))",
                         sql_table_name(&cname),
                         a[0]
-                    )
+                    );
+                    if ctx == FxCtx::Mutation && self.tir.components[*c].has_policy {
+                        format!(
+                            "((__c) => __c !== null && policy_{cname}(__host, __viewer, \"read\", __c.entity_id, __c) ? __c : null)({get})"
+                        )
+                    } else {
+                        get
+                    }
                 } else {
                     format!("(({}).__comp_{cname} ?? null)", a[0])
                 }
@@ -549,13 +569,37 @@ impl JsEmitter<'_> {
                         format!("__store.hasLocalTag({tname:?}, idOf({}))", a[0])
                     }
                 } else if ctx.server() && self.table_mode() {
-                    self.has_tag_js(*t, &a[0])
+                    if ctx == FxCtx::Mutation && self.tir.tags[*t].has_policy {
+                        let has = self.has_tag_js(*t, "__r.id");
+                        let tref = TableRef::Tag(*t);
+                        let q = self.own_q(tref, crate::ast::PolicyAction::Read);
+                        let check = self.existing_own_check_js(
+                            tref,
+                            crate::ast::PolicyAction::Read,
+                            q,
+                            "__r",
+                        );
+                        format!("((__r) => {has} && ({check}))({})", a[0])
+                    } else {
+                        self.has_tag_js(*t, &a[0])
+                    }
                 } else if ctx.server() {
-                    format!(
-                        "__srvHasTag(__host, {:?}, idOf({}))",
-                        sql_table_name(&tname),
-                        a[0]
-                    )
+                    if ctx == FxCtx::Mutation && self.tir.tags[*t].has_policy {
+                        let has = format!(
+                            "__srvHasTag(__host, {:?}, idOf(__r))",
+                            sql_table_name(&tname)
+                        );
+                        format!(
+                            "((__r) => {has} && policy_{tname}(__host, __viewer, \"read\", __r.id, __r))({})",
+                            a[0]
+                        )
+                    } else {
+                        format!(
+                            "__srvHasTag(__host, {:?}, idOf({}))",
+                            sql_table_name(&tname),
+                            a[0]
+                        )
+                    }
                 } else {
                     format!("Boolean(({}).has_{tname})", a[0])
                 }

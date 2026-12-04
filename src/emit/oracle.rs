@@ -273,7 +273,31 @@ impl<'a> JsEmitter<'a> {
         let tir = self.tir;
         let mut body = String::new();
         body.push_str(&self.emit_regexes());
-        body.push_str(&self.emit_consts());
+        let consts_js = self.emit_consts();
+        // Bind constants with `let` and expose `setConsts` so the meaning
+        // differential can drive randomized constant values per database.
+        for line in consts_js.lines() {
+            if let Some(rest) = line.strip_prefix("export const ") {
+                body.push_str("export let ");
+                body.push_str(rest);
+                body.push('\n');
+            } else if let Some(rest) = line.strip_prefix("const ") {
+                body.push_str("let ");
+                body.push_str(rest);
+                body.push('\n');
+            } else {
+                body.push_str(line);
+                body.push('\n');
+            }
+        }
+        body.push_str("export function setConsts(vals) {\n");
+        for (i, c) in tir.consts.iter().enumerate() {
+            body.push_str(&format!(
+                "  if (vals && {i} < vals.length) {} = vals[{i}];\n",
+                c.name
+            ));
+        }
+        body.push_str("}\n");
         let mut bool_cols: Vec<(String, Vec<String>)> = Vec::new();
         let mut tables: Vec<TableRef> = Vec::new();
         tables.extend((0..tir.scopes.len()).map(TableRef::Scope));
@@ -618,10 +642,6 @@ const oracle = await import(pathToFileURL(path.resolve(bundle, "oracle.mjs")).hr
 const schema = fs.readFileSync(path.join(bundle, "schema.sql"), "utf8");
 const lines = fs.readFileSync(jsonl, "utf8").split("\n").filter((l) => l.length > 0);
 const head = JSON.parse(lines[0]);
-if (head.consts.length > 0 && head.questions.some((q) => !q.skipped)) {
-  process.stderr.write("meaning: programs with constants need their values passed as CONSTS\n");
-  process.exit(2);
-}
 const tables = new Map(head.tables.map((t) => [t.name, t]));
 const rowTable = (t) => (tables.get(t).kind === "tag" ? tables.get(t).parent : t);
 let databases = 0, decisions = 0, unanswered = 0;
@@ -632,6 +652,9 @@ for (const line of lines.slice(1)) {
     break;
   }
   databases += 1;
+  if (Array.isArray(rec.consts) && typeof oracle.setConsts === "function") {
+    oracle.setConsts(rec.consts);
+  }
   const db = new DatabaseSync(":memory:");
   db.exec(schema);
   db.exec("PRAGMA foreign_keys = OFF");

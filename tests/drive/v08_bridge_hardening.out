@@ -1,0 +1,51 @@
+run_seed Demo ok as demo
+connect alice /counts/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom alice:
+  <main>
+    <p>counts starred=2 flagged=1 noted=1</p>
+  </main>
+connect low /counts/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom low:
+  <main>
+    <p>counts starred=0 flagged=1 noted=1</p>
+  </main>
+connect alice /w/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom alice:
+  <main>
+    <p>starred=2 flagged=1 noted=1</p>
+    <p>Alpha</p>
+    <p>star</p>
+    <p>flag</p>
+    <p>hello</p>
+    <p>secret</p>
+    <p>star</p>
+  </main>
+connect low /w/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom low:
+  <main>
+    <p>starred=0 flagged=1 noted=1</p>
+    <p>Alpha</p>
+    <p>flag</p>
+    <p>hello</p>
+    <p>secret</p>
+  </main>
+mutate alice RenameItem -> ok
+mutate alice SetNote -> ok
+mutate alice SetNote -> denied
+mutate low SetNote -> denied
+connect alice /w/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom alice:
+  <main>
+    <p>starred=2 flagged=1 noted=1</p>
+    <p>Alpha 2</p>
+    <p>star</p>
+    <p>flag</p>
+    <p>good note</p>
+    <p>secret</p>
+    <p>star</p>
+  </main>
+connect alice /counts/b4dce0c7-030c-5a69-8f10-2b09086672a7 -> ok
+dom alice:
+  <main>
+    <p>counts starred=2 flagged=1 noted=1</p>
+  </main>

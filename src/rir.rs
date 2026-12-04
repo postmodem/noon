@@ -2045,8 +2045,16 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     count_candidates.dedup_by(|a, b| a.derive_idx == b.derive_idx && a.arg_vals == b.arg_vals);
 
     for cand in count_candidates {
-        let covered_by_row_slice = if let Some((row_sb, row_pk, row_pred)) =
-            row_slice_coverage.get(&cand.table)
+        let members_in_row_slice =
+            tir.derives[cand.derive_idx]
+                .direct_read_tables
+                .iter()
+                .all(|t| {
+                    !matches!(t, TableRef::Tag(_) | TableRef::Component(_))
+                        || collector.row_reach_tables.contains(t)
+                });
+        let covered_by_row_slice = if members_in_row_slice
+            && let Some((row_sb, row_pk, row_pred)) = row_slice_coverage.get(&cand.table)
         {
             row_pk.is_none() && row_sb == &cand.scope_binding && pred_covers(row_pred, &cand.pred)
         } else {
@@ -2201,9 +2209,13 @@ fn build_table_slice(
         filter = parent.filter(|f| *f != crate::policy_sql::SqlB::True);
         mixed = Some(m);
     }
-    let join = filter
-        .as_ref()
-        .and_then(|f| crate::policy_sql::join_form(tir, f));
+    let join = if mixed_parent {
+        None
+    } else {
+        filter
+            .as_ref()
+            .and_then(|f| crate::policy_sql::join_form(tir, f))
+    };
     let mut policy_index_gaps: Vec<(String, Vec<String>, bool)> = Vec::new();
     if let Some(f) = &filter {
         for (t, eq) in
@@ -2622,13 +2634,28 @@ fn build_count_slice(
     let policy_filtered = policy_has_row_read_condition(tir, cand.table, &cand.scope_binding)
         || tag_policy
         || comp_policy;
-    let residual_filtered = !cand.exact_pred;
-    let read_filter = if tag_policy || comp_policy {
-        Some(None)
-    } else {
-        slice_read_filter(tir, cand.table, false, cand.scope_binding.is_some())
-    };
+    let residual_filtered = !cand.exact_pred || tag_policy || comp_policy;
+    let read_filter = slice_read_filter(tir, cand.table, false, cand.scope_binding.is_some());
     let policy_fallback = matches!(read_filter, Some(None));
+    let mut member_fallback: Vec<String> = Vec::new();
+    for &t_idx in &pred_tags {
+        if tir.tags[t_idx].has_policy
+            && crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Tag(t_idx), PolicyAction::Read)
+                .is_none()
+        {
+            member_fallback.push(tir.tags[t_idx].name.clone());
+        }
+    }
+    for &c_idx in &pred_comps {
+        if tir.components[c_idx].has_policy
+            && crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Component(c_idx), PolicyAction::Read)
+                .is_none()
+        {
+            member_fallback.push(tir.components[c_idx].name.clone());
+        }
+    }
     let filter = match read_filter {
         Some(Some(f)) if f != crate::policy_sql::SqlB::True => Some(f),
         _ => None,
@@ -2640,38 +2667,41 @@ fn build_count_slice(
         }
     }
     let pure_sql_count = !policy_fallback && !residual_filtered;
+    let push_pred = !cand.pred.is_true() && !tag_policy && !comp_policy;
     use crate::sqlterm::{self, Alias, B, Label, Proj, WherePart};
     let mut sel = sqlterm::Select::from(&tbl, Some(Alias::T));
     let mut joined_tags = Vec::new();
     let mut joined_components = Vec::new();
     let mut member_srcs: Vec<(bool, usize)> = Vec::new();
-    for t_idx in pred_tags {
-        let tname = &tir.tags[t_idx].name;
-        let t_sql = sql_table_name(tname);
-        sel.joins.push(sqlterm::Join {
-            left: true,
-            tbl: t_sql.clone(),
-            alias: Alias::Tag(t_sql),
-            col: "entity_id".into(),
-            on_src: 0,
-            on_col: "id".into(),
-        });
-        member_srcs.push((true, t_idx));
-        joined_tags.push(tname.clone());
-    }
-    for c_idx in pred_comps {
-        let cname = &tir.components[c_idx].name;
-        let c_sql = sql_table_name(cname);
-        sel.joins.push(sqlterm::Join {
-            left: true,
-            tbl: c_sql.clone(),
-            alias: Alias::Comp(c_sql),
-            col: "entity_id".into(),
-            on_src: 0,
-            on_col: "id".into(),
-        });
-        member_srcs.push((false, c_idx));
-        joined_components.push((cname.clone(), Vec::new()));
+    if push_pred {
+        for t_idx in pred_tags {
+            let tname = &tir.tags[t_idx].name;
+            let t_sql = sql_table_name(tname);
+            sel.joins.push(sqlterm::Join {
+                left: true,
+                tbl: t_sql.clone(),
+                alias: Alias::Tag(t_sql),
+                col: "entity_id".into(),
+                on_src: 0,
+                on_col: "id".into(),
+            });
+            member_srcs.push((true, t_idx));
+            joined_tags.push(tname.clone());
+        }
+        for c_idx in pred_comps {
+            let cname = &tir.components[c_idx].name;
+            let c_sql = sql_table_name(cname);
+            sel.joins.push(sqlterm::Join {
+                left: true,
+                tbl: c_sql.clone(),
+                alias: Alias::Comp(c_sql),
+                col: "entity_id".into(),
+                on_src: 0,
+                on_col: "id".into(),
+            });
+            member_srcs.push((false, c_idx));
+            joined_components.push((cname.clone(), Vec::new()));
+        }
     }
     let joins = sel.joins.clone();
 
@@ -2698,7 +2728,7 @@ fn build_count_slice(
         )));
         params.push(SliceBind::Scope);
     }
-    if !cand.pred.is_true() {
+    if push_pred {
         let member_src = |is_tag: bool, idx: usize| {
             1 + member_srcs
                 .iter()
@@ -2788,7 +2818,7 @@ fn build_count_slice(
         index_used,
         binds,
         policy_fallback,
-        member_fallback: Vec::new(),
+        member_fallback,
         policy_index_gaps,
         candidates,
         residual: None,

@@ -1323,8 +1323,10 @@ pub fn fold_program(tir: &TirProgram, prog: &mut NirProgram) -> Result<(), Vec<D
     }
 
     for f in 0..prog.functions.len() {
+        let fold_consts = !matches!(prog.functions[f].origin, crate::nir::FnOrigin::Predicate(_))
+            && !prog.rule_fns.values().any(|&id| id == f);
         let mut body = std::mem::take(&mut prog.functions[f].body);
-        fold_stmts(tir, prog, &mut body);
+        fold_stmts(tir, prog, &mut body, fold_consts);
         prog.functions[f].body = body;
     }
 
@@ -1389,48 +1391,48 @@ pub fn fold_program(tir: &TirProgram, prog: &mut NirProgram) -> Result<(), Vec<D
 
 /// Folds the constant subexpressions of a function that is not part of `prog`.
 pub fn fold_function(tir: &TirProgram, prog: &NirProgram, f: &mut Function) {
-    fold_stmts(tir, prog, &mut f.body);
+    fold_stmts(tir, prog, &mut f.body, true);
 }
 
-fn fold_stmts(tir: &TirProgram, prog: &NirProgram, stmts: &mut [Stmt]) {
+fn fold_stmts(tir: &TirProgram, prog: &NirProgram, stmts: &mut [Stmt], fold_consts: bool) {
     for s in stmts {
         match s {
             Stmt::Decl(_) | Stmt::Break | Stmt::Next | Stmt::Trap(_) => {}
             Stmt::Let(_, e)
             | Stmt::Assign(_, e)
             | Stmt::Expr(e)
-            | Stmt::ListPush { value: e, .. } => fold_expr(tir, prog, e),
+            | Stmt::ListPush { value: e, .. } => fold_expr(tir, prog, e, fold_consts),
             Stmt::Return(e) => {
                 if let Some(e) = e {
-                    fold_expr(tir, prog, e);
+                    fold_expr(tir, prog, e, fold_consts);
                 }
             }
             Stmt::If(c, t, f) => {
-                fold_expr(tir, prog, c);
-                fold_stmts(tir, prog, t);
-                fold_stmts(tir, prog, f);
+                fold_expr(tir, prog, c, fold_consts);
+                fold_stmts(tir, prog, t, fold_consts);
+                fold_stmts(tir, prog, f, fold_consts);
             }
             Stmt::Switch { arms, default, .. } => {
                 for a in arms {
-                    fold_stmts(tir, prog, &mut a.body);
+                    fold_stmts(tir, prog, &mut a.body, fold_consts);
                 }
                 if let Some(d) = default {
-                    fold_stmts(tir, prog, d);
+                    fold_stmts(tir, prog, d, fold_consts);
                 }
             }
             Stmt::For { list, body, .. } => {
-                fold_expr(tir, prog, list);
-                fold_stmts(tir, prog, body);
+                fold_expr(tir, prog, list, fold_consts);
+                fold_stmts(tir, prog, body, fold_consts);
             }
             Stmt::While(c, body, _) => {
-                fold_expr(tir, prog, c);
-                fold_stmts(tir, prog, body);
+                fold_expr(tir, prog, c, fold_consts);
+                fold_stmts(tir, prog, body, fold_consts);
             }
             Stmt::MapSet { key, value, .. } => {
-                fold_expr(tir, prog, key);
-                fold_expr(tir, prog, value);
+                fold_expr(tir, prog, key, fold_consts);
+                fold_expr(tir, prog, value, fold_consts);
             }
-            Stmt::MapRemove { key, .. } => fold_expr(tir, prog, key),
+            Stmt::MapRemove { key, .. } => fold_expr(tir, prog, key, fold_consts),
         }
     }
 }
@@ -1438,11 +1440,12 @@ fn fold_stmts(tir: &TirProgram, prog: &NirProgram, stmts: &mut [Stmt]) {
 /// Folds `e` bottom-up: a pure node whose operands are all literals is
 /// replaced by the interpreter's result when evaluation succeeds within
 /// budget and the result has a literal form.
-fn fold_expr(tir: &TirProgram, prog: &NirProgram, e: &mut Expr) {
+fn fold_expr(tir: &TirProgram, prog: &NirProgram, e: &mut Expr, fold_consts: bool) {
     let all_lit = match &mut e.kind {
         ExprKind::Lit(_) | ExprKind::Local(_) => return,
         ExprKind::ConstRef(i) => {
-            if scalar_type(&e.ty)
+            if fold_consts
+                && scalar_type(&e.ty)
                 && let Some(v) = &prog.consts[*i].value
             {
                 e.kind = ExprKind::Lit(v.clone());
@@ -1451,7 +1454,7 @@ fn fold_expr(tir: &TirProgram, prog: &NirProgram, e: &mut Expr) {
         }
         ExprKind::Effect(_, args) => {
             for a in args.iter_mut() {
-                fold_expr(tir, prog, a);
+                fold_expr(tir, prog, a, fold_consts);
             }
             return;
         }
@@ -1462,19 +1465,19 @@ fn fold_expr(tir: &TirProgram, prog: &NirProgram, e: &mut Expr) {
         }
         ExprKind::Op(_, args) | ExprKind::Call(_, args) => {
             for a in args.iter_mut() {
-                fold_expr(tir, prog, a);
+                fold_expr(tir, prog, a, fold_consts);
             }
             args.iter().all(|a| a.as_lit().is_some())
         }
         ExprKind::And(a, b) | ExprKind::Or(a, b) => {
-            fold_expr(tir, prog, a);
-            fold_expr(tir, prog, b);
+            fold_expr(tir, prog, a, fold_consts);
+            fold_expr(tir, prog, b, fold_consts);
             a.as_lit().is_some() && b.as_lit().is_some()
         }
         ExprKind::Cond(c, t, f) => {
-            fold_expr(tir, prog, c);
-            fold_expr(tir, prog, t);
-            fold_expr(tir, prog, f);
+            fold_expr(tir, prog, c, fold_consts);
+            fold_expr(tir, prog, t, fold_consts);
+            fold_expr(tir, prog, f, fold_consts);
             c.as_lit().is_some() && t.as_lit().is_some() && f.as_lit().is_some()
         }
     };
