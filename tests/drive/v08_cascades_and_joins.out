@@ -1,0 +1,19 @@
+connect alice / -> ok
+dom alice:
+  <main>
+    <p>Alpha</p>
+    <p>Beta *</p>
+  </main>
+connect bob / -> ok
+dom bob:
+  <main>
+    <p>Gamma</p>
+  </main>
+action alice Rest -> ok
+reply alice: {"status":"ok","value":["Three","Two"]}
+mutate bob DeleteBoard -> not_found
+mutate alice DeleteBoard -> ok
+dom alice:
+  <main>
+    <p>Beta *</p>
+  </main>

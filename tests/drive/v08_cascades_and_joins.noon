@@ -1,0 +1,103 @@
+# Forms the certificates cover beyond the other programs: a delete that
+# cascades two levels (a board, its cards, and their notes), a join slice
+# that also joins a tag, and a server query with an offset and no limit.
+
+synced entity User
+  handle: String
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+scope Board
+  title: String
+end
+
+synced entity Member
+  board: Board
+  user: User
+
+  unique index by_board_user(board, user)
+end
+
+policy Member
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id
+  end
+end
+
+predicate is_member(user: Viewer, board: Board) -> Bool
+  Member.all
+    .where do |m| m.board == board.id && m.user == user.id end
+    .any?
+end
+
+policy Board
+  allow Action::Read, for: Viewer do |user, b|
+    is_member(user, b)
+  end
+  allow Action::Update, Action::Delete, for: Viewer do |user, b|
+    is_member(user, b)
+  end
+end
+
+synced tag Starred, on: Board
+
+synced entity Card, in: Board
+  title: String
+end
+
+synced component Note, on: Card
+  body: String
+end
+
+synced entity Comment
+  card: Card
+  text: String
+end
+
+policy Comment
+  allow Action::Read, for: Public
+end
+
+derive MyBoards
+  Board.all.order do |b| b.title end
+end
+
+mutation DeleteBoard(board: Board)
+  board.despawn
+end
+
+policy Rest
+  allow Action::Call, for: Viewer
+end
+
+server action Rest(board: Board, skip: Int) -> [String]
+  Card.in(board)
+    .order do |c| c.title end
+    .offset(skip)
+    .map do |c| c.title end
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  boards = MyBoards
+  Main do
+    boards.each do |b|
+      P(b.has?(Starred) ? "#{b.title} *" : b.title)
+    end
+  end
+end

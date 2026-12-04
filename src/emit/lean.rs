@@ -210,7 +210,28 @@ impl Lean<'_> {
             Pred::IsNull(s, c, neg) => format!("(.isNull {s} {} {})", self.n(c), boolean(*neg)),
             Pred::And(a, b) => format!("(.and {} {})", self.pred(a), self.pred(b)),
             Pred::Or(a, b) => format!("(.or {} {})", self.pred(a), self.pred(b)),
-            Pred::InSelect(s, c, q) => format!("(.inSelect {s} {} {})", self.n(c), self.select(q)),
+            Pred::InSelect(s, c, q) => {
+                // `a.c IN (SELECT t.key FROM tbl AS t WHERE p)`: the inner query has
+                // one key column and relational filters only.
+                let tbl = &q.source.as_ref().expect("an inner FROM table").tbl;
+                let key = match q.projs.as_slice() {
+                    [Proj::Col(0, k)] => k,
+                    _ => panic!("an inner query selects one key column"),
+                };
+                let parts: Vec<Pred> = q
+                    .wheres
+                    .iter()
+                    .map(|w| match w {
+                        WherePart::Pred(p) => p.clone(),
+                        WherePart::Policy(..) => panic!("an inner query has no policy part"),
+                    })
+                    .collect();
+                let c = self.n(c);
+                let tbl = self.n(tbl);
+                let key = self.n(key);
+                let p = self.pred(&crate::sqlterm::pred_and(parts));
+                format!("(.inSelect {s} {c} {tbl} {key} {p})")
+            }
         }
     }
 
@@ -1988,7 +2009,14 @@ mod tests {
                     pred(a, add);
                     pred(c, add);
                 }
-                Pred::InSelect(..) => {}
+                Pred::InSelect(_, _, q) => {
+                    add("SqlPred.inSelect");
+                    for w in &q.wheres {
+                        if let WherePart::Pred(p) = w {
+                            pred(p, add);
+                        }
+                    }
+                }
             }
         }
         fn js(b: &B, add: &mut dyn FnMut(&str)) {
@@ -2425,7 +2453,7 @@ mod tests {
             required.push(format!("SqlB.{c}"));
         }
         // `SqlPred.tt` (`1 = 1`) is never printed: the compiler drops true filters.
-        for c in ["ff", "cmp", "inList", "isNull", "and", "or"] {
+        for c in ["ff", "cmp", "inList", "isNull", "and", "or", "inSelect"] {
             required.push(format!("SqlPred.{c}"));
         }
         for op in [".eq", ".ne", ".is", ".isNot", ".lt", ".le", ".gt", ".ge"] {

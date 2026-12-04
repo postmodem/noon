@@ -1,0 +1,36 @@
+seed 5
+clock 1700000000000
+
+sql INSERT INTO user(id, handle) VALUES ('u1', 'alice')
+sql INSERT INTO user(id, handle) VALUES ('u2', 'bob')
+sql INSERT INTO board(id, title) VALUES ('a', 'Alpha')
+sql INSERT INTO board(id, title) VALUES ('b', 'Beta')
+sql INSERT INTO board(id, title) VALUES ('c', 'Gamma')
+sql INSERT INTO member(id, board, user) VALUES ('m1', 'a', 'u1')
+sql INSERT INTO member(id, board, user) VALUES ('m2', 'b', 'u1')
+sql INSERT INTO member(id, board, user) VALUES ('m3', 'c', 'u2')
+sql INSERT INTO starred(entity_id) VALUES ('b')
+sql INSERT INTO card(id, _scope, title) VALUES ('k1', 'a', 'Three')
+sql INSERT INTO card(id, _scope, title) VALUES ('k2', 'a', 'One')
+sql INSERT INTO card(id, _scope, title) VALUES ('k3', 'a', 'Two')
+sql INSERT INTO note(entity_id, body) VALUES ('k1', 'n')
+sql INSERT INTO comment(id, card, text) VALUES ('x1', 'k1', 'first')
+sql INSERT INTO comment(id, card, text) VALUES ('x2', 'k2', 'second')
+
+client alice as u1
+client bob as u2
+
+# A join slice that also joins a tag: each member sees their boards.
+connect alice /
+dom alice
+connect bob /
+dom bob
+
+# An offset without a limit.
+action alice Rest {"board":"a","skip":1}
+reply alice
+
+# A delete that cascades to cards and, through them, to comments.
+mutate bob DeleteBoard {"board":"a"}
+mutate alice DeleteBoard {"board":"a"}
+dom alice
