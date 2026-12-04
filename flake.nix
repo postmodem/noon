@@ -41,6 +41,8 @@
           ./proofs
           ./src/order_key.rs
           ./runtime/core.mjs
+          ./examples/screenplay.lean
+          ./tests/lean
         ];
       };
 
@@ -115,6 +117,22 @@
           '';
           postInstall = "";
           meta.mainProgram = "noon-suite";
+        };
+
+      unitFor =
+        pkgs:
+        (noonFor pkgs).overrideAttrs {
+          pname = "noon-unit";
+          buildPhase = ''
+            cargo test --offline --release --no-run --bin noon
+          '';
+          doCheck = false;
+          installPhase = ''
+            install -D "$(find target/release/deps -name 'noon-*' -type f -executable)" \
+              $out/bin/noon-unit
+          '';
+          postInstall = "";
+          meta.mainProgram = "noon-unit";
         };
 
       suiteTestsFor =
@@ -303,6 +321,20 @@
                   echo "proofs: the meaning differential did not finish on the example" >&2
                   exit 1
                 fi
+
+                mkdir -p $TMPDIR/meaning
+                for cert in ../examples/screenplay.lean ../tests/lean/*.lean; do
+                  name=$(basename "$cert" .lean)
+                  dbs=1000
+                  if [ "$name" = screenplay ]; then dbs=10000; fi
+                  bash Diff/meaning/dump.sh "$cert" $TMPDIR/meaning/$name.dump
+                  .lake/build/bin/meaning-diff $TMPDIR/meaning/$name.dump $dbs > $TMPDIR/meaning/$name.jsonl
+                done
+                (
+                  cd ${src}
+                  NOON_MEANING_DIR=$TMPDIR/meaning NOON_NODE=${lib.getExe pkgs.nodejs_22} \
+                    ${lib.getExe (unitFor pkgs)} --exact emit::oracle::tests::v08_meaning_differential --nocapture
+                )
 
                 touch $out
               '';

@@ -92,6 +92,17 @@ function __srvQueryRows(__host, sql, params, tableName) {
 }
 "#;
 
+/// The general definition of a question by SQL table name, for the meaning
+/// differential: `own` asks the table's own rules only. `undefined` when the
+/// table has no general definition here (a `server` table).
+const MEANING_JS: &str = r#"export function meaning(host, viewer, sqlTable, action, own, row) {
+  const name = tableNames[sqlTable];
+  const f = (own ? __OWN : __POLICY)[name];
+  if (f === undefined) return undefined;
+  return f(__raw(host), viewer, action, row);
+}
+"#;
+
 const HOOKS_JS: &str = r#"function __raw(h) {
   return Object.create(h, { sql: { value: h.sql.raw } });
 }
@@ -387,7 +398,18 @@ impl<'a> JsEmitter<'a> {
                 sql_table_name(n)
             ));
         }
+        body.push_str("};\n");
+        body.push_str("export const tableNames = {\n");
+        for &t in &tables {
+            let n = tir.table_name(t);
+            body.push_str(&format!("  {:?}: {n:?},\n", sql_table_name(n)));
+        }
+        for i in 0..tir.tags.len() {
+            let n = &tir.tags[i].name;
+            body.push_str(&format!("  {:?}: {n:?},\n", sql_table_name(n)));
+        }
         body.push_str("};\n\n");
+        body.push_str(MEANING_JS);
         body.push_str(HOOKS_JS);
         body.push_str(DERIVE_STEP_JS);
         body.push_str(&self.emit_nir_helpers());
@@ -581,6 +603,153 @@ mod tests {
         let migs = crate::migrate::load_and_verify_migrations(&mut sources, path, migrations, &tir)
             .unwrap_or_else(|_| panic!("migrations of `{}`", path.display()));
         (tir, rir, vir, nir, migs)
+    }
+
+    /// Reads the JSON Lines of the Lean `meaning-diff` executable and asks
+    /// the oracle's general definition every question it answered, on the
+    /// same database and viewers: `node SCRIPT BUNDLE_DIR JSONL`.
+    const MEANING_DIFF_JS: &str = r#"import { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const [bundle, jsonl] = process.argv.slice(2);
+const oracle = await import(pathToFileURL(path.resolve(bundle, "oracle.mjs")).href);
+const schema = fs.readFileSync(path.join(bundle, "schema.sql"), "utf8");
+const lines = fs.readFileSync(jsonl, "utf8").split("\n").filter((l) => l.length > 0);
+const head = JSON.parse(lines[0]);
+if (head.consts.length > 0 && head.questions.some((q) => !q.skipped)) {
+  process.stderr.write("meaning: programs with constants need their values passed as CONSTS\n");
+  process.exit(2);
+}
+const tables = new Map(head.tables.map((t) => [t.name, t]));
+const rowTable = (t) => (tables.get(t).kind === "tag" ? tables.get(t).parent : t);
+let databases = 0, decisions = 0, unanswered = 0;
+for (const line of lines.slice(1)) {
+  const rec = JSON.parse(line);
+  if (rec.done) {
+    if (rec.databases !== databases) throw new Error(`expected ${rec.databases} databases, read ${databases}`);
+    break;
+  }
+  databases += 1;
+  const db = new DatabaseSync(":memory:");
+  db.exec(schema);
+  db.exec("PRAGMA foreign_keys = OFF");
+  for (const t of head.tables) {
+    for (const row of rec.db[t.name] ?? []) {
+      const cols = Object.keys(row);
+      const kinds = new Map(t.cols.map((c) => [c.name, c.kind]));
+      const vals = cols.map((c) => {
+        const v = row[c];
+        if (v === null) return null;
+        const k = kinds.get(c);
+        if (k === "bool") return v ? 1n : 0n;
+        if (k === "int") return BigInt(v);
+        return v;
+      });
+      db.prepare(`INSERT INTO ${t.name}(${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...vals);
+    }
+  }
+  const raw = {
+    get(q, p = []) { const r = db.prepare(q).get(...p); return r === undefined ? null : r; },
+    all(q, p = []) { return db.prepare(q).all(...p); },
+  };
+  const host = { sql: { raw } };
+  const norm = (t, r) => {
+    const out = { ...r, __noon_table: oracle.tableNames[t] };
+    for (const c of tables.get(t).cols) {
+      if (c.kind === "bool" && out[c.name] !== null && out[c.name] !== undefined) out[c.name] = Boolean(out[c.name]);
+    }
+    return out;
+  };
+  const rowsOf = (t) => db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all().map((r) => norm(t, r));
+  const viewers = rec.viewers.map((id) => {
+    if (id === null) return null;
+    const u = db.prepare(`SELECT * FROM ${head.auth} WHERE id = ?`).get(id);
+    return { id, user: norm(head.auth, u) };
+  });
+  head.questions.forEach((q, qi) => {
+    const ans = rec.answers[qi];
+    if (ans === null) return;
+    const subjects = rowsOf(rowTable(q.table));
+    rec.viewers.forEach((vid, vi) => {
+      subjects.forEach((r, ri) => {
+        const got = oracle.meaning(host, viewers[vi], q.table, q.action, q.own, r);
+        if (got === undefined) { unanswered += 1; return; }
+        decisions += 1;
+        const want = ans[vi][ri] === "1";
+        if (got !== want) {
+          process.stderr.write(`meaning: ${q.table}.${q.action}${q.own ? " (own)" : ""} disagrees on database ${databases}, viewer ${vid}, row ${r.id ?? r.entity_id}: lean ${want}, oracle ${got}\n${line}\n`);
+          process.exit(1);
+        }
+      });
+    });
+  });
+  db.close();
+}
+process.stdout.write(`meaning: ${databases} databases, ${decisions} decisions agree, ${unanswered} without a general definition\n`);
+"#;
+
+    /// The meaning differential (Spec 0008 §5.4), oracle side: with
+    /// `NOON_MEANING_DIR` holding `NAME.jsonl` from `meaning-diff` for golden
+    /// programs, every answer of the Lean `meaning` equals the oracle's.
+    /// Without it the test has nothing to compare and passes.
+    #[test]
+    fn v08_meaning_differential() {
+        let Ok(dir) = std::env::var("NOON_MEANING_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        // Relative to the working directory: the crate root under `cargo test`,
+        // the source tree in `checks.proofs`.
+        let root = Path::new(".");
+        let base = std::env::temp_dir().join(format!("noon_meaning_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let script = base.join("meaning.mjs");
+        std::fs::write(&script, MEANING_DIFF_JS).unwrap();
+        let node = std::env::var("NOON_NODE").unwrap_or_else(|_| "node".into());
+        let mut compared = 0;
+        for d in ["examples", "tests/drive", "tests/plan"] {
+            let mut ps: Vec<PathBuf> = std::fs::read_dir(root.join(d))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "noon"))
+                .collect();
+            ps.sort();
+            for p in ps {
+                let name = p.file_stem().unwrap().to_string_lossy().into_owned();
+                let jsonl = dir.join(format!("{name}.jsonl"));
+                if !jsonl.exists() {
+                    continue;
+                }
+                let out_dir = base.join(&name);
+                let (tir, rir, vir, nir, migs) = compile(&p, None);
+                super::super::emit_oracle_bundle(&tir, &rir, &vir, &nir, migs.as_ref(), &out_dir)
+                    .unwrap();
+                let out = std::process::Command::new(&node)
+                    .arg("--disable-warning=ExperimentalWarning")
+                    .arg(&script)
+                    .arg(&out_dir)
+                    .arg(&jsonl)
+                    .env_remove("LD_LIBRARY_PATH")
+                    .output()
+                    .expect("run node");
+                assert!(
+                    out.status.success(),
+                    "`{name}`: {}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                eprint!("{name}: {}", String::from_utf8_lossy(&out.stdout));
+                compared += 1;
+            }
+        }
+        assert!(
+            compared > 0,
+            "no meaning-diff output in `{}`",
+            dir.display()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// Every drive program and script runs with each SQL policy decision

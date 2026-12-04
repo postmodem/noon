@@ -71,6 +71,21 @@ suites run via `cargo test` and `nix flake check`.
   canonical CSS emission for `Color::Transparent`, `Color::Inherit`,
   `text_align:`, `font_size:`, `FontSize::Inherit`, `Size::Fill`/`Hug`, and
   `Paper::Letter`.
+- **Certificate goldens (`examples/screenplay.lean`, `tests/lean/NAME.lean`):**
+  `v08_certificate_goldens` compares `noon emit-lean` of every example, drive,
+  and plan program byte for byte (`UPDATE_EXPECT=1` rewrites them; `cargo test`
+  needs no Lean). `v08_certificate_is_source_only` emits the screenplay
+  certificate from two working directories with different `HOME`, `USER`, and
+  `TMPDIR`. Unit tests in `src/emit/lean.rs` tie each certificate to its
+  bundle (`v08_certificate_matches_bundle`, `v08_statement_shapes`), its route
+  loads (`v08_route_statements_match_plan`), `noon plan`'s reveal points
+  (`v08_reveal_points_match_certificate`), the runtime tables
+  (`v08_runtime_tables_fixed`), its row-by-row questions
+  (`v08_question_coverage`), and list which golden uses each form
+  (`v08_form_coverage`). `emit::oracle::tests::v08_meaning_differential`
+  compares the Lean `meaning` (the JSON Lines of `meaning-diff` in
+  `NOON_MEANING_DIR`) with the oracle's general definition; `checks.proofs`
+  runs it on every certificate golden.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both
