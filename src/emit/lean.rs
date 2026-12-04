@@ -1794,6 +1794,14 @@ mod tests {
             let viewer_wire = &b.plan.viewer_wire;
             for r in &b.rir.routes {
                 let stmts = route_statements(&b.plan, &r.path);
+                if b.tir.auth_user.is_some() {
+                    assert!(
+                        matches!(b.plan.entries[stmts[0]].stmt, Stmt::Viewer(_)),
+                        "{} {}: the load does not start with the viewer statement",
+                        b.name,
+                        r.path
+                    );
+                }
                 let texts: Vec<&String> = stmts.iter().map(|&i| &b.plan.stmts[i]).collect();
                 // Every slice statement the plan prints is in the load.
                 for s in &r.slices {
