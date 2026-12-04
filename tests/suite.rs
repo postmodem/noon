@@ -468,6 +468,31 @@ fn live_http_server_smoke() {
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
+    reader.read_line(&mut line).expect("read start-up line");
+    let manifest_dir = std::env::temp_dir().join(format!("noon_manifest_{}", std::process::id()));
+    let built = Command::new(noon_bin())
+        .args(["build", "examples/screenplay.noon", "-o"])
+        .arg(&manifest_dir)
+        .output()
+        .expect("run noon build");
+    assert!(built.status.success());
+    let manifest = std::fs::read_to_string(manifest_dir.join("manifest.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&manifest_dir);
+    let field = |k: &str| {
+        let i = manifest.find(&format!("\"{k}\":\"")).unwrap() + k.len() + 4;
+        manifest[i..i + manifest[i..].find('"').unwrap()].to_string()
+    };
+    assert!(manifest.starts_with("{\"noon\":\"") && manifest.ends_with("\"}\n"));
+    assert_eq!(
+        line,
+        format!(
+            "schema_version {}, stmt_table_sha256 {}\n",
+            field("schema_version"),
+            field("stmt_table_sha256")
+        ),
+        "the start-up line names the manifest's values"
+    );
+    line.clear();
     reader.read_line(&mut line).expect("read listening line");
     let base_url = line
         .trim()
@@ -2604,6 +2629,9 @@ db.close();
     {
         let mut reader = BufReader::new(srv.stdout.take().unwrap());
         let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("schema_version "), "{line}");
+        line.clear();
         reader.read_line(&mut line).unwrap();
         assert!(line.starts_with("listening "), "{line}");
     }
@@ -7882,6 +7910,9 @@ fn v07_noon_run_leaves_no_orphan_server() {
         .expect("spawn noon run");
     let mut reader = BufReader::new(child.stdout.take().unwrap());
     let mut line = String::new();
+    reader.read_line(&mut line).expect("read start-up line");
+    assert!(line.starts_with("schema_version "), "{line}");
+    line.clear();
     reader.read_line(&mut line).expect("read listening line");
     assert!(
         line.starts_with("listening "),

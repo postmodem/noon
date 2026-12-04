@@ -86,6 +86,25 @@ suites run via `cargo test` and `nix flake check`.
   compares the Lean `meaning` (the JSON Lines of `meaning-diff` in
   `NOON_MEANING_DIR`) with the oracle's general definition; `checks.proofs`
   runs it on every certificate golden.
+- **`noon prove` (`examples/screenplay.prove`):** `checks.proofs` runs
+  `nix run .#prove`'s program on the screenplay and compares the report byte
+  for byte, checks `--json` is one object with the six keys, and checks that a
+  prebuilt prelude whose recorded source hash differs is not used (one line on
+  standard error, same report). `v08_prove_toolchain_and_failures` (no Lean)
+  checks exit 2 and the version message for a missing toolchain and for
+  another Lean version, and exit 1 with the `explain` line and Lean's first
+  error, paths relative to the temporary project, which is removed, for a
+  certificate that does not check (a fake toolchain).
+  `v08_embedded_prelude_matches_disk` checks the embedded prelude equals
+  `proofs/lakefile.toml`, `proofs/Noon.lean`, and `proofs/Noon/`.
+- **Certificate mutants:** `emit::lean::tests::v08_certificate_mutants` writes
+  the text-level mutants of §5.2 (to `NOON_MUTANTS_DIR`) and
+  `tools/cert-mutants.sh` checks in `checks.proofs` that Lean rejects each,
+  at the `certify` item meant for it: `IS NOT` as `!=` in a nullable `forbid`,
+  a dropped `forbid`, a viewer comparison on another column, a widened join
+  index, a one-byte text edit, a DDL with an extra `UNIQUE`, a route
+  projecting a `server` column, a route omitting a revealed column, and a
+  JavaScript decision with `===` as `!==` or without its viewer guard.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both

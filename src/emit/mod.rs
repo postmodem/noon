@@ -70,7 +70,7 @@ pub fn emit_bundle(
 
     let client_js = build_client_mjs(tir, rir, nir);
     let assets = asset_paths_js(&client_js, &vir.css);
-    let server_js = build_server(tir, rir, nir, migrations, &assets, &|_| {}).0;
+    let (server_js, plan) = build_server(tir, rir, nir, migrations, &assets, &|_| {});
     let run_js = build_run_entry_mjs();
     let drive_js = build_drive_entry_mjs();
     let seed_js = build_seed_entry_mjs();
@@ -89,6 +89,7 @@ pub fn emit_bundle(
     write_file(out_dir, "drive_entry.mjs", &drive_js)?;
     write_file(out_dir, "seed_entry.mjs", &seed_js)?;
     write_file(out_dir, "migrate_entry.mjs", &migrate_js)?;
+    write_file(out_dir, "manifest.json", &manifest_json(rir, &plan.stmts))?;
     Ok(())
 }
 
@@ -479,8 +480,27 @@ try {
   process.exit(1);
 }
 
+// The values a certificate's header and `manifest.json` carry.
+const { createHash } = await import("node:crypto");
+const stmtTableSha256 = createHash("sha256")
+  .update(app.__STMTS.map((s) => `${s}\n`).join(""), "utf8")
+  .digest("hex");
+process.stdout.write(`schema_version ${app.schemaVersion}, stmt_table_sha256 ${stmtTableSha256}\n`);
+
 startHttpServer(app, host, assets, port, { secureCookies });
 "#
+}
+
+/// `manifest.json`: the compiler version, `schema_version`, and
+/// `stmt_table_sha256` (the SHA-256 of the statement texts in id order, each
+/// followed by `\n`), in that order, then a newline.
+fn manifest_json(rir: &RirProgram, stmts: &[String]) -> String {
+    format!(
+        "{{\"noon\":{},\"schema_version\":{},\"stmt_table_sha256\":{}}}\n",
+        crate::nir_interp::json_string(env!("CARGO_PKG_VERSION")),
+        crate::nir_interp::json_string(&rir.schema_version),
+        crate::nir_interp::json_string(&lean::stmt_table_sha256(stmts))
+    )
 }
 
 fn build_seed_entry_mjs() -> String {

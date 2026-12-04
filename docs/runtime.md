@@ -46,6 +46,19 @@ policies, queries, and seeds.
   constructor (`__row_<Table>`) with fixed fields in declaration order; no
   emitted code spreads a driver row or reads one by column name. Snapshot rows
   keep their wire shape.
+- `stmt_table_sha256` is the SHA-256 of the statement texts in id order, each
+  followed by `\n`, as UTF-8. `noon build` writes `manifest.json` to the
+  bundle: one JSON object with keys `noon` (the compiler version),
+  `schema_version`, and `stmt_table_sha256`, in that order, followed by a
+  newline. The program's certificate header and `noon prove`'s report carry
+  the same values, so matching hashes bind a certificate to a bundle's
+  statements (not to the JavaScript that decides how they are used).
+- `noon run` prints `schema_version <v>, stmt_table_sha256 <h>` as its first
+  line at start-up, before `listening …`, so an operator can match a running
+  server to a certificate.
+- `node:sqlite` binds every JavaScript number as `REAL`: `Int`, `Bool`, and
+  `Instant` arguments reach SQLite as `REAL` values equal to the integer and
+  compare numerically with `INTEGER` columns.
 - `run.mjs`, `drive_entry.mjs`, `seed_entry.mjs`, and `migrate_entry.mjs`
   check `process.versions.node` before loading anything else and refuse Node
   older than 22.16:
