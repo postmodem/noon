@@ -1,4 +1,4 @@
-# 0008 — Media, forms, dialogs, tables, keyboard shortcuts, and DOM event parity
+# 0009 — Media, forms, dialogs, tables, keyboard shortcuts, and DOM event parity
 
 - **Status:** draft
 - **Depends on:** `0006-modules-queries-and-stdlib.md`
@@ -731,7 +731,7 @@ count of compile-time built-in names grows from 17 to 22.
 
 ## 12. Foundational choices vs. deferrable features
 
-### Foundational choices (locked in by Spec 0008)
+### Foundational choices (locked in by Spec 0009)
 
 1. **`href:` vs. `to:` on `Link`**, with one safe-URL grammar shared by
    compiler and runtime, and inert placeholders for failing dynamic URLs.
@@ -750,7 +750,7 @@ count of compile-time built-in names grows from 17 to 22.
 7. **Exact HTML parent-child and phrasing-content rules** for tables, lists,
    text elements, and `Select`.
 
-### Deferrable features (not in Spec 0008)
+### Deferrable features (not in Spec 0009)
 
 - `srcset`/`sizes`, `decoding:`, `fetchpriority:`, `Picture`/`Source`, and
   `data:` images.
@@ -812,12 +812,12 @@ count of compile-time built-in names grows from 17 to 22.
    `select` drive command, dialog identity, mounting and `showModal()`, close
    requests with activation, focus save and restore, topmost-dialog
    inertness, and `SimDOM` modal APIs.
-4. **Slice 4 — `KeyBind`, docs, and release (`0.8.0`):** the `Key` enum,
+4. **Slice 4 — `KeyBind`, docs, and release (`0.9.0`):** the `Key` enum,
    `KeyBind` checks and scopes, document `keydown` dispatch, keyboard default
    actions, the `key` drive command and its output, `noon plan` key listing,
    `tests/fail/v07_*`, `tests/plan/v07_*`, `tests/drive/v07_*`, updates to
    `docs/language.md`, `docs/runtime.md`, `docs/testing.md`,
-   `tests/COVERAGE.md`, and `README.md`, and the version bump to `0.8.0`.
+   `tests/COVERAGE.md`, and `README.md`, and the version bump to `0.9.0`.
 
 ---
 

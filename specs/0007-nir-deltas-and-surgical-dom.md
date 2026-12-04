@@ -1156,7 +1156,7 @@ Each view lowers (Section 1.2 item 7) to a template with these slot kinds:
   internal `Link` click is handled by the delegated `click` listener and
   becomes a `navigate` when the queue is not empty. Requests still queued
   when the page unloads for any other reason are lost; persisting them is
-  the offline outbox of Spec 0013.
+  the offline outbox of Spec 0014.
 - **Frames.** A reply's frames are applied when the reply arrives if the
   queue is otherwise empty; if more requests are queued, its frames are held
   and every held frame set is applied, in arrival order, in one batch when
@@ -1200,7 +1200,7 @@ Each view lowers (Section 1.2 item 7) to a template with these slot kinds:
   drive `focus` command dispatches `focus` and then `focusin`. This walk is
   the minimum delegation needs; capture, `stopPropagation`, microtask
   checkpoints between listeners, `activeElement`, and focusability rules are
-  Spec 0008's.
+  Spec 0009's.
 - A drive input command (`click`, `input`, `focus`, `submit`) runs the
   dispatch until every handler has either finished or is suspended on a
   `call` reply. The client's queue is served whenever every handler is
@@ -1387,26 +1387,26 @@ It prints one JSON object. It is not part of `cargo test` or
 ### Deferrable features (not in Spec 0007)
 
 - Stage 2 push of frames to other viewers, shared slice instances, and keyed
-  read revocation (Spec 0012).
+  read revocation (Spec 0013).
 - Optimistic local apply and rebase, IndexedDB persistence, and offline
-  queues (Spec 0013).
+  queues (Spec 0014).
 - Windowed route slices with `LIMIT`/`OFFSET` pushed into route SQL and window
-  maintenance (Spec 0012).
+  maintenance (Spec 0013).
 - N reader workers and a group-commit writer; a native server backend
-  (Spec 0015+).
+  (Spec 0016+).
 - An explicit style property for containment (`content-visibility`).
 - Per-route client modules, route-level omission of the client module for
   routes with no handlers, streaming SSR, Early Hints, and compression
   dictionaries.
 - Budgets that fail a build when a statement count exceeds a declared limit.
 - `noon drive` long-lived daemon, world snapshot and fork, and multi-seed
-  runs (Spec 0011).
+  runs (Spec 0012).
 
 ---
 
 ## 10. What this must not preclude
 
-1. **Stage 2 live sync (Spec 0012).** The routing functions are pure,
+1. **Stage 2 live sync (Spec 0013).** The routing functions are pure,
    per-table, and keyed by instance key, so the same functions route a
    committed change to every subscribed `(slice, key)` instance; frames are
    viewer-independent for `keyed` slices, so one encoding serves N sockets.
@@ -1415,10 +1415,10 @@ It prints one JSON object. It is not part of `cargo test` or
    prints them. `read-revocation deps` lists the tables whose writes can
    revoke access, ready to refine into key paths. Frames rely on the receiver
    holding every earlier frame, so a subscriber that missed frames loads a
-   snapshot; per-instance sequence numbers for resuming belong to Spec 0012.
+   snapshot; per-instance sequence numbers for resuming belong to Spec 0013.
    `hold`/`release` is the start of a steppable delivery queue. Transport
    stays behind `Host.net`.
-2. **Stage 3 local-first (Spec 0013).** The client request queue is the
+2. **Stage 3 local-first (Spec 0014).** The client request queue is the
    outbox an offline queue persists; frames are the confirmed changes a
    rebase applies to the confirmed base; mutation bodies are NIR functions a
    client can run against its store with the handler instant; mutation
@@ -1431,7 +1431,7 @@ It prints one JSON object. It is not part of `cargo test` or
    loads are read-only transactions that any reader connection can serve;
    session renewal, the one write a route load makes, runs on the writer.
    Nothing assumes one process or one global connection.
-4. **A native server backend (Spec 0015+).** NIR names exact operations with
+4. **A native server backend (Spec 0016+).** NIR names exact operations with
    no JS semantics; rows are positional; the wire bytes, number text, case
    tables, argument validation, and HTML escaping are defined independently
    of Node; SQL is static; and the interpreter, the general policy
@@ -1439,14 +1439,14 @@ It prints one JSON object. It is not part of `cargo test` or
    second emitter is tested against. `noon drive` talks to the server
    through the same request handler shape, so it can target an external
    server over HTTP.
-5. **Spec 0008's DOM event and focus model.** `SimDOM` keeps node identity
-   and a bubbling walk with `currentTarget`, onto which Spec 0008 adds
+5. **Spec 0009's DOM event and focus model.** `SimDOM` keeps node identity
+   and a bubbling walk with `currentTarget`, onto which Spec 0009 adds
    capture, `stopPropagation`, microtask checkpoints, `activeElement`, and
    focusability; delegated listeners on the route root are compatible with
    WHATWG dispatch order. With no render-then-restore, focus behavior in
-   0008 is defined by the focus model alone. The drive step rule of Section
+   0009 is defined by the focus model alone. The drive step rule of Section
    6.8 (dispatch runs until every handler finishes or waits on a `call`
-   reply, and the queue is served in between) is the rule 0008's request
+   reply, and the queue is served in between) is the rule 0009's request
    FIFO builds on. Element behaviors that move focus on purpose, such as a
    modal dialog opening and returning focus on close, stay free to call
    `focus()`; only updates never do.
