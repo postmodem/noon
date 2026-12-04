@@ -276,6 +276,15 @@ impl<'a> JsEmitter<'a> {
         }
     }
 
+    /// Records that the code being printed may run the general definition
+    /// of `table`'s policy (its policy statements) once.
+    pub fn count_policy_call(&mut self, table: &str) {
+        self.cf_node(CountNode::Alt(vec![
+            CountNode::Seq(Vec::new()),
+            CountNode::Call(OwnerKind::Policy, table.to_string()),
+        ]));
+    }
+
     /// Whether `e` is the viewer's row (`Viewer.current`'s payload).
     pub fn is_viewer_row(&self, e: &Expr) -> bool {
         let Some(tx) = self.tx.as_ref() else {
@@ -446,6 +455,20 @@ impl<'a> JsEmitter<'a> {
                     || (whole && !server.contains(&c.as_str()))
             })
             .collect()
+    }
+
+    /// The auth table, when the viewer load decides its read policy with the
+    /// general definition.
+    pub fn viewer_policy(&self) -> Option<String> {
+        let u = self.tir.auth_user?;
+        let t = TableRef::Entity(u);
+        let mut tr = Translator::new(self.tir);
+        if tr.question(t, PolicyAction::Read).is_some()
+            || tr.own_mixed(t, PolicyAction::Read).is_some()
+        {
+            return None;
+        }
+        Some(self.tir.entities[u].name.clone())
     }
 
     /// The viewer columns sent to the client: `viewer_cols` without `server`
@@ -632,6 +655,7 @@ impl<'a> JsEmitter<'a> {
                     );
                 }
                 let get = self.get_row_js(t, &format!("matched.params[{p:?}]"));
+                self.count_policy_call(&name);
                 format!(
                     "{ind}const __param_{p} = {get};\n{ind}if (__param_{p} === null || !policy_{name}(__host, __viewer, \"read\", __param_{p})) {fail}\n"
                 )
@@ -723,6 +747,7 @@ impl<'a> JsEmitter<'a> {
                     );
                 }
                 let get = self.get_row_js(t, id_js);
+                self.count_policy_call(&name);
                 format!(
                     "{ind}const __scId = idOf({id_js});\n{ind}const __scRow = {get};\n{ind}const __scOk = __scRow !== null && policy_{name}(__host, __viewer, \"read\", __scRow);\n"
                 )
@@ -1686,8 +1711,9 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// The general row-at-a-time decision of `action` on row `row_js` of `t`.
-    fn general_js(&self, t: TableRef, action: PolicyAction, row_js: &str) -> String {
-        let name = self.tir.table_name(t);
+    fn general_js(&mut self, t: TableRef, action: PolicyAction, row_js: &str) -> String {
+        let name = self.tir.table_name(t).to_string();
+        self.count_policy_call(&name);
         let a = action_name(action);
         match t {
             TableRef::Tag(_) | TableRef::Component(_) => {
@@ -2621,10 +2647,13 @@ impl<'a> JsEmitter<'a> {
                         Some(js) => js,
                         None => match self.own_q(table, action) {
                             Some(q) => self.image_check_js(table, action, Some(q), &cur),
-                            None => format!(
-                                "policy_{tname}(__host, __viewer, {:?}, {cur}.id, {cur})",
-                                action_name(action)
-                            ),
+                            None => {
+                                self.count_policy_call(&tname);
+                                format!(
+                                    "policy_{tname}(__host, __viewer, {:?}, {cur}.id, {cur})",
+                                    action_name(action)
+                                )
+                            }
                         },
                     };
                     out.push_str(&format!("{p}if (!({c})) throw new __NoonDenied();\n"));
@@ -2690,6 +2719,7 @@ impl<'a> JsEmitter<'a> {
                         }
                     }
                     if mutation {
+                        self.count_policy_call(&tname);
                         out.push_str(&format!(
                             "{p}const __existing = {existing};\n{p}if (!policy_{tname}(__host, __viewer, __existing ? \"update\" : \"insert\", {cur}.id, {{ {} }})) throw new __NoonDenied();\n",
                             obj.join(", ")
@@ -2714,6 +2744,7 @@ impl<'a> JsEmitter<'a> {
                     let sql = format!("DELETE FROM {tsql} WHERE entity_id = ?");
                     let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
                     if mutation {
+                        self.count_policy_call(&tname);
                         out.push_str(&format!(
                             "{p}const __existing = {existing};\n{p}if (__existing !== null) {{\n{p}  if (!policy_{tname}(__host, __viewer, \"delete\", {cur}.id, __existing)) throw new __NoonDenied();\n{p}  {run};\n{p}}}\n"
                         ));

@@ -215,6 +215,7 @@ fn build_server(
     let mut plan = reg.plan();
     plan.viewer_cols = js.viewer_cols();
     plan.viewer_wire = js.viewer_wire();
+    plan.viewer_policy = js.viewer_policy();
     out.push_str(js.emit_case_table());
     out.push_str("export const __STMTS = [\n");
     for t in &texts {

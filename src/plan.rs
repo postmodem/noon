@@ -97,7 +97,7 @@ pub fn format_plan(
             }
             let func = &nir.functions[nir.action_fns[&idx]];
             let part = |p| server.count_part(OwnerKind::ServerAction, &action.name, p);
-            let viewer = CountForm::stmts(usize::from(has_auth));
+            let viewer = server.viewer_form(has_auth);
             let total = viewer.clone().then(part(CountPart::Total));
             let parts = [
                 ("viewer", viewer),
@@ -141,7 +141,7 @@ pub fn format_plan(
             }
             let mut parts = Vec::new();
             if has_auth {
-                parts.push(("viewer", CountForm::stmts(1)));
+                parts.push(("viewer", server.viewer_form(true)));
             }
             parts.push(("envelope", CountForm::stmts(6)));
             parts.push(("body", server.count(OwnerKind::Mutation, &m.name)));
@@ -184,7 +184,7 @@ pub fn format_plan(
         let slices_form = server.count_tree(&CountNode::Seq(nodes[n_guards..].to_vec()));
         let mut parts = Vec::new();
         if has_auth {
-            parts.push(("viewer", CountForm::stmts(1)));
+            parts.push(("viewer", server.viewer_form(true)));
         }
         let redirected =
             has_auth && gate.is_some_and(|g| g.kind == RouteAuthGateKind::Authenticated);
@@ -593,6 +593,27 @@ fn write_entry_details(
             out.push_str(&format!("      {}. {}\n", i + 1, server.stmts[*id]));
         }
     }
+    if let Some(tree) = server.tree(kind, name) {
+        let mut policies = Vec::new();
+        policy_calls(tree, &mut policies);
+        if !policies.is_empty() {
+            let mut ids: Vec<usize> = Vec::new();
+            for p in &policies {
+                for id in node_statements(server, &CountNode::Call(OwnerKind::Policy, p.clone())) {
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+            out.push_str(&format!(
+                "    policy statements (row by row): {}\n",
+                policies.join(", ")
+            ));
+            for id in ids {
+                out.push_str(&format!("      sql: {}\n", server.stmts[id]));
+            }
+        }
+    }
     let args: Vec<String> = params
         .iter()
         .map(|(n, ty)| format!("{n}: {}", wire_ty(tir, ty)))
@@ -785,5 +806,26 @@ fn summarize_action_policy(tir: &TirProgram, action_idx: usize) -> String {
         "deny".into()
     } else {
         parts.join(", ")
+    }
+}
+
+/// The policies whose general definition a count tree calls directly, in
+/// order of first appearance.
+fn policy_calls(n: &CountNode, out: &mut Vec<String>) {
+    match n {
+        CountNode::Seq(xs) | CountNode::Alt(xs) => {
+            for x in xs {
+                policy_calls(x, out);
+            }
+        }
+        CountNode::LoopParam(_, b) | CountNode::LoopUnbounded(_, b) | CountNode::Body(b) => {
+            policy_calls(b, out)
+        }
+        CountNode::Call(OwnerKind::Policy, name) => {
+            if !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        _ => {}
     }
 }

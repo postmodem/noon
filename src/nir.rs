@@ -1024,6 +1024,9 @@ pub struct ServerPlan {
     /// The viewer columns sent to the client (`viewer_cols` without
     /// `server` columns).
     pub viewer_wire: Vec<String>,
+    /// The auth table whose read policy the viewer load decides with the
+    /// general definition (its policy statements run once per load).
+    pub viewer_policy: Option<String>,
     /// Loop spans printed as `file:line:col` (filled by `locate`).
     pub locs: Vec<(Span, String)>,
 }
@@ -1192,6 +1195,20 @@ impl ServerPlan {
         match self.tree(kind, name) {
             Some(t) => self.total(t, part, &mut Vec::new()),
             None => CountForm::stmts(0),
+        }
+    }
+
+    /// The statements of the viewer load: the viewer statement, and the
+    /// auth table's policy statements when its read policy is decided row
+    /// by row.
+    pub fn viewer_form(&self, has_auth: bool) -> CountForm {
+        let base = CountForm::stmts(usize::from(has_auth));
+        match (&self.viewer_policy, has_auth) {
+            (Some(u), true) => base.then(self.count_tree(&CountNode::Alt(vec![
+                CountNode::Seq(Vec::new()),
+                CountNode::Call(OwnerKind::Policy, u.clone()),
+            ]))),
+            _ => base,
         }
     }
 
