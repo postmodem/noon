@@ -4,7 +4,7 @@ auth: User (noon_sessions)
 viewer wire: [id, handle]
 statement table: 29 statements
 
-server actions (8):
+server actions (10):
   - CheckHandle(handle: String) -> Bool (policy: Public)
     reveals [User.banned]
     statements: 2 (viewer 1, body 1)
@@ -17,6 +17,21 @@ server actions (8):
     statements: 1 (viewer 1)
     body: none
     args wire: [password: String]
+    writes: none
+    routes: none
+  - CheckPhrase -> Bool (policy: Viewer) [Password]
+    reveals [User.note]
+    statements: 1 (viewer 1)
+    body: none
+    args wire: []
+    writes: none
+    routes: none
+  - Explain(handle: String) -> Result<Unit, String> (policy: Public)
+    reveals [User.note]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+    args wire: [handle: String]
     writes: none
     routes: none
   - Greeting(handle: String) -> String (policy: Public)
@@ -65,9 +80,12 @@ server actions (8):
     writes: none
     routes: none
 
-reveal points (9):
+reveal points (12):
   - server action CheckHandle: reveals [User.banned]
   - server action CheckPassword: Password.verify hash (User.password_hash)
+  - server action CheckPhrase: reveals [User.note]
+  - server action CheckPhrase: Password.verify hash (User.password_hash)
+  - server action Explain: reveals [User.note]
   - server action MyBucket: reveals [User.score]
   - server action MyNote: reveals [User.note]
   - server action Peek: reveals [User.password_hash]

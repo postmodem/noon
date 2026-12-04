@@ -106,6 +106,28 @@ policy MyNote
   allow Action::Call, for: Viewer
 end
 
+server action Explain(handle: String) -> Result<Unit, String>, reveals: [User.note]
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then Err("note: #{u.note}")
+  when None then Ok(Unit)
+  end
+end
+
+policy Explain
+  allow Action::Call, for: Public
+end
+
+server action CheckPhrase -> Bool, reveals: [User.note]
+  case Viewer.current
+  when Some(me) then Password.verify(me.note, Some(me.password_hash))
+  when None then false
+  end
+end
+
+policy CheckPhrase
+  allow Action::Call, for: Viewer
+end
+
 server action CheckHandle(handle: String) -> Bool, reveals: [User.banned]
   found = User.where do |u| u.handle == handle end.first
   case found

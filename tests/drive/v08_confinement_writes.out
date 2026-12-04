@@ -9,14 +9,24 @@ reply anon: {"status":"ok","value":true,"session_changed":true}
 action anon Enter -> ok
 reply anon: {"status":"ok","value":true}
 action bob Review -> ok
+action anon Moderate -> ok
+action anon Unpin -> ok
+action alice RecordVisit -> ok
+action bob RecordVisit -> ok
+action anon StopAtMuted -> ok
+action anon SkipStruck -> ok
 action alice Touch -> ok
 connect anon / -> ok
 dom anon:
   <main class="n0">
     <p>ban</p>
+    <p>bye bob</p>
     <p>from alice</p>
     <p>hello (pinned)</p>
+    <p>hi alice</p>
+    <p>hi bob</p>
     <p>note: tea</p>
     <p>strike 1</p>
     <p>strike 2</p>
+    <p>visit</p>
   </main>

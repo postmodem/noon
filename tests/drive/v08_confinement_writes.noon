@@ -81,6 +81,67 @@ policy PinIfMuted
   allow Action::Call, for: Public
 end
 
+server action Moderate(notice: Notice), reveals: [User.banned]
+  author = User.get!(notice.author.id)
+  notice.despawn if author.banned
+end
+
+policy Moderate
+  allow Action::Call, for: Public
+end
+
+server action Unpin(notice: Notice), reveals: [User.muted]
+  author = User.get!(notice.author.id)
+  notice.remove(Pinned) unless author.muted
+end
+
+policy Unpin
+  allow Action::Call, for: Public
+end
+
+server action RecordVisit, reveals: [User.banned]
+  me = case Viewer.current
+  when Some(u) then u
+  when None then return Unit
+  end
+  return Unit if me.banned
+  spawn Notice(id: Id.new, text: "visit", author: me)
+end
+
+policy RecordVisit
+  allow Action::Call, for: Viewer
+end
+
+server action StopAtMuted(names: [String], author: User), reveals: [User.muted]
+  names.each do |name|
+    spawn Notice(id: Id.new, text: "hi #{name}", author: author)
+    case User.where do |u| u.handle == name end.first
+    when Some(u)
+      break if u.muted
+    when None
+    end
+  end
+end
+
+policy StopAtMuted
+  allow Action::Call, for: Public
+end
+
+server action SkipStruck(names: [String], author: User), reveals: [User.strikes]
+  names.each do |name|
+    case User.where do |u| u.handle == name end.first
+    when Some(u)
+      next if u.strikes > 1
+    when None
+    end
+    spawn Notice(id: Id.new, text: "bye #{name}", author: author)
+  end
+end
+
+policy SkipStruck
+  allow Action::Call, for: Public
+end
+
 server action PostPerBan, reveals: [Ban]
   Ban.all.each do |b|
     spawn Notice(id: Id.new, text: "ban", author: b.user)

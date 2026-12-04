@@ -2,9 +2,9 @@ schema_version: ad77618dd938c6c6
 tables: 0 scopes, 4 entities, 0 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle]
-statement table: 32 statements
+statement table: 35 statements
 
-server actions (8):
+server actions (13):
   - CopyNote -> Unit (policy: Viewer)
     reveals [User.note]
     statements: at most 4 (viewer 1, transaction at most 2, body at most 1)
@@ -17,7 +17,7 @@ server actions (8):
         frame wire: [id, text, has_Pinned]
   - CountDown -> Unit (policy: Viewer)
     reveals [User.strikes]
-    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:98:5)
+    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:159:5)
     body:
       1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
     args wire: []
@@ -33,6 +33,19 @@ server actions (8):
     args wire: [handle: String]
     writes: none
     routes: none
+  - Moderate(notice: Notice) -> Unit (policy: Public)
+    reveals [User.banned]
+    statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
+      2. SELECT t.id, t.text, t.author FROM notice AS t WHERE t.id = ?
+      3. DELETE FROM notice WHERE id = ?
+      4. SELECT t.id, t.text, t.author, 1 AS read_ok FROM notice AS t WHERE t.id = ?
+    args wire: [notice: Id<Notice>]
+    writes: Notice (delete)
+    routes:
+      / slice 1 Notice + Pinned: keyed
+        frame wire: [id, text, has_Pinned]
   - PinIfMuted(notice: Notice) -> Unit (policy: Public)
     reveals [User.muted]
     statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
@@ -48,7 +61,7 @@ server actions (8):
         frame wire: [id, text, has_Pinned]
   - PostPerBan -> Unit (policy: Public)
     reveals [Ban]
-    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:85:3)
+    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:146:3)
     body:
       1. SELECT t.id, t.user FROM ban AS t ORDER BY t.id COLLATE BINARY ASC
       2. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
@@ -67,6 +80,16 @@ server actions (8):
     routes:
       / slice 1 Notice + Pinned: keyed
         frame wire: [id, text, has_Pinned]
+  - RecordVisit -> Unit (policy: Viewer)
+    reveals [User.banned]
+    statements: at most 4 (viewer 1, transaction at most 2, body at most 1)
+    body:
+      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+    args wire: []
+    writes: Notice (insert: text, author)
+    routes:
+      / slice 1 Notice + Pinned: keyed
+        frame wire: [id, text, has_Pinned]
   - Review(doc: Doc) -> Unit (policy: Viewer)
     reveals [User.banned]
     statements: at most 6 (viewer 1, transaction at most 2, body at most 3)
@@ -77,6 +100,30 @@ server actions (8):
     args wire: [doc: Id<Doc>]
     writes: Doc (update: touched_at, reviewed)
     routes: none
+  - SkipStruck(names: [String], author: User) -> Unit (policy: Public)
+    reveals [User.strikes]
+    statements: at most 2 + 4*len(names) (viewer 1, transaction at most 2*len(names), body at most 1 + 2*len(names))
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      2. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      3. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen, 1 AS read_ok FROM user AS t WHERE t.id = ?
+    args wire: [names: [String], author: Id<User>]
+    writes: Notice (insert: text, author)
+    routes:
+      / slice 1 Notice + Pinned: keyed
+        frame wire: [id, text, has_Pinned]
+  - StopAtMuted(names: [String], author: User) -> Unit (policy: Public)
+    reveals [User.muted]
+    statements: at most 2 + 4*len(names) (viewer 1, transaction at most 2*len(names), body at most 1 + 2*len(names))
+    body:
+      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      2. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      3. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen, 1 AS read_ok FROM user AS t WHERE t.id = ?
+    args wire: [names: [String], author: Id<User>]
+    writes: Notice (insert: text, author)
+    routes:
+      / slice 1 Notice + Pinned: keyed
+        frame wire: [id, text, has_Pinned]
   - Touch -> Unit (policy: Viewer)
     statements: at most 5 (viewer 1, transaction at most 2, body at most 2)
     body:
@@ -85,15 +132,33 @@ server actions (8):
     args wire: []
     writes: User (update: last_seen)
     routes: none
+  - Unpin(notice: Notice) -> Unit (policy: Public)
+    reveals [User.muted]
+    statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
+      2. SELECT t.id, t.text, t.author FROM notice AS t WHERE t.id = ?
+      3. DELETE FROM pinned WHERE entity_id = ?
+      4. SELECT t.id, t.text, t.author, 1 AS read_ok FROM notice AS t WHERE t.id = ?
+    args wire: [notice: Id<Notice>]
+    writes: Pinned (delete)
+    routes:
+      / slice 1 Notice + Pinned: keyed
+        frame wire: [id, text, has_Pinned]
 
-reveal points (7):
+reveal points (12):
   - server action CopyNote: reveals [User.note]
   - server action CountDown: reveals [User.strikes]
   - server action Enter: reveals [User.locked]
+  - server action Moderate: reveals [User.banned]
   - server action PinIfMuted: reveals [User.muted]
   - server action PostPerBan: reveals [Ban]
   - server action PostUnlessBanned: reveals [User.banned]
+  - server action RecordVisit: reveals [User.banned]
   - server action Review: reveals [User.banned]
+  - server action SkipStruck: reveals [User.strikes]
+  - server action StopAtMuted: reveals [User.muted]
+  - server action Unpin: reveals [User.muted]
 
 route / -> Board
   statements: 4 (viewer 1, transaction 2, slices 1)

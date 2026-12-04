@@ -16,6 +16,10 @@ action anon Peek {"handle":"carol"}
 reply anon
 action alice MyNote
 reply alice
+action anon Explain {"handle":"alice"}
+reply anon
+action alice CheckPhrase
+reply alice
 action anon CheckHandle {"handle":"alice"}
 reply anon
 action anon CheckHandle {"handle":"bob"}

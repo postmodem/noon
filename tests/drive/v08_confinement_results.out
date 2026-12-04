@@ -4,6 +4,10 @@ action anon Peek -> ok (Err)
 reply anon: {"status":"ok","value":{"__tag":"Err","value":"Missing"}}
 action alice MyNote -> ok
 reply alice: {"status":"ok","value":"likes tea"}
+action anon Explain -> ok (Err)
+reply anon: {"status":"ok","value":{"__tag":"Err","value":"note: likes tea"}}
+action alice CheckPhrase -> ok
+reply alice: {"status":"ok","value":false}
 action anon CheckHandle -> ok
 reply anon: {"status":"ok","value":true}
 action anon CheckHandle -> ok

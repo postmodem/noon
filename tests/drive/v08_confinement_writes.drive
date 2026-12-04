@@ -5,6 +5,7 @@ sql INSERT INTO user(id, handle, banned, strikes, muted, note, locked, last_seen
 sql INSERT INTO user(id, handle, banned, strikes, muted, note, locked, last_seen) VALUES ('u2', 'bob', 1, 0, 0, '', 1, '')
 sql INSERT INTO ban(id, user) VALUES ('b1', 'u2')
 sql INSERT INTO notice(id, text, author) VALUES ('n1', 'hello', 'u1')
+sql INSERT INTO notice(id, text, author) VALUES ('n2', 'spam', 'u2')
 sql INSERT INTO doc(id, title, touched_at, reviewed) VALUES ('d1', 'Plan', 1700000000000, 0)
 
 client anon as public
@@ -23,6 +24,12 @@ reply anon
 action anon Enter {"handle":"bob"}
 reply anon
 action bob Review {"doc":"d1"}
+action anon Moderate {"notice":"n2"}
+action anon Unpin {"notice":"n1"}
+action alice RecordVisit
+action bob RecordVisit
+action anon StopAtMuted {"names":["bob","alice","carol"],"author":"u1"}
+action anon SkipStruck {"names":["alice","bob"],"author":"u1"}
 
 # An update of only `server` columns of a table without `stamped` columns needs no entry.
 action alice Touch
