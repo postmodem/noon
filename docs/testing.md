@@ -18,13 +18,15 @@ suites run via `cargo test` and `nix flake check`.
   `v07_order_key`, comparing `after`, `before`, and `between` in both orders,
   including trap names.
 - **`tests/fail/` (`NAME.noon` + `NAME.err`):** Exact `noon check` diagnostic
-  output for trust-boundary leaks, missing policies, mutation purity rules,
-  derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors,
-  constants that always trap, migration `fill:`/`using:` text that cannot
-  lower exactly, a NUL byte in source, and type errors. A `NAME/migrations/`
-  directory, when present, is passed as `--migrations`.
+  output for trust-boundary leaks, server-action confinement and `reveals:`
+  errors, missing policies, mutation purity rules, derive cycles, N+1 checks,
+  HTML5 nesting, display modes, styling errors, constants that always trap,
+  migration `fill:`/`using:` text that cannot lower exactly, a NUL byte in
+  source, and type errors. A `NAME/migrations/` directory, when present, is
+  passed as `--migrations`.
 - **`tests/plan/` & `examples/` (`NAME.noon` + `NAME.plan`):** Exact `noon plan`
-  output and byte-for-byte determinism checks.
+  output and byte-for-byte determinism checks. A drive program with a
+  `NAME.plan` under `tests/drive/` has its plan checked the same way.
 - **`tests/drive/` & `examples/` (`NAME.noon` + `NAME.drive` + `NAME.out`):**
   Deterministic single-process multi-client simulations (also run by
   `checks.sim` inside the Nix build sandbox). A program with a `NAME.err`

@@ -188,6 +188,10 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     predicate calls become part of the statement that reads or checks the
     row (`noon plan` prints it). A rule that uses anything else is decided by
     evaluating the policy row by row.
+  - Policy rules may read `server` columns and `server` tables. Each one a
+    policy question reads is a built-in reveal point: whether a row passes
+    the policy reveals it to the clients that ask. `noon plan` lists each
+    such question under `reveal points`.
 - `predicate name[(params...)] -> Bool ... end`: Non-recursive boolean helpers
   using relational `.any?` chains for reuse in `policy` blocks. A predicate
   whose body is one `.any?` chain inlines into policy SQL as a correlated
@@ -245,7 +249,7 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     missing or denied); write failures abort with `Denied`.
   - Cannot touch `server` tables/columns, `client` tags/resources, `stamped`
     columns, `while`, `Id.new`, or `Instant.now`.
-- `server action Name[(params...)] -> RetType ... end`: `PascalCase`
+- `server action Name[(params...)] [-> RetType][, reveals: [...]] ... end`: `PascalCase`
   server-only RPC invoked from event handlers and `client def`s via
   `call Name` / `call Name(args...)` (result is must-use when `Result<T, E>`).
   `call` resolves after the action's confirmed writes are applied to the
@@ -267,6 +271,57 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     or `Session.*` call on every control-flow path (statically verified).
   - Returning `Err(...)` commits database writes made in the action (e.g. audit
     logs); traps and policy denials roll back.
+  - **Confinement.** Secret data is every value of a `server` column, every
+    row of a `server` entity or component (whether rows exist, how many, their
+    order, and every column), and anything computed from them. A server action
+    sends secret data to client-visible output only through the entries of its
+    `reveals:` clause and the built-in reveal points; any other flow is a
+    compile error that names the source, the output it reaches, and the entry
+    that would declare it.
+  - `reveals: [Entry, ...]` is the last clause of the head, after the return
+    type or, without one, after the name or parameter list
+    (`server action Ping, reveals: [Heartbeat]`). The value is always a list
+    literal. An entry is `Table.column` for a `server` column of a synced
+    table or any column of a `server` entity or component (it covers that
+    column's values), or `Table` for a `server` entity or component (it also
+    covers whether rows exist, how many, their order, and every column).
+    Entries keep their written order, must be unique, may not name a table
+    together with one of its columns, and must each be used by a flow in the
+    action. `reveals:` anywhere else is a compile error.
+  - **Labels.** A value is secret or public. A row carries a label per field:
+    its id and synced columns carry the label of how the row was obtained,
+    and its `server` columns (every column, for a `server` table) are secret.
+    A returned synced row strips its `server` columns, and `Session.create`
+    and `Session.revoke_all` observe only a row's id.
+  - **Sources:** reading a `server` column (including through
+    `Viewer.current`); any read of the rows of a `server` entity or component
+    (`.get`, `.get!`, `.first`, `.count`, `.length`, `.each`,
+    `.get(Component)`, a relational chain rooted in or joining it); a
+    relational chain whose `where`, `order`, `join`, `offset`, or `limit`
+    reads secret data (its rows, their order, and its count).
+  - **Flows:** a value computed from a secret value is secret. When a
+    condition is secret, so is everything the branch decides: both arms of
+    `if`/`unless`/`case`/ternary and every assignment in them, and loop
+    bodies whose bound or condition is secret. Everything after a `return`
+    under a secret condition, to the end of the server action or `def` (and
+    the `def`'s result), runs under a secret condition; so does everything
+    after a `break` or `next` under a secret condition, to the end of the loop
+    and in every later iteration. A `def` is analyzed per call with the labels
+    of its arguments.
+  - **Sinks:** the action's result (its value and which `Ok`/`Err` variant it
+    is); `spawn`, `update`, `despawn`, `add`, and `remove` on a synced table,
+    tag, or component (the values written to synced columns, the row written,
+    and whether the operation runs); an `update` of only `server` columns of a row whose table
+    has a `stamped` column (whether it runs; such an update elsewhere, and
+    every write to a `server` table, is not a sink); `Session.create`,
+    `Session.revoke`, and `Session.revoke_all` (the row and whether they run);
+    the plaintext argument of `Password.verify`.
+  - **Built-in reveal points:** the hash argument of `Password.verify` (its
+    result carries the label of the control context of the call, not of the
+    hash), and policy reads of `server` data (§3).
+  - For each server action, each secret source produces at most one error, at
+    the first sink it reaches in source order. Timing, statement counts, and
+    traps are not tracked.
 - **One instant per run:** Each server request reads the clock once, on entry,
   and every `Instant.now`, `Id.new` timestamp, and `stamped` column value in
   its transaction is that instant, as are session expiry, renewal, and
@@ -433,20 +488,24 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
   migrations (when present), and validate `FILE`.
 - `noon plan FILE [--migrations DIR]` — print `schema_version`, auth summary,
   `viewer wire:`, `statement table: <n> statements` (distinct statement
-  texts), server actions, mutations, route auth gates, hoisted guards with
-  their point-check SQL, policy dependencies, shredded SQL slices (with the
-  policy join or `EXISTS` filter and the index each uses), derive DAG, index
-  warnings, `migrations:`, `seeds:`, and CSS budget.
+  texts), server actions, reveal points, mutations, route auth gates,
+  hoisted guards with their point-check SQL, policy dependencies, shredded SQL
+  slices (with the policy join or `EXISTS` filter and the index each uses),
+  derive DAG, index warnings, `migrations:`, `seeds:`, and CSS budget.
   - Every route load, mutation, and server action prints `statements:` with
     its breakdown, e.g. `4 (viewer 1, transaction 2, slices 1)` or
     `9 (viewer 1, envelope 6, body 2)`. A count is exact when every path runs
     the same statements, `at most N` when paths differ, `at most N + k*len(p)`
     when a `.each` over list parameter `p` issues statements, and
     `unbounded (loop at file:line:col)` when a `while` loop or a loop over a
-    query result does. Counts assume a signed-in request with no session
-    renewal: renewal adds one statement, a public request drops the viewer
-    statement, and a route with an `authenticated:` gate prints its signed-in
-    redirect, `1 (viewer 1)`.
+    query result does. A route whose slice decides its read policy row by row
+    (the general definition, which runs policy statements for each row the
+    slice considers) prints `unbounded (row-by-row policy on slice <n>)`, and
+    the slice lists those statements under `policy statements (row by row):`.
+    Counts assume a signed-in request with no session renewal: renewal adds
+    one statement, a public request drops the viewer statement, and a route
+    with an `authenticated:` gate prints its signed-in redirect,
+    `1 (viewer 1)`.
   - Each slice's `wire:` line lists its snapshot columns in order: the
     selected columns (`id` first), `has_<Tag>` per joined tag, and per joined
     component `has_<Component>` followed by `<Component>.<column>` for each
@@ -467,6 +526,17 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     next line `frame wire:` with the columns its frames carry). A server
     action's `transaction` part counts `BEGIN IMMEDIATE`, `COMMIT`, the
     session check after a suspension, and its `Session.*` statements.
+  - A server action with a `reveals:` clause prints `reveals [<entries>]` on
+    the line after its signature.
+  - `reveal points (<n>):`, after the server actions, lists every reveal
+    point: server actions by name, each with its `reveals [<entries>]` line
+    and then its `Password.verify` call sites in source order
+    (`server action Login: Password.verify hash (User.password_hash)`, naming
+    the secret sources of the hash argument); then the policy questions that
+    read `server` data, by table and action
+    (`policy Post.read: reads Post.hidden, Flag`: `server` columns as
+    `Table.column`, then `server` tables by name, each sorted). It prints
+    `reveal points: none` when there are none.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
 - `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22.16+
