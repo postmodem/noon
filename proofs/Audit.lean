@@ -3,6 +3,19 @@ import Noon
 /- The axioms each exported theorem depends on. -/
 open Noon
 
+#print axioms exists_limit_one
+#print axioms getRow_of_fk
+#print axioms tr_sound
+#print axioms ruleSql_sound
+#print axioms ownSql_sound
+#print axioms scopeSql_sound
+#print axioms scopedSql_sound
+#print axioms norm_sound
+#print axioms check_sound
+#print axioms scope_valid
+#print axioms scoped_valid
+#print axioms joinSelect_perm
+
 #print axioms OrderKey.first_isKey
 #print axioms OrderKey.after_isKey
 #print axioms OrderKey.before_isKey
