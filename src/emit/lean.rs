@@ -922,7 +922,7 @@ impl Lean<'_> {
     fn rules(&mut self) -> String {
         let tir = self.tir;
         let mut targets: Vec<(String, PolicyTarget, TableRef)> = Vec::new();
-        for (target, _) in tir.policies.iter() {
+        for target in tir.policies.keys() {
             let t = match *target {
                 PolicyTarget::Scope(i) => TableRef::Scope(i),
                 PolicyTarget::Entity(i) => TableRef::Entity(i),
