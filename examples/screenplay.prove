@@ -1,5 +1,5 @@
 certificate screenplay.noon
-  noon 0.7.1, Lean 4.35.0, SQLite 3.54.0
+  noon 0.8.0, Lean 4.35.0, SQLite 3.54.0
   schema_version 05cd4028eaaf7937, statements 48, stmt_table_sha256 3ec6fb875b9e53b05769ecc21e5cc2e8f0ea95dabf4759a4a9a37df311f39a79
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions

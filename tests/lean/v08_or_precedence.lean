@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v08_or_precedence.noon
+-- noon 0.8.0 certificate for v08_or_precedence.noon
 -- schema_version 407bb9d763b53761, statements 25, stmt_table_sha256 76ddb4af45f6664b99a421462931865b4a3fe165f3b2df98c22bd090dd7495ec
 import Noon
 open Noon

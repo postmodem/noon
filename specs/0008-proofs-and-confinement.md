@@ -1,6 +1,6 @@
 # 0008 — Proofs: certificates for policies and confinement
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0007-nir-deltas-and-surgical-dom.md`
 
 ## Goal
@@ -1202,3 +1202,231 @@ Implemented specs `0001`–`0007` keep their old mentions.
 22. No tracked file ends in `.12pm`, and `git grep -n 12pm` matches only
     `specs/0001`–`0008`; `v08_require_resolves_noon` and
     `v08_migrate_create_writes_noon` pass.
+
+---
+
+## Outcome
+
+Implemented in `0.8.0`:
+
+- **Toolchain and rename (`flake.nix`, `flake.lock`, `src/loader.rs`, `src/migrate/`):**
+  `nixos-26.11` (Lean 4.35.0, Rust 1.99.1, Node 22.23.5, SQLite 3.54.0);
+  `devShells.proofs` with `NOON_LEAN`; every source, required, and
+  migration file renamed to `.noon` with the loader's diagnostics, the
+  migration scan, and `noon migrate create` following.
+- **Confinement (`src/check/confine.rs`, `src/parser.rs`, `src/plan.rs`):**
+  `reveals:` on server actions; per-field labels on rows; explicit and
+  implicit flows through `if`/`case`/loops, early `return`, `break`, and
+  `next`; `def`s analyzed per call with memoized argument labels; the sinks
+  and built-in reveal points of §1.3; the diagnostics of §1.4; `reveal
+  points` in `noon plan`. `tests/drive/v04_auth_and_actions.noon` gains
+  `reveals: [AuditLog]` on `AdminSummary`; no other program needed an edit.
+- **Reference columns (`src/check/expr.rs`):** reading any member but `id`
+  (a column, `scope`, `has?`, `get`) through a reference column value, a
+  local bound to one, `Some` of one, or a `when Some(x)` binding over one is
+  a compile error that names the fetch to write (`User.get!(n.author.id)`).
+  It used to compile and read `null` in server code and `undefined` in views.
+- **Plan counts of row-by-row decisions (`src/emit/server.rs`, `src/plan.rs`):**
+  routes print `unbounded (row-by-row policy on slice <n>)`; mutations,
+  server actions, route guards, and the viewer load add the general
+  definition's statements as `at most N` and list them under `policy
+  statements (row by row)`.
+- **One statement structure (`src/sqlterm.rs`):** every statement of
+  `__STMTS` (route slices and guards, fetches, point checks, images, the
+  viewer statement, writes, cascades, `ensure`, transaction control, and the
+  runtime's fixed statements) and every JavaScript policy decision is built
+  from one Rust mirror of the prelude's `Stmt`, `SqlB`, `SqlPred`, and
+  decision types, with each policy boolean's label beside it, and printed as
+  SQL, JavaScript, and Lean. Every golden bundle kept its bytes except two
+  (component writes, below).
+- **The Lean prelude (`proofs/`, 15 modules under `proofs/Noon/`, 9,874 lines
+  with `Noon.lean`):** values and three-valued comparison over exact dyadic
+  `REAL`s, statement terms with `render`, `renderDDL`, binds, typing, read
+  sets, and wire columns, `SELECT` evaluation, the schema, rules, `WF`, and
+  `meaning`, the reference lowering with `check` up to a proved normal form,
+  soundness and the bridges for every position kind, join slices, the
+  JavaScript fragment and `js_bridge`, route confinement, the `OrderKey`
+  model and its properties, `Certificate`, `certify`, `Guarantees`,
+  `certify_sound`, the guard theorem, and `explain`. `proofs/Audit.lean`
+  audits 82 theorems.
+- **Certificates (`src/emit/lean.rs`, `noon emit-lean`):** the name table,
+  schema, DDL, rules (a printer from the checked program), statements with
+  labels, `policyOf`, join labels, decisions, route loads with their
+  computed reveal points, and the questions decided row by row; goldens
+  `examples/screenplay.lean` and 34 under `tests/lean/` (every program
+  under `tests/drive/` and `tests/plan/`; `tests/wire/` holds no program).
+  New drive programs: `v08_policy_forms` (every lowering form and position
+  kind), `v08_nullable_forbid`, and `v08_cascades_and_joins` (a two-level
+  cascade, a join slice with a tag join, `LIMIT -1 OFFSET ?`).
+- **`noon prove` (`src/prove.rs`, `build.rs`):** the embedded prelude and its
+  source hash, the temporary Lake project, `lake build`, `leanchecker`, the
+  axiom audit of `guarantees`, `explain` on failure, the report and
+  `--json`, exit codes 0/1/2; `packages.proofs` records the hash;
+  `apps.prove`; golden `examples/screenplay.prove`.
+- **Chain of evidence (`src/emit/mod.rs`):** `manifest.json` in every bundle
+  and the `schema_version, stmt_table_sha256` line `noon run` prints first.
+- **Guards (`checks.proofs`):** the forbidden-construct scan, `lake build
+  --wfail`, the axiom audit, `leanchecker`, every certificate golden proved,
+  audited, and re-checked, the Lean mutants, ten text-level certificate
+  mutants, the `OrderKey`, SQL, JavaScript, and meaning differentials, and
+  `noon prove` through the prove app.
+- **Documentation:** `README.md` opens with "Proven, then checked", "Agents
+  write, people review", and "Reproducible with Nix"; `docs/principles.md`
+  opens with "Proven where it can be, checked everywhere else";
+  `docs/guarantees.md` is the trust document; `docs/language.md` (`0.8`),
+  `docs/runtime.md`, `docs/building.md`, `docs/testing.md`,
+  `tests/COVERAGE.md`, and `AGENTS.md` follow.
+
+**Measurements** (idle machine, x86_64-linux, each command alone under the
+heavy-command lock):
+
+- Prelude: 9,874 lines (`wc -l proofs/Noon.lean proofs/Noon/*.lean`).
+- Clean `lake build Noon` of the embedded files in an empty directory:
+  7.7 s wall, 0.68 GB peak.
+- `noon prove examples/screenplay.noon` (release binary, pinned toolchain):
+  3.0 s wall and 0.96 GB peak with the prebuilt prelude; 10.6 s and 0.96 GB
+  building the embedded prelude.
+- Screenplay certificate: 52,183 bytes, 48 statements.
+- Kernel time of `certified` (`set_option profiler true`, "type checking")
+  and peak memory of `lake env lean` per golden: the screenplay 584 ms and
+  0.92 GB (budget 10 s, 4 GB); the largest golden, `v08_policy_forms` with 53
+  statements (the largest statement count), 663 ms and 0.94 GB (budget
+  30 s); every other golden at most 483 ms and 0.86 GB.
+- `nix build .#checks.x86_64-linux.proofs --rebuild`: 144 s wall.
+- `cargo test` (built): 26 s wall, 65 unit and 56 suite tests.
+- `nix flake check -L` after the version change: 168 s wall.
+- Differentials: SQL 100,000 statements and JavaScript 100,000 expressions
+  agree with Node (seed `0x9e3779b9`); `OrderKey` 8,910,936 results agree;
+  the meaning differential agrees on every answered decision of all 35
+  certificates (1,000 databases each, 10,000 for the screenplay: 1,340,936
+  screenplay decisions).
+
+**Acceptance criteria:**
+
+1. `nix flake check -L` passes on `x86_64-linux`, `checks.proofs` included,
+   offline in the sandbox.
+2. The default shell resolves no `lean`; the proofs shell resolves `lean`,
+   `lake`, and `leanchecker` in `/nix/store` under `nix develop .#proofs -i`.
+3. `nix run .#prove -- examples/screenplay.noon` exits 0 and prints
+   `examples/screenplay.prove`; `checks.proofs` compares them.
+4. The forbidden-construct scan passes on `proofs/` and every golden; per-app
+   modules hold only data, the two `set_option`s, and the two theorems; the
+   audit of 82 prelude theorems and of every golden's `guarantees` shows a
+   subset of `propext`, `Classical.choice`, `Quot.sound`.
+5. Every mutant of §5.2 is rejected: the Lean mutants by their guards (audit,
+   `leanchecker`, prelude build), the text-level ones by the `certify` item
+   meant for each (items 1, 3, and 5).
+6. Every certificate golden builds with `certified` and passes
+   `leanchecker`.
+7. Every program under `tests/drive/`, `tests/plan/`, and `examples/` passes
+   `noon check` and has a certificate that checks.
+8. `v08_form_coverage` passes (every `SqlB` constructor but `Residual`,
+   every `SqlPred` constructor but `tt`, which the compiler never prints,
+   every `CmpOp`, statement shape, position kind, and JavaScript construct).
+9. The SQL, JavaScript, meaning, and `OrderKey` differentials show no
+   difference.
+10. `noon check` rejects each `tests/fail/v08_*.noon` with its golden and
+    accepts the screenplay without `reveals:`.
+11. `noon plan` prints `reveal points` for every program; the screenplay plan
+    lists the two `Password.verify` sites; `tests/drive/v08_confinement_results.plan`
+    prints `unbounded (row-by-row policy on slice 1)`.
+12. The `v08_certificate_*`, `v08_statement_shapes`, `v08_question_coverage`,
+    `v08_route_statements_match_plan`, `v08_reveal_points_match_certificate`,
+    `v08_runtime_tables_fixed`, and `v08_certificate_is_source_only` tests pass.
+13. Every route load of the screenplay certificate starts with the viewer
+    statement (`v08_route_statements_match_plan`), and the screenplay report
+    lists no route reveal point.
+14. `v08_prove_toolchain_and_failures`: exit 2 with the §3.2 message for a
+    missing toolchain and for another Lean version, exit 1 with the `explain`
+    line and Lean's first error for a certificate that does not check.
+15. `checks.proofs` runs `noon prove` with a prebuilt prelude whose recorded
+    hash differs: one line on standard error, the embedded prelude built, the
+    same report; `v08_embedded_prelude_matches_disk` checks the embedded set.
+16. `noon build` writes `manifest.json`; `live_http_server_smoke` checks that
+    `noon run`'s first line carries its values.
+17. The README opens with the three sections; its claims carry the statuses
+    of `docs/guarantees.md`.
+18. `docs/principles.md` opens with "Proven where it can be, checked
+    everywhere else".
+19. The measurements above.
+20. `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt
+    --check`, and `nixfmt --check` pass; `cargo test` runs without Lean.
+21. `noon --version` prints `noon 0.8.0`.
+22. No tracked file ends in `.12pm`; `git grep -n 12pm` matches only
+    `specs/0001`–`0008`; both tests pass.
+
+**Deviations from the text above:**
+
+- **Confinement:** `reveals: []` is a parse error (an empty clause states
+  nothing). `.get!` on a `server` table does not label the row's existence
+  (only a trap shows it, a channel not claimed), so a `Table.column` entry is
+  usable. `Unit` actions have no result sink. A secret in a `Session.*`
+  argument prints "`X` reaches the argument of `Session.revoke_all` in server
+  action `A`". A scoped entity's inherited scope question is listed on the
+  scope's reveal-point line.
+- **Observations of a route load** are wider than wire-projected columns: a
+  `SELECT`'s wire columns and every policy column, whole guard, image, and
+  policy-statement results, and the viewer statement's wire columns, session
+  columns, and policy columns. `Route.low` also requires that a load holds no
+  write and that the `auth` entity and its `id` are not `server`; a program
+  with a `server` auth entity fails `certify` at item 5. Confinement holds
+  without a `WF` hypothesis. Stated reveal points are compared with
+  `revealedBy` as sets.
+- **Binds:** the confinement theorem takes the same request (viewer,
+  constants, bind lists) on both databases; a bind computed from a result
+  column the load does not observe is outside it.
+  `v08_route_statements_match_plan` tests that route-load binds come only from
+  route parameters, the viewer id, constants, or observed viewer columns (a
+  tested row in `docs/guarantees.md`).
+- **Typing:** comparisons stay within one storage-class family (numbers with
+  numbers, text with text); `certify` requires every term well-typed. A
+  signed-in viewer is a row of the `auth` entity with an id.
+- **Questions by id:** a fused fetch or point check of a scoped entity asks
+  its scope's question of `t._scope` in its own column, labeled `byId` with
+  the `_scope` column implied by the position; the Lean lowering by id
+  substitutes the id when the normalized question reads only it, as the
+  compiler's `simplify` does. A scoped entity without its own policy labels
+  that column with its own question.
+- **Join slices:** the claim is bag equality with the filter form; the
+  ordered form assumes the keys tell rows apart. Member joins after the
+  policy join are accepted.
+- **Statement terms:** `LIMIT -1 OFFSET ?` is a negative literal limit;
+  cascade selects at depth two or more are `SqlPred.inSelect`. A point check
+  of several SQL questions prints one column per question (`ok`, `ok_2`)
+  rather than one `AND`ed column; no golden has one.
+- **Component writes in mutations** check the component's SQL question on the
+  image (`true` in `every_and_combinators` and `v03_cleanup`, whose
+  `server.mjs` changed) instead of the general definition.
+- **Axioms:** Lean 4.35 names the axiom `native_decide` adds after the
+  theorem; the audit checks the allow-list rather than §5.1's names.
+- **Meaning differential:** certificates reach the Lean executable through a
+  dump of their names, schema, and rules; decisions about `server` tables,
+  which the oracle has no general definition for, are counted and not
+  compared; constants are generated unless given (no golden's policies read
+  one).
+- **Coverage tests:** `v08_question_coverage` and
+  `v08_route_statements_match_plan` check the statement terms, count trees,
+  and server module statically, with the oracle drive run, rather than a
+  trace of executed statements.
+- **Text-level mutants** use the screenplay certificate where it has the
+  form, and `v08_nullable_forbid`, `v08_confinement_results`, and
+  `v08_or_precedence` for a nullable `forbid`, a route reveal point, and
+  JavaScript decisions, which the screenplay lacks.
+- **`apps.prove`** also pins `NOON_NODE`, so the report's SQLite version is
+  the flake's (3.54.0).
+
+**Guarantees statuses changed during implementation:** two proved claims
+were added (a question asked by id equals the meaning on the stored row; a
+join slice keeps the filter form's rows as a bag); the confinement claim
+names what a load observes; two tested claims were added (route-load binds,
+and the rejection of every certificate mutant); `v08_question_coverage` is a
+static check with the oracle drive run. No claim moved between proved,
+tested, assumed, and not claimed.
+
+**Changed goldens.** Every golden under `tests/fail/v08_*`,
+`tests/drive/v08_*`, `tests/lean/`, `examples/screenplay.lean`, and
+`examples/screenplay.prove` is new. Existing goldens changed only by the
+`.noon` rename (file names, `tests/fail/*.err` paths, and the loop location
+in `tests/plan/v07_statement_bounds.plan`) and the `reveal points` section in
+every plan golden; no `.out` golden changed. Of the bundles, only the two
+`server.mjs` files above changed.

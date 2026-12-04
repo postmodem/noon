@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for idempotency_and_savepoint.noon
+-- noon 0.8.0 certificate for idempotency_and_savepoint.noon
 -- schema_version 4a9bb47263331319, statements 21, stmt_table_sha256 8f512183a7dbc8e574f30741ef7654dc5c88ac9ebb537c644c8eecad51e1a0a4
 import Noon
 open Noon

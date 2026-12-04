@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_policy_frames.noon
+-- noon 0.8.0 certificate for v07_policy_frames.noon
 -- schema_version 2c09f3fc9157fc50, statements 40, stmt_table_sha256 24fcf6f249212a7898967b0ded4a60cbd257e06e981b96d23f6ce13d045f82e4
 import Noon
 open Noon

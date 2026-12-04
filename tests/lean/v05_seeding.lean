@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v05_seeding.noon
+-- noon 0.8.0 certificate for v05_seeding.noon
 -- schema_version aa08a3e4d6b2842d, statements 32, stmt_table_sha256 4fa5db5966776a82f297bb401a208abbcc5541ccf845f962a2d3e8b41e2dff33
 import Noon
 open Noon

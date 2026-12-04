@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_oracle_members.noon
+-- noon 0.8.0 certificate for v07_oracle_members.noon
 -- schema_version 26608db14b8dbc08, statements 29, stmt_table_sha256 269b7f31b8dc77f26ad12b5998653bda1abae7b8181b90142354b686700647a0
 import Noon
 open Noon

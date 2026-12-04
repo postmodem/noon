@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v06_pushdown_pruning_and_count.noon
+-- noon 0.8.0 certificate for v06_pushdown_pruning_and_count.noon
 -- schema_version 8e5b5eac13fdb056, statements 31, stmt_table_sha256 5e82526a96ae19656283bbf5638853079479f10940e9c02055f923ad3573ffb8
 import Noon
 open Noon

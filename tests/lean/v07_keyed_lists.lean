@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_keyed_lists.noon
+-- noon 0.8.0 certificate for v07_keyed_lists.noon
 -- schema_version d3663660cf27a900, statements 28, stmt_table_sha256 dfdccd64c34f325575046b1a1a98dae027bf659b14c7a1f65546aa659801815a
 import Noon
 open Noon

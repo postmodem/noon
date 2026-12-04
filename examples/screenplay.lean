@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for screenplay.noon
+-- noon 0.8.0 certificate for screenplay.noon
 -- schema_version 05cd4028eaaf7937, statements 48, stmt_table_sha256 3ec6fb875b9e53b05769ecc21e5cc2e8f0ea95dabf4759a4a9a37df311f39a79
 import Noon
 open Noon

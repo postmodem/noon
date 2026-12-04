@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_case_and_trim.noon
+-- noon 0.8.0 certificate for v07_case_and_trim.noon
 -- schema_version 058ccea71dd0c6c9, statements 19, stmt_table_sha256 900e3c5379b61b3d3ee5ef6e876d44064f6847abfe04b9797199e952c436ad74
 import Noon
 open Noon

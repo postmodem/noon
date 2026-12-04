@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for index_warning.noon
+-- noon 0.8.0 certificate for index_warning.noon
 -- schema_version 29e75d47aa5b1ebf, statements 17, stmt_table_sha256 e1924f486c9bfbfd397111e8f44d771ce66b130d225d0dddbe3ef69ef432b46c
 import Noon
 open Noon

@@ -19,11 +19,11 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.7.1, Lean 4.35.0, SQLite 3.54.0
+  noon 0.8.0, Lean 4.35.0, SQLite 3.54.0
   schema_version 05cd4028eaaf7937, statements 48, stmt_table_sha256 3ec6fb875b9e…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
-  JavaScript policy checks equal the policy rules: 0 questions at 0 sites
+  …
   every policy position is checked: 0 decided row by row
   route loads send server data only through reveal points: 4 of 4 routes
   statement texts and DDL are the printed forms of the proved terms: 48 statements
@@ -81,7 +81,8 @@ Everything runs through one [Nix](https://nixos.org) flake:
   `flake.lock`. Builds and certificates are byte-identical across machines.
 - **The whole suite in a sandbox.** `nix flake check` runs the compiler tests,
   the simulations, and the proofs offline.
-- **Four platforms.** Linux and macOS on x86-64 and ARM.
+- **Four platforms.** The flake offers outputs for Linux and macOS on x86-64
+  and ARM; the suite is checked on `x86_64-linux`.
 
 ## A first look
 

@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_replay_result.noon
+-- noon 0.8.0 certificate for v07_replay_result.noon
 -- schema_version 3e8275eb43dca7d8, statements 18, stmt_table_sha256 0f989a3f0f3a07b3f8e360bd066b865cea3dfbaeafef7ee9dd1fb8b3066333c3
 import Noon
 open Noon

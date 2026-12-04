@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v06_def_component_reads.noon
+-- noon 0.8.0 certificate for v06_def_component_reads.noon
 -- schema_version 408bc9573726bb54, statements 21, stmt_table_sha256 d7302e92437e6ce5ef4266ea8520b671ace3f0c35bdea51d2331ab6362e369aa
 import Noon
 open Noon

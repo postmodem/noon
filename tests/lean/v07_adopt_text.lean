@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_adopt_text.noon
+-- noon 0.8.0 certificate for v07_adopt_text.noon
 -- schema_version 14522fa44b7678a4, statements 15, stmt_table_sha256 dfeed3520fcc067f1e10681f1fcf2c3be613e85a8df07aa4a4a8a3ca8500fd20
 import Noon
 open Noon

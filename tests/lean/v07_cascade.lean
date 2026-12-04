@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v07_cascade.noon
+-- noon 0.8.0 certificate for v07_cascade.noon
 -- schema_version e9a3163aceac1a94, statements 24, stmt_table_sha256 a6f1bada61cbce3f8f90429e059046a5715f69547e7586453c0b69e83367e0d4
 import Noon
 open Noon

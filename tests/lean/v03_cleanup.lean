@@ -1,4 +1,4 @@
--- noon 0.7.1 certificate for v03_cleanup.noon
+-- noon 0.8.0 certificate for v03_cleanup.noon
 -- schema_version b54e1badfafba0c0, statements 26, stmt_table_sha256 0e99420292c08e721cdc0d0fe38c0b68656d4f9f7ae93148ebe659e67f154a19
 import Noon
 open Noon
