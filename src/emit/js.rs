@@ -12,9 +12,9 @@ use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
 use crate::rir::{RirProgram, RouteSliceKind, find_derive_rq, sql_table_name};
 use crate::sql_pred::{
-    SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, render_sql_pred,
-    simplify_pred,
+    SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, simplify_pred,
 };
+use crate::sqlterm;
 use crate::tir::{
     CheckedStyle, DeriveKind, PolicyTarget, RelOrderKey, RelSourceKind, RelStage, RelationalQuery,
     TableRef, TirProgram, Ty,
@@ -1408,46 +1408,64 @@ impl<'a> JsEmitter<'a> {
         let mut pred_comps = BTreeSet::new();
         collect_pred_joins(&pushed_pred, &mut pred_tags, &mut pred_comps);
 
-        let mut joins_sql = String::new();
+        let mut base = sqlterm::Select::from(&sql_tbl, Some(sqlterm::Alias::T));
+        let mut members: Vec<(bool, usize)> = Vec::new();
         for t_idx in pred_tags {
             let t_sql = sql_table_name(&self.tir.tags[t_idx].name);
-            joins_sql.push_str(&format!(
-                " LEFT JOIN {t_sql} AS tag_{t_sql} ON tag_{t_sql}.entity_id = t.id"
-            ));
+            base.joins.push(sqlterm::Join {
+                left: true,
+                tbl: t_sql.clone(),
+                alias: sqlterm::Alias::Tag(t_sql),
+                col: "entity_id".into(),
+                on_src: 0,
+                on_col: "id".into(),
+            });
+            members.push((true, t_idx));
         }
         for c_idx in pred_comps {
             let c_sql = sql_table_name(&self.tir.components[c_idx].name);
-            joins_sql.push_str(&format!(
-                " LEFT JOIN {c_sql} AS comp_{c_sql} ON comp_{c_sql}.entity_id = t.id"
-            ));
+            base.joins.push(sqlterm::Join {
+                left: true,
+                tbl: c_sql.clone(),
+                alias: sqlterm::Alias::Comp(c_sql),
+                col: "entity_id".into(),
+                on_src: 0,
+                on_col: "id".into(),
+            });
+            members.push((false, c_idx));
         }
+        let member_src = |is_tag: bool, idx: usize| {
+            1 + members
+                .iter()
+                .position(|m| *m == (is_tag, idx))
+                .expect("a joined member")
+        };
 
-        let mut where_parts = Vec::new();
         let mut bind_exprs = Vec::new();
         if let Some(sc_expr) = &rq.source.scope {
             let sc_js = self.emit_expr(sc_expr);
-            where_parts.push("t._scope = ?".to_string());
+            base = base.where_eq(0, "_scope", bind_exprs.len());
             bind_exprs.push(format!("idOf({sc_js})"));
         }
         if !pushed_pred.is_true() {
-            let (pred_sql, pred_binds) = render_sql_pred(self.tir, &pushed_pred, "t");
-            where_parts.push(pred_sql);
-            for b in pred_binds {
+            let mut next = bind_exprs.len();
+            let mut vals = Vec::new();
+            let p =
+                sqlterm::pred_term(self.tir, &pushed_pred, 0, &member_src, &mut next, &mut vals);
+            base.wheres.push(sqlterm::WherePart::Pred(p));
+            for b in vals {
                 bind_exprs.push(self.emit_sql_val_bind_js(&b));
             }
         }
-        let where_clause = if where_parts.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", where_parts.join(" AND "))
-        };
 
         // Case 1: Pure SQL `SELECT COUNT(*)` when 100% of filters lowered and no `.join`.
         if rq.is_count && exact_all_filters && !has_join {
-            let sql =
-                format!("SELECT COUNT(*) AS count FROM {sql_tbl} AS t{joins_sql}{where_clause}");
+            let mut q = base.clone();
+            q.projs.push(sqlterm::Proj::Count("count".into()));
+            let stmt = q.stmt();
+            let sql = stmt.sql();
             if self.table_mode() {
-                let s = self.stmt(&sql);
+                let s = self.stmt(stmt);
                 return format!(
                     "(() => {{ const __c = __host.sql.get({s}, [{}]); return __c ? __c[0] : 0; }})()",
                     bind_exprs.join(", ")
@@ -1462,7 +1480,7 @@ impl<'a> JsEmitter<'a> {
         // Check if all `.order` keys (if any) lower cleanly to SQL columns.
         let cols = self.tir.table_columns(tref);
         let mut all_order_sql = true;
-        let mut sql_order_parts: Vec<String> = Vec::new();
+        let mut sql_order_parts: Vec<sqlterm::OrderKey> = Vec::new();
         let mut offset_expr: Option<&Expr> = None;
         let mut limit_expr: Option<&Expr> = None;
         type SelectStageRef<'s> = (&'s [String], &'s [(String, Expr)]);
@@ -1482,7 +1500,6 @@ impl<'a> JsEmitter<'a> {
                                 .iter()
                                 .find(|c| c.name == field.name)
                                 .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
-                            let d = if k.desc { "DESC" } else { "ASC" };
                             let is_str = field.name == "id"
                                 || cols.iter().any(|c| {
                                     if c.name != field.name {
@@ -1497,18 +1514,21 @@ impl<'a> JsEmitter<'a> {
                                         Ty::String | Ty::OrderKey | Ty::Id(_) | Ty::Enum(_)
                                     )
                                 });
-                            let collate = if is_str { " COLLATE BINARY" } else { "" };
-                            let nulls_sql = match k.nulls.or(if nullable {
-                                Some(NullsOrder::Last)
-                            } else {
-                                None
-                            }) {
-                                Some(NullsOrder::First) => " NULLS FIRST",
-                                Some(NullsOrder::Last) => " NULLS LAST",
-                                None => "",
-                            };
-                            sql_order_parts
-                                .push(format!("t.{}{collate} {d}{nulls_sql}", field.name));
+                            let nulls = k
+                                .nulls
+                                .or(if nullable {
+                                    Some(NullsOrder::Last)
+                                } else {
+                                    None
+                                })
+                                .map(|n| n == NullsOrder::First);
+                            sql_order_parts.push(sqlterm::OrderKey {
+                                src: 0,
+                                col: field.name.clone(),
+                                collate: is_str,
+                                desc: k.desc,
+                                nulls,
+                            });
                         } else {
                             all_order_sql = false;
                         }
@@ -1527,7 +1547,7 @@ impl<'a> JsEmitter<'a> {
             // Fast path for `.any?` with no residual condition
             if let Some((any_params, any_cond)) = any_stage {
                 let mut any_exact = true;
-                let mut extra_sql = String::new();
+                let mut extra: Option<sqlterm::Pred> = None;
                 let mut extra_binds = Vec::new();
                 if let Some(ac) = any_cond {
                     let row_param = any_params.first().map(String::as_str).unwrap_or("__r");
@@ -1537,9 +1557,17 @@ impl<'a> JsEmitter<'a> {
                         let mut a_comps = BTreeSet::new();
                         collect_pred_joins(&ap, &mut a_tags, &mut a_comps);
                         if a_tags.is_empty() && a_comps.is_empty() {
-                            let (asql, abinds) = render_sql_pred(self.tir, &ap, "t");
-                            extra_sql = asql;
-                            for b in abinds {
+                            let mut next = bind_exprs.len();
+                            let mut vals = Vec::new();
+                            extra = Some(sqlterm::pred_term(
+                                self.tir,
+                                &ap,
+                                0,
+                                &member_src,
+                                &mut next,
+                                &mut vals,
+                            ));
+                            for b in vals {
                                 extra_binds.push(self.emit_sql_val_bind_js(&b));
                             }
                         } else {
@@ -1550,64 +1578,60 @@ impl<'a> JsEmitter<'a> {
                     }
                 }
                 if any_exact {
-                    let mut all_where = where_parts.clone();
-                    if !extra_sql.is_empty() {
-                        all_where.push(extra_sql);
+                    let mut q = base.clone();
+                    if let Some(p) = extra {
+                        q.wheres.push(sqlterm::WherePart::Pred(p));
                     }
                     let mut all_binds = bind_exprs.clone();
                     all_binds.extend(extra_binds);
-                    let w = if all_where.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" WHERE {}", all_where.join(" AND "))
-                    };
-                    let sql = format!("SELECT 1 AS ok FROM {sql_tbl} AS t{joins_sql}{w} LIMIT 1");
-                    let get = self.sql_get_js(&sql, &all_binds);
+                    q.projs.push(sqlterm::Proj::One(Some("ok".into())));
+                    q.limit = Some(sqlterm::Lim::Lit(1));
+                    let get = self.sql_get_js(q.stmt(), &all_binds);
                     return format!("({get} !== null)");
                 }
             }
 
-            // Build `ORDER BY ... , t.id COLLATE BINARY ASC`
+            // `ORDER BY ... , t.id COLLATE BINARY ASC`
             let mut order_parts = sql_order_parts;
-            if !order_parts.last().is_some_and(|s| s.starts_with("t.id ")) {
-                order_parts.push("t.id COLLATE BINARY ASC".to_string());
+            if !order_parts.last().is_some_and(|k| k.col == "id") {
+                order_parts.push(id_order_key());
             }
-            let order_clause = format!(" ORDER BY {}", order_parts.join(", "));
 
             // Build `LIMIT` / `OFFSET` clauses (always validating via `checkOffset`/`checkLimit`!).
-            let mut limit_clause = String::new();
+            let mut q = base.clone();
+            q.order = order_parts;
             let mut slice_binds = Vec::new();
+            let n = bind_exprs.len();
             match (limit_expr, offset_expr) {
                 (Some(lim), Some(off)) => {
                     let off_js = self.emit_expr(off);
                     let lim_js = self.emit_expr(lim);
-                    limit_clause.push_str(" LIMIT ? OFFSET ?");
+                    q.limit = Some(sqlterm::Lim::Bind(n));
+                    q.offset = Some(sqlterm::Lim::Bind(n + 1));
                     slice_binds.push(format!("checkLimit({lim_js})"));
                     slice_binds.push(format!("checkOffset({off_js})"));
                 }
                 (Some(lim), None) => {
                     let lim_js = self.emit_expr(lim);
-                    limit_clause.push_str(" LIMIT ?");
+                    q.limit = Some(sqlterm::Lim::Bind(n));
                     slice_binds.push(format!("checkLimit({lim_js})"));
                 }
                 (None, Some(off)) => {
                     let off_js = self.emit_expr(off);
-                    limit_clause.push_str(" LIMIT -1 OFFSET ?");
+                    q.limit = Some(sqlterm::Lim::Lit(-1));
+                    q.offset = Some(sqlterm::Lim::Bind(n));
                     slice_binds.push(format!("checkOffset({off_js})"));
                 }
                 (None, None) => {
                     if rq.is_first {
-                        limit_clause.push_str(" LIMIT 1");
+                        q.limit = Some(sqlterm::Lim::Lit(1));
                     }
                 }
             }
 
             let mut all_binds = bind_exprs;
             all_binds.extend(slice_binds);
-            let tail =
-                format!("FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}{limit_clause}");
-            let query_call =
-                self.query_rows_js(tref, &|sel| format!("SELECT {sel} {tail}"), &all_binds);
+            let query_call = self.query_rows_js(tref, q, &all_binds);
 
             if let Some((params, fields)) = select_stage {
                 let p = params.first().map(String::as_str).unwrap_or("__r");
@@ -1657,17 +1681,15 @@ impl<'a> JsEmitter<'a> {
             && rq.stages[..order_at.unwrap_or(0)]
                 .iter()
                 .all(|s| matches!(s, RelStage::Where { .. }));
-        let mut order_clause = String::new();
+        let mut q = base;
         if presorted {
             let mut parts = sql_order_parts.clone();
-            if !parts.last().is_some_and(|s| s.starts_with("t.id ")) {
-                parts.push("t.id COLLATE BINARY ASC".to_string());
+            if !parts.last().is_some_and(|k| k.col == "id") {
+                parts.push(id_order_key());
             }
-            order_clause = format!(" ORDER BY {}", parts.join(", "));
+            q.order = parts;
         }
-        let tail = format!("FROM {sql_tbl} AS t{joins_sql}{where_clause}{order_clause}");
-        let fetch_rows_js =
-            self.query_rows_js(tref, &|sel| format!("SELECT {sel} {tail}"), &bind_exprs);
+        let fetch_rows_js = self.query_rows_js(tref, q, &bind_exprs);
         // Keep residual source filters only if needed (e.g. client tag or unpushed with/without).
         let mut source_filters = Vec::new();
         for &wf in &rq.source.with_filters {
@@ -3042,4 +3064,15 @@ impl<'a> JsEmitter<'a> {
 
 pub(super) fn js_ident(name: &str) -> String {
     name.replace('?', "$q")
+}
+
+/// `t.id COLLATE BINARY ASC`, the tie-breaking last key of every order.
+fn id_order_key() -> sqlterm::OrderKey {
+    sqlterm::OrderKey {
+        src: 0,
+        col: "id".into(),
+        collate: true,
+        desc: false,
+        nulls: None,
+    }
 }

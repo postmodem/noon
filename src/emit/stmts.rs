@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use super::js::JsEmitter;
 use crate::nir::{CountNode, OwnerKind, ServerPlan};
 use crate::rir::sql_table_name;
+use crate::sqlterm::{Alias, Entry, Proj, Select, Stmt};
 use crate::tir::{TableRef, Ty};
 
 /// Opens a statement placeholder; the interned index follows, then `PH_CLOSE`.
@@ -20,6 +21,10 @@ pub type OwnerKey = (OwnerKind, String);
 #[derive(Default)]
 pub struct StmtRegistry {
     texts: Vec<String>,
+    /// The term of each interned text.
+    entries: Vec<Entry>,
+    /// The JavaScript policy decisions, in order of first printing.
+    pub decisions: Vec<crate::sqlterm::Decision>,
     index: HashMap<String, usize>,
     /// The first owner and position of each interned text.
     first: Vec<(OwnerKey, usize)>,
@@ -53,18 +58,30 @@ impl StmtRegistry {
         }
     }
 
-    /// Interns `text` for the current owner and returns its placeholder.
-    pub fn intern(&mut self, text: &str) -> String {
+    /// Interns statement `e` for the current owner and returns its
+    /// placeholder. The same text interned again keeps its first term; the
+    /// row-by-row questions of its policy statements accumulate.
+    pub fn intern(&mut self, e: Entry) -> String {
+        let text = e.stmt.sql();
+        let text = text.as_str();
         let owner = self
             .owner
             .clone()
             .unwrap_or((OwnerKind::System, String::new()));
         let pos = self.positions.entry(owner.clone()).or_insert(0);
         let k = match self.index.get(text) {
-            Some(&k) => k,
+            Some(&k) => {
+                for q in e.policy_of {
+                    if !self.entries[k].policy_of.contains(&q) {
+                        self.entries[k].policy_of.push(q);
+                    }
+                }
+                k
+            }
             None => {
                 let k = self.texts.len();
                 self.texts.push(text.to_string());
+                self.entries.push(e.clone());
                 self.index.insert(text.to_string(), k);
                 self.first.push((owner.clone(), *pos));
                 *pos += 1;
@@ -155,6 +172,12 @@ impl StmtRegistry {
         (out, texts)
     }
 
+    /// The statement terms in id order.
+    pub fn entries(&self) -> Vec<Entry> {
+        let (order, _) = self.canonical();
+        order.iter().map(|&k| self.entries[k].clone()).collect()
+    }
+
     /// The server plan: the statement table and the count tree of every owner,
     /// with statements named by canonical id.
     pub fn plan(&self) -> ServerPlan {
@@ -180,12 +203,12 @@ impl<'a> JsEmitter<'a> {
         self.stmts.is_some()
     }
 
-    /// The placeholder of statement `text` in the statement table.
-    pub fn stmt(&mut self, text: &str) -> String {
+    /// The placeholder of statement `e` in the statement table.
+    pub fn stmt(&mut self, e: impl Into<Entry>) -> String {
         self.stmts
             .as_mut()
             .expect("statement table in table mode")
-            .intern(text)
+            .intern(e.into())
     }
 
     /// The columns of a row value of `t`, in declaration order: `id`, `_scope`
@@ -208,15 +231,6 @@ impl<'a> JsEmitter<'a> {
             out.push((c.name.clone(), c.ty.clone()));
         }
         out
-    }
-
-    /// The select list of a whole row of `t` under `alias`.
-    pub fn row_select(&self, t: TableRef, alias: &str) -> String {
-        self.row_cols(t)
-            .iter()
-            .map(|(c, _)| format!("{alias}.{c}"))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     /// The name of the per-table row constructor of `t`.
@@ -261,15 +275,19 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
+    /// The `SELECT` of every column of a row of `t` from `t AS t`.
+    pub fn row_query(&self, t: TableRef) -> Select {
+        let name = self.tir.table_name(t).to_string();
+        let cols: Vec<String> = self.row_cols(t).into_iter().map(|(c, _)| c).collect();
+        Select::from(&sql_table_name(&name), Some(Alias::T)).cols(0, &cols)
+    }
+
     /// The row of `t` with id `id_js`, or `null`.
     pub fn get_row_js(&mut self, t: TableRef, id_js: &str) -> String {
         let name = self.tir.table_name(t).to_string();
         let sql = sql_table_name(&name);
         if self.table_mode() {
-            let s = self.stmt(&format!(
-                "SELECT {} FROM {sql} AS t WHERE t.id = ?",
-                self.row_select(t, "t")
-            ));
+            let s = self.stmt(self.row_query(t).where_eq(0, "id", 0).stmt());
             format!(
                 "__mkOne(__host.sql.get({s}, [idOf({id_js})]), {})",
                 self.row_ctor(t)
@@ -284,36 +302,30 @@ impl<'a> JsEmitter<'a> {
         let name = self.tir.table_name(t).to_string();
         let sql = sql_table_name(&name);
         if self.table_mode() {
-            let s = self.stmt(&format!(
-                "SELECT {} FROM {sql} AS t",
-                self.row_select(t, "t")
-            ));
+            let s = self.stmt(self.row_query(t).stmt());
             format!("__mkRows(__host.sql.all({s}, []), {})", self.row_ctor(t))
         } else {
             format!("__srvAllRows(__host, {sql:?}, {name:?})")
         }
     }
 
-    /// The rows of `t` a query returns; `sql_of` builds the query text from
-    /// the select list.
-    pub fn query_rows_js(
-        &mut self,
-        t: TableRef,
-        sql_of: &dyn Fn(&str) -> String,
-        binds: &[String],
-    ) -> String {
+    /// The rows of `t` a query returns: `query` is the query without its
+    /// result columns, which are the row's columns.
+    pub fn query_rows_js(&mut self, t: TableRef, mut query: Select, binds: &[String]) -> String {
         let name = self.tir.table_name(t).to_string();
         if self.table_mode() {
-            let s = self.stmt(&sql_of(&self.row_select(t, "t")));
+            query.projs = self.row_query(t).projs;
+            let s = self.stmt(query.stmt());
             format!(
                 "__mkRows(__host.sql.all({s}, [{}]), {})",
                 binds.join(", "),
                 self.row_ctor(t)
             )
         } else {
+            query.projs = vec![Proj::Col(0, "*".into())];
             format!(
                 "__srvQueryRows(__host, {:?}, [{}], {name:?})",
-                sql_of("t.*"),
+                query.stmt().sql(),
                 binds.join(", ")
             )
         }
@@ -323,7 +335,9 @@ impl<'a> JsEmitter<'a> {
     pub fn has_tag_js(&mut self, t_idx: usize, id_js: &str) -> String {
         let tsql = sql_table_name(&self.tir.tags[t_idx].name);
         if self.table_mode() {
-            let s = self.stmt(&format!("SELECT 1 FROM {tsql} WHERE entity_id = ?"));
+            let mut q = Select::from(&tsql, None).where_eq(0, "entity_id", 0);
+            q.projs.push(Proj::One(None));
+            let s = self.stmt(q.stmt());
             format!("(__host.sql.get({s}, [idOf({id_js})]) !== null)")
         } else {
             format!("__srvHasTag(__host, {tsql:?}, {id_js})")
@@ -336,10 +350,7 @@ impl<'a> JsEmitter<'a> {
         let csql = sql_table_name(&cname);
         if self.table_mode() {
             let t = TableRef::Component(c_idx);
-            let s = self.stmt(&format!(
-                "SELECT {} FROM {csql} AS t WHERE t.entity_id = ?",
-                self.row_select(t, "t")
-            ));
+            let s = self.stmt(self.row_query(t).where_eq(0, "entity_id", 0).stmt());
             format!(
                 "__mkOne(__host.sql.get({s}, [idOf({id_js})]), {})",
                 self.row_ctor(t)
@@ -350,23 +361,23 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// Runs a write statement.
-    pub fn sql_run_js(&mut self, text: &str, binds: &[String]) -> String {
+    pub fn sql_run_js(&mut self, stmt: Stmt, binds: &[String]) -> String {
         if self.table_mode() {
-            let s = self.stmt(text);
+            let s = self.stmt(stmt);
             format!("__host.sql.run({s}, [{}])", binds.join(", "))
         } else {
-            format!("__host.sql.run({text:?}, [{}])", binds.join(", "))
+            format!("__host.sql.run({:?}, [{}])", stmt.sql(), binds.join(", "))
         }
     }
 
     /// The first row of a query as a positional array (table mode) or an
     /// object (text mode), or `null`.
-    pub fn sql_get_js(&mut self, text: &str, binds: &[String]) -> String {
+    pub fn sql_get_js(&mut self, stmt: Stmt, binds: &[String]) -> String {
         if self.table_mode() {
-            let s = self.stmt(text);
+            let s = self.stmt(stmt);
             format!("__host.sql.get({s}, [{}])", binds.join(", "))
         } else {
-            format!("__host.sql.get({text:?}, [{}])", binds.join(", "))
+            format!("__host.sql.get({:?}, [{}])", stmt.sql(), binds.join(", "))
         }
     }
 

@@ -10,12 +10,10 @@ use crate::ast::{PolicyAction, StorageTier};
 use crate::nir::{
     CountNode, Effect, Expr, ExprKind, FnId, Function, LocalId, Op, OwnerKind, Stmt, WriteKind,
 };
-use crate::policy_sql::{
-    self, Bind, SqlB, SubjectSql, Term, Translator, ViewerSql, action_name, deps, is_pure,
-    render_js,
-};
+use crate::policy_sql::{self, Bind, SqlB, Term, Translator, action_name, deps, is_pure};
 use crate::rir::{RouteSliceKind, SliceBind, SliceScopeBinding, sql_table_name};
 use crate::sql_pred::SqlVal;
+use crate::sqlterm::{self, B, Label, Proj, Select, WherePart};
 use crate::tir::{TableRef, Ty};
 
 /// A policy question's table part: a scope's rules or a table's own rules.
@@ -339,7 +337,7 @@ impl<'a> JsEmitter<'a> {
             let lit = &trimmed[1..];
             let end = lit.find('"').expect("statement literal");
             let text = &lit[..end];
-            let ph = self.stmt(text);
+            let ph = self.stmt(sqlterm::Stmt::fixed(text));
             out.push_str(&format!("__host.sql.{method}({ph}"));
             rest = &lit[end + 1..];
         }
@@ -359,6 +357,32 @@ impl<'a> JsEmitter<'a> {
             Bind::Const(i, ty) => JsEmitter::sql_bind_expr(ty, &self.tir.consts[*i].name),
             Bind::Img(c, ty) => JsEmitter::sql_bind_expr(ty, &format!("{img}.{c}")),
         }
+    }
+
+    /// The JavaScript values of a statement's binds in text order:
+    /// parameter `i` is `params[i]`; image columns are fields of `img`, a row
+    /// image of `img_table`.
+    pub fn binds_js(
+        &self,
+        stmt: &sqlterm::Stmt,
+        params: &[String],
+        img: &str,
+        img_table: Option<TableRef>,
+    ) -> Vec<String> {
+        let cols = img_table.map(|t| self.row_cols(t)).unwrap_or_default();
+        let ty_of = |c: &str| {
+            cols.iter()
+                .find(|(n, _)| n == c)
+                .map(|(_, t)| t.clone())
+                .unwrap_or(Ty::String)
+        };
+        stmt.binds()
+            .iter()
+            .map(|b| match b {
+                sqlterm::Bind::Param(i) => params[*i].clone(),
+                b => self.bind_js(&b.policy_bind(&ty_of).expect("a policy bind"), img),
+            })
+            .collect()
     }
 
     pub(super) fn slice_bind_js(&self, b: &SliceBind, scope_js: &str) -> String {
@@ -393,30 +417,58 @@ impl<'a> JsEmitter<'a> {
         format!("(({}) => {js})({})", params.join(", "), args.join(", "))
     }
 
-    /// The decision of a mixed question: `atom(k, atom)` prints the `k`th SQL
-    /// atom's value (`None` leaves it to `render_js` over `img`), residuals
-    /// run over `img`.
+    /// The JavaScript of a statement-free policy boolean over the image
+    /// `img`, recorded as a decision with `label`; `None` when it has no
+    /// JavaScript form.
+    pub fn js_decision(&mut self, b: &SqlB, img: &str, label: Label) -> Option<String> {
+        let term = B::of(b, &[]);
+        let tir = self.tir;
+        let text = term.js(img, &|i| tir.consts[i].name.clone())?;
+        if let Some(r) = self.stmts.as_mut() {
+            let d = sqlterm::Decision {
+                label,
+                term,
+                img: img.to_string(),
+                text: text.clone(),
+            };
+            if !r.decisions.contains(&d) {
+                r.decisions.push(d);
+            }
+        }
+        Some(text)
+    }
+
+    /// The decision of a mixed question `qn`: `atom(k, atom)` prints the
+    /// `k`th SQL atom's value (`None` decides it in JavaScript over `img`),
+    /// residuals run over `img`.
     fn mixed_js(
         &mut self,
         t: TableRef,
         q: &policy_sql::MixedQ,
         atom: &mut dyn FnMut(usize, &SqlB) -> Option<String>,
         img: &str,
+        qn: &sqlterm::Question,
     ) -> String {
         let res: Vec<String> = q
             .residuals
             .iter()
             .map(|r| self.residual_js(t, r, img))
             .collect();
-        let tir = self.tir;
+        let mut texts = Vec::new();
+        for (k, b) in q.atoms().iter().enumerate() {
+            let js = match atom(k, b) {
+                Some(js) => js,
+                None => self
+                    .js_decision(b, img, Label::Atom(qn.clone(), k))
+                    .expect("atom without a column is statement-free"),
+            };
+            texts.push(js);
+        }
         let mut k = 0;
         q.walk(
-            &mut |b| {
-                let js = atom(k, b).unwrap_or_else(|| {
-                    render_js(tir, b, img).expect("atom without a column is statement-free")
-                });
+            &mut |_| {
                 k += 1;
-                js
+                texts[k - 1].clone()
             },
             &mut |i| res[i].clone(),
         )
@@ -471,6 +523,16 @@ impl<'a> JsEmitter<'a> {
         Some(self.tir.entities[u].name.clone())
     }
 
+    /// The policy question `action` on a row of `t` (`own`: the table's own
+    /// rules only).
+    pub fn qn(&self, t: TableRef, action: PolicyAction, own: bool) -> sqlterm::Question {
+        sqlterm::Question {
+            table: sql_table_name(self.tir.table_name(t)),
+            action,
+            own,
+        }
+    }
+
     /// The viewer columns sent to the client: `viewer_cols` without `server`
     /// columns.
     pub fn viewer_wire(&self) -> Vec<String> {
@@ -521,22 +583,25 @@ impl<'a> JsEmitter<'a> {
         let q = Translator::new(self.tir)
             .question(t, PolicyAction::Read)
             .map(policy_sql::viewer_present);
-        let mut render = policy_sql::Render::new(
-            SubjectSql::Alias("u".into()),
-            ViewerSql::Alias("u".into()),
-            Vec::new(),
-        );
-        let (read_col, read_js) = match &q {
+        let (extra, read_js) = match &q {
             Some(q) => (
-                format!(", {} AS read_ok", render.column(q)),
+                vec![(
+                    B::of(q, &[]),
+                    "read_ok".to_string(),
+                    Label::Question(self.qn(t, PolicyAction::Read, false)),
+                )],
                 format!("r[{}] === 1", ncols + 2),
             ),
             None => match Translator::new(self.tir).own_mixed(t, PolicyAction::Read) {
                 Some(m) => {
-                    let mut cols = String::new();
+                    let mut cols = Vec::new();
                     let mut at = Vec::new();
                     for (k, a) in m.atoms().iter().enumerate() {
-                        cols.push_str(&format!(", {} AS ok_{}", render.column(a), k + 1));
+                        cols.push((
+                            B::of(a, &[]),
+                            format!("ok_{}", k + 1),
+                            Label::Atom(self.qn(t, PolicyAction::Read, false), k),
+                        ));
                         at.push(ncols + 2 + k);
                     }
                     let js = self.mixed_js(
@@ -544,22 +609,30 @@ impl<'a> JsEmitter<'a> {
                         &m,
                         &mut |i, _| Some(format!("r[{}] === 1", at[i])),
                         "user",
+                        &self.qn(t, PolicyAction::Read, false),
                     );
                     (cols, js)
                 }
                 None => (
-                    String::new(),
+                    Vec::new(),
                     format!("policy_{uname}(__host, __viewer, \"read\", user)"),
                 ),
             },
         };
-        let select: Vec<String> = vcols.iter().map(|c| format!("u.{c}")).collect();
-        let sql = format!(
-            "SELECT {}, s.created_at, s.expires_at{read_col} FROM noon_sessions AS s JOIN {usql} AS u ON u.id = s.user_id WHERE s.token_hash = ?",
-            select.join(", ")
-        );
-        let s = self.stmt(&sql);
-        let renew = self.stmt("UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?");
+        let wire_cols = self.viewer_wire();
+        let wire = vcols
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| wire_cols.contains(c))
+            .map(|(i, _)| i)
+            .collect();
+        let s = self.stmt(sqlterm::Stmt::Viewer(sqlterm::ViewerStmt {
+            user: usql,
+            cols: vcols.clone(),
+            extra,
+            wire,
+        }));
+        let renew = self.stmt(sqlterm::Stmt::Runtime(sqlterm::RuntimeStmt::SessionRenew));
         let vhook = self.oracle_row_as(t, PolicyAction::Read, "user.id", "readOk", "__viewer");
         self.end_owner();
         format!(
@@ -588,21 +661,15 @@ impl<'a> JsEmitter<'a> {
         let q = Translator::new(self.tir).question(t, PolicyAction::Read);
         match q {
             Some(q) if !need_row => {
-                let mut r = policy_sql::Render::new(
-                    SubjectSql::Alias("t".into()),
-                    ViewerSql::Bind,
-                    Vec::new(),
+                let stmt = sqlterm::Stmt::Guard(
+                    tsql,
+                    "id".into(),
+                    B::of(&q, &[]),
+                    "ok".into(),
+                    Label::Question(self.qn(t, PolicyAction::Read, false)),
                 );
-                let cond = if q == SqlB::True {
-                    String::new()
-                } else {
-                    format!(" AND {}", r.sql(&SqlB::And(vec![q])))
-                };
-                let sql =
-                    format!("SELECT EXISTS (SELECT 1 FROM {tsql} AS t WHERE t.id = ?{cond}) AS ok");
-                let s = self.stmt(&sql);
-                let mut binds = vec![format!("matched.params[{p:?}]")];
-                binds.extend(r.binds.iter().map(|b| self.bind_js(b, "")));
+                let binds = self.binds_js(&stmt, &[format!("matched.params[{p:?}]")], "", None);
+                let s = self.stmt(stmt);
                 let hook = self.oracle_row(
                     t,
                     PolicyAction::Read,
@@ -617,20 +684,16 @@ impl<'a> JsEmitter<'a> {
                 )
             }
             Some(q) => {
-                let mut r = policy_sql::Render::new(
-                    SubjectSql::Alias("t".into()),
-                    ViewerSql::Bind,
-                    Vec::new(),
-                );
-                let col = r.column(&q);
                 let n = self.row_cols(t).len();
-                let sql = format!(
-                    "SELECT {}, {col} AS read_ok FROM {tsql} AS t WHERE t.id = ?",
-                    self.row_select(t, "t")
-                );
-                let s = self.stmt(&sql);
-                let mut binds: Vec<String> = r.binds.iter().map(|b| self.bind_js(b, "")).collect();
-                binds.push(format!("matched.params[{p:?}]"));
+                let mut sel = self.row_query(t);
+                sel.projs.push(Proj::Named(
+                    B::of(&q, &[]),
+                    "read_ok".into(),
+                    Label::Question(self.qn(t, PolicyAction::Read, false)),
+                ));
+                let stmt = sel.where_eq(0, "id", 0).stmt();
+                let binds = self.binds_js(&stmt, &[format!("matched.params[{p:?}]")], "", None);
+                let s = self.stmt(stmt);
                 let hook = self.oracle_row(
                     t,
                     PolicyAction::Read,
@@ -674,34 +737,38 @@ impl<'a> JsEmitter<'a> {
         id_js: &str,
         r: &str,
     ) -> (String, String) {
-        let tsql = sql_table_name(self.tir.table_name(t));
         let n = self.row_cols(t).len();
-        let mut render =
-            policy_sql::Render::new(SubjectSql::Alias("t".into()), ViewerSql::Bind, Vec::new());
-        let mut cols = Vec::new();
+        let q = self.qn(t, PolicyAction::Read, false);
+        let atoms = m.atoms();
+        let mut sel = self.row_query(t);
         let mut checks = Vec::new();
         if let Some(pq) = parent {
-            cols.push(format!("{} AS read_ok", render.column(pq)));
+            sel.projs.push(Proj::Named(
+                B::of(pq, &[]),
+                "read_ok".into(),
+                Label::Atom(q.clone(), atoms.len()),
+            ));
             checks.push(format!("{r}[{n}] === 1"));
         }
         let mut at = Vec::new();
-        for a in m.atoms() {
-            cols.push(format!("{} AS ok_{}", render.column(&a), at.len() + 1));
-            at.push(n + cols.len() - 1);
+        for a in &atoms {
+            sel.projs.push(Proj::Named(
+                B::of(a, &[]),
+                format!("ok_{}", at.len() + 1),
+                Label::Atom(q.clone(), at.len()),
+            ));
+            at.push(sel.projs.len() - 1);
         }
-        let extra: String = cols.iter().map(|c| format!(", {c}")).collect();
-        let s = self.stmt(&format!(
-            "SELECT {}{extra} FROM {tsql} AS t WHERE t.id = ?",
-            self.row_select(t, "t")
-        ));
-        let mut binds: Vec<String> = render.binds.iter().map(|b| self.bind_js(b, "")).collect();
-        binds.push(format!("idOf({id_js})"));
+        let stmt = sel.where_eq(0, "id", 0).stmt();
+        let binds = self.binds_js(&stmt, &[format!("idOf({id_js})")], "", None);
+        let s = self.stmt(stmt);
         let img = format!("{}({r})", self.row_ctor(t));
         checks.push(self.mixed_js(
             t,
             m,
             &mut |i, _| Some(format!("{r}[{}] === 1", at[i])),
             &img,
+            &q,
         ));
         (
             format!("__host.sql.get({s}, [{}])", binds.join(", ")),
@@ -716,21 +783,15 @@ impl<'a> JsEmitter<'a> {
         let tsql = sql_table_name(&name);
         match Translator::new(self.tir).question(t, PolicyAction::Read) {
             Some(q) => {
-                let mut r = policy_sql::Render::new(
-                    SubjectSql::Alias("t".into()),
-                    ViewerSql::Bind,
-                    Vec::new(),
+                let stmt = sqlterm::Stmt::Guard(
+                    tsql,
+                    "id".into(),
+                    B::of(&q, &[]),
+                    "ok".into(),
+                    Label::Question(self.qn(t, PolicyAction::Read, false)),
                 );
-                let cond = if q == SqlB::True {
-                    String::new()
-                } else {
-                    format!(" AND {}", r.sql(&SqlB::And(vec![q])))
-                };
-                let s = self.stmt(&format!(
-                    "SELECT EXISTS (SELECT 1 FROM {tsql} AS t WHERE t.id = ?{cond}) AS ok"
-                ));
-                let mut binds = vec![format!("idOf({id_js})")];
-                binds.extend(r.binds.iter().map(|b| self.bind_js(b, "")));
+                let binds = self.binds_js(&stmt, &[format!("idOf({id_js})")], "", None);
+                let s = self.stmt(stmt);
                 let hook = self.oracle_row(t, PolicyAction::Read, "__scId", "__scOk");
                 format!(
                     "{ind}const __scId = idOf({id_js});\n{ind}const __scOk = __host.sql.get({s}, [{}])[0] === 1;\n{ind}{hook}\n",
@@ -760,9 +821,9 @@ impl<'a> JsEmitter<'a> {
     pub fn emit_route_loads(&mut self) -> String {
         let mut out = String::new();
         self.begin_owner(OwnerKind::System, "");
-        let begin = self.stmt("BEGIN DEFERRED");
-        let commit = self.stmt("COMMIT");
-        let rollback = self.stmt("ROLLBACK");
+        let begin = self.stmt(sqlterm::Stmt::fixed("BEGIN DEFERRED"));
+        let commit = self.stmt(sqlterm::Stmt::fixed("COMMIT"));
+        let rollback = self.stmt(sqlterm::Stmt::fixed("ROLLBACK"));
         self.end_owner();
         out.push_str(&format!(
             "const __S_COMMIT = {commit};\n\nexport function loadRouteSnapshot(__host, __viewer, matched) {{\n"
@@ -861,7 +922,7 @@ impl<'a> JsEmitter<'a> {
             .iter()
             .map(|b| self.slice_bind_js(b, &scope_js))
             .collect();
-        let s = self.stmt(&slice.sql);
+        let s = self.stmt(slice.term.clone());
         match &slice.kind {
             RouteSliceKind::Rows => {
                 out.push_str(&self.emit_rows_slice(slice, k, &s, &binds, &ind));
@@ -1104,11 +1165,15 @@ impl<'a> JsEmitter<'a> {
                 })
                 .collect();
             let start = res.atom_start;
+            let own = slice.scope_binding.is_some()
+                && matches!(slice.table, TableRef::Entity(e) if self.tir.entities[e].scope.is_some());
+            let slice_q = self.qn(slice.table, PolicyAction::Read, own);
             let ok = self.mixed_js(
                 slice.table,
                 &res.q,
                 &mut |k, _| Some(format!("r[{}] === 1", start + k)),
                 "__img",
+                &slice_q,
             );
             out.push_str(&format!(
                 "{ind}  const __img = {{ {} }};\n{ind}  if (!{ok}) continue;\n",
@@ -1649,13 +1714,10 @@ impl<'a> JsEmitter<'a> {
         id_js: &str,
         r: &str,
     ) -> (String, Vec<Option<String>>) {
-        let name = self.tir.table_name(t).to_string();
-        let tsql = sql_table_name(&name);
         let n = self.row_cols(t).len();
         let ctor = self.row_ctor(t);
-        let mut render =
-            policy_sql::Render::new(SubjectSql::Alias("t".into()), ViewerSql::Bind, Vec::new());
-        let mut cols = Vec::new();
+        let mut sel = self.row_query(t);
+        let mut cols: Vec<()> = Vec::new();
         let mut oks = Vec::new();
         let mut names: Vec<String> = Vec::new();
         let mut unique = |base: String| {
@@ -1669,18 +1731,26 @@ impl<'a> JsEmitter<'a> {
             nm
         };
         for k in keys {
+            let (kq, by_id) = self.key_question(k);
             match self.key_q(k) {
                 Some(KeyQ::Sql(q)) => {
                     let nm = unique(format!("{}_ok", action_name(k.action)));
-                    cols.push(format!("{} AS {nm}", render.column(&q)));
+                    let label = match by_id {
+                        Some(c) => Label::ById(kq, c),
+                        None => Label::Question(kq),
+                    };
+                    sel.projs.push(Proj::Named(B::of(&q, &[]), nm, label));
+                    cols.push(());
                     oks.push(Some(format!("{r}[{}] === 1", n + cols.len() - 1)));
                 }
                 Some(KeyQ::Mixed(m)) => {
                     // Each SQL atom as a column; residuals over the row image.
                     let mut at = Vec::new();
-                    for a in m.atoms() {
+                    for (i, a) in m.atoms().iter().enumerate() {
                         let nm = unique(format!("{}_atom", action_name(k.action)));
-                        cols.push(format!("{} AS {nm}", render.column(&a)));
+                        sel.projs
+                            .push(Proj::Named(B::of(a, &[]), nm, Label::Atom(kq.clone(), i)));
+                        cols.push(());
                         at.push(n + cols.len() - 1);
                     }
                     let img = format!("{ctor}({r})");
@@ -1689,25 +1759,33 @@ impl<'a> JsEmitter<'a> {
                         &m,
                         &mut |i, _| Some(format!("{r}[{}] === 1", at[i])),
                         &img,
+                        &kq,
                     );
                     oks.push(Some(js));
                 }
                 None => oks.push(None),
             }
         }
-        let extra = if cols.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", cols.join(", "))
-        };
-        let sql = format!(
-            "SELECT {}{extra} FROM {tsql} AS t WHERE t.id = ?",
-            self.row_select(t, "t")
-        );
-        let s = self.stmt(&sql);
-        let mut binds: Vec<String> = render.binds.iter().map(|b| self.bind_js(b, "")).collect();
-        binds.push(format!("idOf({id_js})"));
+        let stmt = sel.where_eq(0, "id", 0).stmt();
+        let binds = self.binds_js(&stmt, &[format!("idOf({id_js})")], "", None);
+        let s = self.stmt(stmt);
         (format!("__host.sql.get({s}, [{}])", binds.join(", ")), oks)
+    }
+
+    /// The question a key asks, and the subject column holding the id of the
+    /// row it is asked of when that is not the subject (a scope's question
+    /// asked of an entity's `_scope`).
+    fn key_question(&self, k: &QKey) -> (sqlterm::Question, Option<String>) {
+        match (k.q, k.subj) {
+            (QTable::Scope(s), SubjSym::Row(_)) => {
+                (self.qn(TableRef::Scope(s), k.action, false), None)
+            }
+            (QTable::Scope(s), SubjSym::ScopeOf(_)) => (
+                self.qn(TableRef::Scope(s), k.action, false),
+                Some("_scope".to_string()),
+            ),
+            (QTable::Own(t), _) => (self.qn(t, k.action, true), None),
+        }
     }
 
     /// The general row-at-a-time decision of `action` on row `row_js` of `t`.
@@ -1891,49 +1969,67 @@ impl<'a> JsEmitter<'a> {
         var: &str,
     ) -> String {
         let tsql = sql_table_name(self.tir.table_name(t));
-        let mut render =
-            policy_sql::Render::new(SubjectSql::Alias("t".into()), ViewerSql::Bind, Vec::new());
-        let mut parts = Vec::new();
+        let mut sel = Select::from(&tsql, Some(sqlterm::Alias::T));
         let mut mixed = Vec::new();
         let mut general = Vec::new();
+        let r = format!("{var}r");
+        let mut checks = Vec::new();
         for k in keys {
             match self.key_q(k) {
-                Some(KeyQ::Sql(q)) => parts.push(render.column(&q)),
-                Some(KeyQ::Mixed(m)) if img.is_some() => mixed.push(m),
+                Some(KeyQ::Sql(q)) => {
+                    let (kq, by_id) = self.key_question(k);
+                    let label = match by_id {
+                        Some(c) => Label::ById(kq, c),
+                        None => Label::Question(kq),
+                    };
+                    let i = sel.projs.len();
+                    let name = if i == 0 {
+                        "ok".to_string()
+                    } else {
+                        format!("ok_{}", i + 1)
+                    };
+                    sel.projs.push(Proj::Named(B::of(&q, &[]), name, label));
+                    checks.push(format!("{r}[{i}] === 1"));
+                }
+                Some(KeyQ::Mixed(m)) if img.is_some() => mixed.push((*k, m)),
                 _ => general.push(*k),
             }
         }
-        let r = format!("{var}r");
-        let mut cols = Vec::new();
-        let mut checks = Vec::new();
-        if !parts.is_empty() {
-            cols.push(format!("{} AS ok", parts.join(" AND ")));
-            checks.push(format!("{r}[0] === 1"));
-        }
         let mut atom_cols: Vec<Vec<usize>> = Vec::new();
-        for m in &mixed {
+        for (k, m) in &mixed {
+            let (kq, _) = self.key_question(k);
             let mut at = Vec::new();
-            for a in m.atoms() {
-                cols.push(format!("{} AS ok_{}", render.column(&a), cols.len() + 1));
-                at.push(cols.len() - 1);
+            for (i, a) in m.atoms().iter().enumerate() {
+                let name = format!("ok_{}", sel.projs.len() + 1);
+                sel.projs
+                    .push(Proj::Named(B::of(a, &[]), name, Label::Atom(kq.clone(), i)));
+                at.push(sel.projs.len() - 1);
             }
             atom_cols.push(at);
         }
+        let mixed_q: Vec<sqlterm::Question> =
+            mixed.iter().map(|(k, _)| self.key_question(k).0).collect();
+        let mixed: Vec<policy_sql::MixedQ> = mixed.into_iter().map(|(_, m)| m).collect();
         let mut out = String::new();
-        let stmt = !cols.is_empty();
+        let stmt = !sel.projs.is_empty();
         if stmt {
-            let sql = format!("SELECT {} FROM {tsql} AS t WHERE t.id = ?", cols.join(", "));
-            let s = self.stmt(&sql);
-            let mut binds: Vec<String> = render.binds.iter().map(|b| self.bind_js(b, "")).collect();
-            binds.push(format!("idOf({id_js})"));
+            let stmt = sel.where_eq(0, "id", 0).stmt();
+            let binds = self.binds_js(&stmt, &[format!("idOf({id_js})")], "", None);
+            let s = self.stmt(stmt);
             out.push_str(&format!(
                 "const {r} = __host.sql.get({s}, [{}]); ",
                 binds.join(", ")
             ));
         }
-        for (m, at) in mixed.iter().zip(&atom_cols) {
+        for ((m, at), mq) in mixed.iter().zip(&atom_cols).zip(&mixed_q) {
             let im = img.expect("held image");
-            let js = self.mixed_js(t, m, &mut |i, _| Some(format!("{r}[{}] === 1", at[i])), im);
+            let js = self.mixed_js(
+                t,
+                m,
+                &mut |i, _| Some(format!("{r}[{}] === 1", at[i])),
+                im,
+                mq,
+            );
             checks.push(js);
         }
         for k in general {
@@ -2013,26 +2109,31 @@ impl<'a> JsEmitter<'a> {
             Some(KeyQ::Mixed(m)) => {
                 // Statement-free atoms run in JavaScript; the others are the
                 // columns of one `SELECT` over the image.
-                let cols = self.row_cols(match t {
+                let row_t = match t {
                     TableRef::Tag(i) => self.tir.tags[i].target,
                     other => other,
-                });
-                let mut render = policy_sql::Render::new(SubjectSql::Image, ViewerSql::Bind, cols);
+                };
+                let qn = self.qn(t, action, !full);
                 let mut sel = Vec::new();
                 let mut at: Vec<Option<usize>> = Vec::new();
-                for a in m.atoms() {
-                    if is_pure(&a) && render_js(self.tir, &a, img).is_some() {
+                for (k, a) in m.atoms().iter().enumerate() {
+                    if is_pure(a) && B::of(a, &[]).js_form() {
                         at.push(None);
                     } else {
-                        sel.push(format!("{} AS ok_{}", render.column(&a), sel.len() + 1));
+                        sel.push((
+                            B::of(a, &[]),
+                            format!("ok_{}", sel.len() + 1),
+                            Label::Atom(qn.clone(), k),
+                        ));
                         at.push(Some(sel.len() - 1));
                     }
                 }
                 let mut pre = String::new();
                 if !sel.is_empty() {
-                    let s = self.stmt(&format!("SELECT {}", sel.join(", ")));
-                    let binds: Vec<String> =
-                        render.binds.iter().map(|b| self.bind_js(b, img)).collect();
+                    let tsql = sql_table_name(self.tir.table_name(row_t));
+                    let stmt = sqlterm::Stmt::Image(tsql, sel);
+                    let binds = self.binds_js(&stmt, &[], img, Some(row_t));
+                    let s = self.stmt(stmt);
                     pre = format!("const __ir = __host.sql.get({s}, [{}]); ", binds.join(", "));
                 }
                 let js = self.mixed_js(
@@ -2040,6 +2141,7 @@ impl<'a> JsEmitter<'a> {
                     &m,
                     &mut |i, _| at[i].map(|c| format!("__ir[{c}] === 1")),
                     img,
+                    &qn,
                 );
                 let hook = if full {
                     self.oracle_image(t, action, img, "__o")
@@ -2049,8 +2151,9 @@ impl<'a> JsEmitter<'a> {
                 format!("(() => {{ {pre}const __o = {js}; {hook} return __o; }})()")
             }
             Some(KeyQ::Sql(q)) => {
+                let qn = self.qn(t, action, !full);
                 if is_pure(&q)
-                    && let Some(js) = render_js(self.tir, &q, img)
+                    && let Some(js) = self.js_decision(&q, img, Label::Question(qn.clone()))
                 {
                     let hook = if full {
                         self.oracle_image(t, action, img, "__o")
@@ -2062,15 +2165,17 @@ impl<'a> JsEmitter<'a> {
                     }
                     return format!("((__o) => {{ {hook} return __o; }})({js})");
                 }
-                let cols = self.row_cols(match t {
+                let row_t = match t {
                     TableRef::Tag(i) => self.tir.tags[i].target,
                     other => other,
-                });
-                let mut render = policy_sql::Render::new(SubjectSql::Image, ViewerSql::Bind, cols);
-                let sql = format!("SELECT {} AS ok", render.column(&q));
-                let s = self.stmt(&sql);
-                let binds: Vec<String> =
-                    render.binds.iter().map(|b| self.bind_js(b, img)).collect();
+                };
+                let tsql = sql_table_name(self.tir.table_name(row_t));
+                let stmt = sqlterm::Stmt::Image(
+                    tsql,
+                    vec![(B::of(&q, &[]), "ok".into(), Label::Question(qn))],
+                );
+                let binds = self.binds_js(&stmt, &[], img, Some(row_t));
+                let s = self.stmt(stmt);
                 let sql_ok = format!("(__host.sql.get({s}, [{}])[0] === 1)", binds.join(", "));
                 let hook = if full {
                     self.oracle_image(t, action, img, "__o")
@@ -2467,12 +2572,9 @@ impl<'a> JsEmitter<'a> {
                         ));
                     }
                 }
-                let sql = format!(
-                    "INSERT INTO {tsql}({}) VALUES ({})",
-                    names.join(", "),
-                    vec!["?"; names.len()].join(", ")
-                );
-                let run = self.sql_run_js(&sql, &binds);
+                let stmt =
+                    sqlterm::Stmt::Insert(sqlterm::InsertMode::Plain, tsql.clone(), names.clone());
+                let run = self.sql_run_js(stmt, &binds);
                 out.push_str(&format!(
                     "{p}{run};\n{p}{}\n",
                     self.log_write_js(table, Some(&[]))
@@ -2507,10 +2609,10 @@ impl<'a> JsEmitter<'a> {
                 out.push_str(cur_setup.trim_start());
                 if kind == WriteKind::Update {
                     let mut fields: HashMap<String, String> = HashMap::new();
-                    let mut sets = Vec::new();
+                    let mut set_cols: Vec<String> = Vec::new();
                     let mut binds = Vec::new();
                     for (k, c) in cols.iter().enumerate() {
-                        sets.push(format!("{c} = ?"));
+                        set_cols.push(c.clone());
                         binds.push(bind(k + 1, c));
                         let v = match col_ty(c) {
                             Some(Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)) => {
@@ -2559,8 +2661,8 @@ impl<'a> JsEmitter<'a> {
                         }
                     }
                     binds.push(format!("{cur}.id"));
-                    let sql = format!("UPDATE {tsql} SET {} WHERE id = ?", sets.join(", "));
-                    let run = self.sql_run_js(&sql, &binds);
+                    let stmt = sqlterm::Stmt::Update(tsql.clone(), set_cols.clone(), "id".into());
+                    let run = self.sql_run_js(stmt, &binds);
                     out.push_str(&format!(
                         "{p}{run};\n{p}{}\n",
                         self.log_write_js(table, Some(cols))
@@ -2579,10 +2681,10 @@ impl<'a> JsEmitter<'a> {
                     self.invalidate(table, Some(cols));
                 } else {
                     // Cascaded rows: one statement per cascading child table.
-                    let mut chain: Vec<(TableRef, String, String)> = Vec::new();
-                    self.cascade_selects(table, "?".to_string(), &mut chain, 0);
-                    for (child, sql, _) in &chain {
-                        let s = self.stmt(sql);
+                    let mut chain: Vec<(TableRef, sqlterm::Stmt)> = Vec::new();
+                    self.cascade_selects(table, None, &mut chain, 0);
+                    for (child, sql) in &chain {
+                        let s = self.stmt(sql.clone());
                         let ctor = self.row_ctor(*child);
                         let cname = tir.table_name(*child);
                         if crate::routing::is_synced(tir, *child) {
@@ -2593,13 +2695,13 @@ impl<'a> JsEmitter<'a> {
                             out.push_str(&format!("{p}__host.sql.all({s}, [{cur}.id]);\n"));
                         }
                     }
-                    let sql = format!("DELETE FROM {tsql} WHERE id = ?");
-                    let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
+                    let stmt = sqlterm::Stmt::Delete(tsql.clone(), "id".into());
+                    let run = self.sql_run_js(stmt, &[format!("{cur}.id")]);
                     out.push_str(&format!(
                         "{p}{run};\n{p}{}\n",
                         self.log_write_js(table, None)
                     ));
-                    for (child, _, _) in &chain {
+                    for (child, _) in &chain {
                         out.push_str(&format!("{p}{}\n", self.log_write_js(*child, None)));
                     }
                     if crate::routing::is_synced(tir, table) {
@@ -2608,7 +2710,7 @@ impl<'a> JsEmitter<'a> {
                         ));
                     }
                     self.invalidate(table, None);
-                    for (child, _, _) in &chain {
+                    for (child, _) in &chain {
                         self.invalidate(*child, None);
                     }
                     if let Sym::Local(l) = self.sym_of(&ops[0])
@@ -2658,12 +2760,16 @@ impl<'a> JsEmitter<'a> {
                     };
                     out.push_str(&format!("{p}if (!({c})) throw new __NoonDenied();\n"));
                 }
-                let sql = if kind == WriteKind::Delete {
-                    format!("DELETE FROM {tsql} WHERE entity_id = ?")
+                let stmt = if kind == WriteKind::Delete {
+                    sqlterm::Stmt::Delete(tsql.clone(), "entity_id".into())
                 } else {
-                    format!("INSERT OR IGNORE INTO {tsql}(entity_id) VALUES (?)")
+                    sqlterm::Stmt::Insert(
+                        sqlterm::InsertMode::OrIgnore,
+                        tsql.clone(),
+                        vec!["entity_id".into()],
+                    )
                 };
-                let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
+                let run = self.sql_run_js(stmt, &[format!("{cur}.id")]);
                 let tn = tir.table_name(target);
                 // The statement's change count tells whether the tag was present before.
                 out.push_str(&format!(
@@ -2713,7 +2819,7 @@ impl<'a> JsEmitter<'a> {
                         names.push(c.clone());
                         binds.push(bind(k + 1, c));
                         obj.push(format!("{c}: {}", val(k + 1)));
-                        ups.push(format!("{c} = excluded.{c}"));
+                        ups.push(c.clone());
                         if wire_cols.contains(c) {
                             new_x.push(format!("\"{cname}.{c}\": {}", val(k + 1)));
                         }
@@ -2725,24 +2831,17 @@ impl<'a> JsEmitter<'a> {
                             obj.join(", ")
                         ));
                     }
-                    let ph = vec!["?"; names.len()].join(", ");
-                    let sql = if ups.is_empty() {
-                        format!(
-                            "INSERT OR IGNORE INTO {tsql}({}) VALUES ({ph})",
-                            names.join(", ")
-                        )
+                    let mode = if ups.is_empty() {
+                        sqlterm::InsertMode::OrIgnore
                     } else {
-                        format!(
-                            "INSERT INTO {tsql}({}) VALUES ({ph}) ON CONFLICT(entity_id) DO UPDATE SET {}",
-                            names.join(", "),
-                            ups.join(", ")
-                        )
+                        sqlterm::InsertMode::Upsert("entity_id".into(), ups.clone())
                     };
-                    let run = self.sql_run_js(&sql, &binds);
+                    let stmt = sqlterm::Stmt::Insert(mode, tsql.clone(), names.clone());
+                    let run = self.sql_run_js(stmt, &binds);
                     out.push_str(&format!("{p}{run};\n"));
                 } else {
-                    let sql = format!("DELETE FROM {tsql} WHERE entity_id = ?");
-                    let run = self.sql_run_js(&sql, &[format!("{cur}.id")]);
+                    let stmt = sqlterm::Stmt::Delete(tsql.clone(), "entity_id".into());
+                    let run = self.sql_run_js(stmt, &[format!("{cur}.id")]);
                     if mutation {
                         self.count_policy_call(&tname);
                         out.push_str(&format!(
@@ -2879,27 +2978,29 @@ impl<'a> JsEmitter<'a> {
     fn cascade_selects(
         &self,
         t: TableRef,
-        parent_ids: String,
-        out: &mut Vec<(TableRef, String, String)>,
+        parent_ids: Option<Select>,
+        out: &mut Vec<(TableRef, sqlterm::Stmt)>,
         depth: usize,
     ) {
         if depth > 4 {
             return;
         }
         for (child, col) in cascade_children(self.tir, t) {
-            let csql = sql_table_name(self.tir.table_name(child));
-            let cond = if parent_ids == "?" {
-                format!("t.{col} = ?")
-            } else {
-                format!("t.{col} IN ({parent_ids})")
+            let cond = match &parent_ids {
+                None => sqlterm::Pred::Cmp(
+                    0,
+                    col.clone(),
+                    policy_sql::CmpOp::Eq,
+                    sqlterm::PVal::Bind(0),
+                ),
+                Some(ids) => sqlterm::Pred::InSelect(0, col.clone(), Box::new(ids.clone())),
             };
-            let sql = format!(
-                "SELECT {} FROM {csql} AS t WHERE {cond}",
-                self.row_select(child, "t")
-            );
-            let ids = format!("SELECT t.id FROM {csql} AS t WHERE {cond}");
-            out.push((child, sql, ids.clone()));
-            self.cascade_selects(child, ids, out, depth + 1);
+            let mut rows = self.row_query(child);
+            rows.wheres.push(WherePart::Pred(cond));
+            let mut ids = rows.clone();
+            ids.projs = vec![Proj::Col(0, "id".into())];
+            out.push((child, rows.stmt()));
+            self.cascade_selects(child, Some(ids), out, depth + 1);
         }
     }
 
@@ -2917,9 +3018,9 @@ impl<'a> JsEmitter<'a> {
         let tname = self.tir.table_name(table).to_string();
         let tsql = sql_table_name(&tname);
         let arg = |n: &str| cols.iter().position(|c| c == n).map(|i| a[i].clone());
-        let (where_sql, params): (String, Vec<String>) = match &op.lookup {
+        let (where_cols, params): (Vec<String>, Vec<String>) = match &op.lookup {
             crate::tir::EnsureLookup::Id => (
-                "t.id = ?".into(),
+                vec!["id".to_string()],
                 vec![format!(
                     "idOf({})",
                     arg("id").unwrap_or_else(|| "null".into())
@@ -2929,18 +3030,18 @@ impl<'a> JsEmitter<'a> {
                 let mut clauses = Vec::new();
                 let mut ps = Vec::new();
                 for (arg_name, sql_col, col_ty) in key_cols {
-                    clauses.push(format!("t.{sql_col} = ?"));
+                    clauses.push(sql_col.clone());
                     let v = arg(arg_name).unwrap_or_else(|| "null".into());
                     ps.push(JsEmitter::sql_bind_expr(col_ty, &v));
                 }
-                (clauses.join(" AND "), ps)
+                (clauses, ps)
             }
         };
-        let select = format!(
-            "SELECT {} FROM {tsql} AS t WHERE {where_sql}",
-            self.row_select(table, "t")
-        );
-        let s = self.stmt(&select);
+        let mut select = self.row_query(table);
+        for (i, c) in where_cols.iter().enumerate() {
+            select = select.where_eq(0, c, i);
+        }
+        let s = self.stmt(select.stmt());
         let ctor = self.row_ctor(table);
         let id = match arg("id") {
             Some(v) => format!("idOf({v})"),
@@ -2972,12 +3073,11 @@ impl<'a> JsEmitter<'a> {
             vals.push(bindv);
             fields.insert(col.name.clone(), imgv);
         }
-        let insert = format!(
-            "INSERT INTO {tsql}({}) VALUES ({})",
-            names.join(", "),
-            vec!["?"; names.len()].join(", ")
-        );
-        let ins = self.stmt(&insert);
+        let ins = self.stmt(sqlterm::Stmt::Insert(
+            sqlterm::InsertMode::Plain,
+            tsql,
+            names,
+        ));
         let img = self.image_js(table, &fields, None);
         format!(
             "((() => {{ __ensureTx(); const __e = __host.sql.get({s}, [{}]); if (__e !== null) return {ctor}(__e); const __ins_id = {id}; __host.sql.run({ins}, [{}]); return {img}; }})())",

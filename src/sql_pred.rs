@@ -4,7 +4,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{self, BinaryOp, ColumnModifier, StrPart, UnaryOp};
-use crate::rir::sql_table_name;
 use crate::tir::{TableRef, TirProgram, Ty};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -990,103 +989,6 @@ pub fn collect_pred_joins(pred: &SqlPred, tags: &mut BTreeSet<usize>, comps: &mu
             }
         }
         _ => {}
-    }
-}
-
-/// Renders a `SqlPred` into a parameterized SQLite `WHERE` fragment and its ordered bind values.
-/// Renders `pred` as one SQL boolean that can be joined with `AND`: a
-/// top-level `OR` is parenthesized.
-pub fn render_sql_pred(tir: &TirProgram, pred: &SqlPred, alias: &str) -> (String, Vec<SqlVal>) {
-    let mut binds = Vec::new();
-    let sql = render_pred_rec(tir, pred, alias, &mut binds, true);
-    (sql, binds)
-}
-
-fn render_pred_rec(
-    tir: &TirProgram,
-    pred: &SqlPred,
-    alias: &str,
-    binds: &mut Vec<SqlVal>,
-    parent_is_and: bool,
-) -> String {
-    match pred {
-        SqlPred::True => "1 = 1".to_string(),
-        SqlPred::False => "0 = 1".to_string(),
-        SqlPred::BoolCol { col, expected } => {
-            format!("{alias}.{col} = {}", if *expected { 1 } else { 0 })
-        }
-        SqlPred::Eq { col, val, .. } => {
-            binds.push(val.clone());
-            format!("{alias}.{col} = ?")
-        }
-        SqlPred::Neq { col, val, nullable } => {
-            binds.push(val.clone());
-            if *nullable {
-                format!("{alias}.{col} IS NOT ?")
-            } else {
-                format!("{alias}.{col} != ?")
-            }
-        }
-        SqlPred::Is { col, val, negated } => {
-            binds.push(val.clone());
-            if *negated {
-                format!("{alias}.{col} IS NOT ?")
-            } else {
-                format!("{alias}.{col} IS ?")
-            }
-        }
-        SqlPred::Cmp { col, op, val } => {
-            binds.push(val.clone());
-            format!("{alias}.{col} {} ?", op.as_sql())
-        }
-        SqlPred::In { col, vals } => {
-            if vals.is_empty() {
-                "0 = 1".to_string()
-            } else {
-                let qs = vec!["?"; vals.len()].join(", ");
-                for v in vals {
-                    binds.push(v.clone());
-                }
-                format!("{alias}.{col} IN ({qs})")
-            }
-        }
-        SqlPred::IsNull(col) => format!("{alias}.{col} IS NULL"),
-        SqlPred::IsNotNull(col) => format!("{alias}.{col} IS NOT NULL"),
-        SqlPred::HasTag(t_idx) => {
-            let t_sql = sql_table_name(&tir.tags[*t_idx].name);
-            format!("tag_{t_sql}.entity_id IS NOT NULL")
-        }
-        SqlPred::WithoutTag(t_idx) => {
-            let t_sql = sql_table_name(&tir.tags[*t_idx].name);
-            format!("tag_{t_sql}.entity_id IS NULL")
-        }
-        SqlPred::HasComp(c_idx) => {
-            let c_sql = sql_table_name(&tir.components[*c_idx].name);
-            format!("comp_{c_sql}.entity_id IS NOT NULL")
-        }
-        SqlPred::WithoutComp(c_idx) => {
-            let c_sql = sql_table_name(&tir.components[*c_idx].name);
-            format!("comp_{c_sql}.entity_id IS NULL")
-        }
-        SqlPred::And(ps) => {
-            let parts: Vec<String> = ps
-                .iter()
-                .map(|p| render_pred_rec(tir, p, alias, binds, true))
-                .collect();
-            parts.join(" AND ")
-        }
-        SqlPred::Or(ps) => {
-            let parts: Vec<String> = ps
-                .iter()
-                .map(|p| render_pred_rec(tir, p, alias, binds, false))
-                .collect();
-            let joined = parts.join(" OR ");
-            if parent_is_and {
-                format!("({joined})")
-            } else {
-                joined
-            }
-        }
     }
 }
 

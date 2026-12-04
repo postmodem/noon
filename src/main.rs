@@ -29,6 +29,7 @@ mod routing;
 mod sha256;
 mod source;
 mod sql_pred;
+mod sqlterm;
 mod style;
 mod tir;
 mod vir;

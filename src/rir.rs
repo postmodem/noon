@@ -8,7 +8,7 @@ use crate::sha256;
 use crate::source::Span;
 use crate::sql_pred::{
     SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds, collect_pred_joins, eval_sql_val,
-    extract_index_constraints, extract_sql_pred, pred_covers, render_sql_pred, simplify_pred,
+    extract_index_constraints, extract_sql_pred, pred_covers, simplify_pred,
 };
 use crate::tir::*;
 
@@ -76,6 +76,8 @@ pub struct RouteSlice {
     pub joined_tags: Vec<String>,
     pub joined_components: Vec<(String, Vec<String>)>,
     pub sql: String,
+    /// The statement `sql` prints.
+    pub term: crate::sqlterm::Entry,
     pub wire_tuple: Vec<String>,
     pub index_used: String,
     /// The rows' `ORDER BY` keys, ending with `id`; empty for a single-row slice.
@@ -98,7 +100,7 @@ pub struct RouteSlice {
     pub residual: Option<SliceResidual>,
     /// A row slice's statement restricted to one row (`t.id = ?`, bound
     /// after `binds`) without its order.
-    pub point_sql: Option<String>,
+    pub point: Option<crate::sqlterm::Entry>,
     /// How the slice is kept current after a write.
     pub maintenance: Maintenance,
 }
@@ -2190,10 +2192,12 @@ fn build_table_slice(
         _ => None,
     };
     let mut mixed = None;
+    let mut mixed_parent = false;
     if policy_fallback
         && let Some((parent, m)) = slice_read_mixed(tir, tref, scope_binding.is_some())
     {
         policy_fallback = false;
+        mixed_parent = true;
         filter = parent.filter(|f| *f != crate::policy_sql::SqlB::True);
         mixed = Some(m);
     }
@@ -2208,22 +2212,45 @@ fn build_table_slice(
             policy_index_gaps.push((t, eq, join.is_some()));
         }
     }
-    let mut render = crate::policy_sql::Render::new(
-        crate::policy_sql::SubjectSql::Alias("t".into()),
-        crate::policy_sql::ViewerSql::Bind,
-        Vec::new(),
-    );
-    if let Some(j) = &join {
-        render.alias_local(j.local, "p1");
-    }
-    let mut binds: Vec<SliceBind> = Vec::new();
+    use crate::sqlterm::{self, Alias, B, Label, Proj, WherePart};
+    let slice_own = is_scoped && scope_binding.is_some();
+    let q_read = crate::sqlterm::Question {
+        table: tbl.clone(),
+        action: PolicyAction::Read,
+        own: slice_own,
+    };
+    // Source 0 is the slice row, or the policy table of a join slice (then
+    // the slice row is source 1).
+    let t_src = usize::from(join.is_some());
+    let outer: Vec<u32> = join.as_ref().map(|j| vec![j.local]).unwrap_or_default();
+    let mut sel = match &join {
+        Some(j) => {
+            let mut s = sqlterm::Select::from(&j.table, Some(Alias::P(1)));
+            s.joins.push(sqlterm::Join {
+                left: false,
+                tbl: tbl.clone(),
+                alias: Alias::T,
+                col: j.subject_col.clone(),
+                on_src: 0,
+                on_col: j.join_col.clone(),
+            });
+            s.subj = 1;
+            s.locals = vec![0];
+            s
+        }
+        None => sqlterm::Select::from(&tbl, Some(Alias::T)),
+    };
+    // The statement parameters other than policy binds, by number.
+    let mut params: Vec<SliceBind> = Vec::new();
     let mut member_fallback = Vec::new();
-
-    let mut select_exprs: Vec<String> = projected.iter().map(|c| format!("t.{c}")).collect();
     let mut wire_tuple: Vec<String> = projected.clone();
-    let mut joins = Vec::new();
+    for c in &projected {
+        sel.projs.push(Proj::Col(t_src, c.clone()));
+    }
+    let mut joins: Vec<sqlterm::Join> = Vec::new();
     let mut joined_tags = Vec::new();
     let mut joined_components = Vec::new();
+    let mut member_srcs: Vec<(bool, usize)> = Vec::new();
 
     // Ensure any tag/component referenced in `where_pred` is also LEFT JOINed.
     let mut pred_tags = BTreeSet::new();
@@ -2241,36 +2268,45 @@ fn build_table_slice(
     for t_idx in all_tag_idxs {
         let tname = &tir.tags[t_idx].name;
         let t_sql = sql_table_name(tname);
-        let alias = format!("tag_{t_sql}");
-        joins.push(format!(
-            "LEFT JOIN {t_sql} AS {alias} ON {alias}.entity_id = t.id"
-        ));
+        joins.push(sqlterm::Join {
+            left: true,
+            tbl: t_sql.clone(),
+            alias: Alias::Tag(t_sql.clone()),
+            col: "entity_id".into(),
+            on_src: t_src,
+            on_col: "id".into(),
+        });
+        member_srcs.push((true, t_idx));
+        let src = sel.joins.len() + joins.len();
         let own = if tir.tags[t_idx].has_policy {
             crate::policy_sql::Translator::new(tir)
                 .own_question(TableRef::Tag(t_idx), PolicyAction::Read)
         } else {
             Some(crate::policy_sql::SqlB::True)
         };
-        match own {
-            Some(crate::policy_sql::SqlB::True) => {
-                select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
-            }
-            Some(q) => {
-                render.subject = crate::policy_sql::SubjectSql::Alias("t".into());
-                let before = render.binds.len();
-                let s = render.sql(&crate::policy_sql::SqlB::And(vec![q]));
-                select_exprs.push(format!(
-                    "({alias}.entity_id IS NOT NULL AND {s}) AS has_{tname}"
-                ));
-                for b in render.binds[before..].iter().cloned() {
-                    binds.push(SliceBind::Policy(b));
-                }
-            }
+        let (b, label) = match own {
+            Some(crate::policy_sql::SqlB::True) => (B::Tt, Label::Plain),
+            Some(q) => (
+                B::of(&q, &outer),
+                Label::Question(crate::sqlterm::Question {
+                    table: t_sql.clone(),
+                    action: PolicyAction::Read,
+                    own: true,
+                }),
+            ),
             None => {
-                select_exprs.push(format!("({alias}.entity_id IS NOT NULL) AS has_{tname}"));
                 member_fallback.push(tname.clone());
+                (B::Tt, Label::Plain)
             }
-        }
+        };
+        sel.projs.push(Proj::Present(
+            src,
+            "entity_id".into(),
+            t_src,
+            b,
+            format!("has_{tname}"),
+            label,
+        ));
         wire_tuple.push(format!("has_{tname}"));
         joined_tags.push(tname.clone());
     }
@@ -2286,43 +2322,45 @@ fn build_table_slice(
     for c_idx in all_comp_idxs {
         let comp = &tir.components[c_idx];
         let c_sql = sql_table_name(&comp.name);
-        let alias = format!("comp_{c_sql}");
-        joins.push(format!(
-            "LEFT JOIN {c_sql} AS {alias} ON {alias}.entity_id = t.id"
-        ));
+        joins.push(sqlterm::Join {
+            left: true,
+            tbl: c_sql.clone(),
+            alias: Alias::Comp(c_sql.clone()),
+            col: "entity_id".into(),
+            on_src: t_src,
+            on_col: "id".into(),
+        });
+        member_srcs.push((false, c_idx));
+        let src = sel.joins.len() + joins.len();
         let own = if comp.has_policy {
             crate::policy_sql::Translator::new(tir)
                 .own_question(TableRef::Component(c_idx), PolicyAction::Read)
         } else {
             Some(crate::policy_sql::SqlB::True)
         };
-        match own {
-            Some(crate::policy_sql::SqlB::True) => {
-                select_exprs.push(format!(
-                    "({alias}.entity_id IS NOT NULL) AS __has_{}",
-                    comp.name
-                ));
-            }
-            Some(q) => {
-                render.subject = crate::policy_sql::SubjectSql::Alias(alias.clone());
-                let before = render.binds.len();
-                let s = render.sql(&crate::policy_sql::SqlB::And(vec![q]));
-                select_exprs.push(format!(
-                    "({alias}.entity_id IS NOT NULL AND {s}) AS __has_{}",
-                    comp.name
-                ));
-                for b in render.binds[before..].iter().cloned() {
-                    binds.push(SliceBind::Policy(b));
-                }
-            }
+        let (b, label) = match own {
+            Some(crate::policy_sql::SqlB::True) => (B::Tt, Label::Plain),
+            Some(q) => (
+                B::of(&q, &outer),
+                Label::Question(crate::sqlterm::Question {
+                    table: c_sql.clone(),
+                    action: PolicyAction::Read,
+                    own: true,
+                }),
+            ),
             None => {
-                select_exprs.push(format!(
-                    "({alias}.entity_id IS NOT NULL) AS __has_{}",
-                    comp.name
-                ));
                 member_fallback.push(comp.name.clone());
+                (B::Tt, Label::Plain)
             }
-        }
+        };
+        sel.projs.push(Proj::Present(
+            src,
+            "entity_id".into(),
+            src,
+            b,
+            format!("__has_{}", comp.name),
+            label,
+        ));
         wire_tuple.push(format!("has_{}", comp.name));
         let comp_reads = read_cols_by_table.get(&TableRef::Component(c_idx));
         let mut c_cols = Vec::new();
@@ -2331,14 +2369,18 @@ fn build_table_slice(
                 continue;
             }
             if comp_reads.is_some_and(|set| set.contains(&col.name)) {
-                select_exprs.push(format!("{alias}.{} AS {}_{}", col.name, c_sql, col.name));
+                sel.projs.push(Proj::ColAs(
+                    src,
+                    col.name.clone(),
+                    format!("{}_{}", c_sql, col.name),
+                ));
                 wire_tuple.push(format!("{}.{}", comp.name, col.name));
                 c_cols.push(col.name.clone());
             }
         }
         joined_components.push((comp.name.clone(), c_cols));
     }
-    render.subject = crate::policy_sql::SubjectSql::Alias("t".into());
+    sel.wire = (0..sel.projs.len()).collect();
 
     // A read policy with residuals: the columns they read, then each SQL atom.
     let residual = mixed.map(|q| {
@@ -2358,130 +2400,141 @@ fn build_table_slice(
             let idx = match projected.iter().position(|p| *p == c) {
                 Some(i) => i,
                 None => {
-                    select_exprs.push(format!("t.{c}"));
-                    select_exprs.len() - 1
+                    sel.projs.push(Proj::Col(t_src, c.clone()));
+                    sel.projs.len() - 1
                 }
             };
             img.push((c, idx));
         }
-        let atom_start = select_exprs.len();
+        let atom_start = sel.projs.len();
         for (k, a) in q.atoms().iter().enumerate() {
-            let before = render.binds.len();
-            let col = render.column(a);
-            select_exprs.push(format!("{col} AS ok_{}", k + 1));
-            for b in render.binds[before..].iter().cloned() {
-                binds.push(SliceBind::Policy(b));
-            }
+            sel.projs.push(Proj::Named(
+                B::of(a, &outer),
+                format!("ok_{}", k + 1),
+                Label::Atom(q_read.clone(), k),
+            ));
         }
         SliceResidual { q, img, atom_start }
     });
-
-    let mut sql = match &join {
-        Some(j) => format!(
-            "SELECT {} FROM {} AS p1 JOIN {tbl} AS t ON t.{} = p1.{}",
-            select_exprs.join(", "),
-            j.table,
-            j.subject_col,
-            j.join_col
-        ),
-        None => format!("SELECT {} FROM {tbl} AS t", select_exprs.join(", ")),
+    sel.joins.extend(joins.iter().cloned());
+    let member_src = |is_tag: bool, idx: usize| {
+        t_src
+            + 1
+            + member_srcs
+                .iter()
+                .position(|m| *m == (is_tag, idx))
+                .expect("a joined member")
     };
-    for j in &joins {
-        sql.push(' ');
-        sql.push_str(j);
-    }
 
-    let mut where_parts = Vec::new();
+    let mut join_label = None;
     if let Some(j) = &join {
         for c in &j.conds {
-            let before = render.binds.len();
-            where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![c.clone()])));
-            for b in render.binds[before..].iter().cloned() {
-                binds.push(SliceBind::Policy(b));
-            }
+            sel.wheres
+                .push(WherePart::Policy(B::of(c, &outer), Label::Join));
         }
+        join_label = Some(join_label_of(tir, j, q_read.clone()));
     }
+    let mut plain: Vec<WherePart> = Vec::new();
     if let Some(pk) = &pk_param {
-        where_parts.push("t.id = ?".to_string());
-        binds.push(SliceBind::PkParam(pk.clone()));
+        plain.push(WherePart::Pred(sqlterm::Pred::Cmp(
+            t_src,
+            "id".into(),
+            crate::policy_sql::CmpOp::Eq,
+            sqlterm::PVal::Bind(params.len()),
+        )));
+        params.push(SliceBind::PkParam(pk.clone()));
     } else {
         if is_scoped && scope_binding.is_some() {
-            where_parts.push("t._scope = ?".to_string());
-            binds.push(SliceBind::Scope);
+            plain.push(WherePart::Pred(sqlterm::Pred::Cmp(
+                t_src,
+                "_scope".into(),
+                crate::policy_sql::CmpOp::Eq,
+                sqlterm::PVal::Bind(params.len()),
+            )));
+            params.push(SliceBind::Scope);
         }
         if !where_pred.is_true() {
-            let (pred_sql, pred_binds) = render_sql_pred(tir, &where_pred, "t");
-            where_parts.push(pred_sql);
-            for b in &pred_binds {
-                binds.push(SliceBind::Where(b.clone()));
-            }
+            let mut next = params.len();
+            let mut vals = Vec::new();
+            let p = sqlterm::pred_term(tir, &where_pred, t_src, &member_src, &mut next, &mut vals);
+            plain.push(WherePart::Pred(p));
+            params.extend(vals.into_iter().map(SliceBind::Where));
         }
     }
+    sel.wheres.extend(plain.iter().cloned());
     let candidates = (filter.is_some() || residual.is_some()).then(|| {
-        let plain: Vec<SliceBind> = binds
-            .iter()
-            .filter(|b| !matches!(b, SliceBind::Policy(_)))
-            .cloned()
-            .collect();
-        let skip = join.as_ref().map_or(0, |j| j.conds.len());
-        let mut s = format!("SELECT t.id FROM {tbl} AS t");
+        let mut c = sqlterm::Select::from(&tbl, Some(Alias::T));
+        c.projs.push(Proj::Col(0, "id".into()));
         for j in &joins {
-            s.push(' ');
-            s.push_str(j);
+            let mut j = j.clone();
+            j.on_src = 0;
+            c.joins.push(j);
         }
-        if where_parts.len() > skip {
-            s.push_str(&format!(" WHERE {}", where_parts[skip..].join(" AND ")));
-        }
-        (s, plain)
+        let shift = |w: &WherePart| match w {
+            WherePart::Pred(p) => WherePart::Pred(shift_pred(p, t_src)),
+            other => other.clone(),
+        };
+        c.wheres = plain.iter().map(shift).collect();
+        (c.stmt().sql(), params.clone())
     });
-    if join.is_none()
-        && let Some(f) = &filter
-    {
-        let before = render.binds.len();
-        where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![f.clone()])));
-        for b in render.binds[before..].iter().cloned() {
-            binds.push(SliceBind::Policy(b));
+    if let Some(f) = &filter {
+        if join.is_none() {
+            let label = if mixed_parent {
+                Label::Atom(
+                    crate::sqlterm::Question {
+                        own: false,
+                        ..q_read.clone()
+                    },
+                    residual.as_ref().map_or(0, |r| r.q.atoms().len()),
+                )
+            } else {
+                Label::Question(q_read.clone())
+            };
+            sel.wheres.push(WherePart::Policy(B::of(f, &outer), label));
         }
     }
     // A slice bound by primary key already selects one row.
-    let point_sql = (pk_param.is_none()).then(|| {
-        let mut parts = where_parts.clone();
-        parts.push("t.id = ?".to_string());
-        format!("{sql} WHERE {}", parts.join(" AND "))
-    });
-    if !where_parts.is_empty() {
-        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
-    }
-    let point_sql = point_sql.or_else(|| Some(sql.clone()));
+    let point = if pk_param.is_none() {
+        let mut p = sel.clone();
+        p.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
+            t_src,
+            "id".into(),
+            crate::policy_sql::CmpOp::Eq,
+            sqlterm::PVal::Bind(params.len()),
+        )));
+        p
+    } else {
+        sel.clone()
+    };
 
     if pk_param.is_none() {
         let ends_with_id = order_by.last().is_some_and(|(c, _, _)| c == "id");
         if !ends_with_id {
             order_by.push(("id".to_string(), SortDir::Asc, None));
         }
-        let order_parts: Vec<String> = order_by
+        sel.order = order_by
             .iter()
-            .map(|(col, dir, nulls)| {
-                let d = match dir {
-                    SortDir::Asc => "ASC",
-                    SortDir::Desc => "DESC",
-                };
-                let collate = if col == "id" || is_string_col(cols, col) {
-                    " COLLATE BINARY"
-                } else {
-                    ""
-                };
-                let nulls_sql = match nulls {
-                    Some(NullsOrder::First) => " NULLS FIRST",
-                    Some(NullsOrder::Last) => " NULLS LAST",
-                    None => "",
-                };
-                format!("t.{col}{collate} {d}{nulls_sql}")
+            .map(|(col, dir, nulls)| sqlterm::OrderKey {
+                src: t_src,
+                col: col.clone(),
+                collate: col == "id" || is_string_col(cols, col),
+                desc: *dir == SortDir::Desc,
+                nulls: nulls.as_ref().map(|n| *n == NullsOrder::First),
             })
             .collect();
-        sql.push_str(&format!(" ORDER BY {}", order_parts.join(", ")));
     }
-
+    let term = sqlterm::Entry {
+        stmt: sel.stmt(),
+        join: join_label.clone(),
+        policy_of: Vec::new(),
+    };
+    let point_term = sqlterm::Entry {
+        stmt: point.stmt(),
+        join: join_label,
+        policy_of: Vec::new(),
+    };
+    let binds = slice_binds(&term.stmt, &params);
+    let sql = term.stmt.sql();
     let (index_used, maybe_warn) = analyze_index(
         tir,
         tref,
@@ -2535,6 +2588,7 @@ fn build_table_slice(
         joined_tags,
         joined_components,
         sql,
+        term,
         wire_tuple,
         index_used,
         order_by,
@@ -2544,7 +2598,7 @@ fn build_table_slice(
         policy_index_gaps,
         candidates,
         residual,
-        point_sql,
+        point: Some(point_term),
         maintenance: Maintenance::Keyed { key: None },
     }
 }
@@ -2586,84 +2640,96 @@ fn build_count_slice(
         }
     }
     let pure_sql_count = !policy_fallback && !residual_filtered;
-
-    let mut joins = Vec::new();
+    use crate::sqlterm::{self, Alias, B, Label, Proj, WherePart};
+    let mut sel = sqlterm::Select::from(&tbl, Some(Alias::T));
     let mut joined_tags = Vec::new();
     let mut joined_components = Vec::new();
+    let mut member_srcs: Vec<(bool, usize)> = Vec::new();
     for t_idx in pred_tags {
         let tname = &tir.tags[t_idx].name;
         let t_sql = sql_table_name(tname);
-        joins.push(format!(
-            "LEFT JOIN {t_sql} AS tag_{t_sql} ON tag_{t_sql}.entity_id = t.id"
-        ));
+        sel.joins.push(sqlterm::Join {
+            left: true,
+            tbl: t_sql.clone(),
+            alias: Alias::Tag(t_sql),
+            col: "entity_id".into(),
+            on_src: 0,
+            on_col: "id".into(),
+        });
+        member_srcs.push((true, t_idx));
         joined_tags.push(tname.clone());
     }
     for c_idx in pred_comps {
         let cname = &tir.components[c_idx].name;
         let c_sql = sql_table_name(cname);
-        joins.push(format!(
-            "LEFT JOIN {c_sql} AS comp_{c_sql} ON comp_{c_sql}.entity_id = t.id"
-        ));
+        sel.joins.push(sqlterm::Join {
+            left: true,
+            tbl: c_sql.clone(),
+            alias: Alias::Comp(c_sql),
+            col: "entity_id".into(),
+            on_src: 0,
+            on_col: "id".into(),
+        });
+        member_srcs.push((false, c_idx));
         joined_components.push((cname.clone(), Vec::new()));
     }
+    let joins = sel.joins.clone();
 
-    let select_clause = if pure_sql_count {
-        "COUNT(*) AS count".to_string()
+    if pure_sql_count {
+        sel.projs.push(Proj::Count("count".into()));
+        sel.wire = vec![0];
     } else {
-        let mut cols = vec!["t.id".to_string()];
+        sel.projs.push(Proj::Col(0, "id".into()));
         if is_scoped {
-            cols.push("t._scope".to_string());
+            sel.projs.push(Proj::Col(0, "_scope".into()));
         }
         for c in tir.table_columns(cand.table) {
-            cols.push(format!("t.{}", c.name));
+            sel.projs.push(Proj::Col(0, c.name.clone()));
         }
-        cols.join(", ")
-    };
-    let mut sql = format!("SELECT {select_clause} FROM {tbl} AS t");
-    for j in &joins {
-        sql.push(' ');
-        sql.push_str(j);
     }
 
-    let mut where_parts = Vec::new();
-    let mut binds: Vec<SliceBind> = Vec::new();
+    let mut params: Vec<SliceBind> = Vec::new();
     if is_scoped && cand.scope_binding.is_some() {
-        where_parts.push("t._scope = ?".to_string());
-        binds.push(SliceBind::Scope);
+        sel.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
+            0,
+            "_scope".into(),
+            crate::policy_sql::CmpOp::Eq,
+            sqlterm::PVal::Bind(0),
+        )));
+        params.push(SliceBind::Scope);
     }
     if !cand.pred.is_true() {
-        let (pred_sql, pred_binds) = render_sql_pred(tir, &cand.pred, "t");
-        where_parts.push(pred_sql);
-        for b in pred_binds {
-            binds.push(SliceBind::Where(b));
-        }
+        let member_src = |is_tag: bool, idx: usize| {
+            1 + member_srcs
+                .iter()
+                .position(|m| *m == (is_tag, idx))
+                .expect("a joined member")
+        };
+        let mut next = params.len();
+        let mut vals = Vec::new();
+        let p = sqlterm::pred_term(tir, &cand.pred, 0, &member_src, &mut next, &mut vals);
+        sel.wheres.push(WherePart::Pred(p));
+        params.extend(vals.into_iter().map(SliceBind::Where));
     }
     let candidates = filter.as_ref().map(|_| {
-        let mut s = format!("SELECT t.id FROM {tbl} AS t");
-        for j in &joins {
-            s.push(' ');
-            s.push_str(j);
-        }
-        if !where_parts.is_empty() {
-            s.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
-        }
-        (s, binds.clone())
+        let mut c = sel.clone();
+        c.projs = vec![Proj::Col(0, "id".into())];
+        c.wire = Vec::new();
+        (c.stmt().sql(), params.clone())
     });
     if let Some(f) = &filter {
-        let mut render = crate::policy_sql::Render::new(
-            crate::policy_sql::SubjectSql::Alias("t".into()),
-            crate::policy_sql::ViewerSql::Bind,
-            Vec::new(),
-        );
-        where_parts.push(render.sql(&crate::policy_sql::SqlB::And(vec![f.clone()])));
-        for b in render.binds {
-            binds.push(SliceBind::Policy(b));
-        }
+        sel.wheres.push(WherePart::Policy(
+            B::of(f, &[]),
+            Label::Question(sqlterm::Question {
+                table: tbl.clone(),
+                action: PolicyAction::Read,
+                own: is_scoped && cand.scope_binding.is_some(),
+            }),
+        ));
     }
-    if !where_parts.is_empty() {
-        sql.push_str(&format!(" WHERE {}", where_parts.join(" AND ")));
-    }
-
+    let term = sqlterm::Entry::new(sel.stmt());
+    let binds = slice_binds(&term.stmt, &params);
+    let sql = term.stmt.sql();
     let proj_for_idx = if pure_sql_count {
         Vec::new()
     } else {
@@ -2716,6 +2782,7 @@ fn build_count_slice(
         joined_tags,
         joined_components,
         sql,
+        term,
         wire_tuple: vec!["count".to_string()],
         order_by: Vec::new(),
         index_used,
@@ -2725,8 +2792,85 @@ fn build_count_slice(
         policy_index_gaps,
         candidates,
         residual: None,
-        point_sql: None,
+        point: None,
         maintenance: Maintenance::Requery { on: Vec::new() },
+    }
+}
+
+/// The bind parameters of a slice statement in text order: parameter `i` is
+/// `params[i]`, every other bind a policy bind.
+fn slice_binds(stmt: &crate::sqlterm::Stmt, params: &[SliceBind]) -> Vec<SliceBind> {
+    stmt.binds()
+        .iter()
+        .map(|b| match b {
+            crate::sqlterm::Bind::Param(i) => params[*i].clone(),
+            b => SliceBind::Policy(b.policy_bind(&|_| Ty::String).expect("a policy bind")),
+        })
+        .collect()
+}
+
+/// A relational filter with every source index lowered by `by`.
+fn shift_pred(p: &crate::sqlterm::Pred, by: usize) -> crate::sqlterm::Pred {
+    use crate::sqlterm::Pred;
+    match p {
+        Pred::Tt => Pred::Tt,
+        Pred::Ff => Pred::Ff,
+        Pred::Cmp(s, c, op, v) => Pred::Cmp(s - by, c.clone(), *op, v.clone()),
+        Pred::InList(s, c, vs) => Pred::InList(s - by, c.clone(), vs.clone()),
+        Pred::InSelect(s, c, q) => Pred::InSelect(s - by, c.clone(), q.clone()),
+        Pred::IsNull(s, c, neg) => Pred::IsNull(s - by, c.clone(), *neg),
+        Pred::And(a, b) => Pred::And(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
+        Pred::Or(a, b) => Pred::Or(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
+    }
+}
+
+/// The join label of a join slice: its question, the unique index of the
+/// policy table that makes the join duplicate-free, and the policy table's
+/// column compared with the viewer id.
+fn join_label_of(
+    tir: &TirProgram,
+    j: &crate::policy_sql::JoinForm,
+    q: crate::sqlterm::Question,
+) -> crate::sqlterm::JoinLabel {
+    use crate::policy_sql::{CmpOp as PCmp, RowRef, SqlB, Term};
+    let l = RowRef::Local(j.local);
+    let viewer_col = j
+        .conds
+        .iter()
+        .find_map(|c| match c {
+            SqlB::Cmp(Term::Col(r, pc), PCmp::Eq, Term::ViewerId)
+            | SqlB::Cmp(Term::ViewerId, PCmp::Eq, Term::Col(r, pc))
+                if *r == l =>
+            {
+                Some(pc.clone())
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
+    let mut decls: Vec<(&[IndexInfo], bool)> = Vec::new();
+    for s in &tir.scopes {
+        if sql_table_name(&s.name) == j.table {
+            decls.push((&s.indexes, false));
+        }
+    }
+    for e in &tir.entities {
+        if sql_table_name(&e.name) == j.table {
+            decls.push((&e.indexes, e.scope.is_some()));
+        }
+    }
+    let index = decls
+        .iter()
+        .flat_map(|(idxs, scoped)| idxs.iter().map(move |i| (i, *scoped)))
+        .find(|(i, scoped)| {
+            let cols = canonical_index_sql_cols(i, *scoped);
+            i.unique && cols.iter().all(|c| *c == j.join_col || *c == viewer_col)
+        })
+        .map(|(i, _)| i.name.clone())
+        .unwrap_or_default();
+    crate::sqlterm::JoinLabel {
+        q,
+        index,
+        viewer_col,
     }
 }
 

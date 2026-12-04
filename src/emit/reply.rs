@@ -326,8 +326,8 @@ impl<'a> JsEmitter<'a> {
             );
         }
         // The restricted read.
-        let point_sql = s.point_sql.clone().unwrap_or_else(|| s.sql.clone());
-        let st = self.stmt(&point_sql);
+        let point = s.point.clone().unwrap_or_else(|| s.term.clone());
+        let st = self.stmt(point);
         let scope_js = match routing::instance_key_val(s) {
             Some(InstanceKey::Param(p)) => format!("matched.params[{p:?}]"),
             Some(InstanceKey::Val(v)) => format!("idOf({})", self.emit_sql_val_raw_js(&v)),
