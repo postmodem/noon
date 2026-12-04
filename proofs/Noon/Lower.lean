@@ -168,13 +168,20 @@ def trT (S : Schema) (σ : List VBind) : NT → Option (Term × Bool × ColKind)
     | some u => (S.colInfo u c).map fun p => (.viewerCol c, p.1, p.2)
     | none => none
   | .lit x => some (.lit x, true, x.kind)
-  | .const i => (S.consts[i]?).map fun d => (.const i, !d.nullable, d.kind)
+  | .const i =>
+    match S.consts[i]? with
+    | some d =>
+      match d.kind with
+      | .ref _ => none
+      | _ => some (.const i, !d.nullable, d.kind)
+    | none => none
 
 def trArg (S : Schema) (σ : List VBind) : NArg → Option VBind
   | .row v => σ[v]?
   | .idOf t tbl =>
     match trT S σ t with
-    | some (term, true, _) => some (.id term true tbl)
+    | some (term, true, .ref target) =>
+      if target = tbl && S.isRowTable tbl then some (.id term true tbl) else none
     | _ => none
 
 def trArgs (S : Schema) (σ : List VBind) : List NArg → Option (List VBind)
@@ -197,17 +204,17 @@ def memberSql (S : Schema) (σ : List VBind) (m : Table) (wantTag : Bool) (a : N
 
 /-- A comparison of two lowered scalars: `IS`/`IS NOT` when a side may be
 `NULL`; an ordered comparison needs both sides non-`NULL` and not `REAL`. -/
-def cmpSql (op : CmpOp) (a' : Term) (na : Bool) (ka : ColKind) (b' : Term) (nb : Bool) :
-    Option SqlB :=
+def cmpSql (op : CmpOp) (a' : Term) (na : Bool) (ka : ColKind) (b' : Term) (nb : Bool)
+    (kb : ColKind) : Option SqlB :=
   match op with
   | .eq => some (.cmp a' (if na && nb then .eq else .is) b')
   | .ne => some (.cmp a' (if na && nb then .ne else .isNot) b')
   | .is => none
   | .isNot => none
-  | .lt => if na && nb && !ka.isReal then some (.cmp a' .lt b') else none
-  | .le => if na && nb && !ka.isReal then some (.cmp a' .le b') else none
-  | .gt => if na && nb && !ka.isReal then some (.cmp a' .gt b') else none
-  | .ge => if na && nb && !ka.isReal then some (.cmp a' .ge b') else none
+  | .lt => if na && nb && !ka.isReal && !kb.isReal then some (.cmp a' .lt b') else none
+  | .le => if na && nb && !ka.isReal && !kb.isReal then some (.cmp a' .le b') else none
+  | .gt => if na && nb && !ka.isReal && !kb.isReal then some (.cmp a' .gt b') else none
+  | .ge => if na && nb && !ka.isReal && !kb.isReal then some (.cmp a' .ge b') else none
 
 /-- A rule condition as SQL; `d` is the number of enclosing `EXISTS`.
 Equality with a possibly-`NULL` side is `IS`; an ordered comparison needs
@@ -217,7 +224,7 @@ def tr (S : Schema) : NE → List VBind → Nat → Option SqlB
   | .ff, _, _ => some .ff
   | .cmp op a b, σ, _ =>
     match trT S σ a, trT S σ b with
-    | some (a', na, ka), some (b', nb, _) => cmpSql op a' na ka b' nb
+    | some (a', na, ka), some (b', nb, kb) => cmpSql op a' na ka b' nb kb
     | _, _ => none
   | .isNone a neg, σ, _ =>
     match trT S σ a with
@@ -355,7 +362,8 @@ def byId (S : Schema) (t : Table) (q : VBind → Nat → Option SqlB) (id : Term
     | none =>
       match q (.row (.loc d) t) (d + 1) with
       | some b =>
-        if (norm b).onlyId d S.idCol then some ((norm b).substId d id)
+        let nb := norm b
+        if nb.onlyId d S.idCol then some (nb.substId d id)
         else some (.exist t (.and (.cmp (.loc d S.idCol) .eq id) b))
       | none => none
   else none

@@ -111,6 +111,43 @@ def Schema.refOf (S : Schema) (t : Table) (c : Col) : Option Table :=
   | some (_, .ref target) => some target
   | _ => none
 
+/-- Whether a list has no duplicate elements. -/
+def listNodup {α} [DecidableEq α] : List α → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && listNodup xs
+
+/-- Structural well-formedness of a schema: distinct reserved column names,
+unique table names, unique declared column names not colliding with implicit
+key/scope columns, valid table references, and valid index columns. -/
+def Schema.wfCheck (S : Schema) : Bool :=
+  let hasTable (t : Table) : Bool := (S.table? t).isSome
+  decide (S.idCol ≠ S.entityIdCol)
+    && decide (S.idCol ≠ S.scopeCol)
+    && decide (S.entityIdCol ≠ S.scopeCol)
+    && listNodup (S.tables.map (·.name))
+    && (match S.authUser with
+        | some u => hasTable u
+        | none => true)
+    && S.tables.all fun td =>
+      let implicitCols :=
+        match td.kind with
+        | .component _ | .tag _ => [S.entityIdCol]
+        | .entity (some _) => [S.idCol, S.scopeCol]
+        | _ => [S.idCol]
+      let kindOK :=
+        match td.kind with
+        | .scope | .entity none => true
+        | .entity (some s) => hasTable s
+        | .component target | .tag target => hasTable target
+      kindOK
+        && listNodup (implicitCols ++ td.cols.map (·.name))
+        && td.cols.all (fun col =>
+            match col.kind with
+            | .ref target => hasTable target
+            | _ => true)
+        && td.indexes.all (fun idx =>
+            !idx.cols.isEmpty && idx.cols.all (fun c => (S.colInfo td.name c).isSome))
+
 /-- The row of a scope or entity with id `id`: `SELECT * FROM t WHERE id = ?`. -/
 def getRow (S : Schema) (db : DB) (t : Table) (id : Val) : Option Row :=
   (db t).find? (fun r => (Val.eq3 (r.col S.idCol) id).isTrue)
@@ -265,7 +302,7 @@ def NT.eval (S : Schema) (w : World) (rows : List Row) : NT → Val
 
 def NArg.eval (S : Schema) (w : World) (rows : List Row) : NArg → Row
   | .row v => rows.getD v []
-  | .idOf t _ => [(S.idCol, t.eval S w rows)]
+  | .idOf t tbl => (getRow S w.db tbl (t.eval S w rows)).getD []
 
 /-- Whether a tag or component row is attached to the row with id `id`. -/
 def attached (S : Schema) (db : DB) (member : Table) (id : Val) : Bool :=

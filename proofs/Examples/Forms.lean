@@ -122,4 +122,169 @@ def cert : Certificate := {
 theorem certified : certify cert = true := by decide +kernel
 theorem guarantees : Guarantees cert := certify_sound certified
 
+/-! ## Regression guards: invalid statements and schemas `certify` must reject -/
+
+/-- Unaliased `FROM` with a policy boolean must be rejected (would print `?`). -/
+def badUnaliasedPolicy : StmtEntry := {
+  stmt := .select {
+    projs := [.col 0 0]
+    source := some ⟨3, none⟩
+    joins := []
+    subj := 0
+    locals := []
+    wheres := [.policy (.cmp (.subj 0) .eq .viewer)]
+    order := []
+    limit := none
+    offset := none
+    wire := [] }
+  text := render names (.select {
+    projs := [.col 0 0]
+    source := some ⟨3, none⟩
+    joins := []
+    subj := 0
+    locals := []
+    wheres := [.policy (.cmp (.subj 0) .eq .viewer)]
+    order := []
+    limit := none
+    offset := none
+    wire := [] })
+  labels := [.question ⟨3, .read, false⟩]
+  join := none
+  policyOf := [] }
+
+theorem rejects_unaliased_policy :
+    certify { cert with stmts := [[badUnaliasedPolicy]], routes := [] } = false := by decide +kernel
+
+/-- Forward join reference (`j.onSrc >= idx + 1`) must be rejected. -/
+def badForwardJoinStmt : Stmt := .select {
+  projs := [.col 0 0]
+  source := some ⟨3, some .t⟩
+  joins := [⟨true, 9, .tag 9, 1, 1, 1⟩]
+  subj := 0
+  locals := []
+  wheres := []
+  order := []
+  limit := none
+  offset := none
+  wire := [] }
+
+theorem rejects_forward_join :
+    certify { cert with
+      stmts := [[⟨badForwardJoinStmt, render names badForwardJoinStmt, [], none, []⟩]]
+      routes := [] } = false := by decide +kernel
+
+/-- `OFFSET` without `LIMIT` (SQLite syntax error) must be rejected. -/
+def badOffsetOnlyStmt : Stmt := .select {
+  projs := [.col 0 0]
+  source := some ⟨3, some .t⟩
+  joins := []
+  subj := 0
+  locals := []
+  wheres := []
+  order := []
+  limit := none
+  offset := some (.lit 1)
+  wire := [] }
+
+theorem rejects_offset_without_limit :
+    certify { cert with
+      stmts := [[⟨badOffsetOnlyStmt, render names badOffsetOnlyStmt, [], none, []⟩]]
+      routes := [] } = false := by decide +kernel
+
+/-- Mixing `COUNT(*)` with another projection must be rejected. -/
+def badMixedCountStmt : Stmt := .select {
+  projs := [.col 0 0, .count 12]
+  source := some ⟨3, some .t⟩
+  joins := []
+  subj := 0
+  locals := []
+  wheres := []
+  order := []
+  limit := none
+  offset := none
+  wire := [] }
+
+theorem rejects_mixed_count :
+    certify { cert with
+      stmts := [[⟨badMixedCountStmt, render names badMixedCountStmt, [], none, []⟩]]
+      routes := [] } = false := by decide +kernel
+
+/-- A write-bearing `RuntimeStmt` inside a route load must be rejected. -/
+def writeRuntimeEntry : StmtEntry :=
+  ⟨.runtime .sessionInsert, render names (.runtime .sessionInsert), [], none, []⟩
+
+theorem rejects_runtime_write_in_route :
+    certify { cert with
+      stmts := [[s0, writeRuntimeEntry]]
+      routes := [⟨b!"/", [0, 1], ⟨[], []⟩⟩] } = false := by decide +kernel
+
+/-- A join slice projecting or sorting by source 0 (the policy table) must be rejected. -/
+def badJoinOrderStmt : Stmt := .select {
+  projs := [.col 1 0]
+  source := some ⟨5, some (.p 1)⟩
+  joins := [⟨false, 3, .t, 0, 0, 3⟩]
+  subj := 1
+  locals := [0]
+  wheres := [.policy (.cmp (.loc 0 6) .eq .viewer)]
+  order := [⟨0, 0, true, false, none⟩]
+  limit := none
+  offset := none
+  wire := [0] }
+
+theorem rejects_join_src0_order :
+    certify { cert with
+      stmts := [[⟨badJoinOrderStmt, render names badJoinOrderStmt, [.join],
+        some ⟨⟨3, .read, false⟩, 7, 6⟩, []⟩]]
+      routes := [] } = false := by decide +kernel
+
+/-- An untyped `.atom` JavaScript decision must be rejected. -/
+theorem rejects_untyped_atom_js :
+    certify { cert with
+      stmts := []
+      decisions := [⟨.atom ⟨3, .read, false⟩ 0, .cmp (.subj 99) .eq (.lit (.int 1)),
+        b!"img", b!"(idOf(img.) === idOf(1))"⟩]
+      routes := []
+      rowByRow := [⟨3, .read, false⟩] } = false := by decide +kernel
+
+/- A schema with 20 tables (>5 KB DDL) checks under `maxRecDepth 2048` via `Bytes.eqb`. -/
+section LargeDDL
+set_option maxRecDepth 2048
+
+def largeNames : Names :=
+  [[b!"id", b!"entity_id", b!"_scope", b!"title", b!"body", b!"status", b!"notes", b!"label"]
+    ++ (List.range 25).map (fun i => b!"table_" ++ Bytes.natInto i [])]
+
+def largeSchema : Schema := {
+  idCol := 0
+  entityIdCol := 1
+  scopeCol := 2
+  tables := (List.range 25).map fun i => {
+    name := 8 + i
+    kind := .entity none
+    server := false
+    cols := [
+      ⟨3, .text, true, false, false⟩,
+      ⟨4, .text, true, false, false⟩,
+      ⟨5, .text, false, false, false⟩,
+      ⟨6, .text, false, false, false⟩,
+      ⟨7, .int, true, false, false⟩]
+    indexes := [] }
+  authUser := none
+  consts := [] }
+
+def largeCert : Certificate := {
+  names := largeNames
+  schema := largeSchema
+  ddl := renderDDL largeNames largeSchema
+  rules := []
+  stmts := []
+  decisions := []
+  routes := []
+  rowByRow := [] }
+
+theorem large_ddl_long : largeCert.ddl.length > 5000 := by decide +kernel
+theorem large_ddl_certified : certify largeCert = true := by decide +kernel
+
+end LargeDDL
+
 end Forms

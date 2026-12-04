@@ -1,22 +1,23 @@
 --- a/Noon/Cert.lean
 +++ b/Noon/Cert.lean
-@@ -636,34 +636,10 @@
+@@ -895,35 +895,10 @@
      && c.routes.all (·.ok c)
-
+ 
  /-- What a certificate that passes the check establishes about its program. -/
 -structure Guarantees (c : Certificate) : Prop where
+-  schemaWF : c.schema.wfCheck = true
 -  ddl : renderDDL c.names c.schema = c.ddl
 -  stmts : ∀ i e, c.stmt? i = some e → e.Sound c
 -  decisions : ∀ d ∈ c.decisions, d.Sound c
 -  rowByRow : ∀ q ∈ c.rowByRow, lower c.schema c.rules q = .residual
 -  routes : ∀ r ∈ c.routes, r.Sound c
 +def Guarantees (_ : Certificate) : Prop := True
-
+ 
  /-- **Soundness of the certificate check.** -/
 -theorem certify_sound {c : Certificate} (h : certify c = true) : Guarantees c := by
--  simp only [certify, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
--  obtain ⟨⟨⟨⟨hddl, hstmts⟩, hdec⟩, hrb⟩, hroutes⟩ := h
--  refine ⟨hddl, ?_, fun d hd => JsDecision.ok_sound (hdec d hd), ?_,
+-  simp only [certify, Bool.and_eq_true, List.all_eq_true] at h
+-  obtain ⟨⟨⟨⟨⟨hwf, hddl⟩, hstmts⟩, hdec⟩, hrb⟩, hroutes⟩ := h
+-  refine ⟨hwf, (Bytes.eqb_iff_eq _ _).mp hddl, ?_, fun d hd => JsDecision.ok_sound (hdec d hd), ?_,
 -    fun r hr => RouteLoad.ok_sound (hroutes r hr)⟩
 -  · intro i e he
 -    simp only [Certificate.stmt?] at he
@@ -34,6 +35,6 @@
 -    · assumption
 -    · cases this
 +theorem certify_sound {c : Certificate} (_ : certify c = true) : Guarantees c := trivial
-
+ 
  /-! ## `Guarantees` is not trivially true -/
-
+ 

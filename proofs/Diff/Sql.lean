@@ -224,17 +224,25 @@ partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
   match k with
   | 0 => return ((if (← chance 1 2) then .tt else .ff), params)
   | 1 | 2 =>
-    let (v, params) ← genPVal c params
-    return (.cmp 0 col (← pick ops) v, params)
+    let useSrc1 := src1 && (← chance 1 3)
+    let src := if useSrc1 then 1 else 0
+    let col' := if useSrc1 then nm "c" else col
+    let c' := if useSrc1 then Cls.text else c
+    let (v, params) ← genPVal c' params
+    return (.cmp src col' (← pick ops) v, params)
   | 3 =>
+    let useSrc1 := src1 && (← chance 1 3)
+    let src := if useSrc1 then 1 else 0
+    let col' := if useSrc1 then nm "c" else col
+    let c' := if useSrc1 then Cls.text else c
     let n ← next 4
     let mut vs := []
     let mut params := params
     for _ in [0:n] do
-      let (v, ps) ← genPVal c params
+      let (v, ps) ← genPVal c' params
       vs := vs ++ [v]
       params := ps
-    return (.inList 0 col vs, params)
+    return (.inList src col' vs, params)
   | 4 =>
     if src1 && (← chance 1 2) then return (.isNull 1 (nm "entity_id") (← chance 1 2), params)
     return (.isNull 0 col (← chance 1 2), params)
@@ -272,11 +280,12 @@ def genEnv (params : List Val) : Rnd QEnv := do
 
 def genSelect : Rnd Case := do
   let join ← chance 1 2
+  let unaliased := !join && (← chance 1 8)
   let count ← chance 1 6
   let mut params : List Val := []
   let mut projs : List Proj := [.col 0 (nm "id")]
   if (← chance 1 2) then projs := projs ++ [.col 0 (nm (← pick #["a", "b", "c", "d"]))]
-  if (← chance 2 3) then projs := projs ++ [.named (← genB "t0" [] 2) (nm "v0")]
+  if !unaliased && (← chance 2 3) then projs := projs ++ [.named (← genB "t0" [] 2) (nm "v0")]
   if join then
     let subj ← next 2
     let b ← if (← chance 1 3) then pure SqlB.tt else genB (if subj == 0 then "t0" else "t2") [] 1
@@ -286,7 +295,7 @@ def genSelect : Rnd Case := do
   let mut wheres : List WherePart := []
   let nw ← next 3
   for _ in [0:nw] do
-    if (← chance 1 2) then
+    if unaliased || (← chance 1 2) then
       let (p, ps) ← genPred join 2 params
       params := ps
       wheres := wheres ++ [.pred p]
@@ -296,7 +305,9 @@ def genSelect : Rnd Case := do
   let mut limit : Option Lim := none
   let mut offset : Option Lim := none
   if ordered && !count then
-    if (← chance 1 2) then
+    if join && (← chance 1 3) then
+      order := [⟨1, nm "c", ← chance 1 2, ← chance 1 2, ← pick #[none, some true, some false]⟩]
+    else if (← chance 1 2) then
       order := [⟨0, nm (← pick #["a", "b", "c", "d"]), ← chance 1 2, ← chance 1 2,
         ← pick #[none, some true, some false]⟩]
     order := order ++ [⟨0, nm "id", ← chance 1 2, ← chance 1 3, none⟩]
@@ -304,15 +315,19 @@ def genSelect : Rnd Case := do
       if (← chance 1 2) then limit := some (.lit (← pick #[0, 1, 2, 3, 4, -1]))
       else
         limit := some (.bind params.length)
-        params := params ++ [Val.bindInt (Int.ofNat (← next 5))]
+        let limVal ← pick #[Val.bindInt (-1), Val.bindInt 0, Val.bindInt 1, Val.bindInt 2,
+          Val.bindInt 3, Val.bindInt 4]
+        params := params ++ [limVal]
       if (← chance 1 2) then
         if (← chance 1 2) then offset := some (.lit (← pick #[0, 1, 2, 3, -1]))
         else
           offset := some (.bind params.length)
-          params := params ++ [Val.bindInt (Int.ofNat (← next 4))]
+          let offVal ← pick #[Val.bindInt (-1), Val.bindInt 0, Val.bindInt 1, Val.bindInt 2,
+            Val.bindInt 3]
+          params := params ++ [offVal]
   let sel : Select := {
     projs := if count then [.count (nm "n")] else projs
-    source := some ⟨nm "t0", some .t⟩
+    source := some ⟨nm "t0", if unaliased then none else some .t⟩
     joins := if join then [⟨true, nm "t2", .comp (nm "t2"), nm "entity_id", 0, nm "id"⟩] else []
     subj := 0
     locals := []
@@ -323,13 +338,21 @@ def genSelect : Rnd Case := do
     wire := [] }
   return ⟨.select sel, ← genEnv params, ordered || count⟩
 
-/-- The join form: `t1` is the policy table and a local row, `t0` the slice. -/
+/-- The join form: `t1` is the policy table and a local row, `t0` the slice,
+and half the time a second `LEFT JOIN` on `t2` with a presence column. -/
 def genJoin : Rnd Case := do
   let rest ← genB "t0" ["t1"] 1
+  let multi ← chance 1 2
+  let mut projs : List Proj := [.col 1 (nm "id"), .col 1 (nm "a")]
+  let mut joins : List Join := [⟨false, nm "t0", .t, nm "id", 0, nm "ref"⟩]
+  if multi then
+    let pb ← if (← chance 1 2) then pure SqlB.tt else genB "t0" ["t1"] 1
+    projs := projs ++ [.present 2 (nm "entity_id") 1 pb (nm "v1")]
+    joins := joins ++ [⟨true, nm "t2", .comp (nm "t2"), nm "entity_id", 1, nm "id"⟩]
   let sel : Select := {
-    projs := [.col 1 (nm "id"), .col 1 (nm "a")]
+    projs
     source := some ⟨nm "t1", some (.p 1)⟩
-    joins := [⟨false, nm "t0", .t, nm "id", 0, nm "ref"⟩]
+    joins
     subj := 1
     locals := [0]
     wheres := [.policy (.cmp (.loc 0 (nm "c")) .eq .viewer), .policy rest]

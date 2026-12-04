@@ -841,15 +841,37 @@ def Select.tctx (sel : Select) (subj : Nat) : Option TCtx :=
   | some t => some { subj := t, locals := sel.locals.filterMap (tables[·]?) }
   | none => none
 
+/-- Whether joins reference only previously introduced sources and valid columns. -/
+def joinsTyped (S : Schema) (pre : List Table) : List Join → Bool
+  | [] => true
+  | j :: js =>
+    (S.colInfo j.tbl j.col).isSome
+      && decide (j.onSrc < pre.length)
+      && hasCol S pre j.onSrc j.onCol
+      && joinsTyped S (pre ++ [j.tbl]) js
+
+/-- Whether source `src` has an explicit table alias (required by `Select.rctx`
+whenever a policy boolean references it). -/
+def hasAlias (aliases : List (Option Alias)) (src : Nat) : Bool :=
+  (aliases.getD src none).isSome
+
 def Select.typed (S : Schema) (sel : Select) : Bool :=
   let tables := sel.tables
+  let aliases := sel.aliases
+  let pre := match sel.source with | some s => [s.tbl] | none => []
   let policy (subj : Nat) (b : SqlB) : Bool :=
-    match sel.tctx subj with
-    | some cx => b.typed S cx
-    | none => false
-  tables.all (fun t => (S.table? t).isSome)
-    && sel.locals.all (fun k => decide (k < tables.length))
-    && sel.joins.all (fun j => (S.colInfo j.tbl j.col).isSome && hasCol S tables j.onSrc j.onCol)
+    hasAlias aliases subj
+      && match sel.tctx subj with
+         | some cx => b.typed S cx
+         | none => false
+  !sel.projs.isEmpty
+    && (!sel.projs.any (fun p => match p with | .count _ => true | _ => false)
+        || decide (sel.projs.length = 1))
+    && (sel.offset.isNone || sel.limit.isSome)
+    && listNodup (aliases.filterMap id)
+    && tables.all (fun t => (S.table? t).isSome)
+    && sel.locals.all (fun k => decide (k < tables.length) && hasAlias aliases k)
+    && joinsTyped S pre sel.joins
     && sel.projs.all (fun p =>
         match p with
         | .col src c | .colAs src c _ => hasCol S tables src c
@@ -869,17 +891,22 @@ def Stmt.typed (S : Schema) : Stmt → Bool
   | .select s => s.typed S
   | .guard tbl key b _ => (S.colInfo tbl key).isSome && b.typed S { subj := tbl, locals := [] }
   | .image tbl cols =>
-    (S.table? tbl).isSome && cols.all fun p => p.1.typed S { subj := tbl, locals := [] }
+    (S.table? tbl).isSome && !cols.isEmpty
+      && cols.all fun p => p.1.typed S { subj := tbl, locals := [] }
   | .viewer v =>
     decide (S.authUser = some v.user) && decide (v.idCol = S.idCol)
+      && !v.cols.isEmpty
       && v.cols.all (fun c => (S.colInfo v.user c).isSome)
       && v.extra.all (fun p => p.1.typed S { subj := v.user, locals := [] })
   | .insert mode tbl cols =>
-    cols.all (fun c => (S.colInfo tbl c).isSome)
+    (S.table? tbl).isSome && !cols.isEmpty
+      && cols.all (fun c => (S.colInfo tbl c).isSome)
       && (match mode with
           | .upsert key set => (S.colInfo tbl key).isSome && set.all (fun c => cols.contains c)
           | _ => true)
-  | .update tbl set key => (set ++ [key]).all (fun c => (S.colInfo tbl c).isSome)
+  | .update tbl set key =>
+    (S.table? tbl).isSome && !set.isEmpty
+      && (set ++ [key]).all (fun c => (S.colInfo tbl c).isSome)
   | .delete tbl key => (S.colInfo tbl key).isSome
 
 /-! ## Read sets and wire projections -/

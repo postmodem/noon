@@ -18,7 +18,7 @@ rust=$2
 core=$3
 out=$4
 here=$(cd "$(dirname "$0")" && pwd)
-pairs=1485156
+pairs=1485300
 results=$((pairs * 6))
 mkdir -p "$out"
 

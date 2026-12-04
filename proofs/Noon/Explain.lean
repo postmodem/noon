@@ -72,6 +72,7 @@ def explainSlot (c : Certificate) (i k : Nat) (joined : Bool) (s : Slot) (l : La
         let accepted :=
           match s with
           | .viewer .. => checkViewer (.sql g) s.bool
+          | .present sel .. => checkLift (.sql g) sel.locals.length s.bool
           | _ => check (.sql g) s.bool
         if accepted then fail (some q) "the position does not fit the label"
         else fail (some q) "the boolean is not the lowering of the question"
@@ -130,8 +131,12 @@ def explainDecisions (c : Certificate) : Nat → List JsDecision → Option Fail
             some ⟨3, none, some q,
               s!"javascript decision {k}: the term is not the javascript form of the lowering"⟩
         | .atom q _ =>
-          some ⟨3, none, some q,
-            s!"javascript decision {k}: the question is not listed as decided row by row"⟩
+          if !c.rowByRow.contains q then
+            some ⟨3, none, some q,
+              s!"javascript decision {k}: the question is not listed as decided row by row"⟩
+          else
+            some ⟨2, none, some q,
+              s!"javascript decision {k}: the atom term is not well-typed in the javascript fragment"⟩
         | _ => some ⟨3, none, none, s!"javascript decision {k}: the label must be a question or an atom"⟩
     here.orElse fun _ => explainDecisions c (k + 1) ds
 
@@ -151,7 +156,7 @@ def explainRoute (c : Certificate) (r : RouteLoad) : Option Failure :=
   | some i => some ⟨5, some i, none, s!"{path}: the statement is not in the statement table"⟩
   | none =>
     match c.load? r.stmts with
-    | none => some ⟨5, none, none, s!"{path}: the load has no statements"⟩
+    | none => some ⟨5, none, none, s!"{path}: invalid statement reference"⟩
     | some load =>
       if !c.schema.authLow then
         some ⟨5, none, none, s!"{path}: the `auth` entity or its id is `server` data"⟩
@@ -183,16 +188,20 @@ def explainRoute (c : Certificate) (r : RouteLoad) : Option Failure :=
 /-- The first failing item of the certificate check, or `none` when
 `certify` accepts the certificate. -/
 def explain (c : Certificate) : Option Failure :=
+  let schemaWF : Option Failure :=
+    if !c.schema.wfCheck then
+      some ⟨2, none, none, "the schema is not well-formed"⟩
+    else none
   let ddl : Option Failure :=
-    if renderDDL c.names c.schema ≠ c.ddl then
+    if !Bytes.eqb (renderDDL c.names c.schema) c.ddl then
       some ⟨1, none, none, "the ddl text is not the rendering of the schema"⟩
     else none
   let rowByRow : Option Failure :=
     (c.rowByRow.find? fun q => !residual c.schema c.rules q).map fun q =>
       { item := 4, stmt := none, question := some q,
         message := "listed as decided row by row, but the lowering is a sql boolean" }
-  ddl <|> explainEntries c 0 c.stmts.flatten <|> explainDecisions c 0 c.decisions <|> rowByRow
-    <|> c.routes.findSome? (explainRoute c)
+  schemaWF <|> ddl <|> explainEntries c 0 c.stmts.flatten <|> explainDecisions c 0 c.decisions
+    <|> rowByRow <|> c.routes.findSome? (explainRoute c)
 
 /-- `explain` as one line of text. -/
 def explainLine (c : Certificate) : String :=

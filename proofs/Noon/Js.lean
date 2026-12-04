@@ -546,7 +546,7 @@ theorem byId_sound2 {S : Schema} {w : World} (hf : Fits S w) {t : Table}
       simp only [Option.some.injEq] at h
       subst h
       obtain ⟨p, hpm, hpid⟩ := hpar
-      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn⟩ hb0]
+      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn, fun _ => ⟨p, hpm, hpid⟩⟩ hb0]
       simp [rowQ, getRow_of_mem hpk hpm hpid hnn]
     · split at h
       · rename_i b1 hb1

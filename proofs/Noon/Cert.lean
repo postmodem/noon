@@ -181,8 +181,14 @@ def Slot.ok (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) : Slot
   | _, _ => false
 
 /-- What a labeled policy boolean guarantees, for every database satisfying
-the schema, every viewer, and every bind list. -/
-def Slot.Sound (S : Schema) (R : Rules) : Slot → Label → Prop
+the schema, every viewer, and every bind list. Non-question labels carry their
+exact structural constraints (`atom` is in `rb`, `join` is on a join slice,
+`plain` has no policy), and mismatched `(Slot, Label)` pairs are `False`. -/
+def Slot.Sound (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) :
+    Slot → Label → Prop
+  | _, .atom q _ => q ∈ rb
+  | .part _ _, .join => joined = true
+  | .present _ _ _ _ b, .plain => b = .tt
   | .guard tbl key b, .question q =>
     ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
       guardEval w.db env tbl key b
@@ -218,7 +224,7 @@ def Slot.Sound (S : Schema) (R : Rules) : Slot → Label → Prop
       (b.eval w.db { subj := u, locals := [], viewerId := u.col S.idCol, viewerRow := u,
                      consts := w.consts }).toVal
         = (TV.ofBool (meaning S R w q u)).toVal
-  | _, _ => True
+  | _, _ => False
 
 theorem Select.fromTable_mem {S : Schema} {sel : Select} {q : Question}
     (h : sel.fromTable S q = true) {db : DB} {tup : List Row} (htup : tup ∈ sel.tuples db) :
@@ -232,11 +238,17 @@ theorem Select.fromTable_mem {S : Schema} {sel : Select} {q : Question}
   · cases h
 
 theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bool} {s : Slot}
-    {l : Label} (h : s.ok S R rb joined l = true) : s.Sound S R l := by
+    {l : Label} (h : s.ok S R rb joined l = true) : s.Sound S R rb joined l := by
   cases l with
-  | atom q k => cases s <;> exact trivial
-  | join => cases s <;> exact trivial
-  | plain => cases s <;> exact trivial
+  | atom q k => cases s <;> simpa [Slot.ok, Slot.Sound, List.contains_iff_mem] using h
+  | join =>
+    cases s with
+    | part _ _ => simpa [Slot.ok, Slot.Sound] using h
+    | _ => simp [Slot.ok] at h
+  | plain =>
+    cases s with
+    | present _ _ _ _ _ => simpa [Slot.ok, Slot.Sound] using h
+    | _ => simp [Slot.ok] at h
   | byId q =>
     cases s with
     | image tbl b =>
@@ -272,7 +284,7 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
             (by rw [hsub]; exact hpar), hsub]
         · cases hin
       · cases hin
-    | _ => exact trivial
+    | _ => simp [Slot.ok] at h
   | question q =>
     cases s with
     | guard tbl key b =>
@@ -424,19 +436,28 @@ def Select.sliceTuples (db : DB) (sel : Select) : List (List Row) :=
   | j :: js => (db j.tbl).flatMap (sliceExt db js)
   | [] => []
 
+/-- Whether a projection reads no column of source 0 (the policy table of a
+join slice). -/
+def Proj.noSrc0 : Proj → Bool
+  | .col src _ | .colAs src _ _ => decide (0 < src)
+  | .present src _ subj _ _ => decide (0 < src) && decide (0 < subj)
+  | .named _ _ | .one _ | .count _ => true
+
 /-- Whether a `SELECT` is the join form of a slice read filter of question
 `l.q`: `FROM P JOIN T ON T.sc = P.jc …` with the slice row as the subject
-and the policy row as the local row, further joins and relational filters
-that do not read the policy row, a unique index of `P` named `l.index` over
-columns among `jc` and `l.viewerCol`, a policy part comparing `l.viewerCol`
-with the viewer id, and policy parts that `check` accepts as the body of
-the question's `EXISTS`. -/
+and the policy row as the local row, further joins, projections, order keys,
+and relational filters that do not read the policy row, a unique index of `P`
+named `l.index` over columns among `jc` and `l.viewerCol`, a policy part
+comparing `l.viewerCol` with the viewer id, and policy parts that `check`
+accepts as the body of the question's `EXISTS`. -/
 def Select.joinOK (S : Schema) (R : Rules) (sel : Select) (l : JoinLabel) : Bool :=
   match sel.source, sel.joins with
   | some src, j :: js =>
-    !j.left && decide (j.onSrc = 0) && decide (j.tbl = S.rowTable l.q.table)
+    src.alias.isSome && !j.left && decide (j.onSrc = 0) && decide (j.tbl = S.rowTable l.q.table)
       && decide (sel.subj = 1) && decide (sel.locals = [0])
       && js.all (fun m => decide (0 < m.onSrc))
+      && sel.projs.all Proj.noSrc0
+      && sel.order.all (fun k => decide (0 < k.src))
       && sel.wheres.all (fun w =>
           match w with
           | .pred p => p.noSrc0
@@ -452,15 +473,17 @@ def Select.joinOK (S : Schema) (R : Rules) (sel : Select) (l : JoinLabel) : Bool
             (andList (condsOf sel.wheres))))
   | _, _ => false
 
-/-- What a join slice guarantees: the tuples it keeps, without the policy
-row, are, as a bag, the tuples of the slice table with the other joins on
-whose slice row the question's meaning is true and on which the relational
-filters hold. -/
+/-- What a join slice guarantees: its projections and order keys do not read
+the policy table, and the tuples it keeps, without the policy row, are, as a
+bag, the tuples of the slice table with the other joins on whose slice row the
+question's meaning is true and on which the relational filters hold. -/
 def Select.JoinSound (S : Schema) (R : Rules) (sel : Select) (q : Question) : Prop :=
-  ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
-    ((sel.kept w.db env).map fun tup => tup.drop 1).Perm
-      ((sel.sliceTuples w.db).filter fun rest =>
-        meaning S R w q (rest.getD 0 []) && predsHold w.db sel.wheres env.params rest)
+  sel.projs.all Proj.noSrc0 = true
+    ∧ sel.order.all (fun k => decide (0 < k.src)) = true
+    ∧ ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
+      ((sel.kept w.db env).map fun tup => tup.drop 1).Perm
+        ((sel.sliceTuples w.db).filter fun rest =>
+          meaning S R w q (rest.getD 0 []) && predsHold w.db sel.wheres env.params rest)
 
 theorem evalAll_isTrue (db : DB) (ρ : BEnv) (cs : List SqlB) :
     (evalAll db ρ cs).isTrue = cs.all fun c => (c.eval db ρ).isTrue := by
@@ -659,7 +682,8 @@ theorem Select.joinOK_sound {S : Schema} {R : Rules} {sel : Select} {l : JoinLab
   split at h
   · rename_i src j js hsrc hj
     simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hleft, hon⟩, htbl⟩, hsubj⟩, hloc⟩, hjs⟩, hpreds⟩, hpin⟩, hidx⟩, hc⟩ := h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, hleft⟩, hon⟩, htbl⟩, hsubj⟩, hloc⟩, hjs⟩, hprojs⟩, horder⟩, hpreds⟩, hpin⟩, hidx⟩, hc⟩ := h
+    refine ⟨hprojs, horder, ?_⟩
     intro w env hf henv
     cases htd : S.table? src.tbl with
     | none => simp [htd] at hidx
@@ -714,14 +738,15 @@ def labelsOK (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) :
   | s :: ss, l :: ls => s.ok S R rb joined l && labelsOK S R rb joined ss ls
   | _, _ => false
 
-def LabelsSound (S : Schema) (R : Rules) : List Slot → List Label → Prop
+def LabelsSound (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) :
+    List Slot → List Label → Prop
   | [], [] => True
-  | s :: ss, l :: ls => s.Sound S R l ∧ LabelsSound S R ss ls
+  | s :: ss, l :: ls => s.Sound S R rb joined l ∧ LabelsSound S R rb joined ss ls
   | _, _ => False
 
 theorem labelsOK_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bool} :
     ∀ (ss : List Slot) (ls : List Label), labelsOK S R rb joined ss ls = true →
-      LabelsSound S R ss ls
+      LabelsSound S R rb joined ss ls
   | [], [], _ => trivial
   | [], _ :: _, h => by cases h
   | _ :: _, [], h => by cases h
@@ -743,7 +768,7 @@ rendering of its term, the term is well-typed, every policy boolean is what
 its label says, a join slice is the join form of its question, and a policy
 statement belongs to questions decided row by row. -/
 def StmtEntry.ok (c : Certificate) (e : StmtEntry) : Bool :=
-  decide (render c.names e.stmt = e.text)
+  Bytes.eqb (render c.names e.stmt) e.text
     && e.stmt.typed c.schema
     && labelsOK c.schema c.rules c.rowByRow e.join.isSome e.stmt.slots e.labels
     && e.joinOK c.schema c.rules
@@ -752,16 +777,15 @@ def StmtEntry.ok (c : Certificate) (e : StmtEntry) : Bool :=
 structure StmtEntry.Sound (c : Certificate) (e : StmtEntry) : Prop where
   text : render c.names e.stmt = e.text
   typed : e.stmt.typed c.schema = true
-  labels : LabelsSound c.schema c.rules e.stmt.slots e.labels
+  labels : LabelsSound c.schema c.rules c.rowByRow e.join.isSome e.stmt.slots e.labels
   join : ∀ l, e.join = some l →
     ∃ sel, e.stmt = .select sel ∧ sel.JoinSound c.schema c.rules l.q
   policyOf : ∀ q ∈ e.policyOf, q ∈ c.rowByRow
 
 theorem StmtEntry.ok_sound {c : Certificate} {e : StmtEntry} (h : e.ok c = true) : e.Sound c := by
-  simp only [StmtEntry.ok, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
-    List.contains_iff_mem] at h
+  simp only [StmtEntry.ok, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem] at h
   obtain ⟨⟨⟨⟨htext, htyped⟩, hlabels⟩, hjoin⟩, hpol⟩ := h
-  refine ⟨htext, htyped, labelsOK_sound _ _ hlabels, ?_, hpol⟩
+  refine ⟨(Bytes.eqb_iff_eq _ _).mp htext, htyped, labelsOK_sound _ _ hlabels, ?_, hpol⟩
   intro l hl
   simp only [StmtEntry.joinOK, hl] at hjoin
   split at hjoin
@@ -773,17 +797,21 @@ theorem StmtEntry.ok_sound {c : Certificate} {e : StmtEntry} (h : e.ok c = true)
 
 /-- Whether a JavaScript decision passes: its text is the rendering of its
 term, and the term is the JavaScript form of its question's lowering, or
-the decision is an atom of a question decided row by row. -/
+the decision is a well-typed atom of a question decided row by row. -/
 def JsDecision.ok (c : Certificate) (d : JsDecision) : Bool :=
-  decide (renderJs c.names c.schema d.img d.term = some d.text)
+  Bytes.optEqb (renderJs c.names c.schema d.img d.term) d.text
     && (match d.label with
         | .question q =>
           checkJs c.schema (c.schema.rowTable q.table) (lower c.schema c.rules q) d.term
-        | .atom q _ => c.rowByRow.contains q
+        | .atom q _ =>
+          c.rowByRow.contains q && d.term.jsTyped c.schema (c.schema.rowTable q.table)
         | _ => false)
 
 structure JsDecision.Sound (c : Certificate) (d : JsDecision) : Prop where
   text : renderJs c.names c.schema d.img d.term = some d.text
+  valid : (∃ q, d.label = .question q)
+    ∨ (∃ q k, d.label = .atom q k ∧ q ∈ c.rowByRow
+        ∧ d.term.jsTyped c.schema (c.schema.rowTable q.table) = true)
   decides : ∀ q, d.label = .question q →
     ∀ (w : World) (row : Row) (e : JsEnv) (ρ : BEnv), Fits c.schema w →
       c.schema.SubjOK w.db q row → Agree c.schema w ρ → ρ.subj = row → ρ.locals = [] →
@@ -792,12 +820,21 @@ structure JsDecision.Sound (c : Certificate) (d : JsDecision) : Prop where
 
 theorem JsDecision.ok_sound {c : Certificate} {d : JsDecision} (h : d.ok c = true) :
     d.Sound c := by
-  simp only [JsDecision.ok, Bool.and_eq_true, decide_eq_true_eq] at h
-  refine ⟨h.1, ?_⟩
-  intro q hq w row e ρ hf hrow hag hsubj hloc hrel
-  have hc := h.2
-  simp only [hq] at hc
-  exact js_bridge hf hc hrow hag hsubj hloc hrel
+  simp only [JsDecision.ok, Bool.and_eq_true] at h
+  refine ⟨Bytes.optEqb_iff.mp h.1, ?_, ?_⟩
+  · cases hl : d.label with
+    | question q => exact Or.inl ⟨q, rfl⟩
+    | atom q k =>
+      have hc := h.2
+      simp only [hl, Bool.and_eq_true, List.contains_iff_mem] at hc
+      exact Or.inr ⟨q, k, rfl, hc.1, hc.2⟩
+    | byId _ => have hc := h.2; simp [hl] at hc
+    | join => have hc := h.2; simp [hl] at hc
+    | plain => have hc := h.2; simp [hl] at hc
+  · intro q hq w row e ρ hf hrow hag hsubj hloc hrel
+    have hc := h.2
+    simp only [hq] at hc
+    exact js_bridge hf hc hrow hag hsubj hloc hrel
 
 /-! ## Route loads -/
 
@@ -826,12 +863,15 @@ def RouteLoad.ok (c : Certificate) (r : RouteLoad) : Bool :=
     Route.low c.schema load && revealed.subset r.reveals && r.reveals.subset revealed
   | none => false
 
-/-- What a route's load guarantees: its stated reveal points are exactly the
-`server` columns and tables its policy booleans and policy statements read,
-and on any two databases that are equal once every other `server` column
-and table is erased, every request observes the same results. -/
+/-- What a route's load guarantees: it passes `Route.low` (no writes, `auth`
+entity and id are not `server`, and no non-policy read of `server` data), its
+stated reveal points are exactly the `server` columns and tables its policy
+booleans and policy statements read, and on any two databases that are equal
+once every other `server` column and table is erased, every request observes
+the same results. -/
 def RouteLoad.Sound (c : Certificate) (r : RouteLoad) : Prop :=
   ∃ load, c.load? r.stmts = some load
+    ∧ Route.low c.schema load = true
     ∧ (revealedBy c.schema load).Sub r.reveals ∧ r.reveals.Sub (revealedBy c.schema load)
     ∧ ∀ (db₁ db₂ : DB), erase c.schema r.reveals db₁ = erase c.schema r.reveals db₂ →
         ∀ req : Request, Load.results c.schema load db₁ req = Load.results c.schema load db₂ req
@@ -842,7 +882,7 @@ theorem RouteLoad.ok_sound {c : Certificate} {r : RouteLoad} (h : r.ok c = true)
   · rename_i load hload
     simp only [Bool.and_eq_true] at h
     obtain ⟨⟨hlow, h1⟩, h2⟩ := h
-    exact ⟨load, hload, Reads.sub_of_subset h1, Reads.sub_of_subset h2,
+    exact ⟨load, hload, hlow, Reads.sub_of_subset h1, Reads.sub_of_subset h2,
       fun _ _ heq req => confinement_of_sub hlow (Reads.sub_of_subset h1) heq req⟩
   · cases h
 
@@ -854,11 +894,13 @@ def residual (S : Schema) (R : Rules) (q : Question) : Bool :=
   | .residual => true
   | .sql _ => false
 
-/-- The certificate check: the DDL text is the rendering of the schema,
-every statement and JavaScript decision passes, every question listed as
-decided row by row lowers to `residual`, and every route passes. -/
+/-- The certificate check: the schema is well-formed, the DDL text is the
+rendering of the schema, every statement and JavaScript decision passes, every
+question listed as decided row by row lowers to `residual`, and every route
+passes. -/
 def certify (c : Certificate) : Bool :=
-  decide (renderDDL c.names c.schema = c.ddl)
+  c.schema.wfCheck
+    && Bytes.eqb (renderDDL c.names c.schema) c.ddl
     && c.stmts.all (fun chunk => chunk.all (·.ok c))
     && c.decisions.all (·.ok c)
     && c.rowByRow.all (residual c.schema c.rules)
@@ -866,6 +908,7 @@ def certify (c : Certificate) : Bool :=
 
 /-- What a certificate that passes the check establishes about its program. -/
 structure Guarantees (c : Certificate) : Prop where
+  schemaWF : c.schema.wfCheck = true
   ddl : renderDDL c.names c.schema = c.ddl
   stmts : ∀ i e, c.stmt? i = some e → e.Sound c
   decisions : ∀ d ∈ c.decisions, d.Sound c
@@ -874,9 +917,9 @@ structure Guarantees (c : Certificate) : Prop where
 
 /-- **Soundness of the certificate check.** -/
 theorem certify_sound {c : Certificate} (h : certify c = true) : Guarantees c := by
-  simp only [certify, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at h
-  obtain ⟨⟨⟨⟨hddl, hstmts⟩, hdec⟩, hrb⟩, hroutes⟩ := h
-  refine ⟨hddl, ?_, fun d hd => JsDecision.ok_sound (hdec d hd), ?_,
+  simp only [certify, Bool.and_eq_true, List.all_eq_true] at h
+  obtain ⟨⟨⟨⟨⟨hwf, hddl⟩, hstmts⟩, hdec⟩, hrb⟩, hroutes⟩ := h
+  refine ⟨hwf, (Bytes.eqb_iff_eq _ _).mp hddl, ?_, fun d hd => JsDecision.ok_sound (hdec d hd), ?_,
     fun r hr => RouteLoad.ok_sound (hroutes r hr)⟩
   · intro i e he
     simp only [Certificate.stmt?] at he
@@ -917,7 +960,7 @@ statement answers 1 for the row with id 1, and the question's meaning, with
 no policy, is false. -/
 theorem guarantees_not_trivial : ¬ Guarantees guardCert := by
   intro g
-  have hs : LabelsSound guardCert.schema guardCert.rules [Slot.guard 3 0 .tt]
+  have hs : LabelsSound guardCert.schema guardCert.rules [] false [Slot.guard 3 0 .tt]
       [Label.question ⟨3, .read, false⟩] := (g.stmts 0 _ rfl).labels
   obtain ⟨h, _⟩ := hs
   have hfits : Fits guardCert.schema ⟨guardDB, none, fun _ => .null, fun _ _ => false⟩ := by
@@ -957,5 +1000,61 @@ theorem guarantees_not_trivial : ¬ Guarantees guardCert := by
     ⟨[.int 1], .null, [], fun _ => .null, []⟩ hfits ⟨rfl, rfl, rfl⟩
   simp [guardEval, guardDB, QEnv.benv, rowQ, getRow, meaning, tableQ, own, Rules.policy?,
     Schema.table?, guardCert, Row.col, TV.toVal] at h'
+
+/-- **Guard (schemaWF).** `Guarantees` rejects a certificate with duplicate tables. -/
+theorem guarantees_checks_schemaWF : ¬ Guarantees { guardCert with
+    schema := { guardCert.schema with
+      tables := [⟨3, .entity none, false, [], []⟩, ⟨3, .entity none, false, [], []⟩] }
+    stmts := [] } := by
+  intro g
+  have h := g.schemaWF
+  simp [guardCert, Schema.wfCheck, listNodup] at h
+
+/-- **Guard (ddl).** `Guarantees` rejects a certificate whose DDL disagrees with `renderDDL`. -/
+theorem guarantees_checks_ddl : ¬ Guarantees { guardCert with stmts := [] } := by
+  intro g
+  have h : renderDDL guardCert.names guardCert.schema = [] := g.ddl
+  have hne : renderDDL guardCert.names guardCert.schema ≠ [] := by decide
+  exact hne h
+
+/-- **Guard (decisions).** `Guarantees` rejects a JavaScript decision whose label is `.plain`. -/
+theorem guarantees_checks_decisions : ¬ Guarantees { guardCert with
+    stmts := []
+    decisions := [⟨.plain, .tt, b!"img", b!"true"⟩] } := by
+  intro g
+  have h := (g.decisions _ (List.mem_cons_self)).valid
+  rcases h with ⟨_, h⟩ | ⟨_, _, h, _, _⟩ <;> cases h
+
+/-- **Guard (rowByRow).** `Guarantees` rejects a `rowByRow` entry whose lowering is SQL. -/
+theorem guarantees_checks_rowByRow : ¬ Guarantees { guardCert with
+    stmts := []
+    rowByRow := [⟨3, .read, false⟩] } := by
+  intro g
+  have h := g.rowByRow _ (List.mem_cons_self)
+  simp [guardCert, lower, questionSql, tableSql, ownSql, Rules.policy?, Schema.table?] at h
+
+/-- **Guard (routes).** `Guarantees` rejects a route load containing a write statement. -/
+theorem guarantees_checks_routes : ¬ Guarantees { guardCert with
+    stmts := [[⟨.runtime .sessionInsert, [], [], none, []⟩]]
+    routes := [⟨b!"/", [0], .none⟩] } := by
+  intro g
+  obtain ⟨load, hload, hlow, _, _, _⟩ := g.routes _ (List.mem_cons_self)
+  simp [Certificate.load?, Certificate.stmt?] at hload
+  subst hload
+  simp [Route.low, Stmt.loads, RuntimeStmt.readOnly, Schema.authLow, guardCert] at hlow
+
+/-- **Guard (join).** `Guarantees` rejects a join slice whose `ORDER BY` reads source 0. -/
+theorem guarantees_checks_join : ¬ Guarantees { guardCert with
+    stmts := [[⟨.select {
+      projs := [.col 1 0], source := some ⟨3, some (.p 1)⟩,
+      joins := [⟨false, 3, .t, 0, 0, 0⟩], subj := 1, locals := [0],
+      wheres := [], order := [⟨0, 0, false, false, none⟩],
+      limit := none, offset := none, wire := [] },
+      [], [], some ⟨⟨3, .read, false⟩, 0, 0⟩, []⟩]] } := by
+  intro g
+  obtain ⟨sel, hsel, hjs⟩ := (g.stmts 0 _ rfl).join _ rfl
+  cases hsel
+  have hord := hjs.2.1
+  simp at hord
 
 end Noon

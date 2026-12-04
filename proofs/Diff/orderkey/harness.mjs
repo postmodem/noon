@@ -30,7 +30,7 @@ const flush = () => {
 };
 for (const line of fs.readFileSync(corpus, "utf8").split("\n")) {
   if (line.length === 0) continue;
-  const parts = line.split(" ");
+  const parts = line.split("\t");
   if (parts.length !== 2) {
     console.error(`bad line: ${line}`);
     process.exit(1);

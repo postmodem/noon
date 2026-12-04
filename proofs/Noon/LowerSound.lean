@@ -239,9 +239,10 @@ def VBind.ok (S : Schema) (db : DB) (ρ : BEnv) (b : VBind) (row : Row) : Prop :
   match b with
   | .row .subj t => row = ρ.subj ∧ S.RowOK db t row
   | .row (.loc k) t => ρ.locals[k]? = some row ∧ S.RowOK db t row
-  | .id term nn _ =>
+  | .id term nn t =>
     row.col S.idCol = term.eval ρ ∧ term.bound ρ.locals.length = true
       ∧ (nn = true → term.eval ρ ≠ .null)
+      ∧ (term.eval ρ ≠ .null → ∃ p ∈ db t, p.col S.idCol = term.eval ρ)
 
 def Rel (S : Schema) (db : DB) (σ : List VBind) (rows : List Row) (ρ : BEnv) : Prop :=
   σ.length = rows.length ∧ ∀ i b, σ[i]? = some b → VBind.ok S db ρ b (rows.getD i [])
@@ -258,11 +259,12 @@ theorem VBind.ok_push {S : Schema} {db : DB} {ρ : BEnv} {b : VBind} {row : Row}
       have hlt : k < ρ.locals.length := (List.getElem?_eq_some_iff.mp h1).1
       simp [BEnv.push, List.getElem?_append_left hlt, h1]
   | id term nn t =>
-    obtain ⟨h1, h2, h3⟩ := h
-    refine ⟨?_, ?_, ?_⟩
+    obtain ⟨h1, h2, h3, h4⟩ := h
+    refine ⟨?_, ?_, ?_, ?_⟩
     · rw [Term.eval_push h2]; exact h1
     · rw [BEnv.push_length]; exact Term.bound_succ h2
     · rw [Term.eval_push h2]; exact h3
+    · rw [Term.eval_push h2]; exact h4
 
 theorem Rel.push {S : Schema} {db : DB} {σ : List VBind} {rows : List Row} {ρ : BEnv}
     (h : Rel S db σ rows ρ) (r : Row) : Rel S db σ rows (ρ.push r) :=
@@ -330,12 +332,56 @@ structure Fits (S : Schema) (w : World) : Prop where
   viewer : S.ViewerOK w.db w.viewer
   consts : S.ConstsOK w.consts
 
+theorem Schema.WF.pk_of_isRowTable {S : Schema} {db : DB} (hwf : S.WF db) {t : Table}
+    (h : S.isRowTable t = true) :
+    (db t).Pairwise fun r s => (r.col S.idCol).same (s.col S.idCol) = false := by
+  simp only [Schema.isRowTable] at h
+  split at h
+  · rename_i td htd
+    have hmem : td ∈ S.tables := List.mem_of_find?_eq_some htd
+    have hname : td.name = t := by
+      have := List.find?_some htd
+      simpa using this
+    have hpk := hwf.pk td hmem
+    rw [hname] at hpk
+    cases hk : td.kind <;> simp [hk] at h <;> simpa [Schema.pk, hk] using hpk
+  · cases h
+
+/-- With unique ids, the row with a given id is found by `getRow`. -/
+theorem getRow_of_mem {S : Schema} {db : DB} {t : Table} {p : Row} {x : Val}
+    (hpk : (db t).Pairwise fun r s => (r.col S.idCol).same (s.col S.idCol) = false)
+    (hp : p ∈ db t) (hid : p.col S.idCol = x) (hx : x ≠ .null) : getRow S db t x = some p := by
+  unfold getRow
+  generalize db t = l at hpk hp
+  induction l with
+  | nil => cases hp
+  | cons a l ih =>
+    rw [List.pairwise_cons] at hpk
+    have hpm : (Val.eq3 (p.col S.idCol) x).isTrue = true := by simp [hid, hx]
+    by_cases hm : (Val.eq3 (a.col S.idCol) x).isTrue = true
+    · simp only [List.find?_cons, hm]
+      rcases List.mem_cons.mp hp with rfl | hp'
+      · rfl
+      · exfalso
+        have h1 := hpk.1 p hp'
+        simp only [Val.isTrue_eq3, Bool.and_eq_true, decide_eq_true_eq] at hm
+        rw [← hid] at hm
+        rw [hm.2] at h1
+        cases h1
+    · have hm' : (Val.eq3 (a.col S.idCol) x).isTrue = false := by simpa using hm
+      simp only [List.find?_cons, hm']
+      rcases List.mem_cons.mp hp with rfl | hp'
+      · exact absurd hpm hm
+      · exact ih hpk.2 hp'
+
 theorem trT_sound {S : Schema} {w : World} (hf : Fits S w) {σ : List VBind} {rows : List Row}
     {ρ : BEnv} (hag : Agree S w ρ) (hrel : Rel S w.db σ rows ρ)
     {t : NT} {term : Term} {nn : Bool} {k : ColKind} (h : trT S σ t = some (term, nn, k)) :
     term.eval ρ = t.eval S w rows ∧ term.bound ρ.locals.length = true
       ∧ (nn = true → (w.viewer.isSome = true ∨ t.usesViewer = false) →
-          t.eval S w rows ≠ .null) := by
+          t.eval S w rows ≠ .null)
+      ∧ (∀ target, k = .ref target → t.eval S w rows ≠ .null →
+          ∃ p ∈ w.db target, p.col S.idCol = t.eval S w rows) := by
   cases t with
   | col v c =>
     simp only [trT] at h
@@ -347,36 +393,46 @@ theorem trT_sound {S : Schema} {w : World} (hf : Fits S w) {σ : List VBind} {ro
       cases r with
       | subj =>
         obtain ⟨h1, h2⟩ := hok
-        refine ⟨by simp only [Term.eval, RowRef.col, NT.eval]; rw [h1], rfl, ?_⟩
-        intro hnn _
-        subst hnn
-        exact h2.1 c k' hci
+        refine ⟨by simp only [Term.eval, RowRef.col, NT.eval]; rw [h1], rfl, ?_, ?_⟩
+        · intro hnn _
+          subst hnn
+          exact h2.1 c k' hci
+        · intro target hk hne
+          subst hk
+          exact h2.2 c target (by simp [Schema.refOf, hci]) hne
       | loc j =>
         obtain ⟨h1, h2⟩ := hok
         have hlt : j < ρ.locals.length := (List.getElem?_eq_some_iff.mp h1).1
-        refine ⟨?_, by simpa [Term.bound, RowRef.col] using hlt, ?_⟩
+        refine ⟨?_, by simpa [Term.bound, RowRef.col] using hlt, ?_, ?_⟩
         · simp [Term.eval, RowRef.col, NT.eval, List.getD_eq_getElem?_getD, h1]
         · intro hnn _
           subst hnn
           exact h2.1 c k' hci
+        · intro target hk hne
+          subst hk
+          exact h2.2 c target (by simp [Schema.refOf, hci]) hne
     · rename_i term' nn' tb hσ
       split at h
       · rename_i hc
         simp only [Option.some.injEq, Prod.mk.injEq] at h
         obtain ⟨rfl, rfl, rfl⟩ := h
-        obtain ⟨h1, h2, h3⟩ := hrel.2 v _ hσ
+        obtain ⟨h1, h2, h3, h4⟩ := hrel.2 v _ hσ
         subst hc
-        refine ⟨by simp only [NT.eval]; exact h1.symm, h2, ?_⟩
-        intro hnn _
-        simp only [NT.eval]
-        rw [h1]
-        exact h3 hnn
+        refine ⟨by simp only [NT.eval]; exact h1.symm, h2, ?_, ?_⟩
+        · intro hnn _
+          simp only [NT.eval]
+          rw [h1]
+          exact h3 hnn
+        · intro target hk hne
+          cases hk
+          simp only [NT.eval, h1] at hne ⊢
+          exact h4 hne
       · cases h
     · cases h
   | viewerId =>
     simp only [trT, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    refine ⟨by simp [Term.eval, NT.eval, hag.1], rfl, ?_⟩
+    refine ⟨by simp [Term.eval, NT.eval, hag.1], rfl, ?_, fun _ hk => by cases hk⟩
     intro _ hv
     rcases hv with hv | hv
     · cases hvw : w.viewer with
@@ -389,29 +445,47 @@ theorem trT_sound {S : Schema} {w : World} (hf : Fits S w) {σ : List VBind} {ro
     · rename_i u hu
       simp only [Option.map_eq_some_iff, Prod.mk.injEq] at h
       obtain ⟨⟨nn', k'⟩, hci, rfl, rfl, rfl⟩ := h
-      refine ⟨by simp [Term.eval, NT.eval, hag.2.1], rfl, ?_⟩
-      intro hnn hv
-      subst hnn
-      rcases hv with hv | hv
-      · cases hvw : w.viewer with
-        | none => simp [hvw] at hv
+      refine ⟨by simp [Term.eval, NT.eval, hag.2.1], rfl, ?_, ?_⟩
+      · intro hnn hv
+        subst hnn
+        rcases hv with hv | hv
+        · cases hvw : w.viewer with
+          | none => simp [hvw] at hv
+          | some row =>
+            obtain ⟨_, t, ht, hmem⟩ := hf.viewer row hvw
+            rw [hu] at ht
+            cases ht
+            simpa [NT.eval, Viewer.row, hvw] using (hf.wf.rowOK_of_mem u hmem).1 c k' hci
+        · simp [NT.usesViewer] at hv
+      · intro target hk hne
+        subst hk
+        cases hvw : w.viewer with
+        | none => simp [NT.eval, Viewer.row, hvw] at hne
         | some row =>
           obtain ⟨_, t, ht, hmem⟩ := hf.viewer row hvw
           rw [hu] at ht
           cases ht
-          simpa [NT.eval, Viewer.row, hvw] using (hf.wf.rowOK_of_mem u hmem).1 c k' hci
-      · simp [NT.usesViewer] at hv
+          simp only [NT.eval, Viewer.row, hvw] at hne ⊢
+          exact (hf.wf.rowOK_of_mem u hmem).2 c target (by simp [Schema.refOf, hci]) hne
     · cases h
   | lit x =>
     simp only [trT, Option.some.injEq, Prod.mk.injEq] at h
     obtain ⟨rfl, rfl, rfl⟩ := h
-    exact ⟨rfl, rfl, fun _ _ => x.val_ne_null⟩
+    refine ⟨rfl, rfl, fun _ _ => x.val_ne_null, fun _ hk => ?_⟩
+    cases x <;> simp [Lit.kind] at hk
   | const i =>
-    simp only [trT, Option.map_eq_some_iff, Prod.mk.injEq] at h
-    obtain ⟨d, hd, rfl, rfl, rfl⟩ := h
-    refine ⟨by simp [Term.eval, NT.eval, hag.2.2], rfl, ?_⟩
-    intro hnn _
-    exact hf.consts i d hd (by simpa using hnn)
+    simp only [trT] at h
+    split at h
+    · rename_i d hd
+      cases hk : d.kind with
+      | ref _ => simp [hk] at h
+      | _ =>
+        simp only [hk, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl, rfl⟩ := h
+        refine ⟨by simp [Term.eval, NT.eval, hag.2.2], rfl, ?_, fun _ hkr => by cases hkr⟩
+        intro hnn _
+        exact hf.consts i d hd (by simpa using hnn)
+    · cases h
 
 theorem trArgs_sound {S : Schema} {w : World} (hf : Fits S w) {σ : List VBind}
     {rows : List Row} {ρ : BEnv} (hag : Agree S w ρ) (hrel : Rel S w.db σ rows ρ) :
@@ -447,18 +521,27 @@ theorem trArgs_sound {S : Schema} {w : World} (hf : Fits S w) {σ : List VBind}
       | idOf t tbl =>
         simp only [trArg] at hb
         split at hb
-        · rename_i term k ht
-          simp only [Option.some.injEq] at hb
-          subst hb
-          obtain ⟨h1, h2, h3⟩ := trT_sound hf hag hrel ht
-          refine ⟨by simp [NArg.eval, h1], h2, ?_⟩
-          intro _
-          rw [h1]
-          apply h3 rfl
-          rcases hv with hv | hv
-          · exact Or.inl hv
-          · simp only [List.any_cons, Bool.or_eq_false_iff] at hv
-            exact Or.inr hv.1
+        · rename_i term target ht
+          split at hb
+          · rename_i hchk
+            simp only [Bool.and_eq_true, decide_eq_true_eq] at hchk
+            obtain ⟨rfl, hrt⟩ := hchk
+            simp only [Option.some.injEq] at hb
+            subst hb
+            obtain ⟨h1, h2, h3, h4⟩ := trT_sound hf hag hrel ht
+            have hvt : w.viewer.isSome = true ∨ t.usesViewer = false := by
+              rcases hv with hv | hv
+              · exact Or.inl hv
+              · simp only [List.any_cons, Bool.or_eq_false_iff] at hv
+                exact Or.inr hv.1
+            have hnn : t.eval S w rows ≠ .null := h3 rfl hvt
+            obtain ⟨p, hpm, hpid⟩ := h4 target rfl hnn
+            have hget : getRow S w.db target (t.eval S w rows) = some p :=
+              getRow_of_mem (hf.wf.pk_of_isRowTable hrt) hpm hpid hnn
+            refine ⟨by simp [NArg.eval, hget, hpid, h1], h2,
+              fun _ => by rw [h1]; exact hnn,
+              fun _ => ⟨p, hpm, by rw [h1]; exact hpid⟩⟩
+          · cases hb
         · cases hb
     · cases h
 
@@ -520,8 +603,8 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
     simp only [tr] at h
     split at h
     · rename_i a' na ka b' nb kb ha hb
-      obtain ⟨ea, _, nna⟩ := trT_sound hf hag hrel ha
-      obtain ⟨eb, _, nnb⟩ := trT_sound hf hag hrel hb
+      obtain ⟨ea, _, nna, _⟩ := trT_sound hf hag hrel ha
+      obtain ⟨eb, _, nnb, _⟩ := trT_sound hf hag hrel hb
       have hva : w.viewer.isSome = true ∨ a.usesViewer = false := by
         rcases hv with hv | hv
         · exact Or.inl hv
@@ -562,7 +645,7 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
           simp only [Bool.and_eq_true] at hc
           simp only [Option.some.injEq] at h
           subst h
-          exact both hc.1.1 hc.1.2 .lt
+          exact both hc.1.1.1 hc.1.1.2 .lt
         · cases h
       | le =>
         simp only [cmpSql] at h
@@ -571,7 +654,7 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
           simp only [Bool.and_eq_true] at hc
           simp only [Option.some.injEq] at h
           subst h
-          exact both hc.1.1 hc.1.2 .le
+          exact both hc.1.1.1 hc.1.1.2 .le
         · cases h
       | gt =>
         simp only [cmpSql] at h
@@ -580,7 +663,7 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
           simp only [Bool.and_eq_true] at hc
           simp only [Option.some.injEq] at h
           subst h
-          exact both hc.1.1 hc.1.2 .gt
+          exact both hc.1.1.1 hc.1.1.2 .gt
         · cases h
       | ge =>
         simp only [cmpSql] at h
@@ -589,7 +672,7 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
           simp only [Bool.and_eq_true] at hc
           simp only [Option.some.injEq] at h
           subst h
-          exact both hc.1.1 hc.1.2 .ge
+          exact both hc.1.1.1 hc.1.1.2 .ge
         · cases h
     · cases h
   | isNone a neg =>
@@ -610,7 +693,7 @@ theorem tr_sound {S : Schema} {w : World} (hf : Fits S w) :
       split at h
       · simp only [Option.some.injEq] at h
         subst h
-        obtain ⟨ea, _, nna⟩ := trT_sound hf hag hrel ha
+        obtain ⟨ea, _, nna, _⟩ := trT_sound hf hag hrel ha
         have hne := nna rfl (by simpa [NE.usesViewer] using hv)
         simp only [SqlB.eval_truthy, NE.eval, ea]
         exact Val.eq3_of_ne_null hne (by simp)
@@ -896,21 +979,6 @@ theorem withOwn_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t : 
 
 /-! ## A parent's question by id -/
 
-theorem Schema.WF.pk_of_isRowTable {S : Schema} {db : DB} (hwf : S.WF db) {t : Table}
-    (h : S.isRowTable t = true) :
-    (db t).Pairwise fun r s => (r.col S.idCol).same (s.col S.idCol) = false := by
-  simp only [Schema.isRowTable] at h
-  split at h
-  · rename_i td htd
-    have hmem : td ∈ S.tables := List.mem_of_find?_eq_some htd
-    have hname : td.name = t := by
-      have := List.find?_some htd
-      simpa using this
-    have hpk := hwf.pk td hmem
-    rw [hname] at hpk
-    cases hk : td.kind <;> simp [hk] at h <;> simpa [Schema.pk, hk] using hpk
-  · cases h
-
 theorem Schema.colInfo_id_of_isRowTable {S : Schema} {t : Table} (h : S.isRowTable t = true) :
     S.colInfo t S.idCol = some (true, .id) := by
   simp only [Schema.isRowTable] at h
@@ -922,33 +990,6 @@ theorem Schema.colInfo_id_of_isRowTable {S : Schema} {t : Table} (h : S.isRowTab
     | component target => simp [hk] at h
     | tag target => simp [hk] at h
   · cases h
-
-/-- With unique ids, the row with a given id is found by `getRow`. -/
-theorem getRow_of_mem {S : Schema} {db : DB} {t : Table} {p : Row} {x : Val}
-    (hpk : (db t).Pairwise fun r s => (r.col S.idCol).same (s.col S.idCol) = false)
-    (hp : p ∈ db t) (hid : p.col S.idCol = x) (hx : x ≠ .null) : getRow S db t x = some p := by
-  unfold getRow
-  generalize db t = l at hpk hp
-  induction l with
-  | nil => cases hp
-  | cons a l ih =>
-    rw [List.pairwise_cons] at hpk
-    have hpm : (Val.eq3 (p.col S.idCol) x).isTrue = true := by simp [hid, hx]
-    by_cases hm : (Val.eq3 (a.col S.idCol) x).isTrue = true
-    · simp only [List.find?_cons, hm]
-      rcases List.mem_cons.mp hp with rfl | hp'
-      · rfl
-      · exfalso
-        have h1 := hpk.1 p hp'
-        simp only [Val.isTrue_eq3, Bool.and_eq_true, decide_eq_true_eq] at hm
-        rw [← hid] at hm
-        rw [hm.2] at h1
-        cases h1
-    · have hm' : (Val.eq3 (a.col S.idCol) x).isTrue = false := by simpa using hm
-      simp only [List.find?_cons, hm']
-      rcases List.mem_cons.mp hp with rfl | hp'
-      · exact absurd hpm hm
-      · exact ih hpk.2 hp'
 
 /-- With unique ids, an `EXISTS` on the id is the question on the row
 `getRow` finds. -/
@@ -1102,7 +1143,7 @@ theorem byId_sound {S : Schema} {w : World} (hf : Fits S w) {t : Table}
       simp only [Option.some.injEq] at h
       subst h
       obtain ⟨p, hp, hpid⟩ := hpar
-      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn⟩ hb0]
+      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn, fun _ => ⟨p, hp, hpid⟩⟩ hb0]
       simp [rowQ, getRow_of_mem hpk hp hpid hnn]
     · split at h
       · rename_i b1 hb1

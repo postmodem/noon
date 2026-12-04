@@ -51,4 +51,35 @@ def Bytes.joinInto {α} (sep : Bytes) (f : α → Bytes → Bytes) : List α →
   | [x], acc => f x acc
   | x :: xs, acc => f x (sep ++ Bytes.joinInto sep f xs acc)
 
+/-- Tail-recursive byte-list equality, avoiding O(L)-deep `decide` proof terms
+in kernel evaluation. -/
+def Bytes.eqb : Bytes → Bytes → Bool
+  | [], [] => true
+  | x :: xs, y :: ys => if x == y then Bytes.eqb xs ys else false
+  | _, _ => false
+
+theorem Bytes.eqb_iff_eq : ∀ (a b : Bytes), Bytes.eqb a b = true ↔ a = b
+  | [], [] => by simp [Bytes.eqb]
+  | [], _ :: _ => by simp [Bytes.eqb]
+  | _ :: _, [] => by simp [Bytes.eqb]
+  | x :: xs, y :: ys => by
+    simp only [Bytes.eqb]
+    by_cases h : (x == y) = true
+    · have hxy : x = y := beq_iff_eq.mp h
+      subst hxy
+      simp [eqb_iff_eq]
+    · have hne : x ≠ y := fun heq => h (beq_iff_eq.mpr heq)
+      simp [h, hne]
+
+/-- Tail-recursive equality of an optional byte list with an expected one. -/
+def Bytes.optEqb : Option Bytes → Bytes → Bool
+  | some a, b => Bytes.eqb a b
+  | none, _ => false
+
+theorem Bytes.optEqb_iff {o : Option Bytes} {b : Bytes} :
+    Bytes.optEqb o b = true ↔ o = some b := by
+  cases o with
+  | none => simp [Bytes.optEqb]
+  | some a => simp [Bytes.optEqb, Bytes.eqb_iff_eq]
+
 end Noon

@@ -82,7 +82,7 @@ def pair : Rnd String := do
     if (← next 2) == 0 then
       if (← next 2) == 0 then existingKey else newKey
     else near a
-  pure (str a ++ " " ++ str b ++ "\n")
+  pure (str a ++ "\t" ++ str b ++ "\n")
 
 /-- Writes `count` pairs drawn from `seed`. -/
 def seeded (out : IO.FS.Stream) (seed : UInt32) (count : Nat) : IO Unit := do
@@ -102,7 +102,7 @@ def allPairs (out : IO.FS.Stream) (keys : List String) : IO Unit := do
   for a in keys do
     let mut buf := ""
     for b in keys do
-      buf := buf ++ a ++ " " ++ b ++ "\n"
+      buf := buf ++ a ++ "\t" ++ b ++ "\n"
     out.putStr buf
 
 /-- Every string of length 1 to `len` over `alphabet`, shorter strings before
@@ -126,12 +126,21 @@ character, and valid digits. -/
 def edgeAlphabet : List String :=
   ["/", ":", "@", "[", "`", "{", "-", "é", "0", "9", "A", "Z", "a", "z"]
 
+/-- Empty/whitespace invalid inputs, maximum 27-`z` overflow, and minimum
+`A`+26-`0` head boundary keys. -/
+def boundaryKeys : List String :=
+  ["", " ", "a b", "0", "00",
+   "A00000000000000000000000000", "A00000000000000000000000001",
+   "zzzzzzzzzzzzzzzzzzzzzzzzzzz", "zzzzzzzzzzzzzzzzzzzzzzzzzzzV",
+   "zzzzzzzzzzzzzzzzzzzzzzzzzzz0", "a0", "Z9"]
+
 def corpus (out : IO.FS.Stream) : IO Unit := do
   seeded out suiteSeed 100000
   for seed in furtherSeeds do
     seeded out seed 100000
   allPairs out (upTo smallAlphabet 3)
   allPairs out (upTo edgeAlphabet 2)
+  allPairs out boundaryKeys
 
 def run (out : IO.FS.Stream) (path : String) : IO UInt32 := do
   let text ← IO.FS.readFile path
@@ -139,7 +148,7 @@ def run (out : IO.FS.Stream) (path : String) : IO UInt32 := do
   let mut n := 0
   for line in text.splitOn "\n" do
     if line.isEmpty then continue
-    match line.splitOn " " with
+    match line.splitOn "\t" with
     | [a, b] =>
       buf := buf ++ " ".intercalate
         [first, render (between a b), render (between b a), render (after a),

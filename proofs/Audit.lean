@@ -62,6 +62,12 @@ open Noon
 #print axioms RouteLoad.ok_sound
 #print axioms certify_sound
 #print axioms guarantees_not_trivial
+#print axioms guarantees_checks_schemaWF
+#print axioms guarantees_checks_ddl
+#print axioms guarantees_checks_decisions
+#print axioms guarantees_checks_rowByRow
+#print axioms guarantees_checks_routes
+#print axioms guarantees_checks_join
 
 #print axioms OrderKey.first_isKey
 #print axioms OrderKey.after_isKey

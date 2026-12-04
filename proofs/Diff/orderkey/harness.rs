@@ -39,6 +39,21 @@ const EDGE_ALPHABET: [&str; 14] = [
     "/", ":", "@", "[", "`", "{", "-", "é", "0", "9", "A", "Z", "a", "z",
 ];
 
+const BOUNDARY_KEYS: [&str; 12] = [
+    "",
+    " ",
+    "a b",
+    "0",
+    "00",
+    "A00000000000000000000000000",
+    "A00000000000000000000000001",
+    "zzzzzzzzzzzzzzzzzzzzzzzzzzz",
+    "zzzzzzzzzzzzzzzzzzzzzzzzzzzV",
+    "zzzzzzzzzzzzzzzzzzzzzzzzzzz0",
+    "a0",
+    "Z9",
+];
+
 fn index(c: u8) -> usize {
     B62.iter().position(|&x| x == c).unwrap_or(0)
 }
@@ -133,7 +148,7 @@ fn seeded(out: &mut impl Write, seed: u32, count: usize) -> std::io::Result<()> 
         } else {
             rnd.near(&a)
         };
-        writeln!(out, "{a} {b}")?;
+        writeln!(out, "{a}\t{b}")?;
     }
     Ok(())
 }
@@ -158,7 +173,7 @@ fn up_to(alphabet: &[&str], len: usize) -> Vec<String> {
 fn all_pairs(out: &mut impl Write, keys: &[String]) -> std::io::Result<()> {
     for a in keys {
         for b in keys {
-            writeln!(out, "{a} {b}")?;
+            writeln!(out, "{a}\t{b}")?;
         }
     }
     Ok(())
@@ -170,7 +185,9 @@ fn corpus(out: &mut impl Write) -> std::io::Result<()> {
         seeded(out, seed, PAIRS_PER_SEED)?;
     }
     all_pairs(out, &up_to(&SMALL_ALPHABET, 3))?;
-    all_pairs(out, &up_to(&EDGE_ALPHABET, 2))
+    all_pairs(out, &up_to(&EDGE_ALPHABET, 2))?;
+    let boundary: Vec<String> = BOUNDARY_KEYS.iter().map(|s| (*s).to_string()).collect();
+    all_pairs(out, &boundary)
 }
 
 fn run(out: &mut impl Write, path: &str) -> std::io::Result<()> {
@@ -179,7 +196,7 @@ fn run(out: &mut impl Write, path: &str) -> std::io::Result<()> {
         if line.is_empty() {
             continue;
         }
-        let Some((a, b)) = line.split_once(' ') else {
+        let Some((a, b)) = line.split_once('\t') else {
             return Err(std::io::Error::other(format!("bad line: {line}")));
         };
         writeln!(

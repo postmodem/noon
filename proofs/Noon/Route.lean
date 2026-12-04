@@ -727,13 +727,20 @@ theorem Select.out_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
 
 /-! ## What a load observes -/
 
-/-- Whether a statement can be part of a load: it is not a write, and its
-policy booleans are asked of sources of the statement. -/
+/-- Whether a runtime statement performs no write. -/
+def RuntimeStmt.readOnly : RuntimeStmt → Bool
+  | .sessionGet | .clientGet | .metaProbe | .metaEnv => true
+  | _ => false
+
+/-- Whether a statement can be part of a load: it is not a write (including
+write-bearing runtime statements), and its policy booleans are asked of
+sources of the statement. -/
 def Stmt.loads (S : Schema) : Stmt → Bool
   | .select s => s.scoped
   | .viewer v => decide (S.authUser = some v.user) && decide (v.idCol = S.idCol)
+  | .tx _ | .guard .. | .image .. => true
+  | .runtime r => r.readOnly
   | .insert .. | .update .. | .delete .. => false
-  | _ => true
 
 /-- What a load observes of a statement's result. Of a `SELECT`: the result
 columns of `outIdx`. Of the viewer statement, for the session's user row: the
