@@ -27,12 +27,47 @@
         (lib.fileset.maybeMissing ./docs/language.md)
         (lib.fileset.maybeMissing ./tests)
         (lib.fileset.maybeMissing ./examples)
+        ./proofs
       ];
 
       src = lib.fileset.toSource {
         root = ./.;
         fileset = crateFiles;
       };
+
+      proofsSrc = lib.fileset.toSource {
+        root = ./.;
+        fileset = lib.fileset.unions [
+          ./proofs
+          ./src/order_key.rs
+          ./runtime/core.mjs
+        ];
+      };
+
+      proofsFor =
+        pkgs:
+        pkgs.stdenvNoCC.mkDerivation {
+          pname = "noon-proofs";
+          inherit version;
+          src = lib.fileset.toSource {
+            root = ./proofs;
+            fileset = lib.fileset.unions [
+              ./proofs/lakefile.toml
+              ./proofs/lean-toolchain
+              ./proofs/Noon.lean
+              ./proofs/Noon
+            ];
+          };
+          nativeBuildInputs = [ pkgs.lean4 ];
+          buildPhase = ''
+            export HOME=$TMPDIR
+            lake build --wfail
+          '';
+          installPhase = ''
+            mkdir -p $out
+            cp -r lakefile.toml lean-toolchain Noon.lean Noon .lake $out/
+          '';
+        };
 
       noonFor =
         pkgs:
@@ -102,6 +137,7 @@
       packages = forAllSystems (pkgs: {
         default = noonFor pkgs;
         noon = noonFor pkgs;
+        proofs = proofsFor pkgs;
       });
 
       apps = forAllSystems (pkgs: {
@@ -133,7 +169,10 @@
           };
 
           proofs = pkgs.mkShell {
-            packages = devPackages ++ [ pkgs.lean4 ];
+            packages = devPackages ++ [
+              pkgs.lean4
+              pkgs.stdenv.cc
+            ];
             NOON_NODE = lib.getExe pkgs.nodejs_22;
             NOON_LEAN = "${lib.getBin pkgs.lean4}/bin";
           };
@@ -205,6 +244,49 @@
                   "sim_programs_expected_failures"
                   "v07_screenplay_drives"
                 ]}
+                touch $out
+              '';
+
+          proofs =
+            pkgs.runCommandCC "noon-proofs-checks"
+              {
+                nativeBuildInputs = [
+                  pkgs.lean4
+                  pkgs.rustc
+                  pkgs.nodejs_22
+                ];
+              }
+              ''
+                export HOME=$TMPDIR
+                cp -r ${proofsSrc}/. work
+                chmod -R u+w work
+                cd work/proofs
+
+                if grep -rnE '\bsorry\b|^\s*(private |protected )?axiom\b|native_decide|\bunsafe\b|implemented_by|@\[extern' --include='*.lean' .; then
+                  echo "proofs: forbidden construct" >&2
+                  exit 1
+                fi
+
+                lake build --wfail
+
+                lake env lean Audit.lean > audit.txt
+                if grep -v -E "^'[^']+' (depends on axioms: \[[^]]*\]|does not depend on any axioms)$" audit.txt; then
+                  echo "proofs: unexpected axiom audit line" >&2
+                  exit 1
+                fi
+                if grep -o -E "\[[^]]*\]" audit.txt | tr -d '[]' | tr ',' '\n' | sed 's/^ *//' \
+                    | grep -v -x -E 'propext|Classical\.choice|Quot\.sound'; then
+                  echo "proofs: axiom outside propext, Classical.choice, Quot.sound" >&2
+                  exit 1
+                fi
+
+                lake env leanchecker Noon
+
+                lake build orderkey-diff
+                rustc --edition 2024 -O -o $TMPDIR/orderkey-harness Diff/orderkey/harness.rs
+                bash Diff/orderkey/run.sh .lake/build/bin/orderkey-diff $TMPDIR/orderkey-harness \
+                  ../runtime/core.mjs $TMPDIR/orderkey
+
                 touch $out
               '';
         }
