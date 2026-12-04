@@ -404,7 +404,7 @@ theorem padTake_append_lt {n : Nat} {a b : Digits} (hlt : a < b)
             exact hne (by simp [padTake, h])
           cases b with
           | nil => exact absurd rfl hne'
-          | cons z b => exact ih (List.nil_lt_cons _ _) hne' 
+          | cons z b => exact ih (List.nil_lt_cons _ _) hne'
         | succ y => exact Or.inl (Nat.succ_pos y)
       | cons x a =>
         simp only [padTake, List.cons_append]
