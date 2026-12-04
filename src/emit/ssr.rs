@@ -40,7 +40,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     let views = js.nir.views.clone();
     for v in &views {
         let mut pnames = vec!["__store".to_string()];
-        pnames.extend(v.params.iter().map(|(n, _)| n.clone()));
+        pnames.extend(v.params.iter().map(|(n, _)| super::js::js_var(n)));
         out.push_str(&format!(
             "function ssr_{}({}) {{\n  let __out = \"\";\n",
             v.name,
@@ -284,7 +284,7 @@ impl<'e, 'a> Ssr<'e, 'a> {
             } => {
                 let v = self.value(value);
                 let kw = if *mutable { "let" } else { "const" };
-                self.line(&format!("{kw} {name} = {v};"));
+                self.line(&format!("{kw} {} = {v};", super::js::js_var(name)));
             }
             TNode::Element(el) => self.element(el),
             TNode::Region { region, marker, .. } => {
@@ -356,7 +356,7 @@ impl<'e, 'a> Ssr<'e, 'a> {
                     self.ind += 2;
                     for (name, ty, op) in &arm.bindings {
                         let proj = self.projection(&subj, &sty, ty, op);
-                        self.line(&format!("const {name} = {proj};"));
+                        self.line(&format!("const {} = {proj};", super::js::js_var(name)));
                     }
                     self.nodes(&arm.nodes);
                     self.flush();
@@ -402,7 +402,10 @@ impl<'e, 'a> Ssr<'e, 'a> {
                 list, var, body, ..
             } => {
                 let coll = self.value(list);
-                let v = var.clone().unwrap_or_else(|| "__item".into());
+                let v = var
+                    .as_deref()
+                    .map(super::js::js_var)
+                    .unwrap_or_else(|| "__item".into());
                 self.block(&format!("for (const {v} of {coll}) {{"), body);
                 self.line("}");
             }
@@ -465,8 +468,9 @@ impl<'e, 'a> Ssr<'e, 'a> {
                 match order {
                     Some((param, key)) => {
                         let k = self.value(key);
+                        let jp = super::js::js_var(param);
                         self.line(&format!(
-                            "__everyRows.sort((__a, __b) => {{ const __kf = ({param}) => ({k}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return 1; else if (__vb == null) return -1; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c; }} }} return strCmp(__a.id, __b.id); }});"
+                            "__everyRows.sort((__a, __b) => {{ const __kf = ({jp}) => ({k}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return 1; else if (__vb == null) return -1; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c; }} }} return strCmp(__a.id, __b.id); }});"
                         ));
                     }
                     None => self.line("__everyRows.sort((__a, __b) => strCmp(__a.id, __b.id));"),
@@ -475,11 +479,12 @@ impl<'e, 'a> Ssr<'e, 'a> {
                 self.ind += 2;
                 for (i, b) in bindings.iter().enumerate() {
                     let Some(b) = b else { continue };
+                    let jb = super::js::js_var(b);
                     if i == 0 {
-                        self.line(&format!("const {b} = __row;"));
+                        self.line(&format!("const {jb} = __row;"));
                     } else if let Some(c) = components.get(i - 1) {
                         let cname = &self.js.tir.components[*c].name;
-                        self.line(&format!("const {b} = __row.__comp_{cname};"));
+                        self.line(&format!("const {jb} = __row.__comp_{cname};"));
                     }
                 }
                 self.nodes(body);

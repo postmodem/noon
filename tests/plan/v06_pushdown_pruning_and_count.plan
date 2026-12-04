@@ -14,17 +14,17 @@ route /dashboard -> Dashboard
   pruned unused components: Details, Flagged, UnusedComp
   slices (3):
     1. Task
-       sql: SELECT t.id, t.title, t.status, t.priority FROM task AS t WHERE t.status IN (?, ?) ORDER BY t.priority DESC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."title", t."status", t."priority" FROM "task" AS t WHERE t."status" IN (?, ?) ORDER BY t."priority" DESC, t."id" COLLATE BINARY ASC
        wire: [id, title, status, priority]
        index: INDEX idx_task_by_status (seek only; temp sort on priority, id)
        maintenance: keyed
     2. PrivateNote (count: MyNoteCount)
-       sql: SELECT COUNT(*) AS count FROM private_note AS t WHERE ? IS NOT NULL AND t.owner = ?
+       sql: SELECT COUNT(*) AS count FROM "private_note" AS t WHERE ? IS NOT NULL AND t."owner" = ?
        wire: [count]
        index: PRIMARY KEY (private_note.id) (policy-filtered count)
        maintenance: requery
     3. Task (count: ClosedCount)
-       sql: SELECT COUNT(*) AS count FROM task AS t WHERE t.status = ?
+       sql: SELECT COUNT(*) AS count FROM "task" AS t WHERE t."status" = ?
        wire: [count]
        index: COVERING INDEX idx_task_by_status (count)
        maintenance: requery
@@ -34,18 +34,18 @@ route /projects/:p -> ProjectDetail
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
     - Project.read (p) via inline policy
-      sql: SELECT EXISTS (SELECT 1 FROM project AS t WHERE t.id = ?) AS ok
+      sql: SELECT EXISTS (SELECT 1 FROM "project" AS t WHERE t."id" = ?) AS ok
   read-revocation deps: Project
   write-policy deps: Project
   pruned unused components: UnusedComp
   slices (2):
     1. Project
-       sql: SELECT t.id, t.title FROM project AS t WHERE t.id = ?
+       sql: SELECT t."id", t."title" FROM "project" AS t WHERE t."id" = ?
        wire: [id, title]
        index: PRIMARY KEY (project.id)
        maintenance: keyed (id)
     2. Task + Details + Flagged
-       sql: SELECT t.id, t.project, t.title, t.archived, t.priority, (comp_details.entity_id IS NOT NULL) AS __has_Details, comp_details.summary AS details_summary, (comp_flagged.entity_id IS NOT NULL) AS __has_Flagged FROM task AS t LEFT JOIN details AS comp_details ON comp_details.entity_id = t.id LEFT JOIN flagged AS comp_flagged ON comp_flagged.entity_id = t.id WHERE t.project = ? AND t.archived = 0 ORDER BY t.title COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."project", t."title", t."archived", t."priority", (comp_details."entity_id" IS NOT NULL) AS __has_Details, comp_details."summary" AS details_summary, (comp_flagged."entity_id" IS NOT NULL) AS __has_Flagged FROM "task" AS t LEFT JOIN "details" AS comp_details ON comp_details."entity_id" = t."id" LEFT JOIN "flagged" AS comp_flagged ON comp_flagged."entity_id" = t."id" WHERE t."project" = ? AND t."archived" = 0 ORDER BY t."title" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, project, title, archived, priority, has_Details, Details.summary, has_Flagged]
        index: INDEX idx_task_by_project (seek only; temp sort on title, id)
        maintenance: keyed

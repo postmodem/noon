@@ -2499,8 +2499,8 @@ mod tests {
             "ddl_extra_unique",
             1,
             emit(&screenplay, &mut |p| {
-                let from = "CREATE INDEX IF NOT EXISTS idx_membership_by_user";
-                let to = "CREATE UNIQUE INDEX IF NOT EXISTS idx_membership_by_user";
+                let from = "CREATE INDEX IF NOT EXISTS \"idx_membership_by_user\"";
+                let to = "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_membership_by_user\"";
                 let found = p.ddl.contains(from);
                 p.ddl = p.ddl.replacen(from, to, 1);
                 found

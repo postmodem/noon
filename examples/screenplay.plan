@@ -8,18 +8,18 @@ server actions (5):
   - ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> (policy: Viewer) [Password, Session]
     statements: at most 9 (viewer 1, transaction at most 5, body at most 3)
     body:
-      1. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
-      2. SELECT t.id, t.email, t.display_name, t.password_hash FROM user AS t WHERE t.id = ?
-      3. UPDATE user SET password_hash = ? WHERE id = ?
+      1. INSERT INTO "audit_log"("id", "actor", "event", "created_at") VALUES (?, ?, ?, ?)
+      2. SELECT t."id", t."email", t."display_name", t."password_hash" FROM "user" AS t WHERE t."id" = ?
+      3. UPDATE "user" SET "password_hash" = ? WHERE "id" = ?
     args wire: [current_password: String, new_password: String]
     writes: AuditLog (insert: actor, event, created_at), User (update: password_hash)
     routes: none
   - CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError> (policy: Viewer)
     statements: at most 6 (viewer 1, transaction at most 2, body at most 3)
     body:
-      1. INSERT INTO screenplay(id, title, updated_at) VALUES (?, ?, ?)
-      2. INSERT INTO membership(id, screenplay, user, role) VALUES (?, ?, ?, ?)
-      3. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
+      1. INSERT INTO "screenplay"("id", "title", "updated_at") VALUES (?, ?, ?)
+      2. INSERT INTO "membership"("id", "screenplay", "user", "role") VALUES (?, ?, ?, ?)
+      3. INSERT INTO "audit_log"("id", "actor", "event", "created_at") VALUES (?, ?, ?, ?)
     args wire: [title: String]
     writes: AuditLog (insert: actor, event, created_at), Membership (insert: screenplay, user, role), Screenplay (insert: title, updated_at)
     routes:
@@ -30,8 +30,8 @@ server actions (5):
   - Login(email: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
     statements: at most 8 (viewer 1, transaction at most 5, body at most 2)
     body:
-      1. SELECT t.id, t.email, t.display_name, t.password_hash FROM user AS t WHERE t.email = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
-      2. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
+      1. SELECT t."id", t."email", t."display_name", t."password_hash" FROM "user" AS t WHERE t."email" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
+      2. INSERT INTO "audit_log"("id", "actor", "event", "created_at") VALUES (?, ?, ?, ?)
     args wire: [email: String, password: String]
     writes: AuditLog (insert: actor, event, created_at)
     routes: none
@@ -44,9 +44,9 @@ server actions (5):
   - SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> (policy: Public) [Password, Session]
     statements: at most 9 (viewer 1, transaction at most 5, body at most 3)
     body:
-      1. SELECT t.id, t.email, t.display_name, t.password_hash FROM user AS t WHERE t.email = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
-      2. INSERT INTO user(id, email, display_name, password_hash) VALUES (?, ?, ?, ?)
-      3. INSERT INTO audit_log(id, actor, event, created_at) VALUES (?, ?, ?, ?)
+      1. SELECT t."id", t."email", t."display_name", t."password_hash" FROM "user" AS t WHERE t."email" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
+      2. INSERT INTO "user"("id", "email", "display_name", "password_hash") VALUES (?, ?, ?, ?)
+      3. INSERT INTO "audit_log"("id", "actor", "event", "created_at") VALUES (?, ?, ?, ?)
     args wire: [email: String, display_name: String, password: String]
     writes: AuditLog (insert: actor, event, created_at), User (insert: email, display_name, password_hash)
     routes: none
@@ -59,8 +59,8 @@ mutations (3):
   mutation ArchiveScreenplay(script: Screenplay)
     statements: 9 (viewer 1, envelope 6, body 2)
     body:
-      1. SELECT t.id, t.title, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t.id AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM membership AS p2 WHERE p2.screenplay = t.id AND p2.user = ? AND p2.role IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM archived AS p3 WHERE p3.entity_id = t.id LIMIT 1)) AS update_ok FROM screenplay AS t WHERE t.id = ?
-      2. INSERT OR IGNORE INTO archived(entity_id) VALUES (?)
+      1. SELECT t."id", t."title", t."updated_at", EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM "membership" AS p2 WHERE p2."screenplay" = t."id" AND p2."user" = ? AND p2."role" IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM "archived" AS p3 WHERE p3."entity_id" = t."id" LIMIT 1)) AS update_ok FROM "screenplay" AS t WHERE t."id" = ?
+      2. INSERT OR IGNORE INTO "archived"("entity_id") VALUES (?)
     args wire: [script: Id<Screenplay>]
     writes: Archived (insert)
     routes:
@@ -69,9 +69,9 @@ mutations (3):
   mutation SplitBlock(block: Block, offset: Int, new_id: Id<Block>, new_order_key: OrderKey)
     statements: 10 (viewer 1, envelope 6, body 3)
     body:
-      1. SELECT t.id, t._scope, t.order_key, t.kind, t.text, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t._scope AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM membership AS p2 WHERE p2.screenplay = t._scope AND p2.user = ? AND p2.role IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM archived AS p3 WHERE p3.entity_id = t._scope LIMIT 1)) AS update_ok FROM block AS t WHERE t.id = ?
-      2. UPDATE block SET text = ?, updated_at = ? WHERE id = ?
-      3. INSERT INTO block(id, _scope, order_key, kind, text, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+      1. SELECT t."id", t."_scope", t."order_key", t."kind", t."text", t."updated_at", EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."_scope" AND p1."user" = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM "membership" AS p2 WHERE p2."screenplay" = t."_scope" AND p2."user" = ? AND p2."role" IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM "archived" AS p3 WHERE p3."entity_id" = t."_scope" LIMIT 1)) AS update_ok FROM "block" AS t WHERE t."id" = ?
+      2. UPDATE "block" SET "text" = ?, "updated_at" = ? WHERE "id" = ?
+      3. INSERT INTO "block"("id", "_scope", "order_key", "kind", "text", "updated_at") VALUES (?, ?, ?, ?, ?, ?)
     args wire: [block: Id<Block>, offset: Int, new_id: Id<Block>, new_order_key: OrderKey]
     writes: Block (insert: order_key, kind, text, updated_at; update: text, updated_at)
     routes:
@@ -80,8 +80,8 @@ mutations (3):
   mutation UpdateBlockText(block: Block, text: String)
     statements: 9 (viewer 1, envelope 6, body 2)
     body:
-      1. SELECT t.id, t._scope, t.order_key, t.kind, t.text, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t._scope AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM membership AS p2 WHERE p2.screenplay = t._scope AND p2.user = ? AND p2.role IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM archived AS p3 WHERE p3.entity_id = t._scope LIMIT 1)) AS update_ok FROM block AS t WHERE t.id = ?
-      2. UPDATE block SET text = ?, updated_at = ? WHERE id = ?
+      1. SELECT t."id", t."_scope", t."order_key", t."kind", t."text", t."updated_at", EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."_scope" AND p1."user" = ? LIMIT 1) AS read_ok, (EXISTS (SELECT 1 FROM "membership" AS p2 WHERE p2."screenplay" = t."_scope" AND p2."user" = ? AND p2."role" IN ('Owner', 'Writer') LIMIT 1) AND NOT EXISTS (SELECT 1 FROM "archived" AS p3 WHERE p3."entity_id" = t."_scope" LIMIT 1)) AS update_ok FROM "block" AS t WHERE t."id" = ?
+      2. UPDATE "block" SET "text" = ?, "updated_at" = ? WHERE "id" = ?
     args wire: [block: Id<Block>, text: String]
     writes: Block (update: text, updated_at)
     routes:
@@ -96,7 +96,7 @@ route / -> WorkspaceHome
   write-policy deps: none
   slices (1):
     1. Screenplay
-       sql: SELECT t.id, t.title FROM membership AS p1 JOIN screenplay AS t ON t.id = p1.screenplay WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."title" FROM "membership" AS p1 JOIN "screenplay" AS t ON t."id" = p1."screenplay" WHERE p1."user" = ? ORDER BY t."id" COLLATE BINARY ASC
        wire: [id, title]
        index: INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)
        maintenance: keyed, policy point check; requery on write to Membership
@@ -116,18 +116,18 @@ route /scripts/:script -> ScriptWorkspace
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
     - Screenplay.read (script) via is_member
-      sql: SELECT EXISTS (SELECT 1 FROM screenplay AS t WHERE t.id = ? AND EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t.id AND p1.user = ? LIMIT 1)) AS ok
+      sql: SELECT EXISTS (SELECT 1 FROM "screenplay" AS t WHERE t."id" = ? AND EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1)) AS ok
   read-revocation deps: Membership, Screenplay
   write-policy deps: Archived, Membership, Screenplay
   pruned unused components: BeatNote
   slices (2):
     1. Screenplay + Archived
-       sql: SELECT t.id, t.title, t.updated_at, (tag_archived.entity_id IS NOT NULL) AS has_Archived FROM screenplay AS t LEFT JOIN archived AS tag_archived ON tag_archived.entity_id = t.id WHERE t.id = ?
+       sql: SELECT t."id", t."title", t."updated_at", (tag_archived."entity_id" IS NOT NULL) AS has_Archived FROM "screenplay" AS t LEFT JOIN "archived" AS tag_archived ON tag_archived."entity_id" = t."id" WHERE t."id" = ?
        wire: [id, title, updated_at, has_Archived]
        index: PRIMARY KEY (screenplay.id)
        maintenance: keyed (id)
     2. Block
-       sql: SELECT t.id, t.order_key, t.kind, t.text FROM block AS t WHERE t._scope = ? ORDER BY t.order_key COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."order_key", t."kind", t."text" FROM "block" AS t WHERE t."_scope" = ? ORDER BY t."order_key" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
        index: INDEX idx_block_by_script_order (seek + ordered)
        maintenance: keyed (_scope)

@@ -1,0 +1,84 @@
+# SQLite and JavaScript reserved words as table, column, tag, component,
+# route parameter, function parameter, and local variable names.
+
+scope Group
+  name: String
+  default: Bool = false
+end
+
+policy Group
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+synced entity Order, in: Group
+  group: String
+  default: Bool = false
+  delete: String = ""
+  select: Int = 0
+
+  index by_group(group)
+end
+
+policy Order
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+synced tag Select, on: Order
+
+policy Select
+  allow Action::Read, Action::Insert, Action::Delete, for: Public
+end
+
+synced component Limit, on: Order
+  offset: Int = 0
+end
+
+policy Limit
+  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
+end
+
+def format_label(class: String, default: Bool) -> String
+  switch = default ? "def" : "std"
+  "#{class}:#{switch}"
+end
+
+derive OrdersInGroup(class: Group, default: String)
+  Order.in(class)
+    .where do |delete| delete.group == default end
+    .order do |switch| switch.select end
+end
+
+mutation UpdateOrder(default: Order, delete: String, class: Int)
+  default.update(delete: delete, select: class)
+  default.add(Select)
+  default.add(Limit(offset: class))
+end
+
+seed Demo -> (class: Group, first: Order, second: Order)
+  class = ensure Group(by: id, id: Id.named("g1"), name: "core", default: true)
+  first = ensure Order(by: id, id: Id.named("o1"), scope: class, group: "vip", default: true, delete: "init", select: 2)
+  second = ensure Order(by: id, id: Id.named("o2"), scope: class, group: "vip", default: false, delete: "other", select: 1)
+  first.add(Select)
+  first.add(Limit(offset: 10))
+  (class: class, first: first, second: second)
+end
+
+view OrderPage(class: Group, default: String)
+  typeof = OrdersInGroup(class, default)
+  function = format_label(class.name, class.default)
+  Main do
+    H1(function)
+    typeof.each do |delete|
+      P("#{delete.delete}:#{delete.select}:#{delete.has?(Select)}:#{delete.get(Limit) != None}")
+    end
+  end
+end
+
+route "/g/:class/:default" -> OrderPage(class: Group, default: String)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end

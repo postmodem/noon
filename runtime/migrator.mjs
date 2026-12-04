@@ -13,10 +13,17 @@ import { asciiUpper, strTrim } from "./core.mjs";
 
 const IGNORED_CATALOG_TABLES = new Set(["noon_meta", "noon_migrations"]);
 
+function qIdent(name) {
+  return `"${String(name).replaceAll('"', '""')}"`;
+}
+
 function unquoteIdent(name) {
   const s = strTrim(String(name ?? ""));
-  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("`") && s.endsWith("`"))) {
-    return s.slice(1, -1);
+  if (s.startsWith('"') && s.endsWith('"')) {
+    return s.slice(1, -1).replaceAll('""', '"');
+  }
+  if (s.startsWith("`") && s.endsWith("`")) {
+    return s.slice(1, -1).replaceAll("``", "`");
   }
   return s;
 }
@@ -87,7 +94,7 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
 
     // 1. Columns (map by name; column order ignored).
     const liveCols = new Map();
-    for (const c of sql.all(`PRAGMA table_info("${tname}")`)) {
+    for (const c of sql.all(`PRAGMA table_info(${qIdent(tname)})`)) {
       liveCols.set(c.name, {
         type: asciiUpper(String(c.type || "")),
         notnull: Number(c.notnull) !== 0,
@@ -142,12 +149,12 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
 
     // 2. Non-autoindex indexes (map by index name; column order within each index preserved).
     const liveIdxs = new Map();
-    for (const idx of sql.all(`PRAGMA index_list("${tname}")`)) {
+    for (const idx of sql.all(`PRAGMA index_list(${qIdent(tname)})`)) {
       if (idx.origin === "pk" || idx.origin === "u" || String(idx.name).startsWith("sqlite_autoindex_")) {
         continue;
       }
       const cols = sql
-        .all(`PRAGMA index_info("${idx.name}")`)
+        .all(`PRAGMA index_info(${qIdent(idx.name)})`)
         .sort((a, b) => Number(a.seqno) - Number(b.seqno))
         .map((c) => c.name);
       liveIdxs.set(idx.name, { unique: Number(idx.unique) !== 0, columns: cols });
@@ -179,7 +186,7 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
 
     // 3. Foreign keys (set of unquoted `(from, target, to, on_delete)` tuples).
     const liveFks = new Set();
-    for (const fk of sql.all(`PRAGMA foreign_key_list("${tname}")`)) {
+    for (const fk of sql.all(`PRAGMA foreign_key_list(${qIdent(tname)})`)) {
       const key = `${unquoteIdent(fk.from)}|${unquoteIdent(fk.table)}|${unquoteIdent(fk.to)}|${asciiUpper(String(fk.on_delete || ""))}`;
       liveFks.add(key);
     }

@@ -413,6 +413,11 @@ impl Alias {
     }
 }
 
+/// Double-quotes a SQLite identifier, doubling any embedded `"`.
+pub fn q_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
 fn lit_sql(x: &Lit) -> String {
     match x {
         Lit::Str(s) => format!("'{}'", s.replace('\'', "''")),
@@ -438,19 +443,19 @@ impl Term {
     fn sql(&self, cx: &RCtx) -> String {
         match self {
             Term::Subj(c) => match &cx.subj {
-                Some(a) => format!("{}.{c}", a.sql()),
+                Some(a) => format!("{}.{}", a.sql(), q_ident(c)),
                 None => "?".into(),
             },
             Term::Loc(k, c) => match cx.locals.get(*k) {
-                Some(a) => format!("{}.{c}", a.sql()),
+                Some(a) => format!("{}.{}", a.sql(), q_ident(c)),
                 None => "?".into(),
             },
             Term::Viewer => match &cx.viewer {
-                Some(a) => format!("{}.{}", a.sql(), cx.viewer_id),
+                Some(a) => format!("{}.{}", a.sql(), q_ident(&cx.viewer_id)),
                 None => "?".into(),
             },
             Term::ViewerCol(c, _) => match &cx.viewer {
-                Some(a) => format!("{}.{c}", a.sql()),
+                Some(a) => format!("{}.{}", a.sql(), q_ident(c)),
                 None => "?".into(),
             },
             Term::Lit(x) => lit_sql(x),
@@ -483,7 +488,7 @@ impl B {
             ),
             B::Exist(t, c) => {
                 let a = Alias::P(next);
-                let mut s = format!("EXISTS (SELECT 1 FROM {t} AS {}", a.sql());
+                let mut s = format!("EXISTS (SELECT 1 FROM {} AS {}", q_ident(t), a.sql());
                 if **c != B::Tt {
                     let mut inner = cx.clone();
                     inner.locals.push(a);
@@ -536,9 +541,14 @@ impl PVal {
 }
 
 fn ref_sql(aliases: &[Option<Alias>], src: usize, c: &str) -> String {
+    let col = if c == "*" {
+        "*".to_string()
+    } else {
+        q_ident(c)
+    };
     match aliases.get(src).cloned().flatten() {
-        Some(a) => format!("{}.{c}", a.sql()),
-        None => c.to_string(),
+        Some(a) => format!("{}.{col}", a.sql()),
+        None => col,
     }
 }
 
@@ -614,7 +624,7 @@ impl Select {
         }
         let mut s = format!("SELECT {}", projs.join(", "));
         if let Some(src) = &self.source {
-            s.push_str(&format!(" FROM {}", src.tbl));
+            s.push_str(&format!(" FROM {}", q_ident(&src.tbl)));
             if let Some(a) = &src.alias {
                 s.push_str(&format!(" AS {}", a.sql()));
             }
@@ -622,10 +632,10 @@ impl Select {
                 s.push_str(&format!(
                     "{}{} AS {} ON {}.{} = {}",
                     if j.left { " LEFT JOIN " } else { " JOIN " },
-                    j.tbl,
+                    q_ident(&j.tbl),
                     j.alias.sql(),
                     j.alias.sql(),
-                    j.col,
+                    q_ident(&j.col),
                     ref_sql(&aliases, j.on_src, &j.on_col)
                 ));
             }
@@ -774,10 +784,16 @@ impl Stmt {
                     locals: Vec::new(),
                 };
                 if *b == B::Tt {
-                    format!("SELECT EXISTS (SELECT 1 FROM {tbl} AS t WHERE t.{key} = ?) AS {name}")
+                    format!(
+                        "SELECT EXISTS (SELECT 1 FROM {} AS t WHERE t.{} = ?) AS {name}",
+                        q_ident(tbl),
+                        q_ident(key)
+                    )
                 } else {
                     format!(
-                        "SELECT EXISTS (SELECT 1 FROM {tbl} AS t WHERE t.{key} = ? AND {}) AS {name}",
+                        "SELECT EXISTS (SELECT 1 FROM {} AS t WHERE t.{} = ? AND {}) AS {name}",
+                        q_ident(tbl),
+                        q_ident(key),
                         b.sql(&cx, 1, 1)
                     )
                 }
@@ -798,16 +814,17 @@ impl Stmt {
                     viewer_id: "id".into(),
                     locals: Vec::new(),
                 };
-                let cols: Vec<String> = v.cols.iter().map(|c| format!("u.{c}")).collect();
+                let cols: Vec<String> =
+                    v.cols.iter().map(|c| format!("u.{}", q_ident(c))).collect();
                 let extra = if v.extra.is_empty() {
                     String::new()
                 } else {
                     format!(", {}", named_sql(&cx, &v.extra, 1))
                 };
                 format!(
-                    "SELECT {}, s.created_at, s.expires_at{extra} FROM noon_sessions AS s JOIN {} AS u ON u.id = s.user_id WHERE s.token_hash = ?",
+                    "SELECT {}, s.created_at, s.expires_at{extra} FROM noon_sessions AS s JOIN {} AS u ON u.\"id\" = s.user_id WHERE s.token_hash = ?",
                     cols.join(", "),
-                    v.user
+                    q_ident(&v.user)
                 )
             }
             Stmt::Insert(mode, tbl, cols) => {
@@ -816,22 +833,40 @@ impl Stmt {
                     _ => "INSERT INTO ",
                 };
                 let marks = vec!["?"; cols.len()].join(", ");
-                let mut s = format!("{head}{tbl}({}) VALUES ({marks})", cols.join(", "));
+                let qcols: Vec<String> = cols.iter().map(|c| q_ident(c)).collect();
+                let mut s = format!(
+                    "{head}{}({}) VALUES ({marks})",
+                    q_ident(tbl),
+                    qcols.join(", ")
+                );
                 if let InsertMode::Upsert(key, set) = mode {
-                    let sets: Vec<String> =
-                        set.iter().map(|c| format!("{c} = excluded.{c}")).collect();
+                    let sets: Vec<String> = set
+                        .iter()
+                        .map(|c| {
+                            let qc = q_ident(c);
+                            format!("{qc} = excluded.{qc}")
+                        })
+                        .collect();
                     s.push_str(&format!(
-                        " ON CONFLICT({key}) DO UPDATE SET {}",
+                        " ON CONFLICT({}) DO UPDATE SET {}",
+                        q_ident(key),
                         sets.join(", ")
                     ));
                 }
                 s
             }
             Stmt::Update(tbl, set, key) => {
-                let sets: Vec<String> = set.iter().map(|c| format!("{c} = ?")).collect();
-                format!("UPDATE {tbl} SET {} WHERE {key} = ?", sets.join(", "))
+                let sets: Vec<String> = set.iter().map(|c| format!("{} = ?", q_ident(c))).collect();
+                format!(
+                    "UPDATE {} SET {} WHERE {} = ?",
+                    q_ident(tbl),
+                    sets.join(", "),
+                    q_ident(key)
+                )
             }
-            Stmt::Delete(tbl, key) => format!("DELETE FROM {tbl} WHERE {key} = ?"),
+            Stmt::Delete(tbl, key) => {
+                format!("DELETE FROM {} WHERE {} = ?", q_ident(tbl), q_ident(key))
+            }
             Stmt::Runtime(r) => r.text().into(),
         }
     }

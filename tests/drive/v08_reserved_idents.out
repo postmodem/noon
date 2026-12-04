@@ -1,0 +1,17 @@
+run_seed Demo ok as d
+connect c /g/1d2ce103-20e8-5b15-b685-dd64e4e99709/vip -> ok
+dom c:
+  <main>
+    <h1>core:def</h1>
+    <p>other:1:false:false</p>
+    <p>init:2:true:true</p>
+  </main>
+assert ssr_parity c -> ok
+mutate c UpdateOrder -> ok
+dom c:
+  <main>
+    <h1>core:def</h1>
+    <p>init:2:true:true</p>
+    <p>updated:5:true:true</p>
+  </main>
+assert ssr_parity c -> ok

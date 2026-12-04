@@ -902,7 +902,7 @@ pub fn build_harness(
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| func.locals[*p].name.clone())
+            .map(|p| super::js::js_var(&func.locals[*p].name))
             .collect();
         let body = js.nir_body(f, FxCtx::Store, 2);
         let name = &tir.derives[d].name;
@@ -937,7 +937,7 @@ pub fn build_harness(
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| func.locals[*p].name.clone())
+            .map(|p| super::js::js_var(&func.locals[*p].name))
             .collect();
         let body = js.nir_fn_stmts(func, FxCtx::Store, 2);
         code.push_str(&format!(
@@ -956,7 +956,7 @@ pub fn build_harness(
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| func.locals[*p].name.clone())
+            .map(|p| super::js::js_var(&func.locals[*p].name))
             .collect();
         let body = js.nir_fn_stmts(func, FxCtx::Host, 2);
         code.push_str(&format!(
@@ -1168,7 +1168,7 @@ mod tests {
             }
         }
         eprintln!("checked {functions} functions");
-        assert_eq!(functions, 164, "functions checked");
+        assert_eq!(functions, 166, "functions checked");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

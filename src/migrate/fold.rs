@@ -14,6 +14,7 @@ use crate::rir::{
     hash_canonical_schema, is_reserved_table_name, sql_table_name,
 };
 use crate::source::Span;
+use crate::sqlterm::q_ident;
 use crate::tir::{
     ColumnInfo, ComponentInfo, ConstInfo, DefInfo, EntityInfo, EnumInfo, EnumVariantInfo,
     IndexInfo, ScopeInfo, TableRef, TagInfo, TirProgram, Ty,
@@ -394,24 +395,21 @@ impl SchemaState {
     pub fn sql_column_def(&self, col: &ColSchema) -> String {
         let (inner, nullable) = col.ty.unwrap_option();
         let null_clause = if nullable { "" } else { " NOT NULL" };
+        let qc = q_ident(&col.name);
         match inner {
             ColTy::Int | ColTy::Instant => format!(
-                "{} INTEGER{null_clause} CHECK({} >= -9007199254740991 AND {} <= 9007199254740991)",
-                col.name, col.name, col.name
+                "{qc} INTEGER{null_clause} CHECK({qc} >= -9007199254740991 AND {qc} <= 9007199254740991)"
             ),
-            ColTy::Float => format!("{} REAL{null_clause}", col.name),
-            ColTy::Bool => format!(
-                "{} INTEGER{null_clause} CHECK({} IN (0, 1))",
-                col.name, col.name
-            ),
+            ColTy::Float => format!("{qc} REAL{null_clause}"),
+            ColTy::Bool => format!("{qc} INTEGER{null_clause} CHECK({qc} IN (0, 1))"),
             ColTy::String | ColTy::OrderKey | ColTy::Id(_) => {
-                format!("{} TEXT{null_clause}", col.name)
+                format!("{qc} TEXT{null_clause}")
             }
             ColTy::Scope(t) | ColTy::Entity(t) => {
                 let target = sql_table_name(t);
                 format!(
-                    "{} TEXT{null_clause} REFERENCES {target}(id) ON DELETE CASCADE",
-                    col.name
+                    "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
+                    q_ident(&target)
                 )
             }
             ColTy::Enum(en) => {
@@ -419,13 +417,11 @@ impl SchemaState {
                 names.sort();
                 let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
                 format!(
-                    "{} TEXT{null_clause} CHECK({} IN ({}))",
-                    col.name,
-                    col.name,
+                    "{qc} TEXT{null_clause} CHECK({qc} IN ({}))",
                     quoted.join(", ")
                 )
             }
-            ColTy::Option(_) => format!("{} TEXT{null_clause}", col.name),
+            ColTy::Option(_) => format!("{qc} TEXT{null_clause}"),
         }
     }
 
@@ -442,21 +438,23 @@ impl SchemaState {
         let mut lines = Vec::new();
         match tbl.kind {
             TableKind::Scope => {
-                lines.push("  id TEXT PRIMARY KEY".to_string());
+                lines.push("  \"id\" TEXT PRIMARY KEY".to_string());
             }
             TableKind::Entity => {
-                lines.push("  id TEXT PRIMARY KEY".to_string());
+                lines.push("  \"id\" TEXT PRIMARY KEY".to_string());
                 if let Some(sc) = &tbl.parent {
                     let sc_sql = sql_table_name(sc);
                     lines.push(format!(
-                        "  _scope TEXT NOT NULL REFERENCES {sc_sql}(id) ON DELETE CASCADE"
+                        "  \"_scope\" TEXT NOT NULL REFERENCES {}(\"id\") ON DELETE CASCADE",
+                        q_ident(&sc_sql)
                     ));
                 }
             }
             TableKind::Component | TableKind::SyncedTag => {
                 let target_sql = sql_table_name(tbl.parent.as_deref().unwrap_or(""));
                 lines.push(format!(
-                    "  entity_id TEXT PRIMARY KEY REFERENCES {target_sql}(id) ON DELETE CASCADE"
+                    "  \"entity_id\" TEXT PRIMARY KEY REFERENCES {}(\"id\") ON DELETE CASCADE",
+                    q_ident(&target_sql)
                 ));
             }
         }
@@ -464,7 +462,8 @@ impl SchemaState {
             lines.push(format!("  {}", self.sql_column_def(col)));
         }
         format!(
-            "CREATE TABLE {ine}{sql_tbl} (\n{}\n) STRICT;",
+            "CREATE TABLE {ine}{} (\n{}\n) STRICT;",
+            q_ident(&sql_tbl),
             lines.join(",\n")
         )
     }
@@ -475,15 +474,22 @@ impl SchemaState {
         let mut out = Vec::new();
         if is_scoped {
             out.push(format!(
-                "CREATE INDEX IF NOT EXISTS idx_{sql_tbl}__scope ON {sql_tbl}(_scope);"
+                "CREATE INDEX IF NOT EXISTS {} ON {}(\"_scope\");",
+                q_ident(&format!("idx_{sql_tbl}__scope")),
+                q_ident(&sql_tbl)
             ));
         }
         for idx in &tbl.indexes {
             let unique = if idx.unique { "UNIQUE " } else { "" };
-            let cols = idx.resolved_sql_columns(is_scoped);
+            let cols: Vec<String> = idx
+                .resolved_sql_columns(is_scoped)
+                .into_iter()
+                .map(|c| q_ident(&c))
+                .collect();
             out.push(format!(
-                "CREATE {unique}INDEX IF NOT EXISTS idx_{sql_tbl}_{} ON {sql_tbl}({});",
-                idx.name,
+                "CREATE {unique}INDEX IF NOT EXISTS {} ON {}({});",
+                q_ident(&format!("idx_{sql_tbl}_{}", idx.name)),
+                q_ident(&sql_tbl),
                 cols.join(", ")
             ));
         }
@@ -1308,7 +1314,8 @@ pub fn fold_migrations(
                     let sql_tbl = tbl.sql_name();
                     state.tables.remove(&name.name);
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
-                        "DROP TABLE {sql_tbl};"
+                        "DROP TABLE {};",
+                        q_ident(&sql_tbl)
                     ))]));
                 }
                 MigrationStepKind::RenameTable { old, new } => {
@@ -1344,26 +1351,36 @@ pub fn fold_migrations(
                     }
 
                     let mut stmts = vec![plain_sql(format!(
-                        "ALTER TABLE {old_sql} RENAME TO {new_sql};"
+                        "ALTER TABLE {} RENAME TO {};",
+                        q_ident(&old_sql),
+                        q_ident(&new_sql)
                     ))];
                     if is_scoped {
                         stmts.push(plain_sql(format!(
-                            "DROP INDEX IF EXISTS idx_{old_sql}__scope;"
+                            "DROP INDEX IF EXISTS {};",
+                            q_ident(&format!("idx_{old_sql}__scope"))
                         )));
                         stmts.push(plain_sql(format!(
-                            "CREATE INDEX IF NOT EXISTS idx_{new_sql}__scope ON {new_sql}(_scope);"
+                            "CREATE INDEX IF NOT EXISTS {} ON {}(\"_scope\");",
+                            q_ident(&format!("idx_{new_sql}__scope")),
+                            q_ident(&new_sql)
                         )));
                     }
                     for idx in &old_indexes {
                         let unique = if idx.unique { "UNIQUE " } else { "" };
-                        let cols = idx.resolved_sql_columns(is_scoped);
+                        let cols: Vec<String> = idx
+                            .resolved_sql_columns(is_scoped)
+                            .into_iter()
+                            .map(|c| q_ident(&c))
+                            .collect();
                         stmts.push(plain_sql(format!(
-                            "DROP INDEX IF EXISTS idx_{old_sql}_{};",
-                            idx.name
+                            "DROP INDEX IF EXISTS {};",
+                            q_ident(&format!("idx_{old_sql}_{}", idx.name))
                         )));
                         stmts.push(plain_sql(format!(
-                            "CREATE {unique}INDEX IF NOT EXISTS idx_{new_sql}_{} ON {new_sql}({});",
-                            idx.name,
+                            "CREATE {unique}INDEX IF NOT EXISTS {} ON {}({});",
+                            q_ident(&format!("idx_{new_sql}_{}", idx.name)),
+                            q_ident(&new_sql),
                             cols.join(", ")
                         )));
                     }
@@ -1574,15 +1591,20 @@ pub fn fold_migrations(
                     let sql_tbl = pre_tbl.sql_name();
                     if !needs_rebuild {
                         let mut stmts = vec![plain_sql(format!(
-                            "ALTER TABLE {sql_tbl} ADD COLUMN {col_def};"
+                            "ALTER TABLE {} ADD COLUMN {col_def};",
+                            q_ident(&sql_tbl)
                         ))];
                         if !is_none_fill {
+                            let qcol = q_ident(&new_col.name);
                             stmts.push(SqlStatementPlan {
-                                sql: format!("UPDATE {sql_tbl} SET {} = {fill_sql};", new_col.name),
+                                sql: format!(
+                                    "UPDATE {} SET {qcol} = {fill_sql};",
+                                    q_ident(&sql_tbl)
+                                ),
                                 params: fill_params,
                                 display_sql: format!(
-                                    "UPDATE {sql_tbl} SET {} = {fill_display};",
-                                    new_col.name
+                                    "UPDATE {} SET {qcol} = {fill_display};",
+                                    q_ident(&sql_tbl)
                                 ),
                                 guard: fill_guard,
                             });
@@ -1668,8 +1690,9 @@ pub fn fold_migrations(
                         has_rebuild = true;
                     } else {
                         steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
-                            "ALTER TABLE {sql_tbl} DROP COLUMN {};",
-                            col.name
+                            "ALTER TABLE {} DROP COLUMN {};",
+                            q_ident(&sql_tbl),
+                            q_ident(&col.name)
                         ))]));
                     }
                 }
@@ -1716,8 +1739,10 @@ pub fn fold_migrations(
                     }
                     let sql_tbl = tbl.sql_name();
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
-                        "ALTER TABLE {sql_tbl} RENAME COLUMN {} TO {};",
-                        old.name, new.name
+                        "ALTER TABLE {} RENAME COLUMN {} TO {};",
+                        q_ident(&sql_tbl),
+                        q_ident(&old.name),
+                        q_ident(&new.name)
                     ))]));
                 }
                 MigrationStepKind::AlterColumn {
@@ -1978,10 +2003,15 @@ pub fn fold_migrations(
                     };
                     let sql_tbl = tbl.sql_name();
                     let u_kw = if idx.unique { "UNIQUE " } else { "" };
-                    let sql_cols = idx.resolved_sql_columns(is_scoped);
+                    let sql_cols: Vec<String> = idx
+                        .resolved_sql_columns(is_scoped)
+                        .into_iter()
+                        .map(|c| q_ident(&c))
+                        .collect();
                     let create_sql = format!(
-                        "CREATE {u_kw}INDEX IF NOT EXISTS idx_{sql_tbl}_{} ON {sql_tbl}({});",
-                        idx.name,
+                        "CREATE {u_kw}INDEX IF NOT EXISTS {} ON {}({});",
+                        q_ident(&format!("idx_{sql_tbl}_{}", idx.name)),
+                        q_ident(&sql_tbl),
                         sql_cols.join(", ")
                     );
                     tbl.indexes.push(idx);
@@ -2008,8 +2038,8 @@ pub fn fold_migrations(
                     let sql_tbl = tbl.sql_name();
                     tbl.indexes.remove(pos);
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
-                        "DROP INDEX IF EXISTS idx_{sql_tbl}_{};",
-                        name.name
+                        "DROP INDEX IF EXISTS {};",
+                        q_ident(&format!("idx_{sql_tbl}_{}", name.name))
                     ))]));
                 }
                 MigrationStepKind::SetAuth(ent) => {
@@ -2030,7 +2060,8 @@ pub fn fold_migrations(
                             state.auth_user = Some(ent.name.clone());
                             steps_out.push(CompiledStep::Sql(vec![
                                 plain_sql(format!(
-                                    "CREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {u_sql}(id) ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;"
+                                    "CREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {}(\"id\") ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;",
+                                    q_ident(&u_sql)
                                 )),
                                 plain_sql("CREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);".into()),
                                 plain_sql("CREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);".into()),
@@ -2210,46 +2241,49 @@ fn build_table_rebuild_step(
 
     match post_tbl.kind {
         TableKind::Scope => {
-            target_cols.push("id".to_string());
-            select_exprs.push("id".to_string());
-            display_exprs.push("id".to_string());
+            target_cols.push(q_ident("id"));
+            select_exprs.push(q_ident("id"));
+            display_exprs.push(q_ident("id"));
         }
         TableKind::Entity => {
-            target_cols.push("id".to_string());
-            select_exprs.push("id".to_string());
-            display_exprs.push("id".to_string());
+            target_cols.push(q_ident("id"));
+            select_exprs.push(q_ident("id"));
+            display_exprs.push(q_ident("id"));
             if post_tbl.parent.is_some() {
-                target_cols.push("_scope".to_string());
-                select_exprs.push("_scope".to_string());
-                display_exprs.push("_scope".to_string());
+                target_cols.push(q_ident("_scope"));
+                select_exprs.push(q_ident("_scope"));
+                display_exprs.push(q_ident("_scope"));
             }
         }
         TableKind::Component | TableKind::SyncedTag => {
-            target_cols.push("entity_id".to_string());
-            select_exprs.push("entity_id".to_string());
-            display_exprs.push("entity_id".to_string());
+            target_cols.push(q_ident("entity_id"));
+            select_exprs.push(q_ident("entity_id"));
+            display_exprs.push(q_ident("entity_id"));
         }
     }
 
     for col in &post_tbl.columns {
-        target_cols.push(col.name.clone());
+        let qc = q_ident(&col.name);
+        target_cols.push(qc.clone());
         if let Some((sql, ps, disp)) = col_expr_overrides.get(&col.name) {
             select_exprs.push(sql.clone());
             display_exprs.push(disp.clone());
             params.extend(ps.iter().cloned());
         } else {
-            select_exprs.push(col.name.clone());
-            display_exprs.push(col.name.clone());
+            select_exprs.push(qc.clone());
+            display_exprs.push(qc);
         }
     }
 
     let cols_joined = target_cols.join(", ");
+    let q_new = q_ident(&new_tbl);
+    let q_old = q_ident(&sql_tbl);
     let insert_sql = format!(
-        "INSERT INTO {new_tbl} ({cols_joined}) SELECT {} FROM {sql_tbl};",
+        "INSERT INTO {q_new} ({cols_joined}) SELECT {} FROM {q_old};",
         select_exprs.join(", ")
     );
     let insert_disp = format!(
-        "INSERT INTO {new_tbl} ({cols_joined}) SELECT {} FROM {sql_tbl};",
+        "INSERT INTO {q_new} ({cols_joined}) SELECT {} FROM {q_old};",
         display_exprs.join(", ")
     );
 
@@ -2262,8 +2296,8 @@ fn build_table_rebuild_step(
             display_sql: insert_disp,
             guard,
         },
-        drop_old_sql: format!("DROP TABLE {sql_tbl};"),
-        rename_new_sql: format!("ALTER TABLE {new_tbl} RENAME TO {sql_tbl};"),
+        drop_old_sql: format!("DROP TABLE {q_old};"),
+        rename_new_sql: format!("ALTER TABLE {q_new} RENAME TO {q_old};"),
         recreate_indexes_sql: state.emit_table_indexes_sql(post_tbl),
     }
 }
@@ -2592,7 +2626,7 @@ impl TrapGuards {
         if self.conds.is_empty() {
             return None;
         }
-        let id = tbl.pk_col_name();
+        let id = q_ident(tbl.pk_col_name());
         let whens: Vec<String> = self
             .conds
             .iter()
@@ -2602,7 +2636,7 @@ impl TrapGuards {
         Some(format!(
             "SELECT t.{id}, CASE {} END AS trap FROM {} AS t WHERE {} ORDER BY t.{id} COLLATE BINARY ASC LIMIT 1;",
             whens.join(" "),
-            tbl.sql_name(),
+            q_ident(&tbl.sql_name()),
             any.join(" OR ")
         ))
     }
@@ -2842,7 +2876,7 @@ fn lower_sql_expr(
                 if field.name == "id" {
                     return match pre_tbl.kind {
                         TableKind::Scope | TableKind::Entity => {
-                            Some((ColTy::Id(pre_tbl.name.clone()), "id".into()))
+                            Some((ColTy::Id(pre_tbl.name.clone()), q_ident("id")))
                         }
                         _ => cannot_lower(errors, field.span),
                     };
@@ -2851,7 +2885,7 @@ fn lower_sql_expr(
                     if let Some(sc) = &pre_tbl.parent
                         && pre_tbl.kind == TableKind::Entity
                     {
-                        return Some((ColTy::Scope(sc.clone()), "_scope".into()));
+                        return Some((ColTy::Scope(sc.clone()), q_ident("_scope")));
                     }
                     errors.push(Diagnostic::new(
                         format!("`{}` is not a scoped entity", pre_tbl.name),
@@ -2860,7 +2894,7 @@ fn lower_sql_expr(
                     return None;
                 }
                 if let Some(col) = pre_tbl.columns.iter().find(|c| c.name == field.name) {
-                    return Some((col.ty.clone(), col.name.clone()));
+                    return Some((col.ty.clone(), q_ident(&col.name)));
                 }
                 errors.push(Diagnostic::new(
                     format!("unknown column `{}.{}`", pre_tbl.name, field.name),

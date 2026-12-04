@@ -46,7 +46,7 @@ def rules : Rules := [
 
 def s0 : StmtEntry := {
   stmt := .viewer { user := 6, idCol := 0, cols := [0, 8], extra := [], wire := [0, 1] }
-  text := b!"SELECT u.id, u.email, s.created_at, s.expires_at FROM noon_sessions AS s JOIN user AS u ON u.id = s.user_id WHERE s.token_hash = ?"
+  text := b!"SELECT u.\"id\", u.\"email\", s.created_at, s.expires_at FROM noon_sessions AS s JOIN \"user\" AS u ON u.\"id\" = s.user_id WHERE s.token_hash = ?"
   labels := []
   join := none
   policyOf := [] }
@@ -69,7 +69,7 @@ def s1 : StmtEntry := {
       limit := none
       offset := none
       wire := [0, 1, 2] }
-  text := b!"SELECT t.id, t.title, (tag_starred.entity_id IS NOT NULL AND EXISTS (SELECT 1 FROM member AS p2 WHERE p2.project = t.id AND p2.user = ? LIMIT 1)) AS has_Starred FROM member AS p1 JOIN project AS t ON t.id = p1.project LEFT JOIN starred AS tag_starred ON tag_starred.entity_id = t.id WHERE p1.user = ? AND tag_starred.entity_id IS NOT NULL ORDER BY t.id COLLATE BINARY ASC"
+  text := b!"SELECT t.\"id\", t.\"title\", (tag_starred.\"entity_id\" IS NOT NULL AND EXISTS (SELECT 1 FROM \"member\" AS p2 WHERE p2.\"project\" = t.\"id\" AND p2.\"user\" = ? LIMIT 1)) AS has_Starred FROM \"member\" AS p1 JOIN \"project\" AS t ON t.\"id\" = p1.\"project\" LEFT JOIN \"starred\" AS tag_starred ON tag_starred.\"entity_id\" = t.\"id\" WHERE p1.\"user\" = ? AND tag_starred.\"entity_id\" IS NOT NULL ORDER BY t.\"id\" COLLATE BINARY ASC"
   labels := [.question ⟨9, .read, true⟩, .join]
   join := some ⟨⟨3, .read, false⟩, 7, 6⟩
   policyOf := [] }
@@ -87,7 +87,7 @@ def s2 : StmtEntry := {
       limit := none
       offset := none
       wire := [] }
-  text := b!"SELECT t.id, t.member, t.body FROM comment AS t WHERE t.member IN (SELECT t.id FROM member AS t WHERE t.project = ?)"
+  text := b!"SELECT t.\"id\", t.\"member\", t.\"body\" FROM \"comment\" AS t WHERE t.\"member\" IN (SELECT t.\"id\" FROM \"member\" AS t WHERE t.\"project\" = ?)"
   labels := []
   join := none
   policyOf := [] }
@@ -104,7 +104,7 @@ def s3 : StmtEntry := {
       limit := some (.lit (-1))
       offset := some (.bind 0)
       wire := [] }
-  text := b!"SELECT t.id, t.title FROM project AS t ORDER BY t.id COLLATE BINARY ASC LIMIT -1 OFFSET ?"
+  text := b!"SELECT t.\"id\", t.\"title\" FROM \"project\" AS t ORDER BY t.\"id\" COLLATE BINARY ASC LIMIT -1 OFFSET ?"
   labels := []
   join := none
   policyOf := [] }

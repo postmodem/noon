@@ -9,7 +9,7 @@ server actions (13):
     reveals [User.note]
     statements: at most 4 (viewer 1, transaction at most 2, body at most 1)
     body:
-      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: []
     writes: Notice (insert: text, author)
     routes:
@@ -19,7 +19,7 @@ server actions (13):
     reveals [User.strikes]
     statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:159:5)
     body:
-      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: []
     writes: Notice (insert: text, author)
     routes:
@@ -29,7 +29,7 @@ server actions (13):
     reveals [User.locked]
     statements: at most 6 (viewer 1, transaction at most 4, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
     args wire: [handle: String]
     writes: none
     routes: none
@@ -37,10 +37,10 @@ server actions (13):
     reveals [User.banned]
     statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
-      2. SELECT t.id, t.text, t.author FROM notice AS t WHERE t.id = ?
-      3. DELETE FROM notice WHERE id = ?
-      4. SELECT t.id, t.text, t.author, 1 AS read_ok FROM notice AS t WHERE t.id = ?
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."id" = ?
+      2. SELECT t."id", t."text", t."author" FROM "notice" AS t WHERE t."id" = ?
+      3. DELETE FROM "notice" WHERE "id" = ?
+      4. SELECT t."id", t."text", t."author", 1 AS read_ok FROM "notice" AS t WHERE t."id" = ?
     args wire: [notice: Id<Notice>]
     writes: Notice (delete)
     routes:
@@ -50,10 +50,10 @@ server actions (13):
     reveals [User.muted]
     statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
-      2. SELECT t.id, t.text, t.author FROM notice AS t WHERE t.id = ?
-      3. INSERT OR IGNORE INTO pinned(entity_id) VALUES (?)
-      4. SELECT t.id, t.text, t.author, 1 AS read_ok FROM notice AS t WHERE t.id = ?
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."id" = ?
+      2. SELECT t."id", t."text", t."author" FROM "notice" AS t WHERE t."id" = ?
+      3. INSERT OR IGNORE INTO "pinned"("entity_id") VALUES (?)
+      4. SELECT t."id", t."text", t."author", 1 AS read_ok FROM "notice" AS t WHERE t."id" = ?
     args wire: [notice: Id<Notice>]
     writes: Pinned (insert)
     routes:
@@ -63,8 +63,8 @@ server actions (13):
     reveals [Ban]
     statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:146:3)
     body:
-      1. SELECT t.id, t.user FROM ban AS t ORDER BY t.id COLLATE BINARY ASC
-      2. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      1. SELECT t."id", t."user" FROM "ban" AS t ORDER BY t."id" COLLATE BINARY ASC
+      2. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: []
     writes: Notice (insert: text, author)
     routes:
@@ -74,7 +74,7 @@ server actions (13):
     reveals [User.banned]
     statements: at most 4 (viewer 1, transaction at most 2, body at most 1)
     body:
-      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: [text: String]
     writes: Notice (insert: text, author)
     routes:
@@ -84,7 +84,7 @@ server actions (13):
     reveals [User.banned]
     statements: at most 4 (viewer 1, transaction at most 2, body at most 1)
     body:
-      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
+      1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: []
     writes: Notice (insert: text, author)
     routes:
@@ -94,9 +94,9 @@ server actions (13):
     reveals [User.banned]
     statements: at most 6 (viewer 1, transaction at most 2, body at most 3)
     body:
-      1. SELECT t.id, t.title, t.touched_at, t.reviewed FROM doc AS t WHERE t.id = ?
-      2. UPDATE doc SET reviewed = ?, touched_at = ? WHERE id = ?
-      3. SELECT t.id, t.title, t.touched_at, t.reviewed, 1 AS read_ok FROM doc AS t WHERE t.id = ?
+      1. SELECT t."id", t."title", t."touched_at", t."reviewed" FROM "doc" AS t WHERE t."id" = ?
+      2. UPDATE "doc" SET "reviewed" = ?, "touched_at" = ? WHERE "id" = ?
+      3. SELECT t."id", t."title", t."touched_at", t."reviewed", 1 AS read_ok FROM "doc" AS t WHERE t."id" = ?
     args wire: [doc: Id<Doc>]
     writes: Doc (update: touched_at, reviewed)
     routes: none
@@ -104,9 +104,9 @@ server actions (13):
     reveals [User.strikes]
     statements: at most 2 + 4*len(names) (viewer 1, transaction at most 2*len(names), body at most 1 + 2*len(names))
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
-      2. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
-      3. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen, 1 AS read_ok FROM user AS t WHERE t.id = ?
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
+      2. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
+      3. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen", 1 AS read_ok FROM "user" AS t WHERE t."id" = ?
     args wire: [names: [String], author: Id<User>]
     writes: Notice (insert: text, author)
     routes:
@@ -116,9 +116,9 @@ server actions (13):
     reveals [User.muted]
     statements: at most 2 + 4*len(names) (viewer 1, transaction at most 2*len(names), body at most 1 + 2*len(names))
     body:
-      1. INSERT INTO notice(id, text, author) VALUES (?, ?, ?)
-      2. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
-      3. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen, 1 AS read_ok FROM user AS t WHERE t.id = ?
+      1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
+      2. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
+      3. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen", 1 AS read_ok FROM "user" AS t WHERE t."id" = ?
     args wire: [names: [String], author: Id<User>]
     writes: Notice (insert: text, author)
     routes:
@@ -127,8 +127,8 @@ server actions (13):
   - Touch -> Unit (policy: Viewer)
     statements: at most 5 (viewer 1, transaction at most 2, body at most 2)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
-      2. UPDATE user SET last_seen = ? WHERE id = ?
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."id" = ?
+      2. UPDATE "user" SET "last_seen" = ? WHERE "id" = ?
     args wire: []
     writes: User (update: last_seen)
     routes: none
@@ -136,10 +136,10 @@ server actions (13):
     reveals [User.muted]
     statements: at most 7 (viewer 1, transaction at most 2, body at most 4)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.strikes, t.muted, t.note, t.locked, t.last_seen FROM user AS t WHERE t.id = ?
-      2. SELECT t.id, t.text, t.author FROM notice AS t WHERE t.id = ?
-      3. DELETE FROM pinned WHERE entity_id = ?
-      4. SELECT t.id, t.text, t.author, 1 AS read_ok FROM notice AS t WHERE t.id = ?
+      1. SELECT t."id", t."handle", t."banned", t."strikes", t."muted", t."note", t."locked", t."last_seen" FROM "user" AS t WHERE t."id" = ?
+      2. SELECT t."id", t."text", t."author" FROM "notice" AS t WHERE t."id" = ?
+      3. DELETE FROM "pinned" WHERE "entity_id" = ?
+      4. SELECT t."id", t."text", t."author", 1 AS read_ok FROM "notice" AS t WHERE t."id" = ?
     args wire: [notice: Id<Notice>]
     writes: Pinned (delete)
     routes:
@@ -167,7 +167,7 @@ route / -> Board
   write-policy deps: none
   slices (1):
     1. Notice + Pinned
-       sql: SELECT t.id, t.text, (tag_pinned.entity_id IS NOT NULL) AS has_Pinned FROM notice AS t LEFT JOIN pinned AS tag_pinned ON tag_pinned.entity_id = t.id ORDER BY t.text COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."text", (tag_pinned."entity_id" IS NOT NULL) AS has_Pinned FROM "notice" AS t LEFT JOIN "pinned" AS tag_pinned ON tag_pinned."entity_id" = t."id" ORDER BY t."text" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, text, has_Pinned]
        index: FULL SCAN
        maintenance: keyed

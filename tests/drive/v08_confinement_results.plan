@@ -9,7 +9,7 @@ server actions (10):
     reveals [User.banned]
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      1. SELECT t."id", t."handle", t."banned", t."verified", t."score", t."note", t."password_hash" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
     args wire: [handle: String]
     writes: none
     routes: none
@@ -30,14 +30,14 @@ server actions (10):
     reveals [User.note]
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      1. SELECT t."id", t."handle", t."banned", t."verified", t."score", t."note", t."password_hash" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
     args wire: [handle: String]
     writes: none
     routes: none
   - Greeting(handle: String) -> String (policy: Public)
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      1. SELECT t."id", t."handle", t."banned", t."verified", t."score", t."note", t."password_hash" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
     args wire: [handle: String]
     writes: none
     routes: none
@@ -59,7 +59,7 @@ server actions (10):
     reveals [User.password_hash]
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+      1. SELECT t."id", t."handle", t."banned", t."verified", t."score", t."note", t."password_hash" FROM "user" AS t WHERE t."handle" = ? ORDER BY t."id" COLLATE BINARY ASC LIMIT 1
     args wire: [handle: String]
     writes: none
     routes: none
@@ -67,7 +67,7 @@ server actions (10):
     reveals [Report]
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT COUNT(*) AS count FROM report AS t
+      1. SELECT COUNT(*) AS count FROM "report" AS t
     args wire: []
     writes: none
     routes: none
@@ -75,7 +75,7 @@ server actions (10):
     reveals [User.verified]
     statements: 2 (viewer 1, body 1)
     body:
-      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.verified = 1 ORDER BY t.id COLLATE BINARY ASC
+      1. SELECT t."id", t."handle", t."banned", t."verified", t."score", t."note", t."password_hash" FROM "user" AS t WHERE t."verified" = 1 ORDER BY t."id" COLLATE BINARY ASC
     args wire: []
     writes: none
     routes: none
@@ -101,12 +101,12 @@ route / -> Home
   write-policy deps: none
   slices (1):
     1. Tip
-       sql: SELECT t.id, t.text FROM tip AS t ORDER BY t.text COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."text" FROM "tip" AS t ORDER BY t."text" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, text]
        index: FULL SCAN
        maintenance: keyed, policy point check
        policy statements (row by row):
-         sql: SELECT 1 AS ok FROM tip AS t WHERE t.featured = 1 LIMIT 1
+         sql: SELECT 1 AS ok FROM "tip" AS t WHERE t."featured" = 1 LIMIT 1
   index warnings: 1
     - table `Tip` lacks an index covering its filter/sort order (consider `index by_text(text)`)
 

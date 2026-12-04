@@ -1,0 +1,10 @@
+seed 1
+clock 1764500000000
+run_seed Demo as d
+client c as public
+connect c /g/$d.class/vip
+dom c
+assert ssr_parity c
+mutate c UpdateOrder {"default":"$d.second","delete":"updated","class":5}
+dom c
+assert ssr_parity c

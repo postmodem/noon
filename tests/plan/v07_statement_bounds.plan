@@ -6,7 +6,7 @@ server actions (1):
   - Fill(count: Int) -> Int (policy: Public)
     statements: unbounded (loop at tests/plan/v07_statement_bounds.noon:26:3)
     body:
-      1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
+      1. INSERT INTO "note"("id", "text", "edited_at") VALUES (?, ?, ?)
     args wire: [count: Int]
     writes: Note (insert: text, edited_at)
     routes:
@@ -19,7 +19,7 @@ mutations (2):
   mutation AddNotes(ids: [Id<Note>], text: String)
     statements: at most 6 + 1*len(ids) (envelope 6, body at most 1*len(ids))
     body:
-      1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
+      1. INSERT INTO "note"("id", "text", "edited_at") VALUES (?, ?, ?)
     args wire: [ids: [Id<Note>], text: String]
     writes: Note (insert: text, edited_at)
     routes:
@@ -28,9 +28,9 @@ mutations (2):
   mutation EditOrDrop(note: Note, text: String)
     statements: at most 8 (envelope 6, body at most 2)
     body:
-      1. SELECT t.id, t.text, t.edited_at, 1 AS read_ok, 1 AS delete_ok, 1 AS update_ok FROM note AS t WHERE t.id = ?
-      2. DELETE FROM note WHERE id = ?
-      3. UPDATE note SET text = ?, edited_at = ? WHERE id = ?
+      1. SELECT t."id", t."text", t."edited_at", 1 AS read_ok, 1 AS delete_ok, 1 AS update_ok FROM "note" AS t WHERE t."id" = ?
+      2. DELETE FROM "note" WHERE "id" = ?
+      3. UPDATE "note" SET "text" = ?, "edited_at" = ? WHERE "id" = ?
     args wire: [note: Id<Note>, text: String]
     writes: Note (update: text, edited_at; delete)
     routes:
@@ -44,7 +44,7 @@ route / -> Home
   write-policy deps: none
   slices (1):
     1. Note
-       sql: SELECT t.id, t.text FROM note AS t ORDER BY t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."text" FROM "note" AS t ORDER BY t."id" COLLATE BINARY ASC
        wire: [id, text]
        index: PRIMARY KEY (note.id)
        maintenance: keyed

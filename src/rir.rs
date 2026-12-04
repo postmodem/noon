@@ -682,6 +682,7 @@ pub fn compute_schema_version_from_tir(tir: &TirProgram) -> String {
 }
 
 fn emit_ddl(tir: &TirProgram) -> String {
+    use crate::sqlterm::q_ident;
     let mut out = String::new();
 
     // 1. Scopes (sorted by SQL table name)
@@ -690,8 +691,8 @@ fn emit_ddl(tir: &TirProgram) -> String {
     for s_idx in scope_idxs {
         let scope = &tir.scopes[s_idx];
         let tbl = sql_table_name(&scope.name);
-        out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
-        let mut lines = vec!["  id TEXT PRIMARY KEY".to_string()];
+        out.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n", q_ident(&tbl)));
+        let mut lines = vec!["  \"id\" TEXT PRIMARY KEY".to_string()];
         for col in &scope.columns {
             lines.push(format!("  {}", sql_column_def(tir, col)));
         }
@@ -712,12 +713,13 @@ fn emit_ddl(tir: &TirProgram) -> String {
         for e_idx in ent_idxs {
             let ent = &tir.entities[e_idx];
             let tbl = sql_table_name(&ent.name);
-            out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
-            let mut lines = vec!["  id TEXT PRIMARY KEY".to_string()];
+            out.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n", q_ident(&tbl)));
+            let mut lines = vec!["  \"id\" TEXT PRIMARY KEY".to_string()];
             if let Some(sc_idx) = ent.scope {
                 let sc_tbl = sql_table_name(&tir.scopes[sc_idx].name);
                 lines.push(format!(
-                    "  _scope TEXT NOT NULL REFERENCES {sc_tbl}(id) ON DELETE CASCADE"
+                    "  \"_scope\" TEXT NOT NULL REFERENCES {}(\"id\") ON DELETE CASCADE",
+                    q_ident(&sc_tbl)
                 ));
             }
             for col in &ent.columns {
@@ -727,7 +729,9 @@ fn emit_ddl(tir: &TirProgram) -> String {
             out.push_str("\n) STRICT;\n");
             if is_scoped {
                 out.push_str(&format!(
-                    "CREATE INDEX IF NOT EXISTS idx_{tbl}__scope ON {tbl}(_scope);\n"
+                    "CREATE INDEX IF NOT EXISTS {} ON {}(\"_scope\");\n",
+                    q_ident(&format!("idx_{tbl}__scope")),
+                    q_ident(&tbl)
                 ));
             }
             for idx in &ent.indexes {
@@ -744,9 +748,10 @@ fn emit_ddl(tir: &TirProgram) -> String {
         let comp = &tir.components[c_idx];
         let tbl = sql_table_name(&comp.name);
         let target_tbl = sql_table_name(tir.table_name(comp.target));
-        out.push_str(&format!("CREATE TABLE IF NOT EXISTS {tbl} (\n"));
+        out.push_str(&format!("CREATE TABLE IF NOT EXISTS {} (\n", q_ident(&tbl)));
         let mut lines = vec![format!(
-            "  entity_id TEXT PRIMARY KEY REFERENCES {target_tbl}(id) ON DELETE CASCADE"
+            "  \"entity_id\" TEXT PRIMARY KEY REFERENCES {}(\"id\") ON DELETE CASCADE",
+            q_ident(&target_tbl)
         )];
         for col in &comp.columns {
             lines.push(format!("  {}", sql_column_def(tir, col)));
@@ -769,7 +774,9 @@ fn emit_ddl(tir: &TirProgram) -> String {
         let tbl = sql_table_name(&tag.name);
         let target_tbl = sql_table_name(tir.table_name(tag.target));
         out.push_str(&format!(
-            "CREATE TABLE IF NOT EXISTS {tbl} (\n  entity_id TEXT PRIMARY KEY REFERENCES {target_tbl}(id) ON DELETE CASCADE\n) STRICT;\n\n"
+            "CREATE TABLE IF NOT EXISTS {} (\n  \"entity_id\" TEXT PRIMARY KEY REFERENCES {}(\"id\") ON DELETE CASCADE\n) STRICT;\n\n",
+            q_ident(&tbl),
+            q_ident(&target_tbl)
         ));
     }
 
@@ -780,7 +787,8 @@ fn emit_ddl(tir: &TirProgram) -> String {
     if let Some(u_idx) = tir.auth_user {
         let u_tbl = sql_table_name(&tir.entities[u_idx].name);
         out.push_str(&format!(
-            "\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {u_tbl}(id) ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n"
+            "\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES {}(\"id\") ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n",
+            q_ident(&u_tbl)
         ));
     }
 
@@ -788,34 +796,32 @@ fn emit_ddl(tir: &TirProgram) -> String {
 }
 
 fn sql_column_def(tir: &TirProgram, col: &ColumnInfo) -> String {
+    use crate::sqlterm::q_ident;
     let (inner, nullable) = match &col.ty {
         Ty::Option(i) => (i.as_ref(), true),
         other => (other, false),
     };
     let null_clause = if nullable { "" } else { " NOT NULL" };
+    let qc = q_ident(&col.name);
     match inner {
         Ty::Int | Ty::Instant => format!(
-            "{} INTEGER{null_clause} CHECK({} >= -9007199254740991 AND {} <= 9007199254740991)",
-            col.name, col.name, col.name
+            "{qc} INTEGER{null_clause} CHECK({qc} >= -9007199254740991 AND {qc} <= 9007199254740991)"
         ),
-        Ty::Float => format!("{} REAL{null_clause}", col.name),
-        Ty::Bool => format!(
-            "{} INTEGER{null_clause} CHECK({} IN (0, 1))",
-            col.name, col.name
-        ),
-        Ty::String | Ty::OrderKey | Ty::Id(_) => format!("{} TEXT{null_clause}", col.name),
+        Ty::Float => format!("{qc} REAL{null_clause}"),
+        Ty::Bool => format!("{qc} INTEGER{null_clause} CHECK({qc} IN (0, 1))"),
+        Ty::String | Ty::OrderKey | Ty::Id(_) => format!("{qc} TEXT{null_clause}"),
         Ty::Scope(s_idx) => {
             let target = sql_table_name(&tir.scopes[*s_idx].name);
             format!(
-                "{} TEXT{null_clause} REFERENCES {target}(id) ON DELETE CASCADE",
-                col.name
+                "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
+                q_ident(&target)
             )
         }
         Ty::Entity(e_idx) => {
             let target = sql_table_name(&tir.entities[*e_idx].name);
             format!(
-                "{} TEXT{null_clause} REFERENCES {target}(id) ON DELETE CASCADE",
-                col.name
+                "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
+                q_ident(&target)
             )
         }
         Ty::Enum(e_idx) => {
@@ -827,32 +833,32 @@ fn sql_column_def(tir: &TirProgram, col: &ColumnInfo) -> String {
             names.sort();
             let quoted: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
             format!(
-                "{} TEXT{null_clause} CHECK({} IN ({}))",
-                col.name,
-                col.name,
+                "{qc} TEXT{null_clause} CHECK({qc} IN ({}))",
                 quoted.join(", ")
             )
         }
-        _ => format!("{} TEXT{null_clause}", col.name),
+        _ => format!("{qc} TEXT{null_clause}"),
     }
 }
 
 fn sql_index_def(tbl: &str, idx: &IndexInfo, is_scoped: bool) -> String {
+    use crate::sqlterm::q_ident;
     let unique = if idx.unique { "UNIQUE " } else { "" };
     let mut cols: Vec<String> = Vec::new();
     if is_scoped && !idx.columns.iter().any(|c| c == "scope" || c == "_scope") {
-        cols.push("_scope".to_string());
+        cols.push(q_ident("_scope"));
     }
     for c in &idx.columns {
         if c == "scope" {
-            cols.push("_scope".to_string());
+            cols.push(q_ident("_scope"));
         } else {
-            cols.push(c.clone());
+            cols.push(q_ident(c));
         }
     }
     format!(
-        "CREATE {unique}INDEX IF NOT EXISTS idx_{tbl}_{} ON {tbl}({});\n",
-        idx.name,
+        "CREATE {unique}INDEX IF NOT EXISTS {} ON {}({});\n",
+        q_ident(&format!("idx_{tbl}_{}", idx.name)),
+        q_ident(tbl),
         cols.join(", ")
     )
 }

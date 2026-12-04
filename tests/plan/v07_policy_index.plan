@@ -13,7 +13,7 @@ route / -> Home
   write-policy deps: none
   slices (1):
     1. Project
-       sql: SELECT t.id, t.title FROM member AS p1 JOIN project AS t ON t.id = p1.project WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."title" FROM "member" AS p1 JOIN "project" AS t ON t."id" = p1."project" WHERE p1."user" = ? ORDER BY t."id" COLLATE BINARY ASC
        wire: [id, title]
        index: SCAN member + PRIMARY KEY (project.id)
        maintenance: keyed, policy point check; requery on write to Member

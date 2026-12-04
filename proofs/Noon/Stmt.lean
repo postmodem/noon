@@ -251,9 +251,18 @@ def Alias.into (names : Names) : Alias → Bytes → Bytes
   | .tag tbl, acc => b!"tag_" ++ (names.text tbl ++ acc)
   | .comp tbl, acc => b!"comp_" ++ (names.text tbl ++ acc)
 
-/-- `alias.col`. -/
+/-- Double-quotes a SQLite identifier, doubling any embedded `"`. -/
+def qIdentBody : Bytes → Bytes → Bytes
+  | [], acc => 34 :: acc
+  | 34 :: rest, acc => 34 :: 34 :: qIdentBody rest acc
+  | x :: rest, acc => x :: qIdentBody rest acc
+
+def qIdentInto (b : Bytes) (acc : Bytes) : Bytes :=
+  34 :: qIdentBody b acc
+
+/-- `alias."col"`. -/
 def colInto (names : Names) (a : Alias) (c : Col) (acc : Bytes) : Bytes :=
-  a.into names (46 :: (names.text c ++ acc))
+  a.into names (46 :: qIdentInto (names.text c) acc)
 
 def CmpOp.sql : CmpOp → Bytes
   | .eq => b!" = "
@@ -316,13 +325,13 @@ def SqlB.into (cx : RCtx) : SqlB → Nat → Nat → Bytes → Bytes
     parenInto (decide (2 ≤ prec))
       (fun acc => a.into cx ((if neg then b!" IS NOT NULL" else b!" IS NULL") ++ acc)) acc
   | .exist t c, _, next, acc =>
-    b!"EXISTS (SELECT 1 FROM " ++ (cx.names.text t ++ (b!" AS " ++
+    b!"EXISTS (SELECT 1 FROM " ++ qIdentInto (cx.names.text t) (b!" AS " ++
       (Alias.p next).into cx.names
         (match c with
          | .tt => b!" LIMIT 1)" ++ acc
          | c => b!" WHERE " ++
             c.into { cx with locals := cx.locals ++ [.p next] } 1 (next + 1)
-              (b!" LIMIT 1)" ++ acc))))
+              (b!" LIMIT 1)" ++ acc)))
   | .viewerPresent, prec, _, acc =>
     match cx.viewer with
     | some _ => 49 :: acc
@@ -346,12 +355,12 @@ def PVal.into : PVal → Bytes → Bytes
   | .bind _, acc => 63 :: acc
   | .lit x, acc => x.into acc
 
-/-- `alias.col` of a source, or `col` when the source has no alias. -/
+/-- `alias."col"` of a source, or `"col"` when the source has no alias. -/
 def refInto (names : Names) (aliases : List (Option Alias)) (src : Nat) (c : Col)
     (acc : Bytes) : Bytes :=
   match aliases.getD src none with
   | some a => colInto names a c acc
-  | none => names.text c ++ acc
+  | none => qIdentInto (names.text c) acc
 
 /-- A relational filter as SQL. An `OR` is in parentheses unless it is an
 operand of another `OR`. -/
@@ -370,8 +379,8 @@ def SqlPred.into (names : Names) (aliases : List (Option Alias)) :
   | .inSelect src c tbl key p, _, acc =>
     refInto names aliases src c
       (b!" IN (SELECT " ++ colInto names .t key
-        (b!" FROM " ++ (names.text tbl ++
-          (b!" AS t WHERE " ++ p.into names [some .t] false (41 :: acc)))))
+        (b!" FROM " ++ qIdentInto (names.text tbl)
+          (b!" AS t WHERE " ++ p.into names [some .t] false (41 :: acc))))
   | .and a b, _, acc =>
     a.into names aliases false (b!" AND " ++ b.into names aliases false acc)
   | .or a b, inOr, acc =>
@@ -439,9 +448,9 @@ def wheresInto (names : Names) (sel : Select) : List WherePart → Nat → Bytes
     w.into names sel next (b!" AND " ++ wheresInto names sel ws (next + w.existsCount) acc)
 
 def Join.into (names : Names) (aliases : List (Option Alias)) (j : Join) (acc : Bytes) : Bytes :=
-  (if j.left then b!" LEFT JOIN " else b!" JOIN ") ++ (names.text j.tbl ++ (b!" AS " ++
+  (if j.left then b!" LEFT JOIN " else b!" JOIN ") ++ qIdentInto (names.text j.tbl) (b!" AS " ++
     j.alias.into names (b!" ON " ++ colInto names j.alias j.col
-      (b!" = " ++ refInto names aliases j.onSrc j.onCol acc))))
+      (b!" = " ++ refInto names aliases j.onSrc j.onCol acc)))
 
 def joinsInto (names : Names) (aliases : List (Option Alias)) : List Join → Bytes → Bytes
   | [], acc => acc
@@ -478,11 +487,11 @@ def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
     ((match sel.source with
       | none => id
       | some s => fun acc =>
-        b!" FROM " ++ (names.text s.tbl ++
+        b!" FROM " ++ qIdentInto (names.text s.tbl)
           ((match s.alias with
             | none => id
             | some a => fun acc => b!" AS " ++ a.into names acc)
-            (joinsInto names aliases sel.joins acc))))
+            (joinsInto names aliases sel.joins acc)))
       ((match sel.wheres with
         | [] => id
         | ws => fun acc =>
@@ -500,7 +509,7 @@ def TxCmd.into (names : Names) : TxCmd → Bytes → Bytes
   | .rollbackTo n, acc => b!"ROLLBACK TO " ++ (names.text n ++ acc)
 
 def namesInto (names : Names) (cs : List Col) (acc : Bytes) : Bytes :=
-  Bytes.joinInto b!", " (fun c acc => names.text c ++ acc) cs acc
+  Bytes.joinInto b!", " (fun c acc => qIdentInto (names.text c) acc) cs acc
 
 /-- `b AS name, …`, each boolean printed as a result column. -/
 def namedInto (cx : RCtx) : List (SqlB × Name) → Nat → Bytes → Bytes
@@ -519,9 +528,9 @@ def ViewerStmt.into (names : Names) (v : ViewerStmt) (acc : Bytes) : Bytes :=
       ((match v.extra with
         | [] => id
         | extra => fun acc => b!", " ++ namedInto (v.rctx names) extra 1 acc)
-        (b!" FROM noon_sessions AS s JOIN " ++ (names.text v.user ++
+        (b!" FROM noon_sessions AS s JOIN " ++ qIdentInto (names.text v.user)
           (b!" AS u ON " ++ colInto names .u v.idCol
-            (b!" = s.user_id WHERE s.token_hash = ?" ++ acc))))))
+            (b!" = s.user_id WHERE s.token_hash = ?" ++ acc)))))
 
 def RuntimeStmt.text : RuntimeStmt → Bytes
   | .sessionGet =>
@@ -549,31 +558,32 @@ def Stmt.into (names : Names) : Stmt → Bytes → Bytes
   | .select s, acc => s.into names acc
   | .guard tbl key b name, acc =>
     let cx : RCtx := { names, subj := some .t, viewer := none, locals := [] }
-    b!"SELECT EXISTS (SELECT 1 FROM " ++ (names.text tbl ++ (b!" AS t WHERE " ++
+    b!"SELECT EXISTS (SELECT 1 FROM " ++ qIdentInto (names.text tbl) (b!" AS t WHERE " ++
       colInto names .t key (b!" = ?" ++
         (match b with
          | .tt => b!") AS " ++ (names.text name ++ acc)
-         | b => b!" AND " ++ b.into cx 1 1 (b!") AS " ++ (names.text name ++ acc))))))
+         | b => b!" AND " ++ b.into cx 1 1 (b!") AS " ++ (names.text name ++ acc)))))
   | .image _ cols, acc =>
     b!"SELECT " ++ namedInto { names, subj := none, viewer := none, locals := [] } cols 1 acc
   | .viewer v, acc => v.into names acc
   | .insert mode tbl cols, acc =>
     (match mode with
      | .orIgnore => b!"INSERT OR IGNORE INTO "
-     | _ => b!"INSERT INTO ") ++ (names.text tbl ++ (40 :: namesInto names cols
+     | _ => b!"INSERT INTO ") ++ qIdentInto (names.text tbl) (40 :: namesInto names cols
       (b!") VALUES (" ++ marksInto cols (41 ::
         (match mode with
          | .upsert key set =>
-           b!" ON CONFLICT(" ++ (names.text key ++ (b!") DO UPDATE SET " ++
+           b!" ON CONFLICT(" ++ qIdentInto (names.text key) (b!") DO UPDATE SET " ++
              Bytes.joinInto b!", "
-               (fun c acc => names.text c ++ (b!" = excluded." ++ (names.text c ++ acc))) set acc))
-         | _ => acc)))))
+               (fun c acc => qIdentInto (names.text c) (b!" = excluded." ++ qIdentInto (names.text c) acc))
+               set acc)
+         | _ => acc))))
   | .update tbl set key, acc =>
-    b!"UPDATE " ++ (names.text tbl ++ (b!" SET " ++
-      Bytes.joinInto b!", " (fun c acc => names.text c ++ (b!" = ?" ++ acc)) set
-        (b!" WHERE " ++ (names.text key ++ (b!" = ?" ++ acc)))))
+    b!"UPDATE " ++ qIdentInto (names.text tbl) (b!" SET " ++
+      Bytes.joinInto b!", " (fun c acc => qIdentInto (names.text c) (b!" = ?" ++ acc)) set
+        (b!" WHERE " ++ qIdentInto (names.text key) (b!" = ?" ++ acc)))
   | .delete tbl key, acc =>
-    b!"DELETE FROM " ++ (names.text tbl ++ (b!" WHERE " ++ (names.text key ++ (b!" = ?" ++ acc))))
+    b!"DELETE FROM " ++ qIdentInto (names.text tbl) (b!" WHERE " ++ qIdentInto (names.text key) (b!" = ?" ++ acc))
   | .runtime r, acc => r.text ++ acc
 
 /-- The SQL text of a statement. -/
@@ -666,7 +676,7 @@ def Stmt.binds : Stmt → List Bind
 /-! ## DDL -/
 
 def Column.ddlInto (names : Names) (S : Schema) (col : Column) (acc : Bytes) : Bytes :=
-  let name := names.text col.name
+  let name := qIdentInto (names.text col.name) []
   let nn : Bytes := if col.notNull then b!" NOT NULL" else []
   b!"  " ++ (name ++
     (match col.kind with
@@ -677,17 +687,18 @@ def Column.ddlInto (names : Names) (S : Schema) (col : Column) (acc : Bytes) : B
      | .bool => b!" INTEGER" ++ (nn ++ (b!" CHECK(" ++ (name ++ (b!" IN (0, 1))" ++ acc))))
      | .text | .id => b!" TEXT" ++ (nn ++ acc)
      | .ref t =>
-       b!" TEXT" ++ (nn ++ (b!" REFERENCES " ++ (names.text t ++ (40 :: (names.text S.idCol ++
-        (b!") ON DELETE CASCADE" ++ acc))))))
+       b!" TEXT" ++ (nn ++ (b!" REFERENCES " ++ qIdentInto (names.text t) (40 :: qIdentInto (names.text S.idCol)
+        (b!") ON DELETE CASCADE" ++ acc))))
      | .enum variants =>
        b!" TEXT" ++ (nn ++ (b!" CHECK(" ++ (name ++ (b!" IN (" ++
         Bytes.joinInto b!", " (fun v acc => 39 :: (v ++ (39 :: acc))) variants
           (b!"))" ++ acc)))))))
 
 def Index.ddlInto (names : Names) (tbl : Bytes) (idx : Index) (acc : Bytes) : Bytes :=
-  (if idx.unique then b!"CREATE UNIQUE INDEX IF NOT EXISTS idx_"
-   else b!"CREATE INDEX IF NOT EXISTS idx_") ++ (tbl ++ (95 :: (names.text idx.name ++
-    (b!" ON " ++ (tbl ++ (40 :: namesInto names idx.cols (b!");\n" ++ acc)))))))
+  (if idx.unique then b!"CREATE UNIQUE INDEX IF NOT EXISTS "
+   else b!"CREATE INDEX IF NOT EXISTS ") ++
+    qIdentInto (b!"idx_" ++ (tbl ++ (95 :: names.text idx.name)))
+      (b!" ON " ++ qIdentInto tbl (40 :: namesInto names idx.cols (b!");\n" ++ acc)))
 
 def indexesInto (names : Names) (tbl : Bytes) : List Index → Bytes → Bytes
   | [], acc => acc
@@ -697,30 +708,32 @@ def columnsInto (names : Names) (S : Schema) : List Column → Bytes → Bytes
   | [], acc => acc
   | col :: rest, acc => b!",\n" ++ col.ddlInto names S (columnsInto names S rest acc)
 
-/-- The `REFERENCES target(id) ON DELETE CASCADE` of a `_scope` or
+/-- The `REFERENCES "target"("id") ON DELETE CASCADE` of a `_scope` or
 `entity_id` column. -/
 def cascadeInto (names : Names) (S : Schema) (target : Table) (acc : Bytes) : Bytes :=
-  b!" REFERENCES " ++ (names.text target ++ (40 :: (names.text S.idCol ++
-    (b!") ON DELETE CASCADE" ++ acc))))
+  b!" REFERENCES " ++ qIdentInto (names.text target) (40 :: qIdentInto (names.text S.idCol)
+    (b!") ON DELETE CASCADE" ++ acc))
 
 def TableDef.ddlInto (names : Names) (S : Schema) (td : TableDef) (acc : Bytes) : Bytes :=
   let tbl := names.text td.name
   let close (acc : Bytes) : Bytes :=
     columnsInto names S td.cols (b!"\n) STRICT;\n" ++ acc)
-  b!"CREATE TABLE IF NOT EXISTS " ++ (tbl ++ (b!" (\n  " ++
+  b!"CREATE TABLE IF NOT EXISTS " ++ qIdentInto tbl (b!" (\n  " ++
     (match td.kind with
      | .scope | .entity none =>
-       names.text S.idCol ++ (b!" TEXT PRIMARY KEY" ++
+       qIdentInto (names.text S.idCol) (b!" TEXT PRIMARY KEY" ++
         close (indexesInto names tbl td.indexes (10 :: acc)))
      | .entity (some s) =>
-       names.text S.idCol ++ (b!" TEXT PRIMARY KEY,\n  " ++ (names.text S.scopeCol ++
-        (b!" TEXT NOT NULL" ++ cascadeInto names S s
-          (close (b!"CREATE INDEX IF NOT EXISTS idx_" ++ (tbl ++ (95 :: (names.text S.scopeCol ++
-            (b!" ON " ++ (tbl ++ (40 :: (names.text S.scopeCol ++ (b!");\n" ++
-              indexesInto names tbl td.indexes (10 :: acc))))))))))))))
+       qIdentInto (names.text S.idCol) (b!" TEXT PRIMARY KEY,\n  " ++
+        qIdentInto (names.text S.scopeCol)
+          (b!" TEXT NOT NULL" ++ cascadeInto names S s
+            (close (b!"CREATE INDEX IF NOT EXISTS " ++
+              qIdentInto (b!"idx_" ++ (tbl ++ (95 :: names.text S.scopeCol)))
+                (b!" ON " ++ qIdentInto tbl (40 :: qIdentInto (names.text S.scopeCol) (b!");\n" ++
+                  indexesInto names tbl td.indexes (10 :: acc))))))))
      | .component target | .tag target =>
-       names.text S.entityIdCol ++ (b!" TEXT PRIMARY KEY" ++ cascadeInto names S target
-        (close (indexesInto names tbl td.indexes (10 :: acc)))))))
+       qIdentInto (names.text S.entityIdCol) (b!" TEXT PRIMARY KEY" ++ cascadeInto names S target
+        (close (indexesInto names tbl td.indexes (10 :: acc))))))
 
 def tablesInto (names : Names) (S : Schema) : List TableDef → Bytes → Bytes
   | [], acc => acc
@@ -734,8 +747,8 @@ def renderDDL (names : Names) (S : Schema) : Bytes :=
        | none => []
        | some u =>
          b!"\nCREATE TABLE IF NOT EXISTS noon_sessions (\n  token_hash TEXT PRIMARY KEY,\n  user_id TEXT NOT NULL REFERENCES " ++
-          (names.text u ++ (40 :: (names.text S.idCol ++
-            b!") ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n")))))
+          qIdentInto (names.text u) (40 :: qIdentInto (names.text S.idCol)
+            b!") ON DELETE CASCADE,\n  created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),\n  expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)\n) STRICT;\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_user_id ON noon_sessions (user_id);\nCREATE INDEX IF NOT EXISTS idx_noon_sessions_expires_at ON noon_sessions (expires_at);\n")))
 
 /-! ## Typing
 

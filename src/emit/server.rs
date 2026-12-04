@@ -998,7 +998,10 @@ impl<'a> JsEmitter<'a> {
                     {
                         let row_ty = self.tir.table_ty(slice.table);
                         for (pname, _) in derive_params {
-                            out.push_str(&format!("{ind}  const {pname} = __dp_{pname};\n"));
+                            out.push_str(&format!(
+                                "{ind}  const {} = __dp_{pname};\n",
+                                super::js::js_var(pname)
+                            ));
                         }
                         for &wf in &rq.source.with_filters {
                             out.push_str(&self.member_filter_js(wf, true, &ind));
@@ -1009,12 +1012,13 @@ impl<'a> JsEmitter<'a> {
                         for st in &rq.stages {
                             if let crate::tir::RelStage::Where { params, cond, .. } = st {
                                 let rp = params.first().map(String::as_str).unwrap_or("__r");
+                                let jrp = super::js::js_var(rp);
                                 self.push_vars();
                                 self.bind_var(rp, row_ty.clone());
                                 let c = self.emit_expr_in(cond, FxCtx::Mutation);
                                 self.pop_vars();
                                 out.push_str(&format!(
-                                    "{ind}  if (!(({rp}) => ({c}))(__fullRow)) continue;\n"
+                                    "{ind}  if (!(({jrp}) => ({c}))(__fullRow)) continue;\n"
                                 ));
                             }
                         }
@@ -3308,12 +3312,13 @@ impl<'a> JsEmitter<'a> {
             for (i, (pname, pty)) in info.params.iter().enumerate() {
                 self.bind_var(pname, pty.clone());
                 let l = func.params[i];
+                let jp = super::js::js_var(pname);
                 match pty {
                     Ty::Scope(s) => {
                         head.push_str(&self.fetch_row_local(
                             TableRef::Scope(*s),
                             l,
-                            pname,
+                            &jp,
                             &format!("__args[{pname:?}]"),
                             true,
                             "  ",
@@ -3323,7 +3328,7 @@ impl<'a> JsEmitter<'a> {
                         head.push_str(&self.fetch_row_local(
                             TableRef::Entity(*e),
                             l,
-                            pname,
+                            &jp,
                             &format!("__args[{pname:?}]"),
                             true,
                             "  ",
@@ -3333,10 +3338,10 @@ impl<'a> JsEmitter<'a> {
                         if self.ty_contains_map(pty) {
                             let spec = self.emit_ty_spec(pty);
                             head.push_str(&format!(
-                                "  const {pname} = hydrateWireVal(__args[{pname:?}], {spec});\n"
+                                "  const {jp} = hydrateWireVal(__args[{pname:?}], {spec});\n"
                             ));
                         } else {
-                            head.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+                            head.push_str(&format!("  const {jp} = __args[{pname:?}];\n"));
                         }
                     }
                 }

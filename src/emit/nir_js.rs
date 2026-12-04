@@ -2,11 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use super::js::{EmitSide, JsEmitter};
+use super::js::{EmitSide, JsEmitter, js_var};
 use crate::ast::TagTier;
 use crate::nir::*;
 use crate::nir_interp::{js_literal, json_string, map_key_kind};
 use crate::rir::sql_table_name;
+use crate::sqlterm::q_ident;
 use crate::tir::{TableRef, Ty};
 
 /// Where a printed function runs, which decides how its effects read state.
@@ -127,7 +128,7 @@ fn mangle(t: &Type) -> String {
 
 impl JsEmitter<'_> {
     fn local_name(&self, f: &Function, l: LocalId) -> String {
-        f.locals[l].name.clone()
+        js_var(&f.locals[l].name)
     }
 
     /// Prints the body of function `f` for context `ctx`.
@@ -892,7 +893,12 @@ impl JsEmitter<'_> {
                     obj.push(format!("{c}: {ov}"));
                 }
                 let ph = vec!["?"; names.len()].join(", ");
-                let sql = format!("INSERT INTO {sql_tbl}({}) VALUES ({ph})", names.join(", "));
+                let qnames: Vec<String> = names.iter().map(|c| q_ident(c)).collect();
+                let sql = format!(
+                    "INSERT INTO {}({}) VALUES ({ph})",
+                    q_ident(&sql_tbl),
+                    qnames.join(", ")
+                );
                 if action {
                     format!(
                         "{p}{{\n{p}  __ensureTx();\n{p}  __host.sql.run({sql:?}, [{}]);\n{p}}}",
@@ -912,11 +918,15 @@ impl JsEmitter<'_> {
                 let mut vals = Vec::new();
                 let mut patch = Vec::new();
                 for (k, c) in cols.iter().enumerate() {
-                    sets.push(format!("{c} = ?"));
+                    sets.push(format!("{} = ?", q_ident(c)));
                     vals.push(bind(k + 1, c));
                     patch.push(format!("{c}: {}", a[k + 1]));
                 }
-                let sql = format!("UPDATE {sql_tbl} SET {} WHERE id = ?", sets.join(", "));
+                let sql = format!(
+                    "UPDATE {} SET {} WHERE \"id\" = ?",
+                    q_ident(&sql_tbl),
+                    sets.join(", ")
+                );
                 if action {
                     format!(
                         "{p}{{\n{p}  __ensureTx();\n{p}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target}));\n{p}  if (!__cur) throw new __NoonNotFound();\n{p}  __host.sql.run({sql:?}, [{}, __cur.id]);\n{p}}}",
@@ -932,7 +942,7 @@ impl JsEmitter<'_> {
             }
             (TableRef::Scope(_) | TableRef::Entity(_), WriteKind::Delete) => {
                 let target = &a[0];
-                let sql = format!("DELETE FROM {sql_tbl} WHERE id = ?");
+                let sql = format!("DELETE FROM {} WHERE \"id\" = ?", q_ident(&sql_tbl));
                 if action {
                     format!(
                         "{p}{{\n{p}  __ensureTx();\n{p}  const __cur = __srvGetRow(__host, {sql_tbl:?}, {tname:?}, idOf({target}));\n{p}  if (!__cur) throw new __NoonNotFound();\n{p}  __host.sql.run({sql:?}, [__cur.id]);\n{p}}}"
@@ -981,18 +991,21 @@ impl JsEmitter<'_> {
                                 a[k + 1].clone()
                             };
                             obj.push(format!("{c}: {raw}"));
-                            ups.push(format!("{c} = excluded.{c}"));
+                            let qc = q_ident(c);
+                            ups.push(format!("{qc} = excluded.{qc}"));
                         }
                         let ph = vec!["?"; names.len()].join(", ");
+                        let qnames: Vec<String> = names.iter().map(|c| q_ident(c)).collect();
+                        let qmem = q_ident(&member_sql);
                         let sql = if ups.is_empty() {
                             format!(
-                                "INSERT OR IGNORE INTO {member_sql}({}) VALUES ({ph})",
-                                names.join(", ")
+                                "INSERT OR IGNORE INTO {qmem}({}) VALUES ({ph})",
+                                qnames.join(", ")
                             )
                         } else {
                             format!(
-                                "INSERT INTO {member_sql}({}) VALUES ({ph}) ON CONFLICT(entity_id) DO UPDATE SET {}",
-                                names.join(", "),
+                                "INSERT INTO {qmem}({}) VALUES ({ph}) ON CONFLICT(\"entity_id\") DO UPDATE SET {}",
+                                qnames.join(", "),
                                 ups.join(", ")
                             )
                         };
@@ -1007,7 +1020,10 @@ impl JsEmitter<'_> {
                         }
                     }
                     (TableRef::Component(_), _) => {
-                        let sql = format!("DELETE FROM {member_sql} WHERE entity_id = ?");
+                        let sql = format!(
+                            "DELETE FROM {} WHERE \"entity_id\" = ?",
+                            q_ident(&member_sql)
+                        );
                         if action {
                             format!("{p}  __host.sql.run({sql:?}, [__tRow.id]);\n")
                         } else {
@@ -1017,8 +1033,10 @@ impl JsEmitter<'_> {
                         }
                     }
                     (_, WriteKind::Insert) => {
-                        let sql =
-                            format!("INSERT OR IGNORE INTO {member_sql}(entity_id) VALUES (?)");
+                        let sql = format!(
+                            "INSERT OR IGNORE INTO {}(\"entity_id\") VALUES (?)",
+                            q_ident(&member_sql)
+                        );
                         let check = if action {
                             String::new()
                         } else {
@@ -1029,7 +1047,10 @@ impl JsEmitter<'_> {
                         format!("{check}{p}  __host.sql.run({sql:?}, [__tRow.id]);\n")
                     }
                     _ => {
-                        let sql = format!("DELETE FROM {member_sql} WHERE entity_id = ?");
+                        let sql = format!(
+                            "DELETE FROM {} WHERE \"entity_id\" = ?",
+                            q_ident(&member_sql)
+                        );
                         let check = if action {
                             String::new()
                         } else {
@@ -1060,7 +1081,7 @@ impl JsEmitter<'_> {
         let mut stmts = vec!["__ensureTx();".to_string()];
         let (where_sql, params): (String, Vec<String>) = match &op.lookup {
             crate::tir::EnsureLookup::Id => (
-                "id = ?".into(),
+                "\"id\" = ?".into(),
                 vec![format!(
                     "idOf({})",
                     arg("id").unwrap_or_else(|| "null".into())
@@ -1070,14 +1091,14 @@ impl JsEmitter<'_> {
                 let mut clauses = Vec::new();
                 let mut ps = Vec::new();
                 for (arg_name, sql_col, col_ty) in key_cols {
-                    clauses.push(format!("{sql_col} = ?"));
+                    clauses.push(format!("{} = ?", q_ident(sql_col)));
                     let v = arg(arg_name).unwrap_or_else(|| "null".into());
                     ps.push(JsEmitter::sql_bind_expr(col_ty, &v));
                 }
                 (clauses.join(" AND "), ps)
             }
         };
-        let select = format!("SELECT * FROM {sql_tbl} WHERE {where_sql}");
+        let select = format!("SELECT * FROM {} WHERE {where_sql}", q_ident(&sql_tbl));
         stmts.push(format!(
             "const __existing = __host.sql.get({select:?}, [{}]);",
             params.join(", ")
@@ -1111,7 +1132,12 @@ impl JsEmitter<'_> {
             vals.push(v);
         }
         let ph = vec!["?"; names.len()].join(", ");
-        let insert = format!("INSERT INTO {sql_tbl}({}) VALUES ({ph})", names.join(", "));
+        let qnames: Vec<String> = names.iter().map(|c| q_ident(c)).collect();
+        let insert = format!(
+            "INSERT INTO {}({}) VALUES ({ph})",
+            q_ident(&sql_tbl),
+            qnames.join(", ")
+        );
         stmts.push(format!(
             "__host.sql.run({insert:?}, [{}]);",
             vals.join(", ")
@@ -1504,7 +1530,7 @@ impl JsEmitter<'_> {
         let params: Vec<String> = func
             .params
             .iter()
-            .map(|p| func.locals[*p].name.clone())
+            .map(|p| js_var(&func.locals[*p].name))
             .collect();
         let name = &entry.name;
         match &entry.classes {

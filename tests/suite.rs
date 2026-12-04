@@ -1189,11 +1189,11 @@ end
     assert!(sql_out.status.success());
     let sql = String::from_utf8_lossy(&sql_out.stdout);
     assert!(
-        sql.contains("role TEXT NOT NULL CHECK(role IN ('Editor', 'Owner', 'Reader'))"),
+        sql.contains("\"role\" TEXT NOT NULL CHECK(\"role\" IN ('Editor', 'Owner', 'Reader'))"),
         "expected sorted TEXT CHECK for unit enum:\n{sql}"
     );
     assert!(
-        sql.contains("ORDER BY t.role COLLATE BINARY ASC"),
+        sql.contains("ORDER BY t.\"role\" COLLATE BINARY ASC"),
         "expected COLLATE BINARY on unit enum ORDER BY:\n{sql}"
     );
 
@@ -3659,11 +3659,13 @@ end
         "expected SQLite LIMIT -1 OFFSET ? pushdown for offset-only query"
     );
     assert!(
-        server_mjs.contains("SELECT COUNT(*) AS count FROM task AS t WHERE t.assignee IS ?"),
+        server_mjs.contains(
+            "SELECT COUNT(*) AS count FROM \\\"task\\\" AS t WHERE t.\\\"assignee\\\" IS ?"
+        ),
         "expected SQLite Option IS ? count pushdown in server.mjs"
     );
     assert!(
-        server_mjs.contains("t.archived = 0 AND t.assignee IS NOT ?"),
+        server_mjs.contains("t.\\\"archived\\\" = 0 AND t.\\\"assignee\\\" IS NOT ?"),
         "expected De Morgan NULL-safe pushdown in server.mjs"
     );
 
@@ -4715,7 +4717,7 @@ db.close();
     let plan_out = String::from_utf8_lossy(&plan.stdout);
     assert!(
         plan_out.contains(
-            "SELECT t.id, CASE WHEN ((b) = 0) THEN 'DivByZero' END AS trap FROM item AS t WHERE ((b) = 0) ORDER BY t.id COLLATE BINARY ASC LIMIT 1;\nINSERT INTO __noon_new_item (id, a, b, x, y, ratio) SELECT id, a, b, x, y, ((a) / (b)) FROM item;\n"
+            "SELECT t.\"id\", CASE WHEN ((\"b\") = 0) THEN 'DivByZero' END AS trap FROM \"item\" AS t WHERE ((\"b\") = 0) ORDER BY t.\"id\" COLLATE BINARY ASC LIMIT 1;\nINSERT INTO \"__noon_new_item\" (\"id\", \"a\", \"b\", \"x\", \"y\", \"ratio\") SELECT \"id\", \"a\", \"b\", \"x\", \"y\", ((\"a\") / (\"b\")) FROM \"item\";\n"
         ),
         "{plan_out}"
     );
@@ -6336,9 +6338,9 @@ for (const r of rows) {{
     ]);
     let plan_out = String::from_utf8_lossy(&plan.stdout);
     for needle in [
-        "noon_lower(name) FROM item;",
-        "noon_upper(name) FROM item;",
-        "noon_trim(name) FROM item;",
+        "noon_lower(\"name\") FROM \"item\";",
+        "noon_upper(\"name\") FROM \"item\";",
+        "noon_trim(\"name\") FROM \"item\";",
         "noon_lower(noon_trim(",
     ] {
         assert!(plan_out.contains(needle), "missing `{needle}`:\n{plan_out}");
@@ -6687,13 +6689,15 @@ fn v07_sort_elision() {
     // The statement's ORDER BY equals the chain's keys and tie-breaker: no sort.
     let kept = js_function_with_stmts(&server, "srv_derive_Kept");
     assert!(
-        kept.contains("ORDER BY t.rank ASC, t.id COLLATE BINARY ASC"),
+        kept.contains("ORDER BY t.\\\"rank\\\" ASC, t.\\\"id\\\" COLLATE BINARY ASC"),
         "{kept}"
     );
     assert!(!kept.contains("sort"), "{kept}");
     let desc = js_function_with_stmts(&server, "srv_derive_KeptDesc");
     assert!(
-        desc.contains("ORDER BY t.label COLLATE BINARY DESC, t.id COLLATE BINARY ASC"),
+        desc.contains(
+            "ORDER BY t.\\\"label\\\" COLLATE BINARY DESC, t.\\\"id\\\" COLLATE BINARY ASC"
+        ),
         "{desc}"
     );
     assert!(!desc.contains("sort"), "{desc}");
@@ -6869,8 +6873,8 @@ log.length = 0;
 const res = await mutate(1, "Sunlight hits the counter.");
 assert.equal(JSON.parse(res.body).status, "ok", res.body);
 assert.equal(log[0], "BEGIN IMMEDIATE");
-assert.ok(log[1].startsWith("SELECT u.id, u.email, u.display_name"), log[1]);
-assert.ok(log[1].includes("FROM noon_sessions AS s JOIN user AS u"), log[1]);
+assert.ok(log[1].startsWith('SELECT u."id", u."email", u."display_name"'), log[1]);
+assert.ok(log[1].includes('FROM noon_sessions AS s JOIN "user" AS u'), log[1]);
 assert.equal(log.length, 9, log.join("\n"));
 assert.equal(log.at(-1), "COMMIT");
 
@@ -6919,10 +6923,10 @@ const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
 const app = await load("server.mjs");
 const { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
 const { prepareRuntimeDb } = await load("migrator.mjs");
-const slice = "SELECT t.id, t.title FROM member AS p1 JOIN project AS t ON t.id = p1.project WHERE p1.user = ? ORDER BY t.id COLLATE BINARY ASC";
+const slice = 'SELECT t."id", t."title" FROM "member" AS p1 JOIN "project" AS t ON t."id" = p1."project" WHERE p1."user" = ? ORDER BY t."id" COLLATE BINARY ASC';
 const ids = app.__STMTS.flatMap((text, id) => (text === slice ? [id] : []));
 assert.equal(ids.length, 1, `slice statement entries: ${ids}`);
-assert.equal(app.__STMTS.filter((t) => t.includes("FROM member AS p1 JOIN project AS t")).length, 1);
+assert.equal(app.__STMTS.filter((t) => t.includes('FROM "member" AS p1 JOIN "project" AS t')).length, 1);
 const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 3n, deterministicCrypto: true });
 await prepareRuntimeDb(host, app, { env: "dev" });
 const demo = (await app.executeSeed(host, "Demo", {})).result;
@@ -7098,7 +7102,7 @@ fn v07_plan_statements() {
     let plan = String::from_utf8_lossy(&out.stdout);
     for needle in [
         "  mutation DeleteBoard(board: Board)\n    statements: 9 (envelope 6, body 3)\n",
-        "      2. SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?\n      3. DELETE FROM board WHERE id = ?\n    args wire: [board: Id<Board>]\n    writes: Board (delete), Card (cascade delete)\n    routes:\n      /cards slice 1 Card: keyed, policy point check\n        frame wire: [id, text]\n",
+        "      2. SELECT t.\"id\", t.\"board\", t.\"text\" FROM \"card\" AS t WHERE t.\"board\" = ?\n      3. DELETE FROM \"board\" WHERE \"id\" = ?\n    args wire: [board: Id<Board>]\n    writes: Board (delete), Card (cascade delete)\n    routes:\n      /cards slice 1 Card: keyed, policy point check\n        frame wire: [id, text]\n",
     ] {
         assert!(plan.contains(needle), "missing {needle:?} in:\n{plan}");
     }

@@ -624,13 +624,14 @@ impl ClientViews<'_, '_> {
         let used = super::link::names(expr);
         let mut lines = String::new();
         for n in names {
-            if !used.contains(n) || skip.contains(&n) {
+            let jn = super::js::js_var(n);
+            if !used.contains(jn.as_str()) || skip.contains(&n) {
                 continue;
             }
             if Some(n) == item {
-                lines.push_str(&format!("const {n} = __item; "));
+                lines.push_str(&format!("const {jn} = __item; "));
             } else {
-                lines.push_str(&format!("const {n} = __s.{n}; "));
+                lines.push_str(&format!("const {jn} = __s.{n}; "));
             }
         }
         let params = if item.is_some() {
@@ -815,12 +816,16 @@ impl ClientViews<'_, '_> {
         let used = super::link::names(&body);
         let mut head = String::new();
         for (n, _) in &h.env {
-            if used.contains(n.as_str()) && param.as_deref() != Some(n) {
-                head.push_str(&format!("{pad}  const {n} = __s.{n};\n"));
+            let jn = super::js::js_var(n);
+            if used.contains(jn.as_str()) && param.as_deref() != Some(n) {
+                head.push_str(&format!("{pad}  const {jn} = __s.{n};\n"));
             }
         }
         if let Some(p) = &param {
-            head.push_str(&format!("{pad}  const {p} = __ev.target.value;\n"));
+            head.push_str(&format!(
+                "{pad}  const {} = __ev.target.value;\n",
+                super::js::js_var(p)
+            ));
         }
         let prevent = if h.event == "submit" {
             format!("{pad}__ev.preventDefault();\n")
@@ -1065,10 +1070,11 @@ impl ClientViews<'_, '_> {
         let sort = match order {
             Some((param, key)) => {
                 let k = self.expr_of(key);
+                let jp = super::js::js_var(param);
                 fns.push(key);
                 skip.push(param);
                 format!(
-                    "__rows.sort((__a, __b) => {{ const __kf = ({param}) => ({k}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return 1; else if (__vb == null) return -1; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c; }} }} return strCmp(__a.id, __b.id); }})"
+                    "__rows.sort((__a, __b) => {{ const __kf = ({jp}) => ({k}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return 1; else if (__vb == null) return -1; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c; }} }} return strCmp(__a.id, __b.id); }})"
                 )
             }
             None => "__rows.sort((__a, __b) => strCmp(__a.id, __b.id))".into(),

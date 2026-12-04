@@ -996,16 +996,16 @@ pub(crate) mod server_plan_tests {
         assert_eq!(mutation("ArchiveScreenplay"), "9");
         let body = plan.statements(OwnerKind::Mutation, "UpdateBlockText");
         assert_eq!(body.len(), 2);
-        assert!(plan.stmts[body[0]].starts_with("SELECT t.id, t._scope, t.order_key, t.kind, t.text, t.updated_at, EXISTS (SELECT 1 FROM membership AS p1 WHERE p1.screenplay = t._scope AND p1.user = ? LIMIT 1) AS read_ok, (EXISTS"), "{}", plan.stmts[body[0]]);
+        assert!(plan.stmts[body[0]].starts_with("SELECT t.\"id\", t.\"_scope\", t.\"order_key\", t.\"kind\", t.\"text\", t.\"updated_at\", EXISTS (SELECT 1 FROM \"membership\" AS p1 WHERE p1.\"screenplay\" = t.\"_scope\" AND p1.\"user\" = ? LIMIT 1) AS read_ok, (EXISTS"), "{}", plan.stmts[body[0]]);
         assert_eq!(
             plan.stmts[body[1]],
-            "UPDATE block SET text = ?, updated_at = ? WHERE id = ?"
+            "UPDATE \"block\" SET \"text\" = ?, \"updated_at\" = ? WHERE \"id\" = ?"
         );
         // Public and signed-in route loads share the slice statement.
         assert_eq!(
             plan.stmts
                 .iter()
-                .filter(|s| s.contains("JOIN screenplay AS t ON t.id = p1.screenplay"))
+                .filter(|s| s.contains("JOIN \"screenplay\" AS t ON t.\"id\" = p1.\"screenplay\""))
                 .count(),
             1
         );
@@ -1151,8 +1151,8 @@ pub(crate) mod server_plan_tests {
         assert_eq!(
             body[1..],
             [
-                "SELECT t.id, t.board, t.text FROM card AS t WHERE t.board = ?",
-                "DELETE FROM board WHERE id = ?",
+                "SELECT t.\"id\", t.\"board\", t.\"text\" FROM \"card\" AS t WHERE t.\"board\" = ?",
+                "DELETE FROM \"board\" WHERE \"id\" = ?",
             ]
         );
     }

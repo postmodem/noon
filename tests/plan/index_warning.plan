@@ -11,7 +11,7 @@ route /tasks -> TaskList
   write-policy deps: none
   slices (1):
     1. Task
-       sql: SELECT t.id, t.title, t.priority FROM task AS t ORDER BY t.priority DESC, t.id COLLATE BINARY ASC
+       sql: SELECT t."id", t."title", t."priority" FROM "task" AS t ORDER BY t."priority" DESC, t."id" COLLATE BINARY ASC
        wire: [id, title, priority]
        index: FULL SCAN
        maintenance: keyed

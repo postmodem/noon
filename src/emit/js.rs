@@ -286,10 +286,11 @@ impl<'a> JsEmitter<'a> {
         for r_idx in route_idxs {
             let route = &self.tir.routes[r_idx];
             let vname = &self.tir.views[route.view_idx].name;
-            let pnames: Vec<String> = route.params.iter().map(|(n, _)| n.clone()).collect();
+            let pnames: Vec<String> = route.params.iter().map(|(n, _)| js_var(n)).collect();
             let mut expr = format!("{:?}", route.path);
             for pp in &route.path_params {
-                expr = format!("{expr}.replace(\":{pp}\", encodeURIComponent(idOf({pp})))");
+                let jp = js_var(pp);
+                expr = format!("{expr}.replace(\":{pp}\", encodeURIComponent(idOf({jp})))");
             }
             out.push_str(&format!(
                 "  {vname}({}) {{ return {expr}; }},\n",
@@ -366,7 +367,7 @@ impl<'a> JsEmitter<'a> {
         }
         let func = &self.nir.functions[f];
         for p in &func.params {
-            params.push(func.locals[*p].name.clone());
+            params.push(js_var(&func.locals[*p].name));
         }
         let ctx = if d.client {
             FxCtx::Client
@@ -418,8 +419,9 @@ impl<'a> JsEmitter<'a> {
             let mut key_parts = vec![format!("{:?}", info.name)];
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
-                param_names.push(pname.clone());
-                key_parts.push(format!("idOf({pname})"));
+                let jp = js_var(pname);
+                param_names.push(jp.clone());
+                key_parts.push(format!("idOf({jp})"));
             }
 
             let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
@@ -472,7 +474,7 @@ impl<'a> JsEmitter<'a> {
                     } else if dep_params.len() == info.params.len() {
                         let mut dk = vec![format!("{dep_name:?}")];
                         for (pn, _) in &info.params {
-                            dk.push(format!("idOf({pn})"));
+                            dk.push(format!("idOf({})", js_var(pn)));
                         }
                         dep_keys.push(format!("[{}].join(\":\")", dk.join(", ")));
                     }
@@ -500,7 +502,7 @@ impl<'a> JsEmitter<'a> {
                 let mut param_names = vec!["__store".to_string()];
                 for (pname, pty) in &info.params {
                     self.bind_var(pname, pty.clone());
-                    param_names.push(pname.clone());
+                    param_names.push(js_var(pname));
                 }
                 let body = self.nir_body(self.nir.query_fns[&q_idx], FxCtx::Store, 2);
                 self.pop_vars();
@@ -533,8 +535,9 @@ impl<'a> JsEmitter<'a> {
             let mut key_parts = vec![format!("{:?}", info.name)];
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
-                param_names.push(pname.clone());
-                key_parts.push(format!("idOf({pname})"));
+                let jp = js_var(pname);
+                param_names.push(jp.clone());
+                key_parts.push(format!("idOf({jp})"));
             }
             let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
             let head = format!(
@@ -572,7 +575,7 @@ impl<'a> JsEmitter<'a> {
                 let mut param_names = vec!["__store".to_string()];
                 for (pname, pty) in &info.params {
                     self.bind_var(pname, pty.clone());
-                    param_names.push(pname.clone());
+                    param_names.push(js_var(pname));
                 }
                 let body = self.nir_body(self.nir.query_fns[&q_idx], FxCtx::Store, 2);
                 self.pop_vars();
@@ -799,11 +802,12 @@ impl<'a> JsEmitter<'a> {
                 match st {
                     RelStage::Where { params, cond, .. } => {
                         let p = params.first().map(String::as_str).unwrap_or("__r");
+                        let jp = js_var(p);
                         self.push_vars();
                         self.bind_var(p, row_ty.clone());
                         let c_js = self.emit_expr(cond);
                         self.pop_vars();
-                        filter_conds.push(format!("(({p}) => ({c_js}))(__row)"));
+                        filter_conds.push(format!("(({jp}) => ({c_js}))(__row)"));
                     }
                     RelStage::Order { keys, .. } => {
                         cmp_lines = self.emit_single_row_order_lines(keys, &row_ty);
@@ -915,7 +919,7 @@ impl<'a> JsEmitter<'a> {
         if params.is_empty() {
             return Some(inner);
         }
-        let names: Vec<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<String> = params.iter().map(|(n, _)| js_var(n)).collect();
         Some(format!(
             "(({}) => {inner})({})",
             names.join(", "),
@@ -1051,11 +1055,12 @@ impl<'a> JsEmitter<'a> {
         for st in &rq.stages {
             if let RelStage::Where { params, cond, .. } = st {
                 let p = params.first().map(String::as_str).unwrap_or("__r");
+                let jp = js_var(p);
                 self.push_vars();
                 self.bind_var(p, row_ty.clone());
                 let c_js = self.emit_expr(cond);
                 self.pop_vars();
-                filter_conds.push(format!("(({p}) => ({c_js}))(__row)"));
+                filter_conds.push(format!("(({jp}) => ({c_js}))(__row)"));
             }
         }
         let match_expr = if filter_conds.is_empty() {
@@ -1073,6 +1078,7 @@ impl<'a> JsEmitter<'a> {
         let mut cmp_lines = Vec::new();
         for k in keys {
             let p = k.params.first().map(String::as_str).unwrap_or("__r");
+            let jp = js_var(p);
             self.push_vars();
             self.bind_var(p, row_ty.clone());
             let key_js = self.emit_expr(&k.expr);
@@ -1083,7 +1089,7 @@ impl<'a> JsEmitter<'a> {
                 None | Some(NullsOrder::Last) => (1, -1),
             };
             cmp_lines.push(format!(
-                "    {{ const __kf = ({p}) => ({key_js}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return {null_a}; else if (__vb == null) return {null_b}; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c * {dir}; }} }} }}"
+                "    {{ const __kf = ({jp}) => ({key_js}); const __va = __kf(__a), __vb = __kf(__b); if (__va !== __vb) {{ if (__va == null && __vb == null) {{}} else if (__va == null) return {null_a}; else if (__vb == null) return {null_b}; else {{ const __c = typeof __va === \"string\" ? strCmp(__va, __vb) : (__va < __vb ? -1 : 1); if (__c !== 0) return __c * {dir}; }} }} }}"
             ));
         }
         cmp_lines.push(
@@ -1151,10 +1157,13 @@ impl<'a> JsEmitter<'a> {
                 None => format!("__param_{param_name}"),
                 Some(c) => format!("__param_{param_name}.{c}"),
             },
-            SqlVal::QueryParam { name, col, .. } => match col {
-                None => name.clone(),
-                Some(c) => format!("{name}.{c}"),
-            },
+            SqlVal::QueryParam { name, col, .. } => {
+                let jn = js_var(name);
+                match col {
+                    None => jn,
+                    Some(c) => format!("{jn}.{c}"),
+                }
+            }
             SqlVal::Const { const_idx, .. } => self.tir.consts[*const_idx].name.clone(),
         }
     }
@@ -1641,6 +1650,7 @@ impl<'a> JsEmitter<'a> {
 
             if let Some((params, fields)) = select_stage {
                 let p = params.first().map(String::as_str).unwrap_or("__r");
+                let jp = js_var(p);
                 self.push_vars();
                 self.bind_var(p, row_ty);
                 let fs: Vec<String> = fields
@@ -1648,7 +1658,7 @@ impl<'a> JsEmitter<'a> {
                     .map(|(k, e)| format!("{k}: {}", self.emit_expr(e)))
                     .collect();
                 self.pop_vars();
-                let mapped = format!("({query_call}).map(({p}) => ({{ {} }}))", fs.join(", "));
+                let mapped = format!("({query_call}).map(({jp}) => ({{ {} }}))", fs.join(", "));
                 if rq.is_first {
                     return format!("((__r) => __r.length > 0 ? __r[0] : null)({mapped})");
                 }
@@ -1659,11 +1669,12 @@ impl<'a> JsEmitter<'a> {
             }
             if let Some((any_params, Some(ac))) = any_stage {
                 let p = any_params.first().map(String::as_str).unwrap_or("__r");
+                let jp = js_var(p);
                 self.push_vars();
                 self.bind_var(p, row_ty);
                 let c_js = self.emit_expr(ac);
                 self.pop_vars();
-                return format!("({query_call}).some(({p}) => ({c_js}))");
+                return format!("({query_call}).some(({jp}) => ({c_js}))");
             }
             return query_call;
         }
@@ -1743,7 +1754,7 @@ impl<'a> JsEmitter<'a> {
             let mut pnames = vec!["__host".to_string()];
             for (pn, pt) in &params {
                 self.bind_var(pn, pt.clone());
-                pnames.push(pn.clone());
+                pnames.push(js_var(pn));
             }
             self.begin_owner(crate::nir::OwnerKind::Predicate, &p.name.name);
             let body = self.nir_body(self.nir.predicate_fns[&idx], FxCtx::Host, 2);
@@ -1906,19 +1917,19 @@ impl<'a> JsEmitter<'a> {
                         && p0.name != "_"
                     {
                         self.bind_var(&p0.name, Ty::Viewer);
-                        bindings.push(format!("const {} = __viewer;", p0.name));
+                        bindings.push(format!("const {} = __viewer;", js_var(&p0.name)));
                     }
                     if let Some(p1) = rule.params.get(1)
                         && p1.name != "_"
                     {
                         self.bind_var(&p1.name, target_ty.clone());
-                        bindings.push(format!("const {} = __target;", p1.name));
+                        bindings.push(format!("const {} = __target;", js_var(&p1.name)));
                     }
                 } else if let Some(p0) = rule.params.first()
                     && p0.name != "_"
                 {
                     self.bind_var(&p0.name, target_ty.clone());
-                    bindings.push(format!("const {} = __target;", p0.name));
+                    bindings.push(format!("const {} = __target;", js_var(&p0.name)));
                 }
                 let cond_js = self.emit_expr(cond);
                 self.pop_vars();
@@ -2028,7 +2039,7 @@ impl<'a> JsEmitter<'a> {
             }
             let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
             for (pn, _) in &info.params {
-                pnames.push(pn.clone());
+                pnames.push(js_var(pn));
             }
             self.begin_owner(crate::nir::OwnerKind::Derive, &info.name);
             let body = self.nir_body(self.nir.rel_derive_fns[&d_idx], FxCtx::Host, 2);
@@ -2058,7 +2069,7 @@ impl<'a> JsEmitter<'a> {
             let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
             for (pn, pt) in &info.params {
                 self.bind_var(pn, pt.clone());
-                pnames.push(pn.clone());
+                pnames.push(js_var(pn));
             }
             self.begin_owner(crate::nir::OwnerKind::Query, &info.name);
             let body = self.nir_body(self.nir.query_fns[&q_idx], FxCtx::Host, 2);
@@ -2398,14 +2409,14 @@ impl<'a> JsEmitter<'a> {
                         let mut bindings = Vec::new();
                         for (pname, pty) in &info.params {
                             self.bind_var(pname, pty.clone());
-                            bindings.push(format!("const {pname} = __args[{pname:?}];"));
+                            bindings.push(format!("const {} = __args[{pname:?}];", js_var(pname)));
                         }
                         if rule.audience == PolicyAudience::User
                             && let Some(p0) = rule.params.first()
                             && p0.name != "_"
                         {
                             self.bind_var(&p0.name, Ty::Viewer);
-                            bindings.push(format!("const {} = __viewer;", p0.name));
+                            bindings.push(format!("const {} = __viewer;", js_var(&p0.name)));
                         }
                         let prev_in_sa = self.in_server_action;
                         self.in_server_action = false;
@@ -2437,7 +2448,7 @@ impl<'a> JsEmitter<'a> {
             out.push_str("  const __tx = __rt.tx;\n");
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
-                out.push_str(&format!("  const {pname} = __args[{pname:?}];\n"));
+                out.push_str(&format!("  const {} = __args[{pname:?}];\n", js_var(pname)));
             }
             let fid = self.nir.action_fns[&a_idx];
             self.begin_tx_body(fid, false);
@@ -2694,9 +2705,10 @@ impl<'a> JsEmitter<'a> {
                 self.bind_var(pname, pty.clone());
                 let pspec = self.emit_ty_spec(pty);
                 out.push_str(&format!(
-                        "  const {pname} = __resolveSeedVal(__host, __args[{pname:?}], {pspec}, {:?}, {pname:?});\n",
-                        info.name
-                    ));
+                    "  const {} = __resolveSeedVal(__host, __args[{pname:?}], {pspec}, {:?}, {pname:?});\n",
+                    js_var(pname),
+                    info.name
+                ));
             }
             let fid = self.nir.seed_fns[&s_idx];
             self.begin_owner(crate::nir::OwnerKind::Seed, &info.name);
@@ -2890,22 +2902,22 @@ impl<'a> JsEmitter<'a> {
         out.push_str("    return row;\n");
         out.push_str("  }\n");
         out.push_str("  function __srvHasTag(__h, tagTable, entityId) {\n");
-        out.push_str("    return __h.sql.get(`SELECT 1 AS ok FROM ${tagTable} WHERE entity_id = ?`, [idOf(entityId)]) !== null;\n");
+        out.push_str("    return __h.sql.get(`SELECT 1 AS ok FROM \"${tagTable}\" WHERE \"entity_id\" = ?`, [idOf(entityId)]) !== null;\n");
         out.push_str("  }\n");
         out.push_str("  function __srvGetComp(__h, compTable, compName, entityId) {\n");
-        out.push_str("    const row = __h.sql.get(`SELECT * FROM ${compTable} WHERE entity_id = ?`, [idOf(entityId)]);\n");
+        out.push_str("    const row = __h.sql.get(`SELECT * FROM \"${compTable}\" WHERE \"entity_id\" = ?`, [idOf(entityId)]);\n");
         out.push_str("    return __normBools(compName, row);\n");
         out.push_str("  }\n");
         out.push_str("  function __srvGetRow(__h, sqlTable, tableName, id) {\n");
         out.push_str(
-            "    const row = __h.sql.get(`SELECT * FROM ${sqlTable} WHERE id = ?`, [idOf(id)]);\n",
+            "    const row = __h.sql.get(`SELECT * FROM \"${sqlTable}\" WHERE \"id\" = ?`, [idOf(id)]);\n",
         );
         out.push_str("    if (!row) return null;\n");
         out.push_str("    row.__noon_table = tableName;\n");
         out.push_str("    return __normBools(tableName, row);\n");
         out.push_str("  }\n");
         out.push_str("  function __srvAllRows(__h, sqlTable, tableName) {\n");
-        out.push_str("    return __h.sql.all(`SELECT * FROM ${sqlTable}`).map((row) => {\n");
+        out.push_str("    return __h.sql.all(`SELECT * FROM \"${sqlTable}\"`).map((row) => {\n");
         out.push_str("      row.__noon_table = tableName;\n");
         out.push_str("      return __normBools(tableName, row);\n");
         out.push_str("    });\n");
@@ -3070,6 +3082,72 @@ impl<'a> JsEmitter<'a> {
 
 pub(super) fn js_ident(name: &str) -> String {
     name.replace('?', "$q")
+}
+
+/// Maps a Noon identifier to a valid JavaScript variable or parameter name,
+/// escaping `?` and mangling JavaScript reserved words so user identifiers
+/// such as `class`, `default`, or `delete` never produce a JS syntax error.
+pub(crate) fn js_var(name: &str) -> String {
+    let s = name.replace('?', "$q");
+    if is_js_reserved(&s) {
+        format!("{s}$")
+    } else {
+        s
+    }
+}
+
+fn is_js_reserved(s: &str) -> bool {
+    matches!(
+        s,
+        "arguments"
+            | "await"
+            | "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "eval"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "implements"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "interface"
+            | "let"
+            | "new"
+            | "null"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "return"
+            | "static"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+    )
 }
 
 /// `t.id COLLATE BINARY ASC`, the tie-breaking last key of every order.

@@ -66,20 +66,20 @@ const RAW_HELPERS_JS: &str = r#"function __normBools(tableName, row) {
   return row;
 }
 function __srvHasTag(__host, tagTable, entityId) {
-  return __host.sql.get(`SELECT 1 AS ok FROM ${tagTable} WHERE entity_id = ?`, [idOf(entityId)]) !== null;
+  return __host.sql.get(`SELECT 1 AS ok FROM "${tagTable}" WHERE "entity_id" = ?`, [idOf(entityId)]) !== null;
 }
 function __srvGetComp(__host, compTable, compName, entityId) {
-  const row = __host.sql.get(`SELECT * FROM ${compTable} WHERE entity_id = ?`, [idOf(entityId)]);
+  const row = __host.sql.get(`SELECT * FROM "${compTable}" WHERE "entity_id" = ?`, [idOf(entityId)]);
   return __normBools(compName, row);
 }
 function __srvGetRow(__host, sqlTable, tableName, id) {
-  const row = __host.sql.get(`SELECT * FROM ${sqlTable} WHERE id = ?`, [idOf(id)]);
+  const row = __host.sql.get(`SELECT * FROM "${sqlTable}" WHERE "id" = ?`, [idOf(id)]);
   if (!row) return null;
   row.__noon_table = tableName;
   return __normBools(tableName, row);
 }
 function __srvAllRows(__host, sqlTable, tableName) {
-  return __host.sql.all(`SELECT * FROM ${sqlTable}`).map((row) => {
+  return __host.sql.all(`SELECT * FROM "${sqlTable}"`).map((row) => {
     row.__noon_table = tableName;
     return __normBools(tableName, row);
   });
@@ -350,7 +350,7 @@ impl<'a> JsEmitter<'a> {
             let mut names = vec!["__host".to_string()];
             for (pn, pt) in &params {
                 self.bind_var(pn, pt.clone());
-                names.push(pn.clone());
+                names.push(super::js::js_var(pn));
             }
             let b = self.nir_body(fid, FxCtx::Host, 2);
             self.pop_vars();
@@ -372,7 +372,7 @@ impl<'a> JsEmitter<'a> {
             let params: Vec<String> = func
                 .params
                 .iter()
-                .map(|p| func.locals[*p].name.clone())
+                .map(|p| super::js::js_var(&func.locals[*p].name))
                 .collect();
             let b = self.nir_fn_stmts(&func, FxCtx::Host, 2);
             body.push_str(&format!(
@@ -670,7 +670,8 @@ for (const line of lines.slice(1)) {
         if (k === "int") return BigInt(v);
         return v;
       });
-      db.prepare(`INSERT INTO ${t.name}(${cols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...vals);
+      const qCols = cols.map((c) => `"${c.replaceAll('"', '""')}"`);
+      db.prepare(`INSERT INTO "${t.name.replaceAll('"', '""')}"(${qCols.join(", ")}) VALUES (${cols.map(() => "?").join(", ")})`).run(...vals);
     }
   }
   const raw = {
@@ -685,10 +686,10 @@ for (const line of lines.slice(1)) {
     }
     return out;
   };
-  const rowsOf = (t) => db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all().map((r) => norm(t, r));
+  const rowsOf = (t) => db.prepare(`SELECT * FROM "${t.replaceAll('"', '""')}" ORDER BY rowid`).all().map((r) => norm(t, r));
   const viewers = rec.viewers.map((id) => {
     if (id === null) return null;
-    const u = db.prepare(`SELECT * FROM ${head.auth} WHERE id = ?`).get(id);
+    const u = db.prepare(`SELECT * FROM "${head.auth.replaceAll('"', '""')}" WHERE "id" = ?`).get(id);
     return { id, user: norm(head.auth, u) };
   });
   head.questions.forEach((q, qi) => {
