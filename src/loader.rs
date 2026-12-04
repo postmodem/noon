@@ -337,7 +337,7 @@ fn validate_require_path(raw: &str, span: Span) -> Result<Vec<&str>, Diagnostic>
                 .label("replace `\\` with `/`"),
         );
     }
-    if raw.len() >= 5 && raw[raw.len() - 5..].eq_ignore_ascii_case(".noon") {
+    if raw.len() >= 5 && raw.as_bytes()[raw.len() - 5..].eq_ignore_ascii_case(b".noon") {
         let stem = &raw[..raw.len() - 5];
         return Err(Diagnostic::new("omit `.noon` from `require` path", span)
             .label(format!("write `require \"{stem}\"`")));
@@ -564,4 +564,16 @@ fn path_to_posix(p: &Path) -> String {
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf8_require_path_does_not_panic() {
+        let span = Span::new(FileId(0), 0, 1);
+        assert!(validate_require_path("😀😀", span).is_err());
+        assert!(validate_require_path("foo.noon", span).is_err());
+    }
 }

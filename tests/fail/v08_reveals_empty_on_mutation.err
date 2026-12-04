@@ -1,0 +1,5 @@
+error: `reveals:` is only valid on a `server action`
+ --> tests/fail/v08_reveals_empty_on_mutation.noon:1:13
+  |
+1 | mutation Bad, reveals: []
+  |             ^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause

@@ -177,23 +177,31 @@ pub fn lex(file: FileId, text: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     Ok(filter_newlines(raw))
 }
 
+const MAX_INTERP_DEPTH: usize = 64;
+
 struct Scanner<'a> {
     file: FileId,
     text: &'a str,
     bytes: &'a [u8],
     base_offset: usize,
     pos: usize,
+    depth: usize,
     errors: Vec<Diagnostic>,
 }
 
 impl<'a> Scanner<'a> {
     fn new(file: FileId, text: &'a str, base_offset: usize) -> Scanner<'a> {
+        Scanner::with_depth(file, text, base_offset, 0)
+    }
+
+    fn with_depth(file: FileId, text: &'a str, base_offset: usize, depth: usize) -> Scanner<'a> {
         Scanner {
             file,
             text,
             bytes: text.as_bytes(),
             base_offset,
             pos: 0,
+            depth,
             errors: Vec::new(),
         }
     }
@@ -272,6 +280,8 @@ impl<'a> Scanner<'a> {
                     }
                     if self.pos + 1 < self.bytes.len() {
                         self.pos += 2;
+                    } else {
+                        self.pos = self.bytes.len();
                     }
                     self.errors.push(
                         Diagnostic::new(
@@ -875,11 +885,12 @@ impl<'a> Scanner<'a> {
                             self.pos += 1;
                             lit.push('#');
                         }
-                        Some(other) => {
-                            self.pos += 1;
+                        Some(_) => {
+                            let ch = self.text[self.pos..].chars().next().unwrap();
+                            self.pos += ch.len_utf8();
                             self.errors.push(
                                 Diagnostic::new(
-                                    format!("unknown escape sequence `\\{}`", other as char),
+                                    format!("unknown escape sequence `\\{ch}`"),
                                     self.span(esc_start, self.pos),
                                 )
                                 .label(
@@ -903,44 +914,68 @@ impl<'a> Scanner<'a> {
                     let open_interp = self.pos;
                     self.pos += 2; // consume '#{'
                     let expr_start = self.pos;
-                    let mut depth = 1usize;
-                    let mut in_nested_str = false;
+                    #[derive(Clone, Copy)]
+                    enum InterpMode {
+                        Code(usize),
+                        Str,
+                    }
+                    let mut modes = vec![InterpMode::Code(1)];
                     while let Some(c) = self.peek() {
-                        if in_nested_str {
-                            if c == b'\\' {
-                                self.pos += 2;
-                                continue;
+                        match modes.last_mut() {
+                            Some(InterpMode::Str) => {
+                                if c == b'\\' {
+                                    self.pos += 1;
+                                    if self.pos < self.bytes.len() {
+                                        let ch = self.text[self.pos..].chars().next().unwrap();
+                                        self.pos += ch.len_utf8();
+                                    }
+                                    continue;
+                                }
+                                if c == b'#' && self.peek_at(1) == Some(b'{') {
+                                    modes.push(InterpMode::Code(1));
+                                    self.pos += 2;
+                                    continue;
+                                }
+                                if c == b'"' {
+                                    modes.pop();
+                                    self.pos += 1;
+                                    continue;
+                                }
+                                if c == b'\n' {
+                                    break;
+                                }
+                                let ch = self.text[self.pos..].chars().next().unwrap();
+                                self.pos += ch.len_utf8();
                             }
-                            if c == b'"' {
-                                in_nested_str = false;
-                            }
-                            if c == b'\n' {
-                                break;
-                            }
-                            self.pos += 1;
-                        } else {
-                            match c {
+                            Some(InterpMode::Code(depth)) => match c {
                                 b'"' => {
-                                    in_nested_str = true;
+                                    modes.push(InterpMode::Str);
                                     self.pos += 1;
                                 }
                                 b'{' => {
-                                    depth += 1;
+                                    *depth += 1;
                                     self.pos += 1;
                                 }
                                 b'}' => {
-                                    depth -= 1;
-                                    if depth == 0 {
-                                        break;
+                                    *depth -= 1;
+                                    if *depth == 0 {
+                                        modes.pop();
+                                        if modes.is_empty() {
+                                            break;
+                                        }
                                     }
                                     self.pos += 1;
                                 }
                                 b'\n' => break,
-                                _ => self.pos += 1,
-                            }
+                                _ => {
+                                    let ch = self.text[self.pos..].chars().next().unwrap();
+                                    self.pos += ch.len_utf8();
+                                }
+                            },
+                            None => break,
                         }
                     }
-                    if depth != 0 || self.peek() != Some(b'}') {
+                    if !modes.is_empty() || self.peek() != Some(b'}') {
                         self.errors.push(
                             Diagnostic::new(
                                 "unclosed `#{` in string interpolation",
@@ -954,8 +989,23 @@ impl<'a> Scanner<'a> {
                     let close_brace = self.pos;
                     self.pos += 1; // consume '}'
 
+                    if self.depth >= MAX_INTERP_DEPTH {
+                        self.errors.push(
+                            Diagnostic::new(
+                                "string interpolation nesting exceeds maximum depth",
+                                self.span(open_interp, close_brace + 1),
+                            )
+                            .label("simplify or extract nested string interpolations"),
+                        );
+                        return None;
+                    }
                     let sub_text = &self.text[expr_start..expr_end];
-                    let mut sub = Scanner::new(self.file, sub_text, self.base_offset + expr_start);
+                    let mut sub = Scanner::with_depth(
+                        self.file,
+                        sub_text,
+                        self.base_offset + expr_start,
+                        self.depth + 1,
+                    );
                     let mut sub_tokens = sub.scan_all();
                     self.errors.extend(sub.errors);
                     // Replace trailing Eof with InterpEnd at the closing brace.
@@ -1104,6 +1154,15 @@ fn starts_prefix_if_after(kind: &TokenKind) -> bool {
 }
 
 fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
+    let mut next_non_nl: Vec<Option<usize>> = vec![None; raw.len()];
+    let mut next_idx: Option<usize> = None;
+    for i in (0..raw.len()).rev() {
+        next_non_nl[i] = next_idx;
+        if raw[i].kind != TokenKind::Newline {
+            next_idx = Some(i);
+        }
+    }
+
     let mut out = Vec::with_capacity(raw.len());
     let mut stack: Vec<Delim> = Vec::new();
     let mut prev_meaningful: Option<TokenKind> = None;
@@ -1117,10 +1176,7 @@ fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
             let inside_group = matches!(stack.last(), Some(Delim::Paren | Delim::Bracket));
             let after_cont =
                 !prev_was_type_close && prev_meaningful.as_ref().is_some_and(continues_after);
-            let next_meaningful = raw[i + 1..]
-                .iter()
-                .find(|t| t.kind != TokenKind::Newline)
-                .map(|t| &t.kind);
+            let next_meaningful = next_non_nl[i].map(|j| &raw[j].kind);
             let before_cont = matches!(
                 next_meaningful,
                 Some(
@@ -1294,5 +1350,25 @@ mod tests {
         let ks = kinds(src);
         let nl_count = ks.iter().filter(|k| **k == TokenKind::Newline).count();
         assert_eq!(nl_count, 1, "tokens: {ks:?}");
+    }
+
+    #[test]
+    fn utf8_error_inputs_and_nested_interpolation_do_not_panic() {
+        assert!(lex(FileId(0), "\"\\é\"").is_err());
+        assert!(lex(FileId(0), "/*é").is_err());
+        assert!(lex(FileId(0), "\"#{\"\\é\"").is_err());
+        assert!(lex(FileId(0), "\"#{\"\\").is_err());
+
+        // Nested string interpolation parses cleanly.
+        let nested = lex(FileId(0), "\"#{\"#{\"hi\"}\"}\"").expect("nested interp");
+        assert!(matches!(nested[0].kind, TokenKind::Str(_)));
+
+        // Excessive interpolation nesting returns a diagnostic rather than overflowing.
+        let deep = format!(
+            "{}\"x\"{}",
+            "\"#{".repeat(MAX_INTERP_DEPTH + 4),
+            "}\"".repeat(MAX_INTERP_DEPTH + 4)
+        );
+        assert!(lex(FileId(0), &deep).is_err());
     }
 }

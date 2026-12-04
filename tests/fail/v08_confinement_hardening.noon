@@ -1,0 +1,129 @@
+synced entity User
+  handle: String
+  server password_hash: String = ""
+  server banned: Bool = false
+  server locked: Bool = false
+  server secret: String = ""
+  server audit_ref: Option<Id<Audit>> = None
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+auth User
+
+server entity Audit
+  note: String
+end
+
+synced entity Post
+  title: String
+end
+
+policy Post
+  allow Action::Read, for: Public
+end
+
+def pick(first: String, second: String) -> String
+  second
+end
+
+def ping(n: Int, a: String, b: String) -> String
+  if n <= 0
+    a
+  else
+    pong(n - 1, b, a)
+  end
+end
+
+def pong(n: Int, x: String, y: String) -> String
+  if n <= 0
+    x
+  else
+    ping(n - 1, y, x)
+  end
+end
+
+# 1. Server table `.get(id)` existence check leaks Audit (even with User.audit_ref revealed).
+server action AuditExists(u: User) -> Bool, reveals: [User.audit_ref]
+  case u.audit_ref
+  when Some(aid)
+    case Audit.get(aid)
+    when Some(_) then true
+    when None then false
+    end
+  when None then false
+  end
+end
+
+policy AuditExists
+  allow Action::Call, for: Public
+end
+
+# 2. Named arguments swapped in `def` call must still track `second`.
+server action NamedDefSwap(u: User) -> String
+  pick(second: u.secret, first: "ok")
+end
+
+policy NamedDefSwap
+  allow Action::Call, for: Public
+end
+
+# 3. Named arguments swapped in `Password.verify` must still sink `plaintext`.
+server action NamedVerifySwap(u: User) -> Bool
+  Password.verify(hash: Some(u.password_hash), plaintext: u.secret)
+end
+
+policy NamedVerifySwap
+  allow Action::Call, for: Public
+end
+
+# 4. Implicit control-flow taint on `Password.verify` hash argument (Q3).
+server action ImplicitVerifyHash(u: User, guess: String) -> Bool
+  h = u.locked ? Some(u.password_hash) : None
+  Password.verify(guess, h)
+end
+
+policy ImplicitVerifyHash
+  allow Action::Call, for: Public
+end
+
+# 5. Short-circuit `&&` implicit flow into a synced write.
+server action ShortCircuitWrite(u: User, p: Post) -> Unit
+  _ok = u.banned && (if true
+    p.update(title: "flagged")
+    true
+  else
+    false
+  end)
+end
+
+policy ShortCircuitWrite
+  allow Action::Call, for: Public
+end
+
+# 6. Mutual recursion (`ping` <-> `pong`) must not poison memo with bottom.
+server action MutualRecLeak(u: User) -> String
+  ping(2, "ok", u.secret)
+end
+
+policy MutualRecLeak
+  allow Action::Call, for: Public
+end
+
+# 7. `MethodBlock` short-circuit (`any?`) implicit flow into a synced write.
+server action AnyShortCircuitWrite(u: User, p: Post, xs: [Int]) -> Unit
+  _ok = xs.any? do |x|
+    if true
+      p.update(title: x.to_s)
+      u.banned
+    else
+      false
+    end
+  end
+end
+
+policy AnyShortCircuitWrite
+  allow Action::Call, for: Public
+end

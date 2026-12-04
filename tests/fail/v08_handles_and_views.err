@@ -1,0 +1,83 @@
+error: invalid font family name `Inter"; background: url(x)` in `theme` `font` stack
+ --> tests/fail/v08_handles_and_views.noon:3:11
+  |
+3 |     body: "Inter\"; background: url(x)", Font::SansSerif
+  |           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ font family names must be non-empty and cannot contain control characters or CSS syntax characters (`"`, `\`, `;`, `{`, `}`)
+
+error: conditional style property `then` branch must be a single value expression
+ --> tests/fail/v08_handles_and_views.noon:9:3
+  |
+9 |   else
+  |   ^^^^ provide a single style value in each branch
+
+error: unknown style property `color`
+ --> tests/fail/v08_handles_and_views.noon:8:3
+  |
+8 |   color: if on
+  |   ^^^^^ check the supported style property set in `docs/language.md`
+
+error: `a` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_handles_and_views.noon:46:9
+   |
+46 |   _s1 = a.name
+   |         ^^^^^^ fetch the row in a `derive` with `User.get!(a.id)`
+
+error: `b` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_handles_and_views.noon:52:9
+   |
+52 |   _s2 = b.name
+   |         ^^^^^^ fetch the row in a `derive` with `User.get!(b.id)`
+
+error: `the reference` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_handles_and_views.noon:55:9
+   |
+55 |   _s3 = xs[0].name
+   |         ^^^^^^^^^^ fetch the row in a `derive` with `User.get!(the reference.id)`
+
+error: `h.u` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_handles_and_views.noon:58:9
+   |
+58 |   _s4 = h.u.name
+   |         ^^^^^^^^ fetch the row in a `derive` with `User.get!(h.u.id)`
+
+error: cannot pass row reference `n.owner` to `read_user_name`: only its `id` can be read
+  --> tests/fail/v08_handles_and_views.noon:60:18
+   |
+60 |   read_user_name(n.owner)
+   |                  ^^^^^^^ pass `n.owner.id` or fetch the row in a `derive` with `User.get!(n.owner.id)`
+
+error: `Label` cannot be nested inside `Label`
+  --> tests/fail/v08_handles_and_views.noon:89:7
+   |
+89 |       Label do
+   |       ^^^^^ place labels as siblings instead of nesting them
+
+error: `while` loops are not allowed in `view` bodies
+  --> tests/fail/v08_handles_and_views.noon:94:5
+   |
+94 |     while false
+   |     ^^^^^^^^^^^ use `.each` or `every` to render repeated elements
+
+error: cannot pass row reference `n.owner` to `UserBadge`: only its `id` can be read
+   --> tests/fail/v08_handles_and_views.noon:107:17
+    |
+107 |       UserBadge(n.owner)
+    |                 ^^^^^^^ pass `n.owner.id` or fetch the row in a `derive` with `User.get!(n.owner.id)`
+
+error: child view `ParaChild` renders `P` inside `P`
+  --> tests/fail/v08_handles_and_views.noon:99:7
+   |
+99 |       ParaChild
+   |       ^^^^^^^^^ use `Span` inside `P` or move the child view outside `P`
+
+error: child view `BtnChild` renders an interactive element inside `Button` or `Link`
+   --> tests/fail/v08_handles_and_views.noon:102:7
+    |
+102 |       BtnChild
+    |       ^^^^^^^^ move interactive controls outside the enclosing `Button` or `Link`
+
+error: child view `QueryChild` runs a query, relational derive, or `every` inside `.each` or `every`
+   --> tests/fail/v08_handles_and_views.noon:106:7
+    |
+106 |       QueryChild
+    |       ^^^^^^^^^^ hoist queries and relational derives outside `.each`/`every` to prevent N+1 queries

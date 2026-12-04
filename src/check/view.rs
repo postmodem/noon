@@ -306,6 +306,13 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 }
             }
         }
+        StmtKind::While { .. } => {
+            checker.error(
+                "`while` loops are not allowed in `view` bodies",
+                stmt.span,
+                Some("use `.each` or `every` to render repeated elements"),
+            );
+        }
         StmtKind::Spawn { .. }
         | StmtKind::Update { .. }
         | StmtKind::Despawn { .. }
@@ -675,6 +682,7 @@ fn check_child_view_call(
         return;
     }
     checker.check_call_args_against(&vname, &expected, &regular_args, span);
+    checker.check_no_handle_args(&vname, &regular_args);
 }
 
 fn check_element(
@@ -716,6 +724,13 @@ fn check_element(
             "`Form` cannot be nested inside `Form`",
             name.span,
             Some("place forms as siblings"),
+        );
+    }
+    if el == "Label" && ancestors.in_label {
+        checker.error(
+            "`Label` cannot be nested inside `Label`",
+            name.span,
+            Some("place labels as siblings instead of nesting them"),
         );
     }
     if is_interactive(el) && ancestors.in_interactive {
@@ -1367,4 +1382,259 @@ fn is_block_or_layout(name: &str) -> bool {
             | "Grid"
             | "Box"
     )
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ViewSummary {
+    has_p: bool,
+    has_block: bool,
+    has_form: bool,
+    has_label: bool,
+    has_interactive: bool,
+    has_n_plus_one: bool,
+}
+
+impl ViewSummary {
+    fn merge(&mut self, other: ViewSummary) -> bool {
+        let before = *self;
+        self.has_p |= other.has_p;
+        self.has_block |= other.has_block;
+        self.has_form |= other.has_form;
+        self.has_label |= other.has_label;
+        self.has_interactive |= other.has_interactive;
+        self.has_n_plus_one |= other.has_n_plus_one;
+        *self != before
+    }
+}
+
+struct ChildCallSite {
+    target_idx: usize,
+    span: Span,
+    in_p: bool,
+    in_span: bool,
+    in_form: bool,
+    in_label: bool,
+    in_interactive: bool,
+    in_each: bool,
+}
+
+fn scan_view_block(
+    tir: &TirProgram,
+    block: &ast::Block,
+    anc: &ViewAncestors,
+    summary: &mut ViewSummary,
+    calls: &mut Vec<ChildCallSite>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Element { name, body, .. } => {
+                let el = name.name.as_str();
+                if el == "P" {
+                    summary.has_p = true;
+                }
+                if is_block_or_layout(el) {
+                    summary.has_block = true;
+                }
+                if el == "Form" {
+                    summary.has_form = true;
+                }
+                if el == "Label" {
+                    summary.has_label = true;
+                }
+                if is_interactive(el) {
+                    summary.has_interactive = true;
+                }
+                if let Some(b) = body {
+                    let mut next = anc.clone();
+                    if el == "P" {
+                        next.in_p = true;
+                    }
+                    if el == "Span" {
+                        next.in_span = true;
+                    }
+                    if el == "Form" {
+                        next.in_form = true;
+                    }
+                    if el == "Label" {
+                        next.in_label = true;
+                    }
+                    if matches!(el, "Button" | "Link") {
+                        next.in_interactive = true;
+                    }
+                    scan_view_block(tir, b, &next, summary, calls);
+                }
+            }
+            StmtKind::Each { body, .. } => {
+                let mut next = anc.clone();
+                next.each_depth += 1;
+                scan_view_block(tir, body, &next, summary, calls);
+            }
+            StmtKind::Every { body, .. } => {
+                summary.has_n_plus_one = true;
+                let mut next = anc.clone();
+                next.each_depth += 1;
+                scan_view_block(tir, body, &next, summary, calls);
+            }
+            StmtKind::Expr(expr) => match &expr.kind {
+                ExprKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    scan_view_block(tir, then_block, anc, summary, calls);
+                    if let Some(eb) = else_block {
+                        scan_view_block(tir, eb, anc, summary, calls);
+                    }
+                }
+                ExprKind::Case {
+                    arms, else_block, ..
+                } => {
+                    for arm in arms {
+                        scan_view_block(tir, &arm.body, anc, summary, calls);
+                    }
+                    if let Some(eb) = else_block {
+                        scan_view_block(tir, eb, anc, summary, calls);
+                    }
+                }
+                ExprKind::TypeRef(vname) => {
+                    if let Some(&target_idx) = tir.view_by_name.get(vname) {
+                        calls.push(ChildCallSite {
+                            target_idx,
+                            span: expr.span,
+                            in_p: anc.in_p,
+                            in_span: anc.in_span,
+                            in_form: anc.in_form,
+                            in_label: anc.in_label,
+                            in_interactive: anc.in_interactive,
+                            in_each: anc.each_depth > 0,
+                        });
+                    }
+                }
+                ExprKind::Call { callee, .. } => {
+                    if let ExprKind::TypeRef(vname) = &callee.kind
+                        && let Some(&target_idx) = tir.view_by_name.get(vname)
+                    {
+                        calls.push(ChildCallSite {
+                            target_idx,
+                            span: expr.span,
+                            in_p: anc.in_p,
+                            in_span: anc.in_span,
+                            in_form: anc.in_form,
+                            in_label: anc.in_label,
+                            in_interactive: anc.in_interactive,
+                            in_each: anc.each_depth > 0,
+                        });
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Propagates HTML5 nesting and N+1 checks across child view calls.
+pub(crate) fn check_child_view_nesting(
+    tir: &TirProgram,
+    items: &[ast::Item],
+    errors: &mut Vec<Diagnostic>,
+) {
+    let n = tir.views.len();
+    if n == 0 {
+        return;
+    }
+    let mut summaries = vec![ViewSummary::default(); n];
+    let mut all_calls: Vec<ChildCallSite> = Vec::new();
+    for item in items {
+        if let ast::ItemKind::View(v) = &item.kind
+            && let Some(&idx) = tir.view_by_name.get(&v.name.name)
+        {
+            let mut sum = ViewSummary {
+                has_n_plus_one: !tir.views[idx].called_queries.is_empty()
+                    || tir.views[idx]
+                        .called_derives
+                        .iter()
+                        .any(|&d| tir.derives[d].kind == crate::tir::DeriveKind::Relational),
+                ..ViewSummary::default()
+            };
+            let anc = ViewAncestors::default();
+            scan_view_block(tir, &v.body, &anc, &mut sum, &mut all_calls);
+            summaries[idx] = sum;
+        }
+    }
+    // Fixed-point propagation across `called_views`.
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            for &callee in &tir.views[i].called_views {
+                let sub = summaries[callee];
+                if summaries[i].merge(sub) {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for call in all_calls {
+        let s = summaries[call.target_idx];
+        let vname = &tir.views[call.target_idx].name;
+        if call.in_p && s.has_p {
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` renders `P` inside `P`"),
+                    call.span,
+                )
+                .label("use `Span` inside `P` or move the child view outside `P`"),
+            );
+        } else if (call.in_p || call.in_span) && s.has_block {
+            let parent = if call.in_p { "P" } else { "Span" };
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` renders a block element inside `{parent}`"),
+                    call.span,
+                )
+                .label(
+                    "move the child view into a container such as `Column`, `Row`, or `Section`",
+                ),
+            );
+        }
+        if call.in_form && s.has_form {
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` renders `Form` inside `Form`"),
+                    call.span,
+                )
+                .label("place forms as siblings"),
+            );
+        }
+        if call.in_label && s.has_label {
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` renders `Label` inside `Label`"),
+                    call.span,
+                )
+                .label("place labels as siblings instead of nesting them"),
+            );
+        }
+        if call.in_interactive && s.has_interactive {
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` renders an interactive element inside `Button` or `Link`"),
+                    call.span,
+                )
+                .label("move interactive controls outside the enclosing `Button` or `Link`"),
+            );
+        }
+        if call.in_each && s.has_n_plus_one {
+            errors.push(
+                Diagnostic::new(
+                    format!("child view `{vname}` runs a query, relational derive, or `every` inside `.each` or `every`"),
+                    call.span,
+                )
+                .label("hoist queries and relational derives outside `.each`/`every` to prevent N+1 queries"),
+            );
+        }
+    }
 }

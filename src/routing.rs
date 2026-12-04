@@ -579,9 +579,10 @@ pub fn writes_of(tir: &TirProgram, func: &Function) -> Vec<Write> {
             });
             if *kind == WriteKind::Delete {
                 let mut stack = vec![*table];
+                let mut visited = BTreeSet::from([*table]);
                 while let Some(t) = stack.pop() {
                     for (child, _) in crate::emit::cascade_children(tir, t) {
-                        if !stack.contains(&child) && child != *table {
+                        if visited.insert(child) {
                             out.push(Write {
                                 table: child,
                                 kind: WriteKind::Delete,
@@ -683,15 +684,22 @@ fn changes_rows(
     if w.kind != WriteKind::Update {
         return true;
     }
-    let server: Vec<&str> = tir
-        .table_columns(s.table)
+    let cols = tir.table_columns(s.table);
+    let server: Vec<&str> = cols
         .iter()
         .filter(|c| c.modifier == ColumnModifier::Server)
         .map(|c| c.name.as_str())
         .collect();
-    w.cols
+    if w.cols
         .iter()
         .any(|c| !server.contains(&c.as_str()) && relevant.is_none_or(|r| r.contains(c)))
+    {
+        return true;
+    }
+    // Every `UPDATE` also refreshes `stamped` columns on the table.
+    cols.iter().any(|c| {
+        c.modifier == ColumnModifier::Stamped && relevant.is_none_or(|r| r.contains(&c.name))
+    })
 }
 
 /// The instance key of slice `s` on the route instance, as JavaScript over
@@ -896,5 +904,104 @@ mod tests {
         assert_eq!(got, vec![eff(2, Some("d"), "update")]);
         let got = route(&nir, &tir, &r, b, None, Vec::new());
         assert_eq!(got, vec![eff(3, Some("d"), "requery")]);
+    }
+
+    #[test]
+    fn v08_cyclic_cascade_terminates_and_stamped_server_update_routes() {
+        let src = r#"
+synced entity A
+  title: String
+  stamped updated_at: Instant
+  server secret: String = ""
+end
+
+policy A
+  allow Action::Read, Action::Update, Action::Delete, for: Public
+end
+
+synced entity B
+  a_ref: A
+  c_ref: C
+end
+
+policy B
+  allow Action::Read, Action::Delete, for: Public
+end
+
+synced entity C
+  b_ref: B
+end
+
+policy C
+  allow Action::Read, Action::Delete, for: Public
+end
+
+derive AllA
+  A.all
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  as_ = AllA
+  Main do
+    as_.each do |a|
+      P(a.title)
+      case a.updated_at
+      when Stamped::Confirmed(t) then P(t.to_s)
+      when Stamped::Pending then P("...")
+      end
+    end
+  end
+end
+
+mutation DropA(a: A)
+  a.despawn
+end
+
+server action TouchSecret(a: A) -> Unit
+  a.update(secret: "x")
+end
+
+policy TouchSecret
+  allow Action::Call, for: Public
+end
+"#;
+        let prog = crate::parser::parse(crate::source::FileId(0), src).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("check: {e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("lower: {e:?}"));
+        let rir = crate::rir::build(&tir);
+
+        // Cyclic cascade A -> B -> C -> B must terminate cleanly in `writes_of`.
+        let drop_fn = nir
+            .functions
+            .iter()
+            .find(|f| matches!(f.origin, crate::nir::FnOrigin::Mutation(0)))
+            .expect("DropA");
+        let ws = writes_of(&tir, drop_fn);
+        assert!(ws.iter().any(|w| w.table == TableRef::Entity(1)));
+        assert!(ws.iter().any(|w| w.table == TableRef::Entity(2)));
+
+        // Updating only a `server` column on `A` still refreshes `stamped updated_at`,
+        // so `changes_rows` must return true for Home's `A` slice.
+        let touch_fn = nir
+            .functions
+            .iter()
+            .find(|f| matches!(f.origin, crate::nir::FnOrigin::ServerAction(0)))
+            .expect("TouchSecret");
+        let touch_ws = writes_of(&tir, touch_fn);
+        let slice = &rir.routes[0].slices[0];
+        assert!(
+            changes_rows(&tir, slice, &touch_ws[0], None),
+            "server-only update on a stamped table must be detected by changes_rows"
+        );
     }
 }

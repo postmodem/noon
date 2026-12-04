@@ -244,16 +244,17 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     }
 
     /// Whether an already checked expression is a reference column value (or
-    /// `Some` of one, or a local bound to one): a row handle whose only
-    /// readable member is `id`.
+    /// container/branch carrying one): a row handle whose only readable member
+    /// is `id`.
     fn is_handle(&self, e: &Expr) -> bool {
+        if self.handle_spans.contains(&e.span) {
+            return true;
+        }
         match &e.kind {
-            ExprKind::Field { .. } => self.handle_spans.contains(&e.span),
             ExprKind::Var(name) => self.lookup_any(name).is_some_and(|(_, b)| b.handle),
             ExprKind::Call { callee, args, .. } => {
-                matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Some")
-                    && args.len() == 1
-                    && self.is_handle(&args[0].value)
+                matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Some" || n == "Ok" || n == "Err" || self.tir.struct_by_name.contains_key(n))
+                    && args.iter().any(|a| self.is_handle(&a.value))
             }
             ExprKind::Ternary {
                 then_expr,
@@ -261,6 +262,44 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 ..
             } => self.is_handle(then_expr) || self.is_handle(else_expr),
             _ => false,
+        }
+    }
+
+    /// Whether a checked block yields a handle (must be called before popping
+    /// the block's scope).
+    fn block_is_handle(&self, b: &ast::Block) -> bool {
+        matches!(
+            b.stmts.last().map(|s| &s.kind),
+            Some(ast::StmtKind::Expr(e)) if self.is_handle(e)
+        )
+    }
+
+    /// Rejects passing a row handle to a callable that expects a full row
+    /// (`def`, `client def`, `view`, `derive`, `query`).
+    pub(super) fn check_no_handle_args(&mut self, callee_name: &str, args: &[CallArg]) {
+        for arg in args {
+            if self.is_handle(&arg.value) {
+                let path = expr_path(&arg.value).unwrap_or_else(|| "the reference".to_string());
+                let table = self
+                    .handle_table(&arg.value)
+                    .unwrap_or_else(|| "Table".to_string());
+                let hint = if self.kind.allows_relational_chains() {
+                    format!(
+                        "fetch the row first with `{table}.get!({path}.id)` or pass `{path}.id`"
+                    )
+                } else {
+                    format!(
+                        "pass `{path}.id` or fetch the row in a `derive` with `{table}.get!({path}.id)`"
+                    )
+                };
+                self.error(
+                    format!(
+                        "cannot pass row reference `{path}` to `{callee_name}`: only its `id` can be read"
+                    ),
+                    arg.value.span,
+                    Some(&hint),
+                );
+            }
         }
     }
 
@@ -317,20 +356,33 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     /// The table name a row handle refers to, from the recorded type of its
     /// expression.
     fn handle_table(&self, e: &Expr) -> Option<String> {
-        let name = match &e.kind {
+        match &e.kind {
             ExprKind::Var(name) => match &self.lookup_any(name)?.1.ty {
-                Ty::Entity(i) => self.tir.entities[*i].name.clone(),
-                Ty::Scope(i) => self.tir.scopes[*i].name.clone(),
-                Ty::Option(inner) => match inner.as_ref() {
-                    Ty::Entity(i) => self.tir.entities[*i].name.clone(),
-                    Ty::Scope(i) => self.tir.scopes[*i].name.clone(),
-                    _ => return None,
+                Ty::Entity(i) => Some(self.tir.entities[*i].name.clone()),
+                Ty::Scope(i) => Some(self.tir.scopes[*i].name.clone()),
+                Ty::Option(inner) | Ty::List(inner) => match inner.as_ref() {
+                    Ty::Entity(i) => Some(self.tir.entities[*i].name.clone()),
+                    Ty::Scope(i) => Some(self.tir.scopes[*i].name.clone()),
+                    _ => None,
                 },
-                _ => return None,
+                _ => None,
             },
-            _ => return self.handle_types.get(&e.span).cloned(),
-        };
-        Some(name)
+            _ => {
+                if let Some(t) = self.handle_types.get(&e.span) {
+                    return Some(t.clone());
+                }
+                let ty = self.tir.expr_types.get(&e.span)?;
+                let base = match ty {
+                    Ty::Option(inner) | Ty::List(inner) => inner.as_ref(),
+                    other => other,
+                };
+                match base {
+                    Ty::Entity(i) => Some(self.tir.entities[*i].name.clone()),
+                    Ty::Scope(i) => Some(self.tir.scopes[*i].name.clone()),
+                    _ => None,
+                }
+            }
+        }
     }
 
     pub fn record_direct_table_read(&mut self, tref: TableRef) {
@@ -2775,6 +2827,36 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     pub fn check_expr(&mut self, expr: &Expr, expected: Option<&Ty>) -> Ty {
         let ty = self.check_expr_kind(expr, expected);
         self.tir.expr_types.insert(expr.span, ty.clone());
+        let propagated_handle = match &expr.kind {
+            ExprKind::List(xs) | ExprKind::Tuple(xs) => xs.iter().any(|x| self.is_handle(x)),
+            ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| self.is_handle(x)),
+            ExprKind::EnumVariant { args, .. } => args.iter().any(|a| self.is_handle(&a.value)),
+            ExprKind::Call { callee, args, .. } => {
+                matches!(
+                    &callee.kind,
+                    ExprKind::TypeRef(n)
+                        if n == "Some"
+                            || n == "Ok"
+                            || n == "Err"
+                            || self.tir.struct_by_name.contains_key(n)
+                ) && args.iter().any(|a| self.is_handle(&a.value))
+            }
+            ExprKind::Index { target, .. } => self.is_handle(target),
+            ExprKind::Field { target, field } => field.name != "id" && self.is_handle(target),
+            ExprKind::MethodCall { target, method, .. } => {
+                matches!(method.name.as_str(), "first" | "last" | "get" | "values")
+                    && self.is_handle(target)
+            }
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self.is_handle(then_expr) || self.is_handle(else_expr),
+            _ => false,
+        };
+        if propagated_handle {
+            self.handle_spans.insert(expr.span);
+        }
         ty
     }
 
@@ -4045,6 +4127,19 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         if self.tir.auth_user.map(TableRef::Entity) == Some(tref) {
             self.tir.auth_read_columns.insert(col.name.clone());
         }
+        if self.tir.table_visibility(tref) == Visibility::ServerOnly
+            && !self.kind.allows_server_reads()
+        {
+            self.error(
+                format!(
+                    "cannot read column `{}.{}` of `server` table `{table_name}` in this context",
+                    table_name, col.name
+                ),
+                field.span,
+                Some("`server` tables cannot be read outside `policy`, `predicate`, `server action`, or `seed`"),
+            );
+            return Ty::Error;
+        }
         match col.modifier {
             ast::ColumnModifier::Server if !self.kind.allows_server_reads() => {
                 self.error(
@@ -5241,6 +5336,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         return ret;
                     }
                     self.check_call_args_against(name, &params, args, span);
+                    self.check_no_handle_args(name, args);
                     return ret;
                 }
 
@@ -5438,6 +5534,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         return ret;
                     }
                     self.check_call_args_against(name, &params, args, span);
+                    self.check_no_handle_args(name, args);
                     return ret;
                 }
 
@@ -5461,6 +5558,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         return ret;
                     }
                     self.check_call_args_against(name, &params, args, span);
+                    self.check_no_handle_args(name, args);
                     return ret;
                 }
 
@@ -7213,6 +7311,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
         self.push_scope();
         let t_ty = self.check_block(then_block, expected);
+        let then_h = self.block_is_handle(then_block);
         self.pop_scope();
 
         if let Some(eb) = else_block {
@@ -7225,7 +7324,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     Some(&t_ty)
                 }),
             );
+            let else_h = self.block_is_handle(eb);
             self.pop_scope();
+            if then_h || else_h {
+                self.handle_spans.insert(span);
+            }
             if t_ty.is_error() || t_ty == Ty::Never {
                 e_ty
             } else if e_ty == Ty::Never || e_ty.is_error() || t_ty == e_ty {
@@ -7274,6 +7377,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let subj_handle = self.is_handle(subject);
         let mut arm_ty: Option<Ty> = expected.cloned();
         let mut all_never = !arms.is_empty();
+        let mut any_handle = false;
 
         for arm in arms {
             self.push_scope();
@@ -7281,7 +7385,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 let bindings = self.check_pattern(pat, &subj_ty, &mut tracker);
                 if arm.patterns.len() == 1 {
                     for (bname, bty, bspan) in bindings {
-                        let handle = subj_handle && matches!(bty, Ty::Entity(_) | Ty::Scope(_));
+                        let handle = subj_handle
+                            && !matches!(
+                                bty,
+                                Ty::Int
+                                    | Ty::Float
+                                    | Ty::Bool
+                                    | Ty::String
+                                    | Ty::Instant
+                                    | Ty::OrderKey
+                                    | Ty::Id(_)
+                                    | Ty::Unit
+                            );
                         self.bind_pattern_var(bname.clone(), bty, bspan);
                         if handle && let Some(b) = self.lookup_mut(&bname) {
                             b.handle = true;
@@ -7296,6 +7411,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
             }
             let ty = self.check_block(&arm.body, arm_ty.as_ref());
+            if self.block_is_handle(&arm.body) {
+                any_handle = true;
+            }
             self.pop_scope();
             if ty != Ty::Never {
                 all_never = false;
@@ -7326,6 +7444,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             self.push_scope();
             let ty = self.check_block(eb, arm_ty.as_ref());
+            if self.block_is_handle(eb) {
+                any_handle = true;
+            }
             self.pop_scope();
             if ty != Ty::Never {
                 all_never = false;
@@ -7354,6 +7475,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             ex
         };
 
+        if any_handle {
+            self.handle_spans.insert(span);
+        }
         if all_never && is_exhaustive {
             Ty::Never
         } else {

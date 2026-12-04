@@ -296,7 +296,8 @@ impl<'t> Flow<'t> {
     {
         self.loop_taints.push(Label::default());
         let entry = self.env.clone();
-        for _ in 0..64 {
+        let mut converged = false;
+        for _ in 0..256 {
             let before_env = self.env.clone();
             let before_taint = self.loop_taints.last().cloned().unwrap_or_default();
             let c = bound(self);
@@ -310,8 +311,30 @@ impl<'t> Flow<'t> {
             self.env = merged;
             let taint = self.loop_taints.last().cloned().unwrap_or_default();
             if self.env == before_env && taint == before_taint {
+                converged = true;
                 break;
             }
+        }
+        if !converged {
+            // Conservatively widen all locals in scope with every label seen so
+            // far and the current control context, then run one final pass so
+            // sinks observe the widened labels.
+            let mut wide = self.pc_eff().implicit();
+            for scope in &self.env {
+                for l in scope.values() {
+                    wide.join(l);
+                }
+            }
+            for scope in &mut self.env {
+                for l in scope.values_mut() {
+                    l.join(&wide);
+                }
+            }
+            let c = bound(self);
+            let saved_pc = self.pc.clone();
+            self.pc.join(&c.implicit());
+            body(self, &c);
+            self.pc = saved_pc;
         }
         self.loop_taints.pop();
     }
@@ -619,10 +642,18 @@ impl<'t> Flow<'t> {
                 Label::default()
             }
             ExprKind::Unary { expr, .. } => self.expr(expr),
-            ExprKind::Binary { left, right, .. } => {
+            ExprKind::Binary {
+                op, left, right, ..
+            } => {
                 let l = self.expr(left);
-                let r = self.expr(right);
-                l.joined(&r)
+                if matches!(op, ast::BinaryOp::And | ast::BinaryOp::Or) {
+                    let (r, env) = self.branch(&l, |f| f.expr(right));
+                    join_env(&mut self.env, &env);
+                    l.joined(&r)
+                } else {
+                    let r = self.expr(right);
+                    l.joined(&r)
+                }
             }
             ExprKind::Field { target, field } => self.field(e, target, field),
             ExprKind::MethodCall {
@@ -642,23 +673,34 @@ impl<'t> Flow<'t> {
                 let mut l = self.expr(target);
                 let a = self.args(args);
                 l.join(&a);
-                let saved_pc = self.pc.clone();
-                self.pc.join(&l.implicit());
-                self.env.push(HashMap::new());
-                for p in params {
-                    self.bind(&p.name, l.clone());
-                }
-                let b = self.expr(body);
-                self.env.pop();
-                self.pc = saved_pc;
+                let short_circuits = matches!(method.name.as_str(), "any?" | "all?" | "find");
+                let mut b_acc = Label::default();
+                self.run_loop(
+                    |_| l.clone(),
+                    |f, c| {
+                        f.env.push(HashMap::new());
+                        for p in params {
+                            f.bind(&p.name, c.clone());
+                        }
+                        let b = f.expr(body);
+                        f.env.pop();
+                        b_acc.join(&b);
+                        if short_circuits
+                            && !b.is_empty()
+                            && let Some(t) = f.loop_taints.last_mut()
+                        {
+                            t.join(&b.implicit());
+                        }
+                    },
+                );
                 let decides = matches!(
                     method.name.as_str(),
                     "any?" | "all?" | "filter" | "sort_by" | "find" | "reject" | "count"
                 );
                 if decides {
-                    l.join(&b.implicit());
+                    l.join(&b_acc.implicit());
                 } else {
-                    l.join(&b);
+                    l.join(&b_acc);
                 }
                 l
             }
@@ -692,7 +734,18 @@ impl<'t> Flow<'t> {
                     && self.lookup(name).is_none()
                     && let Some(&d) = self.tir.def_by_name.get(name)
                 {
-                    let labels: Vec<Label> = args.iter().map(|a| self.expr(&a.value)).collect();
+                    let params = &self.tir.defs[d].params;
+                    let mut labels = vec![Label::default(); params.len()];
+                    for (i, a) in args.iter().enumerate() {
+                        let v = self.expr(&a.value);
+                        if let Some(n) = &a.name {
+                            if let Some(pos) = params.iter().position(|(pn, _)| pn == &n.name) {
+                                labels[pos].join(&v);
+                            }
+                        } else if i < labels.len() {
+                            labels[i].join(&v);
+                        }
+                    }
                     return self.call_def(d, &labels);
                 }
                 let c = self.expr(callee);
@@ -824,20 +877,37 @@ impl<'t> Flow<'t> {
         if let ExprKind::TypeRef(tn) = &target.kind {
             match (tn.as_str(), method.name.as_str()) {
                 ("Password", "verify") => {
-                    let plain = args
-                        .first()
-                        .map(|a| self.expr(&a.value))
-                        .unwrap_or_default();
-                    let hash = args.get(1).map(|a| self.expr(&a.value)).unwrap_or_default();
+                    let mut plain = Label::default();
+                    let mut hash = Label::default();
+                    for (i, a) in args.iter().enumerate() {
+                        let v = self.expr(&a.value);
+                        match a.name.as_ref().map(|n| n.name.as_str()) {
+                            Some("plaintext") => plain.join(&v),
+                            Some("hash") => hash.join(&v),
+                            Some(_) => {}
+                            None if i == 0 => plain.join(&v),
+                            None if i == 1 => hash.join(&v),
+                            None => {}
+                        }
+                    }
                     self.sink(e.span, &plain, SinkKind::Plaintext);
-                    if !hash.is_empty() && !self.in_def {
+                    let mut hash_implicit = Label::default();
+                    let mut hash_explicit = BTreeSet::new();
+                    for (s, p) in &hash.0 {
+                        if p.implicit {
+                            hash_implicit.0.insert(s.clone(), *p);
+                        } else {
+                            hash_explicit.insert(s.clone());
+                        }
+                    }
+                    if !hash_explicit.is_empty() && !self.in_def {
                         let site = self
                             .verify
                             .entry((e.span.file.0, e.span.start))
                             .or_insert_with(|| (e.span, BTreeSet::new()));
-                        site.1.extend(hash.0.keys().cloned());
+                        site.1.extend(hash_explicit);
                     }
-                    return self.pc_eff().implicit();
+                    return self.pc_eff().implicit().joined(&hash_implicit);
                 }
                 ("Session", f @ ("create" | "revoke" | "revoke_all")) => {
                     let a = self.args(args);
@@ -848,6 +918,16 @@ impl<'t> Flow<'t> {
                     };
                     self.session_sink(e.span, name, a);
                     return Label::default();
+                }
+                (_, m @ ("get" | "get!")) => {
+                    let mut l = self.args(args);
+                    if m == "get"
+                        && let Some(t) = self.table_by_name(tn)
+                        && self.tir.table_visibility(t) == Visibility::ServerOnly
+                    {
+                        l.join(&Label::source(SecretSource::Table(t), e.span, false));
+                    }
+                    return l;
                 }
                 _ => return self.args(args),
             }
@@ -1019,7 +1099,8 @@ impl<'t> Flow<'t> {
         let params: Vec<String> = info.params.iter().map(|(n, _)| n.clone()).collect();
         self.in_progress.insert(key.clone(), Label::default());
         let mut result = Label::default();
-        for _ in 0..64 {
+        let mut converged = false;
+        for _ in 0..256 {
             let saved = (
                 std::mem::take(&mut self.env),
                 std::mem::take(&mut self.pc),
@@ -1046,13 +1127,23 @@ impl<'t> Flow<'t> {
             ) = saved;
             if r == self.in_progress[&key] {
                 result = r;
+                converged = true;
                 break;
             }
             self.in_progress.insert(key.clone(), r.clone());
             result = r;
         }
+        if !converged {
+            for a in args {
+                result.join(a);
+            }
+        }
         self.in_progress.remove(&key);
-        self.memo.insert(key, result.clone());
+        // Only memoize once no outer recursive call is still iterating, so
+        // mutual recursion never caches an under-approximated result.
+        if self.in_progress.is_empty() {
+            self.memo.insert(key, result.clone());
+        }
         result
     }
 
@@ -1123,8 +1214,8 @@ fn pattern_names(p: &ast::Pattern) -> Vec<String> {
 /// Resolves every server action's `reveals:` entries and reports the name
 /// errors of each.
 pub(crate) fn check_reveals(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-    for item in &items {
+    let mut resolved_all: Vec<(usize, Vec<SecretSource>)> = Vec::new();
+    for item in &tir.ast.items {
         let ast::ItemKind::ServerAction(a) = &item.kind else {
             continue;
         };
@@ -1167,6 +1258,9 @@ pub(crate) fn check_reveals(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) 
                 );
             }
         }
+        resolved_all.push((idx, resolved));
+    }
+    for (idx, resolved) in resolved_all {
         tir.server_actions[idx].reveals = resolved;
     }
 }
@@ -1264,105 +1358,108 @@ fn resolve_entry(
 /// source that reaches a sink undeclared, and each unused `reveals:` entry,
 /// and records each action's `Password.verify` reveal points.
 pub(crate) fn check_flows(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let mut defs: HashMap<String, &ast::DefDecl> = HashMap::new();
-    let items = tir.ast.items.clone();
-    for item in &items {
-        if let ast::ItemKind::Def(d) = &item.kind {
-            defs.insert(d.name.name.clone(), d);
-        }
-    }
-    let mut results: Vec<(usize, Vec<Vec<SecretSource>>)> = Vec::new();
-    for item in &items {
-        let ast::ItemKind::ServerAction(a) = &item.kind else {
-            continue;
-        };
-        let Some(&idx) = tir.server_action_by_name.get(&a.name.name) else {
-            continue;
-        };
-        let info = &tir.server_actions[idx];
-        let mut flow = Flow {
-            tir,
-            defs: &defs,
-            reveals: info.reveals.clone(),
-            used: vec![false; info.reveals.len()],
-            findings: BTreeMap::new(),
-            verify: BTreeMap::new(),
-            memo: HashMap::new(),
-            in_progress: HashMap::new(),
-            env: vec![HashMap::new()],
-            pc: Label::default(),
-            exit_taint: Label::default(),
-            loop_taints: Vec::new(),
-            def_ret: Label::default(),
-            in_def: false,
-            unit_result: info.ret == Ty::Unit,
-        };
-        for (n, _) in &info.params {
-            flow.bind(n, Label::default());
-        }
-        let v = flow.block(&a.body);
-        let at = a.body.stmts.last().map(|s| s.span).unwrap_or(a.body.span);
-        let l = v.joined(&flow.pc_eff().implicit());
-        flow.result_sink(at, &l);
-        let action = &a.name.name;
-        let mut found: Vec<(&SecretSource, &Finding)> = flow.findings.iter().collect();
-        found.sort_by_key(|(s, f)| (f.sink_pos, f.prov.key(), (*s).clone()));
-        for (s, f) in found {
-            let name = s.display(tir);
-            let decides = f.prov.implicit;
-            let msg = match (&f.kind, decides) {
-                (SinkKind::Result, false) => {
-                    format!("`{name}` reaches the result of server action `{action}`")
-                }
-                (SinkKind::Result, true) => {
-                    format!("`{name}` decides the result of server action `{action}`")
-                }
-                (SinkKind::Write(t), false) => {
-                    format!("`{name}` reaches a write to `{t}` in server action `{action}`")
-                }
-                (SinkKind::Write(t), true) => {
-                    format!("`{name}` decides whether server action `{action}` writes `{t}`")
-                }
-                (SinkKind::Session(fname), false) => {
-                    format!(
-                        "`{name}` reaches the argument of `{fname}` in server action `{action}`"
-                    )
-                }
-                (SinkKind::Session(fname), true) => {
-                    format!("`{name}` decides whether server action `{action}` calls `{fname}`")
-                }
-                (SinkKind::Plaintext, _) => format!(
-                    "`{name}` reaches the plaintext of `Password.verify` in server action `{action}`"
-                ),
-            };
-            errors.push(Diagnostic::new(msg, f.prov.span).label(format!(
-                "declare it with `reveals: [{name}]` on `{action}`, or remove the flow"
-            )));
-        }
-        if let Some(clause) = &a.reveals {
-            for (entry, used) in clause.entries.iter().zip(&flow.used) {
-                if !used {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`reveals:` entry `{}` is not used by server action `{action}`",
-                                entry.text()
-                            ),
-                            entry.span,
-                        )
-                        .label("no flow in the action reveals it; remove the entry"),
-                    );
-                }
+    let results: Vec<(usize, Vec<Vec<SecretSource>>)> = {
+        let tir_ref: &TirProgram = tir;
+        let mut defs: HashMap<String, &ast::DefDecl> = HashMap::new();
+        for item in &tir_ref.ast.items {
+            if let ast::ItemKind::Def(d) = &item.kind {
+                defs.insert(d.name.name.clone(), d);
             }
         }
-        results.push((
-            idx,
-            flow.verify
-                .values()
-                .map(|(_, v)| v.iter().cloned().collect())
-                .collect(),
-        ));
-    }
+        let mut results: Vec<(usize, Vec<Vec<SecretSource>>)> = Vec::new();
+        for item in &tir_ref.ast.items {
+            let ast::ItemKind::ServerAction(a) = &item.kind else {
+                continue;
+            };
+            let Some(&idx) = tir_ref.server_action_by_name.get(&a.name.name) else {
+                continue;
+            };
+            let info = &tir_ref.server_actions[idx];
+            let mut flow = Flow {
+                tir: tir_ref,
+                defs: &defs,
+                reveals: info.reveals.clone(),
+                used: vec![false; info.reveals.len()],
+                findings: BTreeMap::new(),
+                verify: BTreeMap::new(),
+                memo: HashMap::new(),
+                in_progress: HashMap::new(),
+                env: vec![HashMap::new()],
+                pc: Label::default(),
+                exit_taint: Label::default(),
+                loop_taints: Vec::new(),
+                def_ret: Label::default(),
+                in_def: false,
+                unit_result: info.ret == Ty::Unit,
+            };
+            for (n, _) in &info.params {
+                flow.bind(n, Label::default());
+            }
+            let v = flow.block(&a.body);
+            let at = a.body.stmts.last().map(|s| s.span).unwrap_or(a.body.span);
+            let l = v.joined(&flow.pc_eff().implicit());
+            flow.result_sink(at, &l);
+            let action = &a.name.name;
+            let mut found: Vec<(&SecretSource, &Finding)> = flow.findings.iter().collect();
+            found.sort_by_key(|(s, f)| (f.sink_pos, f.prov.key(), (*s).clone()));
+            for (s, f) in found {
+                let name = s.display(tir_ref);
+                let decides = f.prov.implicit;
+                let msg = match (&f.kind, decides) {
+                    (SinkKind::Result, false) => {
+                        format!("`{name}` reaches the result of server action `{action}`")
+                    }
+                    (SinkKind::Result, true) => {
+                        format!("`{name}` decides the result of server action `{action}`")
+                    }
+                    (SinkKind::Write(t), false) => {
+                        format!("`{name}` reaches a write to `{t}` in server action `{action}`")
+                    }
+                    (SinkKind::Write(t), true) => {
+                        format!("`{name}` decides whether server action `{action}` writes `{t}`")
+                    }
+                    (SinkKind::Session(fname), false) => {
+                        format!(
+                            "`{name}` reaches the argument of `{fname}` in server action `{action}`"
+                        )
+                    }
+                    (SinkKind::Session(fname), true) => {
+                        format!("`{name}` decides whether server action `{action}` calls `{fname}`")
+                    }
+                    (SinkKind::Plaintext, _) => format!(
+                        "`{name}` reaches the plaintext of `Password.verify` in server action `{action}`"
+                    ),
+                };
+                errors.push(Diagnostic::new(msg, f.prov.span).label(format!(
+                    "declare it with `reveals: [{name}]` on `{action}`, or remove the flow"
+                )));
+            }
+            if let Some(clause) = &a.reveals {
+                for (entry, used) in clause.entries.iter().zip(&flow.used) {
+                    if !used {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "`reveals:` entry `{}` is not used by server action `{action}`",
+                                    entry.text()
+                                ),
+                                entry.span,
+                            )
+                            .label("no flow in the action reveals it; remove the entry"),
+                        );
+                    }
+                }
+            }
+            results.push((
+                idx,
+                flow.verify
+                    .values()
+                    .map(|(_, v)| v.iter().cloned().collect())
+                    .collect(),
+            ));
+        }
+        results
+    };
     for (idx, v) in results {
         tir.server_actions[idx].verify_reveals = v;
     }
@@ -1497,6 +1594,41 @@ impl PolicyReader<'_> {
                 self.expr(cond, out);
                 self.stmt(stmt, out);
             }
+            StmtKind::While { cond, body } => {
+                self.expr(cond, out);
+                self.block(body, out);
+            }
+            StmtKind::Each {
+                collection, body, ..
+            } => {
+                self.expr(collection, out);
+                self.block(body, out);
+            }
+            StmtKind::Every {
+                entity,
+                components,
+                scope,
+                with_filters,
+                without_filters,
+                body,
+                ..
+            } => {
+                for name in std::iter::once(entity)
+                    .chain(components)
+                    .chain(with_filters)
+                    .chain(without_filters)
+                {
+                    if let Some(&i) = self.tir.entity_by_name.get(&name.name) {
+                        self.table(TableRef::Entity(i), out);
+                    } else if let Some(&i) = self.tir.component_by_name.get(&name.name) {
+                        self.table(TableRef::Component(i), out);
+                    }
+                }
+                if let Some(sc) = scope {
+                    self.expr(sc, out);
+                }
+                self.block(body, out);
+            }
             _ => {}
         }
     }
@@ -1583,7 +1715,15 @@ impl PolicyReader<'_> {
                 args,
                 ..
             } => {
-                if method.name == "get"
+                if let ExprKind::TypeRef(tn) = &target.kind
+                    && matches!(method.name.as_str(), "get" | "get!")
+                {
+                    if let Some(&i) = tir.entity_by_name.get(tn) {
+                        self.table(TableRef::Entity(i), out);
+                    } else if let Some(&i) = tir.scope_by_name.get(tn) {
+                        self.table(TableRef::Scope(i), out);
+                    }
+                } else if method.name == "get"
                     && self.row_table(target).is_some()
                     && let [a] = args.as_slice()
                     && let ExprKind::TypeRef(cn) = &a.value.kind
@@ -1595,6 +1735,12 @@ impl PolicyReader<'_> {
                 for a in args {
                     self.expr(&a.value, out);
                 }
+            }
+            ExprKind::Each {
+                collection, body, ..
+            } => {
+                self.expr(collection, out);
+                self.block(body, out);
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::Var(n) = &callee.kind
@@ -1688,5 +1834,67 @@ impl PolicyReader<'_> {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_reader_finds_server_get_and_loop_reads() {
+        let src = r#"
+server entity Secret
+  code: String
+end
+
+synced entity Doc
+  title: String
+  server sec_id: Option<Id<Secret>> = None
+  server flag: Bool = false
+end
+
+predicate check_doc(d: Doc) -> Bool
+  found = false
+  case d.sec_id
+  when Some(sid)
+    case Secret.get(sid)
+    when Some(_)
+      found = true
+    when None
+    end
+  when None
+  end
+  xs = [1]
+  xs.each do |_x|
+    if d.flag
+      found = true
+    end
+  end
+  found
+end
+
+policy Doc
+  allow Action::Read, for: Public do |d|
+    check_doc(d)
+  end
+end
+"#;
+        let prog = crate::parser::parse(crate::source::FileId(0), src).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("check: {e:?}"));
+        let pts = policy_reveal_points(&tir);
+        let reads = pts
+            .iter()
+            .find(|(k, _)| k == "Doc.read")
+            .map(|(_, v)| v.clone())
+            .expect("Doc.read reveal points");
+        assert!(
+            reads.contains(&"Secret".to_string()),
+            "expected Secret from Secret.get in {reads:?}"
+        );
+        assert!(
+            reads.contains(&"Doc.flag".to_string()),
+            "expected Doc.flag from .each body in {reads:?}"
+        );
     }
 }

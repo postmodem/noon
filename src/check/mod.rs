@@ -20,20 +20,22 @@ use crate::tir::*;
 pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     let mut tir = TirProgram::empty(program);
     let mut errors = Vec::new();
+    let items = std::mem::take(&mut tir.ast.items);
 
-    collect_declarations(&mut tir, &mut errors);
-    check_consts(&mut tir, &mut errors);
-    validate_schemas(&mut tir, &mut errors);
-    style::check_styles(&mut tir, &mut errors);
-    check_predicates(&mut tir, &mut errors);
-    check_policies(&mut tir, &mut errors);
-    check_defs(&mut tir, &mut errors);
-    check_derives(&mut tir, &mut errors);
-    check_queries(&mut tir, &mut errors);
-    check_mutations(&mut tir, &mut errors);
-    check_server_actions(&mut tir, &mut errors);
-    check_seeds(&mut tir, &mut errors);
-    check_routes_and_views(&mut tir, &mut errors);
+    collect_declarations(&mut tir, &items, &mut errors);
+    check_consts(&mut tir, &items, &mut errors);
+    validate_schemas(&mut tir, &items, &mut errors);
+    style::check_styles(&mut tir, &items, &mut errors);
+    check_predicates(&mut tir, &items, &mut errors);
+    check_policies(&mut tir, &items, &mut errors);
+    check_defs(&mut tir, &items, &mut errors);
+    check_derives(&mut tir, &items, &mut errors);
+    check_queries(&mut tir, &items, &mut errors);
+    check_mutations(&mut tir, &items, &mut errors);
+    check_server_actions(&mut tir, &items, &mut errors);
+    check_seeds(&mut tir, &items, &mut errors);
+    check_routes_and_views(&mut tir, &items, &mut errors);
+    tir.ast.items = items;
     check_client_viewer_policy(&tir, &mut errors);
     confine::check_reveals(&mut tir, &mut errors);
     if errors.is_empty() {
@@ -47,8 +49,7 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     }
 }
 
-fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     let mut type_names: HashMap<String, Span> = HashMap::new();
     let mut value_names: HashMap<String, Span> = HashMap::new();
 
@@ -87,7 +88,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     };
 
     // Pass 1a: collect all names so forward references resolve cleanly.
-    for item in &items {
+    for item in items {
         match &item.kind {
             ast::ItemKind::Const(c) => {
                 if register_value(&c.name, errors) {
@@ -376,7 +377,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
 
     // Pass 1b: resolve signatures, field types, scopes, component/tag targets, and `auth`.
     let mut auth_span: Option<Span> = None;
-    for item in &items {
+    for item in items {
         match &item.kind {
             ast::ItemKind::Enum(e) => {
                 if let Some(&idx) = tir.enum_by_name.get(&e.name.name) {
@@ -754,7 +755,7 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // Pass 1c: bind top-level `policy Target` declarations to their targets (order-independent).
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Policy(pol) = &item.kind {
             let tname = &pol.target.name;
             let resolved = if let Some(&idx) = tir.scope_by_name.get(tname) {
@@ -852,8 +853,34 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_synced_column_types(
+    tir: &TirProgram,
+    table_name: &str,
+    ast_cols: &[ast::ColumnDecl],
+    cols: &[ColumnInfo],
+    errors: &mut Vec<Diagnostic>,
+) {
+    for (ast_c, col) in ast_cols.iter().zip(cols.iter()) {
+        if col.modifier != ColumnModifier::Server
+            && !col.ty.is_error()
+            && is_server_only_type(tir, &col.ty)
+        {
+            errors.push(
+                Diagnostic::new(
+                    format!(
+                        "synced column `{table_name}.{}` cannot use server-only type `{}`",
+                        col.name,
+                        col.ty.display(tir)
+                    ),
+                    ast_c.ty.span,
+                )
+                .label("mark the column `server` or use a synced type"),
+            );
+        }
+    }
+}
+
+fn validate_schemas(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     for s in &tir.scopes {
         if !s.has_policy {
             errors.push(
@@ -903,24 +930,31 @@ fn validate_schemas(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         }
     }
 
-    // Validate column default expressions.
-    for item in &items {
+    // Validate column default expressions and tier boundaries.
+    for item in items {
         match &item.kind {
             ast::ItemKind::Scope(s) => {
                 if let Some(&idx) = tir.scope_by_name.get(&s.name.name) {
                     let cols = tir.scopes[idx].columns.clone();
+                    check_synced_column_types(tir, &s.name.name, &s.columns, &cols, errors);
                     check_column_defaults(tir, &s.columns, &cols, errors);
                 }
             }
             ast::ItemKind::Entity(e) => {
                 if let Some(&idx) = tir.entity_by_name.get(&e.name.name) {
                     let cols = tir.entities[idx].columns.clone();
+                    if tir.entities[idx].tier == StorageTier::Synced {
+                        check_synced_column_types(tir, &e.name.name, &e.columns, &cols, errors);
+                    }
                     check_column_defaults(tir, &e.columns, &cols, errors);
                 }
             }
             ast::ItemKind::Component(c) => {
                 if let Some(&idx) = tir.component_by_name.get(&c.name.name) {
                     let cols = tir.components[idx].columns.clone();
+                    if tir.components[idx].tier == StorageTier::Synced {
+                        check_synced_column_types(tir, &c.name.name, &c.columns, &cols, errors);
+                    }
                     check_column_defaults(tir, &c.columns, &cols, errors);
                 }
             }
@@ -1443,13 +1477,12 @@ pub(crate) fn resolve_type(
     }
 }
 
-fn check_consts(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_consts(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     let n = tir.consts.len();
     let mut ast_by_idx: Vec<Option<ast::ConstDecl>> = vec![None; n];
     let mut deps: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
 
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Const(c) = &item.kind
             && let Some(&idx) = tir.const_by_name.get(&c.name.name)
             && ast_by_idx[idx].is_none()
@@ -1724,12 +1757,11 @@ fn collect_const_refs_in_block(
     }
 }
 
-fn check_predicates(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_predicates(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     // Build predicate call graph for non-recursion check.
     let mut call_edges: HashMap<usize, Vec<(usize, Span)>> = HashMap::new();
 
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Predicate(p) = &item.kind
             && let Some(&idx) = tir.predicate_by_name.get(&p.name.name)
         {
@@ -1802,10 +1834,9 @@ fn detect_pred_cycle(
     state[u] = 2;
 }
 
-fn check_policies(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_policies(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     let mut seen_targets = HashSet::new();
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Policy(pol) = &item.kind {
             let tname = &pol.target.name;
             let target = if let Some(&idx) = tir.scope_by_name.get(tname) {
@@ -2069,15 +2100,28 @@ fn check_policy_decl(
     }
 }
 
-fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-    for item in &items {
+fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+    for item in items {
         if let ast::ItemKind::Def(d) = &item.kind
             && let Some(&idx) = tir.def_by_name.get(&d.name.name)
         {
             let params = tir.defs[idx].params.clone();
             let ret = tir.defs[idx].ret.clone();
-            for (pname, pty) in &params {
+            let def_kind = if d.client { "client def" } else { "def" };
+            for ((pname, pty), ast_p) in params.iter().zip(d.params.iter()) {
+                if !pty.is_error() && is_server_only_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`{def_kind} {}` parameter `{pname}` cannot use server-only type `{}`",
+                                d.name.name,
+                                pty.display(tir)
+                            ),
+                            ast_p.ty.span,
+                        )
+                        .label("pure `def` and `client def` signatures cannot use server-only types"),
+                    );
+                }
                 if contains_viewer_type(tir, pty) {
                     errors.push(
                         Diagnostic::new(
@@ -2087,6 +2131,20 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings; pass the `auth` user entity type instead"),
                     );
                 }
+            }
+            if !ret.is_error() && is_server_only_type(tir, &ret) {
+                let ret_span = d.ret.as_ref().map(|t| t.span).unwrap_or(d.name.span);
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`{def_kind} {}` cannot return server-only type `{}`",
+                            d.name.name,
+                            ret.display(tir)
+                        ),
+                        ret_span,
+                    )
+                    .label("pure `def` and `client def` signatures cannot use server-only types"),
+                );
             }
             if contains_viewer_type(tir, &ret) {
                 errors.push(
@@ -2139,17 +2197,16 @@ fn check_defs(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     let n = tir.derives.len();
     let mut deps: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
-    let mut ast_by_idx: Vec<Option<ast::DeriveDecl>> = vec![None; n];
+    let mut ast_by_idx: Vec<Option<&ast::DeriveDecl>> = vec![None; n];
 
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Derive(d) = &item.kind
             && let Some(&idx) = tir.derive_by_name.get(&d.name.name)
         {
-            ast_by_idx[idx] = Some(d.clone());
+            ast_by_idx[idx] = Some(d);
             let mut found = Vec::new();
             collect_derive_refs_in_block(&d.body, &tir.derive_by_name, &mut found);
             deps[idx] = found;
@@ -2193,7 +2250,20 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             .collect();
 
         let params = tir.derives[idx].params.clone();
-        for (pname, pty) in &params {
+        for ((pname, pty), ast_p) in params.iter().zip(d.params.iter()) {
+            if !pty.is_error() && is_server_only_type(tir, pty) {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`derive {}` parameter `{pname}` cannot use server-only type `{}`",
+                            d.name.name,
+                            pty.display(tir)
+                        ),
+                        ast_p.ty.span,
+                    )
+                    .label("derives run on synced and client data only"),
+                );
+            }
             if contains_viewer_type(tir, pty) {
                 errors.push(
                     Diagnostic::new(
@@ -2209,6 +2279,20 @@ fn check_derives(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
         }
         let declared_ret = if d.ret.is_some() {
             let rt = tir.derives[idx].ret.clone();
+            if !rt.is_error() && is_server_only_type(tir, &rt) {
+                let ret_span = d.ret.as_ref().map(|t| t.span).unwrap_or(d.name.span);
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`derive {}` cannot return server-only type `{}`",
+                            d.name.name,
+                            rt.display(tir)
+                        ),
+                        ret_span,
+                    )
+                    .label("derives run on synced and client data only"),
+                );
+            }
             if contains_viewer_type(tir, &rt) {
                 errors.push(
                     Diagnostic::new(
@@ -2489,14 +2573,26 @@ fn collect_derive_refs_in_expr(
     }
 }
 
-fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-    for item in &items {
+fn check_queries(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+    for item in items {
         if let ast::ItemKind::Query(q) = &item.kind
             && let Some(&idx) = tir.query_by_name.get(&q.name.name)
         {
             let params = tir.queries[idx].params.clone();
-            for (pname, pty) in &params {
+            for ((pname, pty), ast_p) in params.iter().zip(q.params.iter()) {
+                if !pty.is_error() && is_server_only_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`query {}` parameter `{pname}` cannot use server-only type `{}`",
+                                q.name.name,
+                                pty.display(tir)
+                            ),
+                            ast_p.ty.span,
+                        )
+                        .label("queries cannot expose server-only types"),
+                    );
+                }
                 if contains_viewer_type(tir, pty) {
                     errors.push(
                         Diagnostic::new(
@@ -2512,6 +2608,20 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
             }
             let declared_ret = if q.ret.is_some() {
                 let rt = tir.queries[idx].ret.clone();
+                if !rt.is_error() && is_server_only_type(tir, &rt) {
+                    let ret_span = q.ret.as_ref().map(|t| t.span).unwrap_or(q.name.span);
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "`query {}` cannot return server-only type `{}`",
+                                q.name.name,
+                                rt.display(tir)
+                            ),
+                            ret_span,
+                        )
+                        .label("queries cannot expose server-only types"),
+                    );
+                }
                 if contains_viewer_type(tir, &rt) {
                     errors.push(
                         Diagnostic::new(
@@ -2567,9 +2677,8 @@ fn check_queries(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-    for item in &items {
+fn check_mutations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+    for item in items {
         if let ast::ItemKind::Mutation(m) = &item.kind
             && let Some(&idx) = tir.mutation_by_name.get(&m.name.name)
         {
@@ -2663,9 +2772,8 @@ fn check_mutations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_server_actions(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-    for item in &items {
+fn check_server_actions(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+    for item in items {
         if let ast::ItemKind::ServerAction(a) = &item.kind
             && let Some(&idx) = tir.server_action_by_name.get(&a.name.name)
         {
@@ -2736,12 +2844,11 @@ fn check_server_actions(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-fn check_seeds(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
+fn check_seeds(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     let mut adj: Vec<Vec<(usize, Span)>> = vec![Vec::new(); tir.seeds.len()];
     let mut seed_bodies: Vec<Option<ast::Block>> = vec![None; tir.seeds.len()];
 
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Seed(s) = &item.kind
             && let Some(&idx) = tir.seed_by_name.get(&s.name.name)
         {
@@ -3207,6 +3314,9 @@ fn check_crypto_before_write_expr(
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             let (bw, _) = check_crypto_before_write_expr(tir, body, w, is_seed, errors);
+            if bw && !w {
+                let _ = check_crypto_before_write_expr(tir, body, true, is_seed, errors);
+            }
             (w || bw, false)
         }
         ast::ExprKind::Call { callee, args, .. } => {
@@ -3408,13 +3518,11 @@ pub fn route_specificity_key(path: &str) -> (Vec<(bool, String)>, usize) {
     (segs, len)
 }
 
-fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-
+fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     // First register all routes so `Routes.ViewName(...)` resolves inside every view.
     let mut seen_paths: HashMap<Vec<String>, Span> = HashMap::new();
     let mut seen_skeletons: HashMap<Vec<Option<String>>, (String, Span)> = HashMap::new();
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Route(r) = &item.kind {
             if !r.path.starts_with('/') {
                 errors.push(
@@ -3466,6 +3574,26 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 .split('/')
                 .filter_map(|seg| seg.strip_prefix(':').map(str::to_string))
                 .collect();
+            let mut seen_path_params: HashSet<&str> = HashSet::new();
+            for pp in &path_params {
+                if pp.is_empty() {
+                    errors.push(
+                        Diagnostic::new(
+                            "route path has an empty parameter segment `:`",
+                            r.path_span,
+                        )
+                        .label("name the route parameter after `:`"),
+                    );
+                } else if !seen_path_params.insert(pp.as_str()) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("duplicate route path parameter `:{pp}`"),
+                            r.path_span,
+                        )
+                        .label("each `:param` name in a route path must be unique"),
+                    );
+                }
+            }
             if path_params.is_empty()
                 && let Some(ep) = r.empty_parens
             {
@@ -3476,9 +3604,23 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                 ));
             }
             let params = resolve_params(tir, &r.params, errors);
+            for ((pn, pty), ast_p) in params.iter().zip(r.params.iter()) {
+                if !pty.is_error() && is_server_only_type(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "route parameter `{pn}` cannot use server-only type `{}`",
+                                pty.display(tir)
+                            ),
+                            ast_p.ty.span,
+                        )
+                        .label("route parameters cannot expose server-only types"),
+                    );
+                }
+            }
             let declared_names: HashSet<&str> = params.iter().map(|(n, _)| n.as_str()).collect();
             for pp in &path_params {
-                if !declared_names.contains(pp.as_str()) {
+                if !pp.is_empty() && !declared_names.contains(pp.as_str()) {
                     errors.push(
                         Diagnostic::new(
                             format!("route path parameter `:{pp}` is missing from parameter list"),
@@ -3559,7 +3701,7 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // Validate `unauthenticated:` / `authenticated:` route auth gates and detect redirect cycles.
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Route(r) = &item.kind
             && let Some(&view_idx) = tir.view_by_name.get(&r.view.name)
             && let Some(&r_idx) = tir.route_by_view.get(&view_idx)
@@ -3742,7 +3884,7 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // Check `loading` and `not_found` static view blocks on every route.
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Route(r) = &item.kind {
             view::check_static_route_block(tir, &r.loading, errors);
             view::check_static_route_block(tir, &r.not_found, errors);
@@ -3750,13 +3892,14 @@ fn check_routes_and_views(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // Check all `view` bodies.
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::View(v) = &item.kind
             && let Some(&idx) = tir.view_by_name.get(&v.name.name)
         {
             view::check_view_decl(tir, idx, v, errors);
         }
     }
+    view::check_child_view_nesting(tir, items, errors);
 }
 
 pub(crate) fn is_server_only_type(tir: &TirProgram, ty: &Ty) -> bool {

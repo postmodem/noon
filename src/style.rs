@@ -124,13 +124,11 @@ pub fn resolve_color_css(expr: &Expr) -> Option<String> {
     }
 }
 
-pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
-    let items = tir.ast.items.clone();
-
+pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
     // 1. Check base `theme` and `theme Name, when: Media::Dark` overlay (order-independent).
     let mut base_theme: Option<(&ast::ThemeDecl, Span)> = None;
     let mut dark_overlays: Vec<(&ast::ThemeDecl, Span)> = Vec::new();
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Theme(theme) = &item.kind {
             if is_reserved_pascal_name(&theme.name.name) {
                 errors.push(
@@ -216,7 +214,7 @@ pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // 2. Check `page` (at most one).
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Page(page) = &item.kind {
             if is_reserved_pascal_name(&page.name.name) {
                 errors.push(
@@ -240,7 +238,7 @@ pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 
     // 3. Collect base `style` signatures first (order-independent from overlays).
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Style(style) = &item.kind
             && style.when.is_empty()
         {
@@ -305,7 +303,7 @@ pub fn check_styles(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
 
     // 5. Validate `style Name, when: ...` overlays and attach in canonical order.
     let mut seen_overlay_conds: HashMap<(usize, u8), Span> = HashMap::new();
-    for item in &items {
+    for item in items {
         if let ast::ItemKind::Style(style) = &item.kind
             && !style.when.is_empty()
         {
@@ -535,7 +533,24 @@ fn check_base_theme(
                     if let ThemeValue::FontStack(stack) = &entry.value {
                         for item in stack {
                             match item {
-                                FontItem::Family(_, _) => {}
+                                FontItem::Family(name, span) => {
+                                    if name.trim().is_empty()
+                                        || name.chars().any(|c| {
+                                            c.is_control()
+                                                || matches!(c, '"' | '\\' | ';' | '{' | '}')
+                                        })
+                                    {
+                                        errors.push(
+                                            Diagnostic::new(
+                                                format!(
+                                                    "invalid font family name `{name}` in `theme` `font` stack"
+                                                ),
+                                                *span,
+                                            )
+                                            .label("font family names must be non-empty and cannot contain control characters or CSS syntax characters (`\"`, `\\`, `;`, `{`, `}`)"),
+                                        );
+                                    }
+                                }
                                 FontItem::EnumVariant(ev) => {
                                     if ev.enum_name.name != "Font"
                                         || !matches!(
@@ -1083,29 +1098,31 @@ pub fn check_style_prop(
             );
             return;
         };
-        if let Some(ast::Stmt {
-            kind: ast::StmtKind::Expr(e),
-            ..
-        }) = then_block.stmts.first()
-        {
-            let sub = StyleProp {
-                name: prop.name.clone(),
-                value: e.clone(),
-                span: prop.span,
-            };
-            check_style_prop(tir, params, &sub, errors);
-        }
-        if let Some(ast::Stmt {
-            kind: ast::StmtKind::Expr(e),
-            ..
-        }) = else_blk.stmts.first()
-        {
-            let sub = StyleProp {
-                name: prop.name.clone(),
-                value: e.clone(),
-                span: prop.span,
-            };
-            check_style_prop(tir, params, &sub, errors);
+        for (branch_name, blk) in [("then", then_block), ("else", else_blk)] {
+            if let [
+                ast::Stmt {
+                    kind: ast::StmtKind::Expr(e),
+                    ..
+                },
+            ] = blk.stmts.as_slice()
+            {
+                let sub = StyleProp {
+                    name: prop.name.clone(),
+                    value: e.clone(),
+                    span: prop.span,
+                };
+                check_style_prop(tir, params, &sub, errors);
+            } else {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "conditional style property `{branch_name}` branch must be a single value expression"
+                        ),
+                        blk.span,
+                    )
+                    .label("provide a single style value in each branch"),
+                );
+            }
         }
         return;
     }

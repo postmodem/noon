@@ -531,7 +531,20 @@ fn render_css(tir: &TirProgram, rules: &BTreeMap<AtomicRuleKey, String>) -> Stri
             let parts: Vec<String> = stack
                 .iter()
                 .map(|item| match item {
-                    FontItem::Family(f, _) => format!("\"{f}\""),
+                    FontItem::Family(f, _) => {
+                        let mut esc = String::with_capacity(f.len() + 2);
+                        esc.push('"');
+                        for ch in f.chars() {
+                            match ch {
+                                '"' => esc.push_str("\\\""),
+                                '\\' => esc.push_str("\\\\"),
+                                '\n' | '\r' | '\0' => {}
+                                _ => esc.push(ch),
+                            }
+                        }
+                        esc.push('"');
+                        esc
+                    }
                     FontItem::Generic(g) => match g.name.as_str() {
                         "system_sans" => "system-ui,-apple-system,sans-serif".into(),
                         "sans_serif" => "sans-serif".into(),

@@ -22,6 +22,12 @@ error: cannot read `server component Secret` in `every`
 36 |     every Task, Secret, in: project do |t, s|
    |                 ^^^^^^ server components cannot cross into client views
 
+error: cannot read column `Secret.flag` of `server` table `Secret` in this context
+  --> tests/fail/every_errors.noon:38:11
+   |
+38 |       P(s.flag.to_s)
+   |           ^^^^ `server` tables cannot be read outside `policy`, `predicate`, `server action`, or `seed`
+
 error: positional component `Note` cannot also appear in `with:`
   --> tests/fail/every_errors.noon:40:43
    |

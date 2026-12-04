@@ -745,9 +745,10 @@ fn format_writes(tir: &TirProgram, func: &Function) -> String {
             WriteKind::Delete => {
                 add(*table, 4, &[]);
                 let mut stack = vec![*table];
+                let mut visited = BTreeSet::from([*table]);
                 while let Some(t) = stack.pop() {
                     for (child, _) in crate::emit::cascade_children(tir, t) {
-                        if !stack.contains(&child) && child != *table {
+                        if visited.insert(child) {
                             add(child, 5, &[]);
                             stack.push(child);
                         }

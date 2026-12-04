@@ -18,12 +18,15 @@ pub fn parse(file: FileId, text: &str) -> Result<Program, Vec<Diagnostic>> {
     }
 }
 
+const MAX_PARSE_DEPTH: usize = 32;
+
 struct Parser<'a> {
     file: FileId,
     tokens: &'a [Token],
     pos: usize,
     in_view: bool,
     allow_method_block: bool,
+    depth: usize,
     errors: Vec<Diagnostic>,
 }
 
@@ -35,8 +38,22 @@ impl<'a> Parser<'a> {
             pos: 0,
             in_view: false,
             allow_method_block: true,
+            depth: 0,
             errors: Vec::new(),
         }
+    }
+
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Parse<T>) -> Parse<T> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(
+                Diagnostic::new("nesting depth exceeds maximum limit", self.peek().span)
+                    .label("reduce expression, block, or type nesting depth"),
+            );
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek(&self) -> &'a Token {
@@ -1324,9 +1341,26 @@ impl<'a> Parser<'a> {
     /// `server action`.
     fn reject_reveals_clause(&mut self) -> Parse<()> {
         if self.at_reveals_clause() {
-            let clause = self.parse_reveals_clause()?;
+            let start = self.peek().span;
+            let span = match self.parse_reveals_clause() {
+                Ok(clause) => clause.span,
+                Err(_) => {
+                    let mut end = self.peek().span;
+                    while !self.at(&TokenKind::Newline)
+                        && !self.at(&TokenKind::Eof)
+                        && !self.at(&TokenKind::RBracket)
+                    {
+                        end = self.peek().span;
+                        self.advance();
+                    }
+                    if self.eat(&TokenKind::RBracket) {
+                        end = self.tokens[self.pos.saturating_sub(1)].span;
+                    }
+                    start.to(end)
+                }
+            };
             self.errors.push(
-                Diagnostic::new("`reveals:` is only valid on a `server action`", clause.span)
+                Diagnostic::new("`reveals:` is only valid on a `server action`", span)
                     .label("only a `server action` declares what it reveals; remove the clause"),
             );
         }
@@ -1778,6 +1812,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type(&mut self) -> Parse<TypeExpr> {
+        self.with_depth(|p| p.parse_type_inner())
+    }
+
+    fn parse_type_inner(&mut self) -> Parse<TypeExpr> {
         let start = self.peek().span;
         let kind = match &self.peek().kind {
             TokenKind::TypeIdent(name) => {
@@ -1836,6 +1874,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_block_body(&mut self) -> Parse<Block> {
+        self.with_depth(|p| p.parse_block_body_inner())
+    }
+
+    fn parse_block_body_inner(&mut self) -> Parse<Block> {
         self.skip_newlines();
         let start = self.peek().span;
         let mut stmts = Vec::new();
@@ -2449,6 +2491,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr(&mut self) -> Parse<Expr> {
+        self.with_depth(|p| p.parse_expr_inner())
+    }
+
+    fn parse_expr_inner(&mut self) -> Parse<Expr> {
         if self.at_contextual("from") && matches!(self.peek_at(1).kind, TokenKind::TypeIdent(_)) {
             return Err(Diagnostic::new(
                 "`from ... as` queries are not supported",
@@ -2631,7 +2677,7 @@ impl<'a> Parser<'a> {
             return Err(Diagnostic::new("unexpected `not`", start).label("use `!` for logical not"));
         }
         if self.eat(&TokenKind::Bang) {
-            let expr = self.parse_unary()?;
+            let expr = self.with_depth(|p| p.parse_unary())?;
             let span = start.to(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -2652,7 +2698,7 @@ impl<'a> Parser<'a> {
                     span: start.to(lit_span),
                 });
             }
-            let expr = self.parse_unary()?;
+            let expr = self.with_depth(|p| p.parse_unary())?;
             let span = start.to(expr.span);
             return Ok(Expr {
                 kind: ExprKind::Unary {
@@ -4933,5 +4979,30 @@ end
             ItemKind::Route(r) => assert!(r.empty_parens.is_some()),
             _ => panic!("expected route"),
         }
+    }
+
+    #[test]
+    fn excessive_nesting_returns_diagnostic_instead_of_overflow() {
+        let deep_expr = format!(
+            "def f -> Int\n  {}1{}\nend\n",
+            "(".repeat(MAX_PARSE_DEPTH + 16),
+            ")".repeat(MAX_PARSE_DEPTH + 16)
+        );
+        let err = parse(FileId(0), &deep_expr).unwrap_err();
+        assert!(
+            err.iter().any(|d| d.message.contains("nesting depth")),
+            "expected nesting depth diagnostic, got {err:?}"
+        );
+
+        let deep_type = format!(
+            "def f(x: {}Int{}) -> Int\n  1\nend\n",
+            "Option<".repeat(MAX_PARSE_DEPTH + 16),
+            ">".repeat(MAX_PARSE_DEPTH + 16)
+        );
+        let err2 = parse(FileId(0), &deep_type).unwrap_err();
+        assert!(
+            err2.iter().any(|d| d.message.contains("nesting depth")),
+            "expected nesting depth diagnostic, got {err2:?}"
+        );
     }
 }

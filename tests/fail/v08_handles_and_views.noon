@@ -1,0 +1,110 @@
+theme BadTheme
+  font
+    body: "Inter\"; background: url(x)", Font::SansSerif
+  end
+end
+
+style BadCond(on: Bool)
+  color: if on
+  else
+    Color(0, 0, 0)
+  end
+end
+
+synced entity User
+  name: String
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+synced entity Note
+  owner: User
+  text: String
+end
+
+policy Note
+  allow Action::Read, for: Public
+end
+
+struct Holder
+  u: User
+end
+
+def read_user_name(u: User) -> String
+  u.name
+end
+
+def handle_escapes(n: Note, flag: Bool) -> String
+  # 1. Handle through `if`
+  a = if flag
+    n.owner
+  else
+    n.owner
+  end
+  _s1 = a.name
+  # 2. Handle through `case`
+  b = case Some(n.owner)
+  when Some(u) then u
+  when None then n.owner
+  end
+  _s2 = b.name
+  # 3. Handle through list indexing
+  xs = [n.owner]
+  _s3 = xs[0].name
+  # 4. Handle through struct field
+  h = Holder(u: n.owner)
+  _s4 = h.u.name
+  # 5. Handle passed to `def`
+  read_user_name(n.owner)
+end
+
+derive AllNotes
+  Note.all
+end
+
+view ParaChild
+  P("nested")
+end
+
+view BtnChild
+  Button("click")
+end
+
+view QueryChild
+  notes = AllNotes
+  Span(notes.length.to_s)
+end
+
+view UserBadge(u: User)
+  Span(u.name)
+end
+
+view BadView
+  notes = AllNotes
+  Main do
+    # 6. Nested `Label`
+    Label do
+      Label do
+        Span("inner")
+      end
+    end
+    # 7. `while` in view
+    while false
+      P("loop")
+    end
+    # 8. Child view HTML5 nesting: `P` in `P`, `Button` in `Button`
+    P do
+      ParaChild
+    end
+    Button do
+      BtnChild
+    end
+    # 9. Child view N+1 (`AllNotes` inside `.each`) and handle passed to child view
+    notes.each do |n|
+      QueryChild
+      UserBadge(n.owner)
+    end
+  end
+end
