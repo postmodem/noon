@@ -1,0 +1,29 @@
+action anon Peek -> ok (Ok)
+reply anon: {"status":"ok","value":{"__tag":"Ok","value":"h2"}}
+action anon Peek -> ok (Err)
+reply anon: {"status":"ok","value":{"__tag":"Err","value":"Missing"}}
+action alice MyNote -> ok
+reply alice: {"status":"ok","value":"likes tea"}
+action anon CheckHandle -> ok
+reply anon: {"status":"ok","value":true}
+action anon CheckHandle -> ok
+reply anon: {"status":"ok","value":false}
+action anon VerifiedHandles -> ok
+reply anon: {"status":"ok","value":["alice"]}
+action anon ReportCount -> ok
+reply anon: {"status":"ok","value":2}
+action alice MyBucket -> ok
+reply alice: {"status":"ok","value":"high"}
+action alice CheckPassword -> ok
+reply alice: {"status":"ok","value":false}
+action anon Greeting -> ok
+reply anon: {"status":"ok","value":"hello alice"}
+connect anon / -> ok
+dom anon:
+  <main class="n0" />
+connect anon / -> ok
+dom anon:
+  <main class="n0">
+    <p>drink water</p>
+    <p>stretch</p>
+  </main>

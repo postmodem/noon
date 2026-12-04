@@ -1,0 +1,22 @@
+action alice CopyNote -> ok
+action alice PostUnlessBanned -> ok
+action bob PostUnlessBanned -> ok
+action anon PinIfMuted -> ok
+action anon PostPerBan -> ok
+action alice CountDown -> ok
+action anon Enter -> ok
+reply anon: {"status":"ok","value":true,"session_changed":true}
+action anon Enter -> ok
+reply anon: {"status":"ok","value":true}
+action bob Review -> ok
+action alice Touch -> ok
+connect anon / -> ok
+dom anon:
+  <main class="n0">
+    <p>ban</p>
+    <p>from alice</p>
+    <p>hello (pinned)</p>
+    <p>note: tea</p>
+    <p>strike 1</p>
+    <p>strike 2</p>
+  </main>

@@ -1,5 +1,6 @@
 //! Semantic checker: types, trust boundaries, policies, derives, mutations, styles, and views.
 
+pub(crate) mod confine;
 mod expr;
 mod view;
 
@@ -34,6 +35,10 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     check_seeds(&mut tir, &mut errors);
     check_routes_and_views(&mut tir, &mut errors);
     check_client_viewer_policy(&tir, &mut errors);
+    confine::check_reveals(&mut tir, &mut errors);
+    if errors.is_empty() {
+        confine::check_flows(&mut tir, &mut errors);
+    }
 
     if errors.is_empty() {
         Ok(tir)
@@ -315,6 +320,8 @@ fn collect_declarations(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         has_policy: false,
                         uses_password: false,
                         uses_session: false,
+                        reveals: Vec::new(),
+                        verify_reveals: Vec::new(),
                         span: item.span,
                     });
                     tir.server_action_by_name.insert(a.name.name.clone(), idx);

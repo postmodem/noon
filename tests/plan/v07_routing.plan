@@ -2,6 +2,8 @@ schema_version: 63ecaa272fdad1cc
 tables: 1 scopes, 1 entities, 0 components, 0 tags
 statement table: 27 statements
 
+reveal points: none
+
 mutations (3):
   mutation Retitle(doc: Doc, title: String)
     statements: 8 (envelope 6, body 2)

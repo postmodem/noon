@@ -1,0 +1,67 @@
+synced entity User
+  handle: String
+  server score: Int = 0
+  server hidden: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+synced entity Visit
+  user: User
+end
+
+policy Visit
+  allow Action::Read, for: Public
+end
+
+def bucket(score: Int) -> String
+  if score > 100
+    return "high"
+  end
+  "low"
+end
+
+def double(n: Int) -> Int
+  n * 2
+end
+
+server action MyBucket -> String
+  case Viewer.current
+  when Some(me) then bucket(me.score)
+  when None then ""
+  end
+end
+
+policy MyBucket
+  allow Action::Call, for: Viewer
+end
+
+server action MyDouble -> Int
+  case Viewer.current
+  when Some(me) then double(me.score)
+  when None then 0
+  end
+end
+
+policy MyDouble
+  allow Action::Call, for: Viewer
+end
+
+server action RecordVisit
+  me = case Viewer.current
+  when Some(u) then u
+  when None then return Unit
+  end
+  return Unit if me.hidden
+  spawn Visit(id: Id.new, user: me)
+end
+
+policy RecordVisit
+  allow Action::Call, for: Viewer
+end

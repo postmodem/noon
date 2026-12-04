@@ -1,0 +1,17 @@
+error: `User.password_hash` reaches the result of server action `Peek`
+  --> tests/fail/v08_result_reaches.noon:22:24
+   |
+22 |   when Some(u) then Ok(u.password_hash)
+   |                        ^^^^^^^^^^^^^^^ declare it with `reveals: [User.password_hash]` on `Peek`, or remove the flow
+
+error: `User.note` reaches the result of server action `MyNote`
+  --> tests/fail/v08_result_reaches.noon:33:27
+   |
+33 |   when Some(me) then Some(me.note)
+   |                           ^^^^^^^ declare it with `reveals: [User.note]` on `MyNote`, or remove the flow
+
+error: `User.note` reaches the result of server action `Explain`
+  --> tests/fail/v08_result_reaches.noon:44:34
+   |
+44 |   when Some(u) then Err("note: #{u.note}")
+   |                                  ^^^^^^ declare it with `reveals: [User.note]` on `Explain`, or remove the flow

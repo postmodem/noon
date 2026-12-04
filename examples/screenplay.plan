@@ -51,6 +51,10 @@ server actions (5):
     writes: AuditLog (insert: actor, event, created_at), User (insert: email, display_name, password_hash)
     routes: none
 
+reveal points (2):
+  - server action ChangePassword: Password.verify hash (User.password_hash)
+  - server action Login: Password.verify hash (User.password_hash)
+
 mutations (3):
   mutation ArchiveScreenplay(script: Screenplay)
     statements: 9 (viewer 1, envelope 6, body 2)

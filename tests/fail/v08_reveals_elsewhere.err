@@ -1,0 +1,17 @@
+error: `reveals:` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:12:31
+   |
+12 | def label(u: User) -> String, reveals: [User.banned]
+   |                               ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
+
+error: `reveals:` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:16:43
+   |
+16 | mutation Rename(u: User, handle: String), reveals: [User.banned]
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
+
+error: `reveals:` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:20:27
+   |
+20 | query Everyone -> [User], reveals: [User.banned]
+   |                           ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause

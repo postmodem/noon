@@ -1,0 +1,169 @@
+enum LookupError
+  Missing
+end
+
+synced entity User
+  handle: String
+  server banned: Bool = false
+  server verified: Bool = false
+  server score: Int = 0
+  server note: String = ""
+  server password_hash: String = ""
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+server entity Report
+  reason: String
+end
+
+synced entity Post
+  title: String
+  server hidden: Bool = false
+end
+
+server entity Flag
+  post: Post
+end
+
+predicate flagged(p: Post) -> Bool
+  Flag.all.any? do |f| f.post == p.id end
+end
+
+policy Post
+  allow Action::Read, for: Public do |p|
+    !p.hidden && !flagged(p)
+  end
+end
+
+synced entity Tip
+  text: String
+  server featured: Bool = false
+end
+
+predicate any_featured -> Bool
+  Tip.all.where do |t| t.featured end.any?
+end
+
+policy Tip
+  allow Action::Read, for: Public do |t|
+    any_featured && t.text != ""
+  end
+end
+
+derive Tips
+  Tip.all.order do |t| t.text end
+end
+
+route "/" -> Home
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view Home
+  tips = Tips
+  Main(Layout::Column) do
+    tips.each do |t|
+      P(t.text)
+    end
+  end
+end
+
+def bucket(score: Int) -> String
+  if score > 100
+    return "high"
+  end
+  "low"
+end
+
+server action Peek(handle: String) -> Result<String, LookupError>, reveals: [User.password_hash]
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then Ok(u.password_hash)
+  when None then Err(LookupError::Missing)
+  end
+end
+
+policy Peek
+  allow Action::Call, for: Public
+end
+
+server action MyNote -> Option<String>, reveals: [User.note]
+  case Viewer.current
+  when Some(me) then Some(me.note)
+  when None then None
+  end
+end
+
+policy MyNote
+  allow Action::Call, for: Viewer
+end
+
+server action CheckHandle(handle: String) -> Bool, reveals: [User.banned]
+  found = User.where do |u| u.handle == handle end.first
+  case found
+  when Some(u)
+    if u.banned then false else true end
+  when None then false
+  end
+end
+
+policy CheckHandle
+  allow Action::Call, for: Public
+end
+
+server action VerifiedHandles -> [String], reveals: [User.verified]
+  User.where do |u| u.verified end.map do |u| u.handle end
+end
+
+policy VerifiedHandles
+  allow Action::Call, for: Public
+end
+
+server action ReportCount -> Int, reveals: [Report]
+  Report.all.count
+end
+
+policy ReportCount
+  allow Action::Call, for: Public
+end
+
+server action MyBucket -> String, reveals: [User.score]
+  case Viewer.current
+  when Some(me) then bucket(me.score)
+  when None then ""
+  end
+end
+
+policy MyBucket
+  allow Action::Call, for: Viewer
+end
+
+server action CheckPassword(password: String) -> Bool
+  case Viewer.current
+  when Some(me) then Password.verify(password, Some(me.password_hash))
+  when None then false
+  end
+end
+
+policy CheckPassword
+  allow Action::Call, for: Viewer
+end
+
+server action Greeting(handle: String) -> String
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then "hello #{u.handle}"
+  when None then "nobody"
+  end
+end
+
+policy Greeting
+  allow Action::Call, for: Public
+end

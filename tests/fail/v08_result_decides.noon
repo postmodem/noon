@@ -1,0 +1,72 @@
+enum Standing
+  Good
+  Suspended
+end
+
+enum JoinError
+  Refused
+end
+
+synced entity User
+  handle: String
+  server banned: Bool = false
+  server standing: Standing = Standing::Good
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+synced entity Greeting
+  text: String
+end
+
+policy Greeting
+  allow Action::Read, for: Public
+end
+
+server action CheckHandle(handle: String) -> Bool
+  found = User.where do |u| u.handle == handle end.first
+  case found
+  when Some(u)
+    if u.banned then false else true end
+  when None then false
+  end
+end
+
+policy CheckHandle
+  allow Action::Call, for: Public
+end
+
+server action Join -> Result<Unit, JoinError>
+  case Viewer.current
+  when Some(me)
+    return Err(JoinError::Refused) if me.banned
+    Ok(Unit)
+  when None then Err(JoinError::Refused)
+  end
+end
+
+policy Join
+  allow Action::Call, for: Viewer
+end
+
+server action Greet
+  case Viewer.current
+  when Some(me)
+    case me.standing
+    when Standing::Good
+      spawn Greeting(id: Id.new, text: "welcome")
+    when Standing::Suspended
+    end
+  when None
+  end
+end
+
+policy Greet
+  allow Action::Call, for: Viewer
+end

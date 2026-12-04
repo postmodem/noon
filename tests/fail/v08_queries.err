@@ -1,0 +1,17 @@
+error: `User.verified` decides the result of server action `VerifiedUsers`
+  --> tests/fail/v08_queries.noon:17:21
+   |
+17 |   User.where do |u| u.verified end
+   |                     ^^^^^^^^^^ declare it with `reveals: [User.verified]` on `VerifiedUsers`, or remove the flow
+
+error: `Report` reaches the result of server action `ReportCount`
+  --> tests/fail/v08_queries.noon:25:3
+   |
+25 |   Report.all.count
+   |   ^^^^^^^^^^^^^^^^ declare it with `reveals: [Report]` on `ReportCount`, or remove the flow
+
+error: `Report` reaches the result of server action `FirstReason`
+  --> tests/fail/v08_queries.noon:33:8
+   |
+33 |   case Report.all.order do |r| r.reason end.first
+   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ declare it with `reveals: [Report]` on `FirstReason`, or remove the flow

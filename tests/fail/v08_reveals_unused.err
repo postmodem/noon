@@ -1,0 +1,11 @@
+error: `reveals:` entry `User.flag` is not used by server action `IsBanned`
+  --> tests/fail/v08_reveals_unused.noon:16:56
+   |
+16 | server action IsBanned -> Bool, reveals: [User.banned, User.flag]
+   |                                                        ^^^^^^^^^ no flow in the action reveals it; remove the entry
+
+error: `reveals:` entry `User.password_hash` is not used by server action `Verify`
+  --> tests/fail/v08_reveals_unused.noon:27:59
+   |
+27 | server action Verify(password: String) -> Bool, reveals: [User.password_hash]
+   |                                                           ^^^^^^^^^^^^^^^^^^ no flow in the action reveals it; remove the entry

@@ -1,0 +1,29 @@
+error: `User.note` reaches a write to `Post` in server action `CopyNote`
+  --> tests/fail/v08_writes.noon:40:41
+   |
+40 |   when Some(me) then post.update(title: me.note)
+   |                                         ^^^^^^^ declare it with `reveals: [User.note]` on `CopyNote`, or remove the flow
+
+error: `User.banned` decides whether server action `PostUnlessBanned` writes `Post`
+  --> tests/fail/v08_writes.noon:52:12
+   |
+52 |     unless me.banned
+   |            ^^^^^^^^^ declare it with `reveals: [User.banned]` on `PostUnlessBanned`, or remove the flow
+
+error: `User.banned` decides whether server action `Moderate` writes `Post`
+  --> tests/fail/v08_writes.noon:65:19
+   |
+65 |   post.despawn if author.banned
+   |                   ^^^^^^^^^^^^^ declare it with `reveals: [User.banned]` on `Moderate`, or remove the flow
+
+error: `User.banned` decides whether server action `FlagIfBanned` writes `Flagged`
+  --> tests/fail/v08_writes.noon:74:6
+   |
+74 |   if author.banned
+   |      ^^^^^^^^^^^^^ declare it with `reveals: [User.banned]` on `FlagIfBanned`, or remove the flow
+
+error: `User.note` decides whether server action `Unpin` writes `Pin`
+  --> tests/fail/v08_writes.noon:85:23
+   |
+85 |   post.remove(Pin) if author.note == ""
+   |                       ^^^^^^^^^^^ declare it with `reveals: [User.note]` on `Unpin`, or remove the flow

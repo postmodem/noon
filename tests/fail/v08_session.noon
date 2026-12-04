@@ -1,0 +1,44 @@
+synced entity User
+  handle: String
+  server locked: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+synced entity Team
+  name: String
+  server owner: User
+end
+
+policy Team
+  allow Action::Read, for: Public
+end
+
+server action Enter(handle: String) -> Bool
+  case User.where do |u| u.handle == handle end.first
+  when Some(u)
+    if !u.locked
+      Session.create(u)
+    end
+    true
+  when None then false
+  end
+end
+
+policy Enter
+  allow Action::Call, for: Public
+end
+
+server action EjectOwner(team: Team)
+  Session.revoke_all(team.owner)
+end
+
+policy EjectOwner
+  allow Action::Call, for: Public
+end

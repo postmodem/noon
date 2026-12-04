@@ -1,0 +1,51 @@
+enum LookupError
+  Missing
+end
+
+synced entity User
+  handle: String
+  server banned: Bool = false
+  server password_hash: String = ""
+  server note: String = ""
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+server action Peek(handle: String) -> Result<String, LookupError>
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then Ok(u.password_hash)
+  when None then Err(LookupError::Missing)
+  end
+end
+
+policy Peek
+  allow Action::Call, for: Public
+end
+
+server action MyNote -> Option<String>
+  case Viewer.current
+  when Some(me) then Some(me.note)
+  when None then None
+  end
+end
+
+policy MyNote
+  allow Action::Call, for: Viewer
+end
+
+server action Explain(handle: String) -> Result<Unit, String>
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then Err("note: #{u.note}")
+  when None then Ok(Unit)
+  end
+end
+
+policy Explain
+  allow Action::Call, for: Public
+end

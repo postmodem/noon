@@ -1,0 +1,41 @@
+synced entity User
+  handle: String
+  server verified: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+server entity Report
+  reason: String
+end
+
+server action VerifiedUsers -> [User]
+  User.where do |u| u.verified end
+end
+
+policy VerifiedUsers
+  allow Action::Call, for: Public
+end
+
+server action ReportCount -> Int
+  Report.all.count
+end
+
+policy ReportCount
+  allow Action::Call, for: Public
+end
+
+server action FirstReason -> String
+  case Report.all.order do |r| r.reason end.first
+  when Some(r) then r.reason
+  when None then ""
+  end
+end
+
+policy FirstReason
+  allow Action::Call, for: Public
+end

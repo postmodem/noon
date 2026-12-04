@@ -1110,6 +1110,7 @@ impl<'a> Parser<'a> {
         let (params, empty_parens) = self.parse_optional_params()?;
         self.expect(&TokenKind::Arrow, "expected `-> Bool` on `predicate`")?;
         let ret = self.parse_type()?;
+        self.reject_reveals_clause()?;
         let body = self.parse_block_until_end()?;
         Ok(PredicateDecl {
             name,
@@ -1129,6 +1130,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.reject_reveals_clause()?;
         let body = self.parse_block_until_end()?;
         Ok(DeriveDecl {
             name,
@@ -1155,6 +1157,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.reject_reveals_clause()?;
         self.skip_newlines();
         if self.at_kw(Kw::Policy) {
             return Err(Diagnostic::new(
@@ -1186,6 +1189,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.reject_reveals_clause()?;
         let body = self.parse_block_until_end()?;
         Ok(DefDecl {
             client,
@@ -1213,6 +1217,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.reject_reveals_clause()?;
         let body = self.parse_block_until_end()?;
         Ok(MutationDecl {
             name,
@@ -1238,6 +1243,11 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        let reveals = if self.at_reveals_clause() {
+            Some(self.parse_reveals_clause()?)
+        } else {
+            None
+        };
         self.skip_newlines();
         if self.at_kw(Kw::Policy) {
             return Err(Diagnostic::new(
@@ -1255,8 +1265,72 @@ impl<'a> Parser<'a> {
             params,
             empty_parens,
             ret,
+            reveals,
             body,
         })
+    }
+
+    /// Whether the next tokens start `, reveals:`.
+    fn at_reveals_clause(&self) -> bool {
+        self.at(&TokenKind::Comma)
+            && matches!(&self.peek_at(1).kind, TokenKind::Ident(s) if s == "reveals")
+            && self.peek_at(2).kind == TokenKind::Colon
+    }
+
+    /// `, reveals: [Table, Table.column, ...]` (the comma included).
+    fn parse_reveals_clause(&mut self) -> Parse<RevealsClause> {
+        self.expect(&TokenKind::Comma, "expected `,`")?;
+        let start = self.expect_contextual("reveals")?;
+        self.expect(&TokenKind::Colon, "expected `:` after `reveals`")?;
+        if !self.at(&TokenKind::LBracket) {
+            return Err(self.unexpected("write the entries as a list: `reveals: [Table.column]`"));
+        }
+        self.advance();
+        let mut entries = Vec::new();
+        while !self.at(&TokenKind::RBracket) && !self.at(&TokenKind::Eof) {
+            let table =
+                self.expect_type_ident("expected `Table` or `Table.column` in `reveals:`")?;
+            let column = if self.eat(&TokenKind::Dot) {
+                Some(self.expect_ident("expected a `snake_case` column name after `.`")?)
+            } else {
+                None
+            };
+            let span = match &column {
+                Some(c) => table.span.to(c.span),
+                None => table.span,
+            };
+            entries.push(RevealEntry {
+                table,
+                column,
+                span,
+            });
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let close = self.expect(
+            &TokenKind::RBracket,
+            "expected `]` after `reveals:` entries",
+        )?;
+        let span = start.to(close);
+        if entries.is_empty() {
+            return Err(Diagnostic::new("`reveals:` lists no entries", span)
+                .label("name a `server` column or table, or remove the clause"));
+        }
+        Ok(RevealsClause { entries, span })
+    }
+
+    /// Reports and skips a `reveals:` clause on a declaration other than a
+    /// `server action`.
+    fn reject_reveals_clause(&mut self) -> Parse<()> {
+        if self.at_reveals_clause() {
+            let clause = self.parse_reveals_clause()?;
+            self.errors.push(
+                Diagnostic::new("`reveals:` is only valid on a `server action`", clause.span)
+                    .label("only a `server action` declares what it reveals; remove the clause"),
+            );
+        }
+        Ok(())
     }
 
     fn parse_seed(&mut self, is_bootstrap: bool) -> Parse<SeedDecl> {
@@ -1306,6 +1380,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.reject_reveals_clause()?;
         self.skip_newlines();
         let body = self.parse_block_until_end()?;
         Ok(SeedDecl {
@@ -1689,6 +1764,7 @@ impl<'a> Parser<'a> {
         self.expect_kw(Kw::View)?;
         let name = self.expect_type_ident("expected `PascalCase` view name")?;
         let (params, empty_parens) = self.parse_optional_params()?;
+        self.reject_reveals_clause()?;
         let prev = self.in_view;
         self.in_view = true;
         let body = self.parse_block_until_end();

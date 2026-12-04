@@ -1,0 +1,59 @@
+synced entity User
+  handle: String
+  server banned: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+synced entity Post
+  title: String
+end
+
+policy Post
+  allow Action::Read, for: Public
+end
+
+server entity Invite
+  code: String
+end
+
+server action Unknown -> Bool, reveals: [Usr.banned, User.baned]
+  false
+end
+
+policy Unknown
+  allow Action::Call, for: Public
+end
+
+server action NotServer -> Bool, reveals: [Post.title, Post, User.handle]
+  false
+end
+
+policy NotServer
+  allow Action::Call, for: Public
+end
+
+server action Duplicate(handle: String) -> Bool, reveals: [User.banned, User.banned]
+  case User.where do |u| u.handle == handle end.first
+  when Some(u) then u.banned
+  when None then false
+  end
+end
+
+policy Duplicate
+  allow Action::Call, for: Public
+end
+
+server action Overlap, reveals: [Invite, Invite.code]
+  Invite.all.each do |i|
+    spawn Post(id: Id.new, title: i.code)
+  end
+end
+
+policy Overlap
+  allow Action::Call, for: Public
+end

@@ -1,0 +1,98 @@
+schema_version: 9ce9adde0d16dd4c
+tables: 0 scopes, 5 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id, handle]
+statement table: 29 statements
+
+server actions (8):
+  - CheckHandle(handle: String) -> Bool (policy: Public)
+    reveals [User.banned]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+    args wire: [handle: String]
+    writes: none
+    routes: none
+  - CheckPassword(password: String) -> Bool (policy: Viewer) [Password]
+    statements: 1 (viewer 1)
+    body: none
+    args wire: [password: String]
+    writes: none
+    routes: none
+  - Greeting(handle: String) -> String (policy: Public)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+    args wire: [handle: String]
+    writes: none
+    routes: none
+  - MyBucket -> String (policy: Viewer)
+    reveals [User.score]
+    statements: 1 (viewer 1)
+    body: none
+    args wire: []
+    writes: none
+    routes: none
+  - MyNote -> Option<String> (policy: Viewer)
+    reveals [User.note]
+    statements: 1 (viewer 1)
+    body: none
+    args wire: []
+    writes: none
+    routes: none
+  - Peek(handle: String) -> Result<String, LookupError> (policy: Public)
+    reveals [User.password_hash]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.handle = ? ORDER BY t.id COLLATE BINARY ASC LIMIT 1
+    args wire: [handle: String]
+    writes: none
+    routes: none
+  - ReportCount -> Int (policy: Public)
+    reveals [Report]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT COUNT(*) AS count FROM report AS t
+    args wire: []
+    writes: none
+    routes: none
+  - VerifiedHandles -> [String] (policy: Public)
+    reveals [User.verified]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t.id, t.handle, t.banned, t.verified, t.score, t.note, t.password_hash FROM user AS t WHERE t.verified = 1 ORDER BY t.id COLLATE BINARY ASC
+    args wire: []
+    writes: none
+    routes: none
+
+reveal points (9):
+  - server action CheckHandle: reveals [User.banned]
+  - server action CheckPassword: Password.verify hash (User.password_hash)
+  - server action MyBucket: reveals [User.score]
+  - server action MyNote: reveals [User.note]
+  - server action Peek: reveals [User.password_hash]
+  - server action ReportCount: reveals [Report]
+  - server action VerifiedHandles: reveals [User.verified]
+  - policy Post.read: reads Post.hidden, Flag
+  - policy Tip.read: reads Tip.featured
+
+route / -> Home
+  statements: unbounded (row-by-row policy on slice 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Tip
+       sql: SELECT t.id, t.text FROM tip AS t ORDER BY t.text COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, text]
+       index: FULL SCAN
+       maintenance: keyed, policy point check
+       policy statements (row by row):
+         sql: SELECT 1 AS ok FROM tip AS t WHERE t.featured = 1 LIMIT 1
+  index warnings: 1
+    - table `Tip` lacks an index covering its filter/sort order (consider `index by_text(text)`)
+
+derives (1):
+  - Tips: incremental (relational filter/sort)
+
+css: 1 atomic rules, 240 bytes

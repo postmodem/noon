@@ -4,6 +4,8 @@ auth: User (noon_sessions)
 viewer wire: [id]
 statement table: 31 statements
 
+reveal points: none
+
 route /dashboard -> Dashboard
   statements: 6 (viewer 1, transaction 2, slices 3)
   hoisted guards (0):

@@ -179,7 +179,7 @@ policy CreateBoard
   allow Action::Call, for: Viewer
 end
 
-server action AdminSummary(board: Board) -> Result<String, BoardErr>
+server action AdminSummary(board: Board) -> Result<String, BoardErr>, reveals: [AuditLog]
   cards = BoardCards(board)
   card_count = CountBoardCards(board)
   audits = AuditLog.all.where do |a| a.email == "alice@example.com" end.length

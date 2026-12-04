@@ -1,0 +1,23 @@
+error: `Ban` decides whether server action `PostPerBan` writes `Notice`
+  --> tests/fail/v08_loops.noon:28:3
+   |
+28 |   Ban.all.each do |b|
+   |   ^^^^^^^ declare it with `reveals: [Ban]` on `PostPerBan`, or remove the flow
+
+error: `User.strikes` decides whether server action `CountDown` writes `Notice`
+  --> tests/fail/v08_loops.noon:40:9
+   |
+40 |     n = me.strikes
+   |         ^^^^^^^^^^ declare it with `reveals: [User.strikes]` on `CountDown`, or remove the flow
+
+error: `User.muted` decides whether server action `StopAtMuted` writes `Notice`
+  --> tests/fail/v08_loops.noon:59:16
+   |
+59 |       break if u.muted
+   |                ^^^^^^^ declare it with `reveals: [User.muted]` on `StopAtMuted`, or remove the flow
+
+error: `User.strikes` decides whether server action `SkipStrikes` writes `Notice`
+  --> tests/fail/v08_loops.noon:74:15
+   |
+74 |       next if u.strikes > 2
+   |               ^^^^^^^^^ declare it with `reveals: [User.strikes]` on `SkipStrikes`, or remove the flow

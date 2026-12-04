@@ -1,0 +1,44 @@
+seed 8
+clock 1700000000000
+
+sql INSERT INTO user(id, handle, banned, verified, score, note, password_hash) VALUES ('u1', 'alice', 0, 1, 150, 'likes tea', 'not-a-hash')
+sql INSERT INTO user(id, handle, banned, verified, score, note, password_hash) VALUES ('u2', 'bob', 1, 0, 20, '', 'h2')
+sql INSERT INTO report(id, reason) VALUES ('r1', 'spam')
+sql INSERT INTO report(id, reason) VALUES ('r2', 'abuse')
+
+client anon as public
+client alice as u1
+
+# Each action returns data derived from `server` data its `reveals:` names.
+action anon Peek {"handle":"bob"}
+reply anon
+action anon Peek {"handle":"carol"}
+reply anon
+action alice MyNote
+reply alice
+action anon CheckHandle {"handle":"alice"}
+reply anon
+action anon CheckHandle {"handle":"bob"}
+reply anon
+action anon VerifiedHandles
+reply anon
+action anon ReportCount
+reply anon
+action alice MyBucket
+reply alice
+
+# `Password.verify` is a built-in reveal point: no `reveals:` entry.
+action alice CheckPassword {"password":"guess-1234"}
+reply alice
+
+# Synced columns need no entry.
+action anon Greeting {"handle":"alice"}
+reply anon
+
+# Tips are read row by row: the policy asks whether any tip is featured.
+sql INSERT INTO tip(id, text, featured) VALUES ('t1', 'drink water', 0)
+connect anon /
+dom anon
+sql INSERT INTO tip(id, text, featured) VALUES ('t2', 'stretch', 1)
+connect anon /
+dom anon

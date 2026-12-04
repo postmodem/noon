@@ -1,0 +1,17 @@
+error: `User.banned` decides the result of server action `CheckHandle`
+  --> tests/fail/v08_result_decides.noon:36:8
+   |
+36 |     if u.banned then false else true end
+   |        ^^^^^^^^ declare it with `reveals: [User.banned]` on `CheckHandle`, or remove the flow
+
+error: `User.banned` decides the result of server action `Join`
+  --> tests/fail/v08_result_decides.noon:48:39
+   |
+48 |     return Err(JoinError::Refused) if me.banned
+   |                                       ^^^^^^^^^ declare it with `reveals: [User.banned]` on `Join`, or remove the flow
+
+error: `User.standing` decides whether server action `Greet` writes `Greeting`
+  --> tests/fail/v08_result_decides.noon:61:10
+   |
+61 |     case me.standing
+   |          ^^^^^^^^^^^ declare it with `reveals: [User.standing]` on `Greet`, or remove the flow

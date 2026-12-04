@@ -1,0 +1,83 @@
+synced entity User
+  handle: String
+  server strikes: Int = 0
+  server muted: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+server entity Ban
+  user: User
+end
+
+synced entity Notice
+  text: String
+end
+
+policy Notice
+  allow Action::Read, for: Public
+end
+
+server action PostPerBan
+  Ban.all.each do |b|
+    spawn Notice(id: Id.new, text: "ban")
+  end
+end
+
+policy PostPerBan
+  allow Action::Call, for: Public
+end
+
+server action CountDown
+  case Viewer.current
+  when Some(me)
+    n = me.strikes
+    while n > 0
+      spawn Notice(id: Id.new, text: "strike")
+      n -= 1
+    end
+  when None
+  end
+end
+
+policy CountDown
+  allow Action::Call, for: Viewer
+end
+
+server action StopAtMuted(names: [String])
+  names.each do |name|
+    spawn Notice(id: Id.new, text: name)
+    found = User.where do |u| u.handle == name end.first
+    case found
+    when Some(u)
+      break if u.muted
+    when None
+    end
+  end
+end
+
+policy StopAtMuted
+  allow Action::Call, for: Public
+end
+
+server action SkipStrikes(names: [String])
+  names.each do |name|
+    found = User.where do |u| u.handle == name end.first
+    case found
+    when Some(u)
+      next if u.strikes > 2
+    when None
+    end
+    spawn Notice(id: Id.new, text: name)
+  end
+end
+
+policy SkipStrikes
+  allow Action::Call, for: Public
+end

@@ -1,0 +1,90 @@
+synced entity User
+  handle: String
+  server banned: Bool = false
+  server note: String = ""
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+synced entity Post
+  author: User
+  title: String
+end
+
+policy Post
+  allow Action::Read, for: Public
+end
+
+synced tag Flagged, on: Post
+
+policy Flagged
+  allow Action::Read, for: Public
+end
+
+synced component Pin, on: Post
+  label: String
+end
+
+policy Pin
+  allow Action::Read, for: Public
+end
+
+server action CopyNote(post: Post)
+  case Viewer.current
+  when Some(me) then post.update(title: me.note)
+  when None
+  end
+end
+
+policy CopyNote
+  allow Action::Call, for: Viewer
+end
+
+server action PostUnlessBanned(title: String)
+  case Viewer.current
+  when Some(me)
+    unless me.banned
+      spawn Post(id: Id.new, author: me, title: title)
+    end
+  when None
+  end
+end
+
+policy PostUnlessBanned
+  allow Action::Call, for: Viewer
+end
+
+server action Moderate(post: Post)
+  author = post.author
+  post.despawn if author.banned
+end
+
+policy Moderate
+  allow Action::Call, for: Public
+end
+
+server action FlagIfBanned(post: Post)
+  author = post.author
+  if author.banned
+    post.add(Flagged)
+  end
+end
+
+policy FlagIfBanned
+  allow Action::Call, for: Public
+end
+
+server action Unpin(post: Post)
+  author = post.author
+  post.remove(Pin) if author.note == ""
+end
+
+policy Unpin
+  allow Action::Call, for: Public
+end

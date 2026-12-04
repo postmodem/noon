@@ -289,7 +289,33 @@ pub struct ServerActionDecl {
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
+    pub reveals: Option<RevealsClause>,
     pub body: Block,
+}
+
+/// A server action's `reveals: [...]` clause: the secret sources it may reveal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevealsClause {
+    pub entries: Vec<RevealEntry>,
+    pub span: Span,
+}
+
+/// One `reveals:` entry: `Table` or `Table.column`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RevealEntry {
+    pub table: Ident,
+    pub column: Option<Ident>,
+    pub span: Span,
+}
+
+impl RevealEntry {
+    /// The entry as written: `Table` or `Table.column`.
+    pub fn text(&self) -> String {
+        match &self.column {
+            Some(c) => format!("{}.{}", self.table.name, c.name),
+            None => self.table.name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

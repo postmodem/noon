@@ -1,0 +1,165 @@
+synced entity User
+  handle: String
+  server banned: Bool = false
+  server strikes: Int = 0
+  server muted: Bool = false
+  server note: String = ""
+  server locked: Bool = false
+  server last_seen: String = ""
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+server entity Ban
+  user: User
+end
+
+synced entity Notice
+  text: String
+  author: User
+end
+
+policy Notice
+  allow Action::Read, for: Public
+end
+
+synced tag Pinned, on: Notice
+
+policy Pinned
+  allow Action::Read, for: Public
+end
+
+synced entity Doc
+  title: String
+  stamped touched_at: Instant
+  server reviewed: Bool = false
+end
+
+policy Doc
+  allow Action::Read, for: Public
+end
+
+derive Notices
+  Notice.all.order do |n| n.text end
+end
+
+server action CopyNote, reveals: [User.note]
+  case Viewer.current
+  when Some(me) then spawn Notice(id: Id.new, text: "note: #{me.note}", author: me)
+  when None
+  end
+end
+
+policy CopyNote
+  allow Action::Call, for: Viewer
+end
+
+server action PostUnlessBanned(text: String), reveals: [User.banned]
+  case Viewer.current
+  when Some(me)
+    unless me.banned
+      spawn Notice(id: Id.new, text: text, author: me)
+    end
+  when None
+  end
+end
+
+policy PostUnlessBanned
+  allow Action::Call, for: Viewer
+end
+
+server action PinIfMuted(notice: Notice), reveals: [User.muted]
+  author = User.get!(notice.author.id)
+  notice.add(Pinned) if author.muted
+end
+
+policy PinIfMuted
+  allow Action::Call, for: Public
+end
+
+server action PostPerBan, reveals: [Ban]
+  Ban.all.each do |b|
+    spawn Notice(id: Id.new, text: "ban", author: b.user)
+  end
+end
+
+policy PostPerBan
+  allow Action::Call, for: Public
+end
+
+server action CountDown, reveals: [User.strikes]
+  case Viewer.current
+  when Some(me)
+    n = me.strikes
+    while n > 0
+      spawn Notice(id: Id.new, text: "strike #{n}", author: me)
+      n -= 1
+    end
+  when None
+  end
+end
+
+policy CountDown
+  allow Action::Call, for: Viewer
+end
+
+server action Enter(handle: String) -> Bool, reveals: [User.locked]
+  case User.where do |u| u.handle == handle end.first
+  when Some(u)
+    if !u.locked
+      Session.create(u)
+    end
+    true
+  when None then false
+  end
+end
+
+policy Enter
+  allow Action::Call, for: Public
+end
+
+server action Review(doc: Doc), reveals: [User.banned]
+  case Viewer.current
+  when Some(me)
+    doc.update(reviewed: true) if me.banned
+  when None
+  end
+end
+
+policy Review
+  allow Action::Call, for: Viewer
+end
+
+server action Touch
+  case Viewer.current
+  when Some(me)
+    me.update(last_seen: "now") if me.muted
+  when None
+  end
+end
+
+policy Touch
+  allow Action::Call, for: Viewer
+end
+
+route "/" -> Board
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view Board
+  notices = Notices
+  Main(Layout::Column) do
+    notices.each do |n|
+      P(n.has?(Pinned) ? "#{n.text} (pinned)" : n.text)
+    end
+  end
+end

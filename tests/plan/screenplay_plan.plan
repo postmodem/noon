@@ -4,6 +4,8 @@ auth: User (noon_sessions)
 viewer wire: [id]
 statement table: 29 statements
 
+reveal points: none
+
 route /scripts/:script -> ScriptWorkspace
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):

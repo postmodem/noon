@@ -13,6 +13,8 @@ server actions (1):
       / slice 1 Note: keyed
         frame wire: [id, text]
 
+reveal points: none
+
 mutations (2):
   mutation AddNotes(ids: [Id<Note>], text: String)
     statements: at most 6 + 1*len(ids) (envelope 6, body at most 1*len(ids))

@@ -141,6 +141,40 @@ pub enum TableRef {
     Tag(usize),
 }
 
+/// A source of secret data: every row of a `server` table (whether rows
+/// exist, how many, their order, and every column), or the values of one
+/// `server` column of a synced table or one column of a `server` table.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SecretSource {
+    Table(TableRef),
+    Column(TableRef, String),
+}
+
+impl SecretSource {
+    /// `Table` or `Table.column`.
+    pub fn display(&self, tir: &TirProgram) -> String {
+        match self {
+            SecretSource::Table(t) => tir.table_name(*t).to_string(),
+            SecretSource::Column(t, c) => format!("{}.{c}", tir.table_name(*t)),
+        }
+    }
+
+    pub fn table(&self) -> TableRef {
+        match self {
+            SecretSource::Table(t) | SecretSource::Column(t, _) => *t,
+        }
+    }
+
+    /// Whether a `reveals:` entry naming `self` declares `other`: an entry
+    /// naming a table covers the table and every column of it.
+    pub fn covers(&self, other: &SecretSource) -> bool {
+        match self {
+            SecretSource::Table(t) => other.table() == *t,
+            SecretSource::Column(..) => self == other,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Visibility {
     Synced,
@@ -318,6 +352,11 @@ pub struct ServerActionInfo {
     pub has_policy: bool,
     pub uses_password: bool,
     pub uses_session: bool,
+    /// The resolved `reveals:` entries in the order written.
+    pub reveals: Vec<SecretSource>,
+    /// The secret sources of each `Password.verify` hash argument that holds
+    /// secret data, by call site in source order.
+    pub verify_reveals: Vec<Vec<SecretSource>>,
     pub span: Span,
 }
 

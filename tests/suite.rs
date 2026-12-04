@@ -80,7 +80,7 @@ fn fail_programs() {
 
 #[test]
 fn plan_programs() {
-    let mut dirs = vec![PathBuf::from("tests/plan")];
+    let mut dirs = vec![PathBuf::from("tests/plan"), PathBuf::from("tests/drive")];
     if PathBuf::from("examples").is_dir() {
         dirs.push(PathBuf::from("examples"));
     }
@@ -95,6 +95,10 @@ fn plan_programs() {
         for path in entries {
             let plan_path = path.with_extension("plan");
             if dir.as_os_str() == "examples" && !plan_path.exists() && !update_expect() {
+                continue;
+            }
+            // A drive program has its plan checked when it has a `.plan` golden.
+            if dir.as_os_str() == "tests/drive" && !plan_path.exists() {
                 continue;
             }
             count += 1;

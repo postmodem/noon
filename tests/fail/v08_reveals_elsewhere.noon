@@ -1,0 +1,22 @@
+synced entity User
+  handle: String
+  server banned: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+def label(u: User) -> String, reveals: [User.banned]
+  u.handle
+end
+
+mutation Rename(u: User, handle: String), reveals: [User.banned]
+  u.update(handle: handle)
+end
+
+query Everyone -> [User], reveals: [User.banned]
+  User.all
+end

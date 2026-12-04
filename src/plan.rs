@@ -92,6 +92,9 @@ pub fn format_plan(
             out.push_str(&format!(
                 "  - {sig} (policy: {policy_summary}){cap_suffix}\n"
             ));
+            if !action.reveals.is_empty() {
+                out.push_str(&format!("    reveals [{}]\n", reveal_list(tir, action)));
+            }
             let func = &nir.functions[nir.action_fns[&idx]];
             let part = |p| server.count_part(OwnerKind::ServerAction, &action.name, p);
             let viewer = CountForm::stmts(usize::from(has_auth));
@@ -115,6 +118,9 @@ pub fn format_plan(
             write_routes(&mut out, tir, rir, func);
         }
     }
+
+    out.push('\n');
+    out.push_str(&format_reveal_points(tir));
 
     if !tir.mutations.is_empty() {
         out.push('\n');
@@ -402,6 +408,56 @@ pub fn format_plan(
         "css: {} atomic rules, {} bytes\n",
         vir.rule_count, vir.byte_count
     ));
+    out
+}
+
+/// A server action's `reveals:` entries in the order written.
+fn reveal_list(tir: &TirProgram, action: &crate::tir::ServerActionInfo) -> String {
+    let names: Vec<String> = action.reveals.iter().map(|s| s.display(tir)).collect();
+    names.join(", ")
+}
+
+/// The `reveal points` section: server actions by name (each one's
+/// `reveals:` entries, then its `Password.verify` call sites in source
+/// order), then the policy questions that read `server` data, by table and
+/// action.
+fn format_reveal_points(tir: &TirProgram) -> String {
+    let mut lines = Vec::new();
+    let mut idxs: Vec<usize> = (0..tir.server_actions.len()).collect();
+    idxs.sort_by(|a, b| {
+        tir.server_actions[*a]
+            .name
+            .cmp(&tir.server_actions[*b].name)
+    });
+    for idx in idxs {
+        let action = &tir.server_actions[idx];
+        if !action.reveals.is_empty() {
+            lines.push(format!(
+                "server action {}: reveals [{}]",
+                action.name,
+                reveal_list(tir, action)
+            ));
+        }
+        for site in &action.verify_reveals {
+            let mut names: Vec<String> = site.iter().map(|s| s.display(tir)).collect();
+            names.sort();
+            lines.push(format!(
+                "server action {}: Password.verify hash ({})",
+                action.name,
+                names.join(", ")
+            ));
+        }
+    }
+    for (question, reads) in crate::check::confine::policy_reveal_points(tir) {
+        lines.push(format!("policy {question}: reads {}", reads.join(", ")));
+    }
+    if lines.is_empty() {
+        return "reveal points: none\n".into();
+    }
+    let mut out = format!("reveal points ({}):\n", lines.len());
+    for l in lines {
+        out.push_str(&format!("  - {l}\n"));
+    }
     out
 }
 

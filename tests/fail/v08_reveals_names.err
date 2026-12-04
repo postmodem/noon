@@ -1,0 +1,41 @@
+error: unknown `reveals:` entry `Usr.banned`
+  --> tests/fail/v08_reveals_names.noon:24:42
+   |
+24 | server action Unknown -> Bool, reveals: [Usr.banned, User.baned]
+   |                                          ^^^^^^^^^^ did you mean `User.banned`?
+
+error: unknown `reveals:` entry `User.baned`
+  --> tests/fail/v08_reveals_names.noon:24:54
+   |
+24 | server action Unknown -> Bool, reveals: [Usr.banned, User.baned]
+   |                                                      ^^^^^^^^^^ did you mean `User.banned`?
+
+error: `reveals:` entry `Post.title` is not a `server` column or table
+  --> tests/fail/v08_reveals_names.noon:32:44
+   |
+32 | server action NotServer -> Bool, reveals: [Post.title, Post, User.handle]
+   |                                            ^^^^^^^^^^ only `server` columns and `server` tables need declaring
+
+error: `reveals:` entry `Post` is not a `server` column or table
+  --> tests/fail/v08_reveals_names.noon:32:56
+   |
+32 | server action NotServer -> Bool, reveals: [Post.title, Post, User.handle]
+   |                                                        ^^^^ only `server` columns and `server` tables need declaring
+
+error: `reveals:` entry `User.handle` is not a `server` column or table
+  --> tests/fail/v08_reveals_names.noon:32:62
+   |
+32 | server action NotServer -> Bool, reveals: [Post.title, Post, User.handle]
+   |                                                              ^^^^^^^^^^^ only `server` columns and `server` tables need declaring
+
+error: duplicate `reveals:` entry `User.banned`
+  --> tests/fail/v08_reveals_names.noon:40:73
+   |
+40 | server action Duplicate(handle: String) -> Bool, reveals: [User.banned, User.banned]
+   |                                                                         ^^^^^^^^^^^ remove the repeated entry
+
+error: `reveals:` entry `Invite` also names `Invite.code`
+  --> tests/fail/v08_reveals_names.noon:51:42
+   |
+51 | server action Overlap, reveals: [Invite, Invite.code]
+   |                                          ^^^^^^^^^^^ `Invite` covers every column of `Invite`; remove `Invite.code`
