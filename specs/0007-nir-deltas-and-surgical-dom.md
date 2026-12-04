@@ -390,15 +390,16 @@ inputs; no data migration runs.
   integer part otherwise. It traps `InvalidOrderKeyRange` when `b`'s integer
   part is `0` and its fraction is empty (no base-62 string sorts below it).
 - **`OrderKey.between(a, b)`** traps `InvalidOrderKeyRange` when `a >= b` or
-  when no base-62 string lies strictly between them (`b` is `a` followed by
-  one or more `0`). Otherwise: when the integer parts differ and the
-  successor of `a`'s integer part is below `b`, it returns that successor;
-  when they differ but the successor is not below `b`, it returns `a`'s
-  integer part followed by the shortest fraction above `a`'s fraction
+  when no key without a trailing `0` lies strictly between them (`b` is `a`
+  followed by one or more `0`). Otherwise: when the integer parts differ and
+  the successor of `a`'s integer part is below `b`, it returns that
+  successor; when they differ but the successor is not below `b`, it returns
+  `a`'s integer part followed by the shortest fraction above `a`'s fraction
   (`between("a0", "a1")` is `a0V`); when they are equal, it returns the
   integer part followed by the shortest fraction strictly between the two
-  fractions. Fractions are formed digit by digit at the midpoint and never
-  end in `0`.
+  fractions. Fractions are formed digit by digit at the midpoint, and every
+  fraction a result carries ends in a non-zero digit; a key with no fraction
+  can end in `0` (`after("az")` is `b00`).
 - **Guarantees,** checked by property tests over 100,000 seeded random
   pairs of existing-format and new-format keys: every result lies strictly
   inside its interval, and `n` successive `after` calls from `first` produce
@@ -597,8 +598,9 @@ parameter resolution, a query's read policy — lowers through one translation
 from the policy's rules to `SqlPred`:
 
 - **Rule combination.** `(allow₁ OR allow₂ OR …) AND NOT (forbid₁ OR …)`,
-  NULL-safe (`COALESCE(…, 0)` around each rule body that can be `NULL`),
-  with rules filtered by action at compile time. The viewer id binds as a
+  with rules filtered by action at compile time. Equality and inequality
+  with a nullable side lower to `IS` and `IS NOT`, so no rule body is
+  `NULL`. The viewer id binds as a
   parameter that is `NULL` for a public request, and every `for: Viewer`
   rule is guarded with `? IS NOT NULL` on it, so one statement serves public
   and signed-in requests.
@@ -637,6 +639,10 @@ from the policy's rules to `SqlPred`:
   reads plus each pushable `.any?` atom as a boolean column, and the rule
   combination is evaluated per row with NIR's semantics. A residual never
   issues a statement.
+- **Row-by-row questions.** A question with a rule that neither SQL nor a
+  residual over the subject row expresses is decided row by row: the route
+  load or write runs policy statements for each row it considers, the
+  general definition reading the subject row and the rows its rules use.
 - **Oracle.** The oracle is part of the compiler's test suite, not of the
   `noon` CLI: only a test build of the compiler (`#[cfg(test)]`) has the
   emission path that writes `oracle.mjs`, and the in-crate oracle drive run
