@@ -67,15 +67,20 @@ def PVal.val (params : List Val) : PVal → Val
   | .bind i => params.getD i .null
   | .lit x => x.val
 
-/-- A relational filter over one row per source. -/
-def SqlPred.eval (srcs : List Row) (params : List Val) : SqlPred → TV
-  | .tt => .tt
-  | .ff => .ff
-  | .cmp src c op v => op.eval ((srcs.getD src []).col c) (v.val params)
-  | .inList src c vs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val params))
-  | .isNull src c neg => .ofBool (decide ((srcs.getD src []).col c = .null) != neg)
-  | .and a b => (a.eval srcs params).and (b.eval srcs params)
-  | .or a b => (a.eval srcs params).or (b.eval srcs params)
+/-- A relational filter over one row per source. The subquery of `IN
+(SELECT …)` returns its key column of the rows of its table that pass its
+own filter. -/
+def SqlPred.eval (db : DB) (params : List Val) : SqlPred → List Row → TV
+  | .tt, _ => .tt
+  | .ff, _ => .ff
+  | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val params)
+  | .inList src c vs, srcs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val params))
+  | .isNull src c neg, srcs => .ofBool (decide ((srcs.getD src []).col c = .null) != neg)
+  | .inSelect src c tbl key p, srcs =>
+    Val.in3 ((srcs.getD src []).col c)
+      (((db tbl).filter fun r => (p.eval db params [r]).isTrue).map (·.col key))
+  | .and a b, srcs => (a.eval db params srcs).and (b.eval db params srcs)
+  | .or a b, srcs => (a.eval db params srcs).or (b.eval db params srcs)
 
 /-- One join: each tuple with every matching row of the joined table, or,
 for a `LEFT JOIN` without a match, with an all-`NULL` row. -/
@@ -97,7 +102,7 @@ def Select.benv (sel : Select) (env : QEnv) (subj : Nat) (tup : List Row) : BEnv
   env.benv (tup.getD subj []) (sel.locals.map (fun k => tup.getD k []))
 
 def WherePart.holds (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : WherePart → Bool
-  | .pred p => (p.eval tup env.params).isTrue
+  | .pred p => (p.eval db env.params tup).isTrue
   | .policy b => (b.eval db (sel.benv env sel.subj tup)).isTrue
 
 /-- The tuples the `WHERE` keeps. -/
@@ -125,10 +130,10 @@ def orderLe : List OrderKey → List Row → List Row → Bool
     | .gt => false
     | .eq => orderLe ks x y
 
-/-- The number of a `LIMIT` or `OFFSET`: a literal, or a bind holding a
-non-negative whole number. -/
+/-- The number of a `LIMIT` or `OFFSET`: a literal or a bind holding a
+non-negative whole number. A negative one, as in `LIMIT -1`, is no count. -/
 def Lim.count (params : List Val) : Lim → Option Nat
-  | .lit n => some n
+  | .lit n => if 0 ≤ n then some n.toNat else none
   | .bind i =>
     match (params.getD i .null).key with
     | .num d => if 0 ≤ d.e ∧ 0 ≤ d.m then some (d.m.toNat * 2 ^ d.e.toNat) else none

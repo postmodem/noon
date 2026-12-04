@@ -312,6 +312,8 @@
                 lake env lean Audit.lean > audit.txt
                 printf 'import Examples.Tiny\n#print axioms guarantees\n' > $TMPDIR/ExampleAudit.lean
                 lake env lean $TMPDIR/ExampleAudit.lean >> audit.txt
+                printf 'import Examples.Forms\n#print axioms Forms.guarantees\n' > $TMPDIR/FormsAudit.lean
+                lake env lean $TMPDIR/FormsAudit.lean >> audit.txt
                 if grep -v -E "^'[^']+' (depends on axioms: \[[^]]*\]|does not depend on any axioms)$" audit.txt; then
                   echo "proofs: unexpected axiom audit line" >&2
                   exit 1
@@ -324,6 +326,10 @@
 
                 lake env leanchecker Noon
                 lake env leanchecker Examples.Tiny
+                lake env leanchecker Examples.Forms
+
+                # Every certificate golden: proved by the kernel, audited, and re-checked.
+                bash Goldens.sh $TMPDIR/goldens ../examples/screenplay.lean ../tests/lean/*.lean
 
                 bash Mutants/run.sh $TMPDIR/mutants
 

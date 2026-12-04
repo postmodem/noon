@@ -310,8 +310,42 @@ def ownSql (S : Schema) (R : Rules) (t : Table) (a : Action) (b : VBind) (d : Na
       some (if fb.isEmpty then orList al else .and (orList al) (.not (orList fb)))
     | _, _ => none
 
+/-- Whether a term reads of local row `d` only column `c`. -/
+def Term.onlyId (d : Nat) (c : Col) : Term → Bool
+  | .loc k c' => decide (k ≠ d) || decide (c' = c)
+  | _ => true
+
+/-- Whether a boolean reads of local row `d` only column `c`. -/
+def SqlB.onlyId (d : Nat) (c : Col) : SqlB → Bool
+  | .tt | .ff | .viewerPresent => true
+  | .cmp a _ b => a.onlyId d c && b.onlyId d c
+  | .inList a xs => a.onlyId d c && xs.all (·.onlyId d c)
+  | .truthy a | .isNull a _ => a.onlyId d c
+  | .exist _ b => b.onlyId d c
+  | .and a b | .or a b => a.onlyId d c && b.onlyId d c
+  | .not a => a.onlyId d c
+
+/-- A term with local row `d` removed: its reads become the term `id`, and
+the local rows after it move down by one. -/
+def Term.substId (t : Term) (d : Nat) (id : Term) : Term :=
+  match t with
+  | .loc k c => if k = d then id else if d < k then .loc (k - 1) c else .loc k c
+  | t => t
+
+def SqlB.substId (d : Nat) (id : Term) : SqlB → SqlB
+  | .cmp a op b => .cmp (a.substId d id) op (b.substId d id)
+  | .inList a xs => .inList (a.substId d id) (xs.map (·.substId d id))
+  | .truthy a => .truthy (a.substId d id)
+  | .isNull a neg => .isNull (a.substId d id) neg
+  | .exist t b => .exist t (b.substId d id)
+  | .and a b => .and (a.substId d id) (b.substId d id)
+  | .or a b => .or (a.substId d id) (b.substId d id)
+  | .not a => .not (a.substId d id)
+  | b => b
+
 /-- A question `q` asked of the row of `t` whose id is the term `id`: `q` on
-a row known by id when it reads only the id, and otherwise
+a row known by id when it reads only the id; `q` on the row with the id put
+in its place when the normal form of `q` reads only the id; and otherwise
 `EXISTS (SELECT 1 FROM t AS pN WHERE pN.id = id AND q LIMIT 1)`. -/
 def byId (S : Schema) (t : Table) (q : VBind → Nat → Option SqlB) (id : Term) (d : Nat) :
     Option SqlB :=
@@ -320,7 +354,9 @@ def byId (S : Schema) (t : Table) (q : VBind → Nat → Option SqlB) (id : Term
     | some b => some b
     | none =>
       match q (.row (.loc d) t) (d + 1) with
-      | some b => some (.exist t (.and (.cmp (.loc d S.idCol) .eq id) b))
+      | some b =>
+        if (norm b).onlyId d S.idCol then some ((norm b).substId d id)
+        else some (.exist t (.and (.cmp (.loc d S.idCol) .eq id) b))
       | none => none
   else none
 
@@ -393,12 +429,13 @@ def lower (S : Schema) (R : Rules) (q : Question) : Lowered :=
   | some b => .sql b
   | none => .residual
 
-/-- A question on a scope or entity asked of the row with a given id: the
-subject holds only that id, in its `id` column. -/
-def lowerById (S : Schema) (R : Rules) (q : Question) : Lowered :=
+/-- A question on a scope or entity asked of the row whose id the subject
+holds in column `c`: its own `id` for an image of the row, `_scope` for a
+row of an entity in the scope. -/
+def lowerById (S : Schema) (R : Rules) (q : Question) (c : Col) : Lowered :=
   match byId S q.table
       (if q.own then ownSql S R q.table q.action else tableSql S R q.table q.action)
-      (.subj S.idCol) 0 with
+      (.subj c) 0 with
   | some b => .sql b
   | none => .residual
 
@@ -412,6 +449,32 @@ def check (l : Lowered) (emitted : SqlB) : Bool :=
 def checkViewer (l : Lowered) (emitted : SqlB) : Bool :=
   match l with
   | .sql g => decide (norm (assumeViewer g) = norm emitted)
+  | .residual => false
+
+/-- A term as it reads with `n` more local rows before its own. -/
+def Term.lift (t : Term) (n : Nat) : Term :=
+  match t with
+  | .loc k c => .loc (k + n) c
+  | t => t
+
+/-- A boolean as it reads with `n` more local rows before its own. -/
+def SqlB.lift (n : Nat) : SqlB → SqlB
+  | .cmp a op b => .cmp (a.lift n) op (b.lift n)
+  | .inList a xs => .inList (a.lift n) (xs.map (·.lift n))
+  | .truthy a => .truthy (a.lift n)
+  | .isNull a neg => .isNull (a.lift n) neg
+  | .exist t b => .exist t (b.lift n)
+  | .and a b => .and (a.lift n) (b.lift n)
+  | .or a b => .or (a.lift n) (b.lift n)
+  | .not a => .not (a.lift n)
+  | b => b
+
+/-- `check` for a boolean of a statement that has `n` local rows of its
+own, as the policy row of a join slice: the lowering with its local rows
+after them. -/
+def checkLift (l : Lowered) (n : Nat) (emitted : SqlB) : Bool :=
+  match l with
+  | .sql g => decide (norm (g.lift n) = norm emitted)
   | .residual => false
 
 end Noon

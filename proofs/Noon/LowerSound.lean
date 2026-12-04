@@ -982,6 +982,107 @@ theorem any_id_eq_rowQ {S : Schema} {db : DB} {t : Table}
       simp only [List.find?_cons, List.any_cons, hm', Bool.false_and, Bool.false_or]
       exact ih hpk.2
 
+/-- A term that reads only the first local rows reads the same whatever
+follows them. -/
+theorem Term.eval_bound_append {t : Term} (ρ : BEnv) (pre post : List Row)
+    (h : t.bound pre.length = true) :
+    t.eval { ρ with locals := pre ++ post } = t.eval { ρ with locals := pre } := by
+  cases t with
+  | loc k c =>
+    simp only [Term.bound, decide_eq_true_eq] at h
+    simp [Term.eval, List.getD_eq_getElem?_getD, List.getElem?_append_left h]
+  | _ => rfl
+
+/-- A term with local row `d` replaced by the id it holds reads what the
+term reads with the row in place. -/
+theorem Term.eval_substId {d : Nat} {c : Col} {id : Term} (ρ : BEnv) {pre : List Row}
+    (post : List Row) {r : Row} (hpre : pre.length = d) (hid : id.bound d = true)
+    (hr : r.col c = id.eval { ρ with locals := pre }) {t : Term} (ht : t.onlyId d c = true) :
+    (t.substId d id).eval { ρ with locals := pre ++ post }
+      = t.eval { ρ with locals := pre ++ r :: post } := by
+  subst hpre
+  cases t with
+  | loc k c' =>
+    simp only [Term.onlyId, Bool.or_eq_true, decide_eq_true_eq] at ht
+    simp only [Term.substId]
+    by_cases hk : k = pre.length
+    · subst hk
+      have hc : c' = c := by
+        rcases ht with h | h
+        · exact absurd rfl h
+        · exact h
+      subst hc
+      rw [ite_eq_left rfl, Term.eval_bound_append ρ pre post hid, ← hr]
+      simp [Term.eval, List.getD_eq_getElem?_getD]
+    · by_cases hlt : pre.length < k
+      · have hget : (pre ++ post)[k - 1]? = (pre ++ r :: post)[k]? := by
+          rw [List.getElem?_append_right (by omega), List.getElem?_append_right (by omega)]
+          have hk' : k - pre.length = (k - 1 - pre.length) + 1 := by omega
+          rw [hk', List.getElem?_cons_succ]
+        simp [hk, hlt, Term.eval, List.getD_eq_getElem?_getD, hget]
+      · have hlt' : k < pre.length := by omega
+        simp [hk, hlt, Term.eval, List.getD_eq_getElem?_getD, List.getElem?_append_left hlt']
+  | _ => rfl
+
+/-- A boolean with local row `d` replaced by the id it holds evaluates as
+the boolean with the row in place, when it reads only that id of the row. -/
+theorem SqlB.eval_substId {d : Nat} {c : Col} {id : Term} (db : DB) (ρ : BEnv) {pre : List Row}
+    {r : Row} (hpre : pre.length = d) (hid : id.bound d = true)
+    (hr : r.col c = id.eval { ρ with locals := pre }) :
+    ∀ (b : SqlB) (post : List Row), b.onlyId d c = true →
+      (b.substId d id).eval db { ρ with locals := pre ++ post }
+        = b.eval db { ρ with locals := pre ++ r :: post } := by
+  intro b
+  induction b with
+  | tt => intro post _; rfl
+  | ff => intro post _; rfl
+  | viewerPresent => intro post _; rfl
+  | cmp a op b =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval_cmp, Term.eval_substId ρ post hpre hid hr h.1,
+      Term.eval_substId ρ post hpre hid hr h.2]
+  | inList a xs =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true, List.all_eq_true] at h
+    have hxs : (xs.map (·.substId d id)).map (·.eval { ρ with locals := pre ++ post })
+        = xs.map (·.eval { ρ with locals := pre ++ r :: post }) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x hx
+      exact Term.eval_substId ρ post hpre hid hr (h.2 x hx)
+    simp only [SqlB.substId, SqlB.eval_inList, Term.eval_substId ρ post hpre hid hr h.1, hxs]
+  | truthy a =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval_truthy, Term.eval_substId ρ post hpre hid hr h]
+  | isNull a neg =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval_isNull, Term.eval_substId ρ post hpre hid hr h]
+  | exist t b ih =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval_exist]
+    congr 1
+    apply any_congr_mem
+    intro x _
+    have hx := ih (post ++ [x]) h
+    simp only [BEnv.push, List.append_assoc, List.cons_append]
+    rw [hx]
+  | and a b iha ihb =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval_and, iha post h.1, ihb post h.2]
+  | or a b iha ihb =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval_or, iha post h.1, ihb post h.2]
+  | not a iha =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval_not, iha post h]
+
 theorem byId_sound {S : Schema} {w : World} (hf : Fits S w) {t : Table}
     {qf : VBind → Nat → Option SqlB} {Q : Row → Bool}
     (hq : ∀ {bnd : VBind} {row : Row} {ρ' : BEnv} {b' : SqlB}, bnd.table = t → Agree S w ρ' →
@@ -1005,22 +1106,37 @@ theorem byId_sound {S : Schema} {w : World} (hf : Fits S w) {t : Table}
       simp [rowQ, getRow_of_mem hpk hp hpid hnn]
     · split at h
       · rename_i b1 hb1
-        simp only [Option.some.injEq] at h
-        subst h
-        rw [← any_id_eq_rowQ hpk]
-        simp only [SqlB.eval_exist, SqlB.eval_and, SqlB.eval_cmp]
-        congr 1
-        apply any_congr_mem
-        intro r hr
-        have hb1' : qf (.row (.loc ρ.locals.length) t) (ρ.push r).locals.length = some b1 := by
-          rw [BEnv.push_length]
-          exact hb1
-        rw [hq (bnd := .row (.loc ρ.locals.length) t) (row := r) rfl (hag.push r)
-          ⟨by simp [BEnv.push], hf.wf.rowOK_of_mem t hr⟩ hb1', Term.eval_push hbound]
-        show ((CmpOp.eq.eval (((ρ.push r).locals.getD ρ.locals.length []).col S.idCol)
-          (id.eval ρ)).and _).isTrue = _
-        rw [BEnv.push_last]
-        simp [Val.eq3]
+        have hrow : ∀ r ∈ w.db t, b1.eval w.db (ρ.push r) = .ofBool (Q r) := by
+          intro r hr
+          have hb1' : qf (.row (.loc ρ.locals.length) t) (ρ.push r).locals.length = some b1 := by
+            rw [BEnv.push_length]
+            exact hb1
+          exact hq (bnd := .row (.loc ρ.locals.length) t) (row := r) rfl (hag.push r)
+            ⟨by simp [BEnv.push], hf.wf.rowOK_of_mem t hr⟩ hb1'
+        split at h
+        · rename_i honly
+          simp only [Option.some.injEq] at h
+          subst h
+          obtain ⟨p, hp, hpid⟩ := hpar
+          have key := SqlB.eval_substId w.db ρ (pre := ρ.locals) (r := p) rfl hbound hpid
+            (norm b1) [] honly
+          rw [List.append_nil] at key
+          have key' : ((norm b1).substId ρ.locals.length id).eval w.db ρ
+              = (norm b1).eval w.db (ρ.push p) := key
+          rw [key', norm_sound, hrow p hp]
+          simp [rowQ, getRow_of_mem hpk hp hpid hnn]
+        · simp only [Option.some.injEq] at h
+          subst h
+          rw [← any_id_eq_rowQ hpk]
+          simp only [SqlB.eval_exist, SqlB.eval_and, SqlB.eval_cmp]
+          congr 1
+          apply any_congr_mem
+          intro r hr
+          rw [hrow r hr, Term.eval_push hbound]
+          show ((CmpOp.eq.eval (((ρ.push r).locals.getD ρ.locals.length []).col S.idCol)
+            (id.eval ρ)).and _).isTrue = _
+          rw [BEnv.push_last]
+          simp [Val.eq3]
       · cases h
   · cases h
 
@@ -1227,14 +1343,14 @@ theorem meaning_of_isRowTable {S : Schema} {R : Rules} {w : World} {q : Question
 given id is definite and equals the question's meaning on that row, when the
 row exists. -/
 theorem lowerById_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
-    {b : SqlB} (h : lowerById S R q = .sql b) {ρ : BEnv} (hag : Agree S w ρ)
-    (hloc : ρ.locals = []) (hnn : ρ.subj.col S.idCol ≠ .null)
-    (hpar : ∃ p ∈ w.db q.table, p.col S.idCol = ρ.subj.col S.idCol) :
+    {c : Col} {b : SqlB} (h : lowerById S R q c = .sql b) {ρ : BEnv} (hag : Agree S w ρ)
+    (hloc : ρ.locals = []) (hnn : ρ.subj.col c ≠ .null)
+    (hpar : ∃ p ∈ w.db q.table, p.col S.idCol = ρ.subj.col c) :
     b.eval w.db ρ
-      = .ofBool (rowQ S w.db q.table (ρ.subj.col S.idCol) (meaning S R w q)) := by
+      = .ofBool (rowQ S w.db q.table (ρ.subj.col c) (meaning S R w q)) := by
   have hq : byId S q.table
       (if q.own then ownSql S R q.table q.action else tableSql S R q.table q.action)
-      (.subj S.idCol) ρ.locals.length = some b := by
+      (.subj c) ρ.locals.length = some b := by
     simp only [lowerById] at h
     rw [hloc]
     split at h
@@ -1247,7 +1363,7 @@ theorem lowerById_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q 
       if q.own then own S R w q.table q.action row else tableQ S R w q.table q.action row :=
     funext (meaning_of_isRowTable hirt)
   rw [hmean]
-  apply byId_sound hf (id := .subj S.idCol) _ hag rfl hnn hpar hq
+  apply byId_sound hf (id := .subj c) _ hag rfl hnn hpar hq
   intro bnd row ρ' b' hbt hag' hok' hq'
   by_cases hown : q.own = true
   · simp only [hown, ite_true] at hq' ⊢
@@ -1356,10 +1472,10 @@ theorem Select.tuples_head {db : DB} {sel : Select} {s : Source} (hsrc : sel.sou
 
 theorem foldl_joins_inv {db : DB} : ∀ (rest done : List Join) (tups : List (List Row)),
     (∀ tup ∈ tups, tup.length = done.length + 1 ∧ ∀ k j, done[k]? = some j →
-      (tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl)) →
+      (tup.getD (k + 1) [] = [] ∧ j.left = true ∨ tup.getD (k + 1) [] ∈ db j.tbl)) →
     ∀ tup ∈ rest.foldl (fun tups j => joinStep db j tups) tups, ∀ k j,
       (done ++ rest)[k]? = some j →
-      (tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl) := by
+      (tup.getD (k + 1) [] = [] ∧ j.left = true ∨ tup.getD (k + 1) [] ∈ db j.tbl) := by
   intro rest
   induction rest with
   | nil =>
@@ -1374,9 +1490,9 @@ theorem foldl_joins_inv {db : DB} : ∀ (rest done : List Join) (tups : List (Li
     simp only [joinStep, List.mem_flatMap] at ht1
     obtain ⟨t0, ht0, hin⟩ := ht1
     obtain ⟨hlen, hold⟩ := h t0 ht0
-    have key : ∀ x : Row, (x = [] ∨ x ∈ db j0.tbl) →
+    have key : ∀ x : Row, (x = [] ∧ j0.left = true ∨ x ∈ db j0.tbl) →
         (t0 ++ [x]).length = (done ++ [j0]).length + 1 ∧ ∀ k j, (done ++ [j0])[k]? = some j →
-          ((t0 ++ [x]).getD (k + 1) [] = [] ∨ (t0 ++ [x]).getD (k + 1) [] ∈ db j.tbl) := by
+          ((t0 ++ [x]).getD (k + 1) [] = [] ∧ j.left = true ∨ (t0 ++ [x]).getD (k + 1) [] ∈ db j.tbl) := by
       intro x hx
       refine ⟨by simp [hlen], ?_⟩
       intro k j hkj
@@ -1398,9 +1514,11 @@ theorem foldl_joins_inv {db : DB} : ∀ (rest done : List Join) (tups : List (Li
         rw [hget]
         exact hx
     split at hin
-    · simp only [List.mem_singleton] at hin
+    · rename_i hcond
+      simp only [List.mem_singleton] at hin
       subst hin
-      exact key [] (Or.inl rfl)
+      simp only [Bool.and_eq_true] at hcond
+      exact key [] (Or.inl ⟨rfl, hcond.1⟩)
     · simp only [List.mem_map, List.mem_filter] at hin
       obtain ⟨x, ⟨hx, _⟩, rfl⟩ := hin
       exact key x (Or.inr hx)
@@ -1410,7 +1528,7 @@ table, or the all-`NULL` row of a `LEFT JOIN` without a match. -/
 theorem Select.tuples_join {db : DB} {sel : Select} {s : Source} (hsrc : sel.source = some s)
     {tup : List Row} (htup : tup ∈ sel.tuples db) {k : Nat} {j : Join}
     (hj : sel.joins[k]? = some j) :
-    tup.getD (k + 1) [] = [] ∨ tup.getD (k + 1) [] ∈ db j.tbl := by
+    tup.getD (k + 1) [] = [] ∧ j.left = true ∨ tup.getD (k + 1) [] ∈ db j.tbl := by
   simp only [Select.tuples, hsrc] at htup
   refine foldl_joins_inv sel.joins [] _ ?_ tup htup k j (by simpa using hj)
   intro t0 ht0
@@ -1493,5 +1611,86 @@ theorem viewer_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : 
                          consts := w.consts } := by
     refine ⟨?_, ?_, rfl⟩ <;> simp [Viewer.id, Viewer.row, hu]
   rw [he _ _ (hf.viewer u hu).1, lower_sound hf hg hrow hag rfl rfl]
+
+/-! ## Booleans of a statement with local rows of its own -/
+
+theorem Term.eval_lift (ρ : BEnv) (pre post : List Row) (t : Term) :
+    (t.lift pre.length).eval { ρ with locals := pre ++ post }
+      = t.eval { ρ with locals := post } := by
+  cases t with
+  | loc k c =>
+    simp [Term.lift, Term.eval, List.getD_eq_getElem?_getD,
+      List.getElem?_append_right (Nat.le_add_left pre.length k)]
+  | _ => rfl
+
+/-- A lifted boolean evaluates as the boolean without the rows before its
+own. -/
+theorem SqlB.eval_lift (db : DB) (ρ : BEnv) (pre : List Row) :
+    ∀ (b : SqlB) (post : List Row),
+      (b.lift pre.length).eval db { ρ with locals := pre ++ post }
+        = b.eval db { ρ with locals := post } := by
+  intro b
+  induction b with
+  | tt => intro post; rfl
+  | ff => intro post; rfl
+  | viewerPresent => intro post; rfl
+  | cmp a op b =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_cmp, Term.eval_lift]
+  | inList a xs =>
+    intro post
+    have hxs : (xs.map (·.lift pre.length)).map (·.eval { ρ with locals := pre ++ post })
+        = xs.map (·.eval { ρ with locals := post }) := by
+      rw [List.map_map]
+      apply List.map_congr_left
+      intro x _
+      exact Term.eval_lift ρ pre post x
+    simp only [SqlB.lift, SqlB.eval_inList, Term.eval_lift, hxs]
+  | truthy a =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_truthy, Term.eval_lift]
+  | isNull a neg =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_isNull, Term.eval_lift]
+  | exist t b ih =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_exist]
+    congr 1
+    apply any_congr_mem
+    intro x _
+    have hx := ih (post ++ [x])
+    simp only [BEnv.push, List.append_assoc]
+    rw [hx]
+  | and a b iha ihb =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_and, iha post, ihb post]
+  | or a b iha ihb =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_or, iha post, ihb post]
+  | not a iha =>
+    intro post
+    simp only [SqlB.lift, SqlB.eval_not, iha post]
+
+theorem checkLift_sound {l : Lowered} {n : Nat} {e : SqlB} (h : checkLift l n e = true) :
+    ∃ g, l = .sql g ∧ ∀ db ρ, e.eval db ρ = (g.lift n).eval db ρ := by
+  cases l with
+  | residual => simp [checkLift] at h
+  | sql g =>
+    refine ⟨g, rfl, fun db ρ => ?_⟩
+    simp only [checkLift, decide_eq_true_eq] at h
+    rw [← norm_sound db e ρ, ← norm_sound db (g.lift n) ρ, h]
+
+/-- A boolean that `checkLift` accepts is the question's meaning on its
+subject row, whatever local rows the statement has before the boolean's. -/
+theorem lifted_sound {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
+    {e : SqlB} {ρ : BEnv} (hc : checkLift (lower S R q) ρ.locals.length e = true) {row : Row}
+    (hrow : S.SubjOK w.db q row) (hag : Agree S w ρ) (hsubj : ρ.subj = row) :
+    e.eval w.db ρ = .ofBool (meaning S R w q row) := by
+  obtain ⟨g, hg, he⟩ := checkLift_sound hc
+  have hl := SqlB.eval_lift w.db ρ ρ.locals g []
+  rw [List.append_nil] at hl
+  have hl' : (g.lift ρ.locals.length).eval w.db ρ = g.eval w.db { ρ with locals := [] } := hl
+  rw [he, hl']
+  exact lower_sound hf hg hrow (ρ := { ρ with locals := [] }) hag hsubj rfl
 
 end Noon

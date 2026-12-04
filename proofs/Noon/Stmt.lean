@@ -89,6 +89,9 @@ inductive SqlPred where
   | cmp (src : Nat) (c : Col) (op : CmpOp) (v : PVal)
   | inList (src : Nat) (c : Col) (vs : List PVal)
   | isNull (src : Nat) (c : Col) (neg : Bool)
+  /-- `a.c IN (SELECT t.key FROM tbl AS t WHERE p)`: `p` is a filter over the
+  rows of `tbl`, which are its source 0. -/
+  | inSelect (src : Nat) (c : Col) (tbl : Table) (key : Col) (p : SqlPred)
   | and (a b : SqlPred)
   | or (a b : SqlPred)
   deriving DecidableEq, Repr
@@ -143,7 +146,7 @@ structure OrderKey where
   deriving DecidableEq, Repr
 
 inductive Lim where
-  | lit (n : Nat)
+  | lit (n : Int)
   | bind (i : Nat)
   deriving DecidableEq, Repr
 
@@ -364,6 +367,11 @@ def SqlPred.into (names : Names) (aliases : List (Option Alias)) :
         (b!" IN (" ++ Bytes.joinInto b!", " PVal.into vs (41 :: acc))
   | .isNull src c neg, _, acc =>
     refInto names aliases src c ((if neg then b!" IS NOT NULL" else b!" IS NULL") ++ acc)
+  | .inSelect src c tbl key p, _, acc =>
+    refInto names aliases src c
+      (b!" IN (SELECT " ++ colInto names .t key
+        (b!" FROM " ++ (names.text tbl ++
+          (b!" AS t WHERE " ++ p.into names [some .t] false (41 :: acc)))))
   | .and a b, _, acc =>
     a.into names aliases false (b!" AND " ++ b.into names aliases false acc)
   | .or a b, inOr, acc =>
@@ -450,7 +458,7 @@ def OrderKey.into (names : Names) (aliases : List (Option Alias)) (k : OrderKey)
           | some false => b!" NULLS LAST") ++ acc)))
 
 def Lim.into : Lim → Bytes → Bytes
-  | .lit n, acc => Bytes.natInto n acc
+  | .lit n, acc => Bytes.intInto n acc
   | .bind _, acc => 63 :: acc
 
 def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
@@ -613,6 +621,7 @@ def SqlPred.binds : SqlPred → List Bind
   | .tt | .ff | .isNull _ _ _ => []
   | .cmp _ _ _ v => v.binds
   | .inList _ _ vs => vs.flatMap PVal.binds
+  | .inSelect _ _ _ _ p => p.binds
   | .and a b | .or a b => a.binds ++ b.binds
 
 def Lim.binds : Lim → List Bind
@@ -815,6 +824,13 @@ def SqlPred.typed (S : Schema) (tables : List Table) : SqlPred → Bool
       | none => false
     | none => false
   | .isNull src c _ => hasCol S tables src c
+  | .inSelect src c tbl key p =>
+    (match tables[src]? with
+     | some t =>
+       match S.colInfo t c, S.colInfo tbl key with
+       | some x, some y => decide (x.2.fam = y.2.fam)
+       | _, _ => false
+     | none => false) && p.typed S [tbl]
   | .and a b | .or a b => a.typed S tables && b.typed S tables
 
 /-- The typing context of the policy booleans of a `SELECT` asked of source
@@ -921,7 +937,17 @@ def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
     match tables[src]? with
     | some t => [(t, c)]
     | none => []
+  | .inSelect src c tbl key p =>
+    (match tables[src]? with
+     | some t => [(t, c)]
+     | none => []) ++ (tbl, key) :: p.cols [tbl]
   | .and a b | .or a b => a.cols tables ++ b.cols tables
+
+/-- The tables whose rows the subqueries of a relational filter read. -/
+def SqlPred.subTables : SqlPred → List Table
+  | .inSelect _ _ tbl _ p => tbl :: p.subTables
+  | .and a b | .or a b => a.subTables ++ b.subTables
+  | _ => []
 
 def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
   match tables[src]? with
@@ -963,6 +989,11 @@ def WherePart.plainCols (tables : List Table) : WherePart → List (Table × Col
   | .pred p => p.cols tables
   | .policy _ => []
 
+/-- The tables whose rows the subqueries of a `WHERE` part read. -/
+def WherePart.subTables : WherePart → List Table
+  | .pred p => p.subTables
+  | .policy _ => []
+
 def Proj.isPolicy : Proj → Bool
   | .present .. | .named .. => true
   | _ => false
@@ -977,9 +1008,9 @@ def Select.outIdx (sel : Select) (policy : Bool) : List Nat :=
           | some p => p.isPolicy
           | none => false)
 
-/-- What a statement reads outside its policy booleans: the tables of `FROM`
-and `JOIN`, the columns of `ON`, relational filters, and `ORDER BY`, and the
-source columns of the result columns of `outIdx`. -/
+/-- What a statement reads outside its policy booleans: the tables of `FROM`,
+`JOIN`, and subqueries, the columns of `ON`, relational filters, and
+`ORDER BY`, and the source columns of the result columns of `outIdx`. -/
 def Stmt.plainReads (policy : Bool) : Stmt → Reads
   | .select s =>
     let tables := s.tables
@@ -990,7 +1021,7 @@ def Stmt.plainReads (policy : Bool) : Stmt → Reads
           match s.projs[i]? with
           | some p => p.plainCols tables
           | none => []),
-      tables⟩
+      tables ++ s.wheres.flatMap (·.subTables)⟩
   | .guard tbl key _ _ => ⟨[(tbl, key)], [tbl]⟩
   | .viewer v =>
     ⟨(v.user, v.idCol) :: v.wire.flatMap (fun i =>

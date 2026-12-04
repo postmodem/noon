@@ -294,24 +294,60 @@ theorem eraseTup_col (S : Schema) (R : Reads) (ts : List Table) (tup : List Row)
     exact eraseTup_sim S R ts tup k t hk c h
   | none => rw [eraseTup_none S R ts tup k hk]
 
-theorem SqlPred.eval_erase {S : Schema} {R : Reads} (ts : List Table) (tup : List Row)
-    (params : List Val) : ∀ p : SqlPred, colsShown S R (p.cols ts) = true →
-      p.eval (eraseTup S R ts tup) params = p.eval tup params := by
+/-- A relational filter evaluates the same on the erased database and tuple,
+when the columns it reads and the tables of its subqueries stay visible. -/
+theorem SqlPred.eval_erase {S : Schema} {R : Reads} (db : DB) (params : List Val) :
+    ∀ (p : SqlPred) (ts : List Table) (tup : List Row), colsShown S R (p.cols ts) = true →
+      p.subTables.all (fun t => R.showsTable S t) = true →
+      p.eval (erase S R db) params (eraseTup S R ts tup) = p.eval db params tup := by
   intro p
   induction p with
-  | tt => intro _; rfl
-  | ff => intro _; rfl
-  | cmp src c op v => intro h; simp only [SqlPred.eval]; rw [eraseTup_col S R ts tup src c h]
-  | inList src c vs => intro h; simp only [SqlPred.eval]; rw [eraseTup_col S R ts tup src c h]
-  | isNull src c neg => intro h; simp only [SqlPred.eval]; rw [eraseTup_col S R ts tup src c h]
+  | tt => intro _ _ _ _; rfl
+  | ff => intro _ _ _ _; rfl
+  | cmp src c op v =>
+    intro ts tup h _
+    simp only [SqlPred.eval]
+    rw [eraseTup_col S R ts tup src c h]
+  | inList src c vs =>
+    intro ts tup h _
+    simp only [SqlPred.eval]
+    rw [eraseTup_col S R ts tup src c h]
+  | isNull src c neg =>
+    intro ts tup h _
+    simp only [SqlPred.eval]
+    rw [eraseTup_col S R ts tup src c h]
+  | inSelect src c tbl key p ih =>
+    intro ts tup h ht
+    simp only [colsShown, SqlPred.cols, List.all_append, List.all_cons, Bool.and_eq_true] at h
+    obtain ⟨hout, hkey, hin⟩ := h
+    simp only [SqlPred.subTables, List.all_cons, Bool.and_eq_true] at ht
+    have hrow : ∀ r, p.eval (erase S R db) params [eraseRow S R tbl r] = p.eval db params [r] :=
+      fun r => by simpa [eraseTup] using ih [tbl] [r] hin ht.2
+    have hrows : ((erase S R db tbl).filter fun r => (p.eval (erase S R db) params [r]).isTrue).map
+          (·.col key)
+        = ((db tbl).filter fun r => (p.eval db params [r]).isTrue).map (·.col key) := by
+      simp only [erase, ht.1, ite_true, List.filter_map, List.map_map]
+      have hfil : ((fun r => (p.eval (erase S R db) params [r]).isTrue) ∘ eraseRow S R tbl)
+          = fun r => (p.eval db params [r]).isTrue := by
+        funext r
+        simp only [Function.comp, hrow]
+      rw [hfil]
+      apply List.map_congr_left
+      intro r _
+      simp only [Function.comp, eraseRow_col]
+      rw [ite_eq_left hkey]
+    simp only [SqlPred.eval]
+    rw [hrows, eraseTup_col S R ts tup src c hout]
   | and a b iha ihb =>
-    intro h
+    intro ts tup h ht
     simp only [colsShown, SqlPred.cols, List.all_append, Bool.and_eq_true] at h
-    simp [SqlPred.eval, iha h.1, ihb h.2]
+    simp only [SqlPred.subTables, List.all_append, Bool.and_eq_true] at ht
+    simp [SqlPred.eval, iha ts tup h.1 ht.1, ihb ts tup h.2 ht.2]
   | or a b iha ihb =>
-    intro h
+    intro ts tup h ht
     simp only [colsShown, SqlPred.cols, List.all_append, Bool.and_eq_true] at h
-    simp [SqlPred.eval, iha h.1, ihb h.2]
+    simp only [SqlPred.subTables, List.all_append, Bool.and_eq_true] at ht
+    simp [SqlPred.eval, iha ts tup h.1 ht.1, ihb ts tup h.2 ht.2]
 
 @[simp] theorem eraseRow_nil (S : Schema) (R : Reads) (t : Table) : eraseRow S R t [] = [] := rfl
 
@@ -519,13 +555,15 @@ def Select.scoped (sel : Select) : Bool :=
 theorem WherePart.holds_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
     (he : EnvSim S R env env') {sel : Select} (hloc : sel.localsOK = true) {w : WherePart}
     (hsc : w.scoped sel = true) (hpl : colsShown S R (w.plainCols sel.tables) = true)
+    (hsub : w.subTables.all (fun t => R.showsTable S t) = true)
     (hpo : R.shown S (w.policyReads S sel) = true) (tup : List Row) :
     w.holds (erase S R db) env' sel (eraseTup S R sel.tables tup) = w.holds db env sel tup := by
   cases w with
   | pred p =>
     simp only [WherePart.plainCols] at hpl
+    simp only [WherePart.subTables] at hsub
     simp only [WherePart.holds]
-    rw [he.params, SqlPred.eval_erase sel.tables tup env.params p hpl]
+    rw [he.params, SqlPred.eval_erase db env.params p sel.tables tup hpl hsub]
   | policy b =>
     simp only [WherePart.scoped, decide_eq_true_eq] at hsc
     simp only [WherePart.policyReads] at hpo
@@ -575,7 +613,9 @@ structure Select.Shown (S : Schema) (R : Reads) (sel : Select) (policy : Bool) :
   tables : sel.tables.all (fun t => R.showsTable S t) = true
   joins : sel.joins.all (Join.shown S R sel.tables) = true
   wheres : ∀ w ∈ sel.wheres, w.scoped sel = true
-    ∧ colsShown S R (w.plainCols sel.tables) = true ∧ R.shown S (w.policyReads S sel) = true
+    ∧ colsShown S R (w.plainCols sel.tables) = true
+    ∧ w.subTables.all (fun t => R.showsTable S t) = true
+    ∧ R.shown S (w.policyReads S sel) = true
   order : sel.order.all (fun k => colsShown S R (srcCol sel.tables k.src k.col)) = true
   out : ∀ i ∈ sel.outIdx policy, ∀ p, sel.projs[i]? = some p → p.scoped sel = true
     ∧ colsShown S R (p.plainCols sel.tables) = true ∧ R.shown S (p.policyReads S sel) = true
@@ -591,7 +631,7 @@ theorem Select.shown_of {S : Schema} {R : Reads} {sel : Select} {policy : Bool}
   obtain ⟨hpp, hpw⟩ := hpol
   simp only [Stmt.plainReads, Reads.shown, List.all_append, List.all_flatMap,
     Bool.and_eq_true] at hplain
-  obtain ⟨⟨⟨⟨hj, hw⟩, ho⟩, hout⟩, htbl⟩ := hplain
+  obtain ⟨⟨⟨⟨hj, hw⟩, ho⟩, hout⟩, htbl, hsubs⟩ := hplain
   refine ⟨hloc, htbl, ?_, ?_, ho, ?_⟩
   · rw [List.all_eq_true] at hj htbl ⊢
     intro j hjm
@@ -604,8 +644,8 @@ theorem Select.shown_of {S : Schema} {R : Reads} {sel : Select} {policy : Bool}
     simp only [Join.shown, Bool.and_eq_true]
     exact ⟨⟨htj, hjs.1⟩, hjs.2⟩
   · intro w hwm
-    rw [List.all_eq_true] at hw
-    exact ⟨hws w hwm, hw w hwm, hpw w hwm⟩
+    rw [List.all_eq_true] at hw hsubs
+    exact ⟨hws w hwm, hw w hwm, hsubs w hwm, hpw w hwm⟩
   · intro i hi p hp
     have hmem : p ∈ sel.projs := List.mem_of_getElem? hp
     rw [List.all_eq_true] at hout
@@ -632,8 +672,8 @@ theorem Select.kept_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
   simp only [Function.comp]
   apply all_congr_mem
   intro w hwm
-  obtain ⟨hsc, hpl, hpo⟩ := h.wheres w hwm
-  exact WherePart.holds_erase db he h.locals hsc hpl hpo tup
+  obtain ⟨hsc, hpl, hsub, hpo⟩ := h.wheres w hwm
+  exact WherePart.holds_erase db he h.locals hsc hpl hsub hpo tup
 
 theorem orderLe_erase {S : Schema} {R : Reads} (ts : List Table) (a b : List Row) :
     ∀ (ks : List OrderKey), ks.all (fun k => colsShown S R (srcCol ts k.src k.col)) = true →

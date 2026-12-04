@@ -76,7 +76,11 @@ def explainSlot (c : Certificate) (i k : Nat) (joined : Bool) (s : Slot) (l : La
         if accepted then fail (some q) "the position does not fit the label"
         else fail (some q) "the boolean is not the lowering of the question"
     | .byId q =>
-      match lowerById c.schema c.rules q with
+      let col :=
+        match s with
+        | .image .. => c.schema.idCol
+        | _ => c.schema.scopeCol
+      match lowerById c.schema c.rules q col with
       | .residual => fail (some q) "the lowering by id is residual"
       | .sql g =>
         if check (.sql g) s.bool then fail (some q) "the position does not fit the label"

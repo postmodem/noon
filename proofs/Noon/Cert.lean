@@ -130,15 +130,26 @@ def Select.fromTable (S : Schema) (sel : Select) (q : Question) : Bool :=
   | some s => decide (s.tbl = S.rowTable q.table)
   | none => false
 
+/-- Whether the `FROM` table of a `SELECT` is an entity in the scope the
+question is about. -/
+def Select.inScope (S : Schema) (sel : Select) (q : Question) : Bool :=
+  match sel.source with
+  | some s =>
+    match S.table? s.tbl with
+    | some td => decide (td.kind = .entity (some q.table))
+    | none => false
+  | none => false
+
 /-- Whether the subject of a presence column is a row of the question's
-table: the `FROM` row, or the joined row itself. -/
+table: the `FROM` row, the joined row itself, or the row of an inner join
+(the slice row of a join slice). -/
 def Select.presentSubject (S : Schema) (sel : Select) (src subj : Nat) (q : Question) : Bool :=
   (decide (subj = 0) && sel.fromTable S q)
-    || (decide (subj = src) && sel.source.isSome
-        && (match src with
+    || (sel.source.isSome
+        && (match subj with
             | k + 1 =>
               match sel.joins[k]? with
-              | some j => decide (j.tbl = S.rowTable q.table)
+              | some j => decide (j.tbl = S.rowTable q.table) && (decide (subj = src) || !j.left)
               | none => false
             | 0 => false))
 
@@ -157,10 +168,13 @@ def Slot.ok (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) : Slot
       && check (lower S R q) b
   | .part _ _, .join => joined
   | .present sel src _ subj b, .question q =>
-    sel.locals.isEmpty && sel.presentSubject S src subj q && check (lower S R q) b
+    sel.presentSubject S src subj q && checkLift (lower S R q) sel.locals.length b
   | .present _ _ _ _ b, .plain => decide (b = .tt)
   | .image tbl b, .question q => decide (tbl = S.rowTable q.table) && check (lower S R q) b
-  | .image tbl b, .byId q => decide (tbl = q.table) && check (lowerById S R q) b
+  | .image tbl b, .byId q => decide (tbl = q.table) && check (lowerById S R q S.idCol) b
+  | .named sel b, .byId q =>
+    sel.inScope S q && decide (sel.subj = 0) && sel.locals.isEmpty
+      && decide (S.scopeCol ≠ S.idCol) && check (lowerById S R q S.scopeCol) b
   | .viewer v b, .question q =>
     decide (S.authUser = some v.user) && decide (v.user = S.rowTable q.table)
       && checkViewer (lower S R q) b
@@ -194,6 +208,11 @@ def Slot.Sound (S : Schema) (R : Rules) : Slot → Label → Prop
       (∃ p ∈ w.db q.table, p.col S.idCol = env.image.col S.idCol) →
       (b.eval w.db (env.benv env.image [])).toVal
         = (TV.ofBool (rowQ S w.db q.table (env.image.col S.idCol) (meaning S R w q))).toVal
+  | .named sel b, .byId q =>
+    ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w → ∀ tup ∈ sel.tuples w.db, ∀ name,
+      (Proj.named b name).eval w.db env sel tup
+        = (TV.ofBool (rowQ S w.db q.table ((tup.getD 0 []).col S.scopeCol)
+            (meaning S R w q))).toVal
   | .viewer _ b, .question q =>
     ∀ (w : World), Fits S w → ∀ u, w.viewer = some u →
       (b.eval w.db { subj := u, locals := [], viewerId := u.col S.idCol, viewerRow := u,
@@ -227,6 +246,32 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
       obtain ⟨g, hg, he⟩ := check_sound hc
       rw [he, lowerById_sound hf hg (ρ := env.benv env.image []) (henv.agree _ _) rfl hnn hpar]
       rfl
+    | named sel b =>
+      simp only [Slot.ok, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at h
+      obtain ⟨⟨⟨⟨hin, hsubj⟩, hloc⟩, hne⟩, hc⟩ := h
+      intro w env hf henv tup htup name
+      simp only [Select.inScope] at hin
+      split at hin
+      · rename_i s hs
+        split at hin
+        · rename_i td htd
+          simp only [decide_eq_true_eq] at hin
+          have hmem : tup.getD 0 [] ∈ w.db s.tbl := Select.tuples_head hs tup htup
+          have hrok := hf.wf.rowOK_of_mem s.tbl hmem
+          have hci : S.colInfo s.tbl S.scopeCol = some (true, .ref q.table) := by
+            simp [Schema.colInfo, htd, hin, hne]
+          have hnn : (tup.getD 0 []).col S.scopeCol ≠ .null := hrok.1 _ _ hci
+          have href : S.refOf s.tbl S.scopeCol = some q.table := by simp [Schema.refOf, hci]
+          have hpar := hrok.2 _ _ href hnn
+          obtain ⟨g, hg, he⟩ := check_sound hc
+          have hsub : (sel.benv env sel.subj tup).subj = tup.getD 0 [] := by
+            simp [Select.benv, QEnv.benv, hsubj]
+          simp only [Proj.eval]
+          rw [he, lowerById_sound hf hg (ρ := sel.benv env sel.subj tup) (henv.agree _ _)
+            (by simp [Select.benv, QEnv.benv, hloc]) (by rw [hsub]; exact hnn)
+            (by rw [hsub]; exact hpar), hsub]
+        · cases hin
+      · cases hin
     | _ => exact trivial
   | question q =>
     cases s with
@@ -252,29 +297,45 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
       rw [hsubj] at this
       exact this
     | present sel src c subj b =>
-      simp only [Slot.ok, Bool.and_eq_true, List.isEmpty_iff] at h
-      obtain ⟨⟨hloc, hsub⟩, hc⟩ := h
+      simp only [Slot.ok, Bool.and_eq_true] at h
+      obtain ⟨hsub, hc⟩ := h
       intro w env hf henv tup htup name
-      apply present_bridge hf hc henv hloc
-      intro hpresent
-      simp only [Select.presentSubject, Bool.or_eq_true, Bool.and_eq_true,
-        decide_eq_true_eq] at hsub
-      rcases hsub with ⟨rfl, hfrom⟩ | ⟨⟨rfl, hsrc⟩, hjoin⟩
-      · exact hf.wf.subjOK (Select.fromTable_mem hfrom htup)
-      · cases subj with
-        | zero => simp at hjoin
-        | succ k =>
-          simp only at hjoin
-          split at hjoin
-          · rename_i j hj
-            simp only [decide_eq_true_eq] at hjoin
-            obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp hsrc
-            rcases Select.tuples_join hs htup hj with hnil | hmem
-            · rw [hnil] at hpresent
-              simp at hpresent
-            · rw [hjoin] at hmem
-              exact hf.wf.subjOK hmem
-          · cases hjoin
+      simp only [Proj.eval]
+      by_cases hpresent : (tup.getD src []).col c = .null
+      · have hd : decide ((tup.getD src []).col c ≠ .null) = false :=
+          decide_eq_false (fun h => h hpresent)
+        rw [hd]
+        rfl
+      · have hd : decide ((tup.getD src []).col c ≠ .null) = true := decide_eq_true hpresent
+        have hrow : S.SubjOK w.db q (tup.getD subj []) := by
+          simp only [Select.presentSubject, Bool.or_eq_true, Bool.and_eq_true,
+            decide_eq_true_eq] at hsub
+          rcases hsub with ⟨rfl, hfrom⟩ | ⟨hsrc, hjoin⟩
+          · exact hf.wf.subjOK (Select.fromTable_mem hfrom htup)
+          · cases subj with
+            | zero => simp at hjoin
+            | succ k =>
+              simp only at hjoin
+              split at hjoin
+              · rename_i j hj
+                simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+                  Bool.not_eq_true'] at hjoin
+                obtain ⟨s, hs⟩ := Option.isSome_iff_exists.mp hsrc
+                rcases Select.tuples_join hs htup hj with ⟨hnil, hleft⟩ | hmem
+                · rcases hjoin.2 with heq | hinner
+                  · rw [heq] at hnil
+                    rw [hnil] at hpresent
+                    simp at hpresent
+                  · rw [hleft] at hinner
+                    cases hinner
+                · rw [hjoin.1] at hmem
+                  exact hf.wf.subjOK hmem
+              · cases hjoin
+        have hlen : (sel.benv env subj tup).locals.length = sel.locals.length := by
+          simp [Select.benv, QEnv.benv]
+        rw [lifted_sound hf (ρ := sel.benv env subj tup) (by rw [hlen]; exact hc) hrow
+          (henv.agree _ _) rfl, hd]
+        simp
     | image tbl b =>
       simp only [Slot.ok, Bool.and_eq_true, decide_eq_true_eq] at h
       obtain ⟨_, hc⟩ := h
@@ -292,34 +353,46 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
 
 /-! ## Join slices -/
 
-/-- Whether a relational filter reads only source `k`. -/
-def SqlPred.onlySrc (k : Nat) : SqlPred → Bool
+/-- Whether a relational filter reads no column of source 0. -/
+def SqlPred.noSrc0 : SqlPred → Bool
   | .tt | .ff => true
-  | .cmp src _ _ _ | .inList src _ _ | .isNull src _ _ => decide (src = k)
-  | .and a b | .or a b => a.onlySrc k && b.onlySrc k
+  | .cmp src _ _ _ | .inList src _ _ | .isNull src _ _ | .inSelect src _ _ _ _ =>
+    decide (0 < src)
+  | .and a b | .or a b => a.noSrc0 && b.noSrc0
 
-theorem SqlPred.eval_onlySrc {k : Nat} {t1 t2 : List Row} (ht : t1.getD k [] = t2.getD k [])
-    (params : List Val) : ∀ {p : SqlPred}, p.onlySrc k = true → p.eval t1 params = p.eval t2 params
+theorem SqlPred.eval_noSrc0 (db : DB) (params : List Val) (x y : Row) (rest : List Row) :
+    ∀ {p : SqlPred}, p.noSrc0 = true →
+      p.eval db params (x :: rest) = p.eval db params (y :: rest)
   | .tt, _ => rfl
   | .ff, _ => rfl
   | .cmp src c op v, h => by
-    simp only [SqlPred.onlySrc, decide_eq_true_eq] at h
-    subst h
-    simp only [SqlPred.eval, ht]
+    simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
+    cases src with
+    | zero => exact absurd h (Nat.lt_irrefl 0)
+    | succ k => rfl
   | .inList src c vs, h => by
-    simp only [SqlPred.onlySrc, decide_eq_true_eq] at h
-    subst h
-    simp only [SqlPred.eval, ht]
+    simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
+    cases src with
+    | zero => exact absurd h (Nat.lt_irrefl 0)
+    | succ k => rfl
   | .isNull src c neg, h => by
-    simp only [SqlPred.onlySrc, decide_eq_true_eq] at h
-    subst h
-    simp only [SqlPred.eval, ht]
+    simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
+    cases src with
+    | zero => exact absurd h (Nat.lt_irrefl 0)
+    | succ k => rfl
+  | .inSelect src c tbl key p, h => by
+    simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
+    cases src with
+    | zero => exact absurd h (Nat.lt_irrefl 0)
+    | succ k => rfl
   | .and a b, h => by
-    simp only [SqlPred.onlySrc, Bool.and_eq_true] at h
-    simp only [SqlPred.eval, SqlPred.eval_onlySrc ht params h.1, SqlPred.eval_onlySrc ht params h.2]
+    simp only [SqlPred.noSrc0, Bool.and_eq_true] at h
+    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db params x y rest h.1,
+      SqlPred.eval_noSrc0 db params x y rest h.2]
   | .or a b, h => by
-    simp only [SqlPred.onlySrc, Bool.and_eq_true] at h
-    simp only [SqlPred.eval, SqlPred.eval_onlySrc ht params h.1, SqlPred.eval_onlySrc ht params h.2]
+    simp only [SqlPred.noSrc0, Bool.and_eq_true] at h
+    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db params x y rest h.1,
+      SqlPred.eval_noSrc0 db params x y rest h.2]
 
 /-- The policy parts of a `WHERE`. -/
 def condsOf (ws : List WherePart) : List SqlB :=
@@ -328,27 +401,45 @@ def condsOf (ws : List WherePart) : List SqlB :=
     | .policy b => some b
     | .pred _ => none
 
-/-- Whether the relational filters of a `WHERE` hold on a row as source 1. -/
-def predsHold (ws : List WherePart) (params : List Val) (t : Row) : Bool :=
+/-- Whether the relational filters of a `WHERE` hold on the rows of sources
+1, 2, … of a tuple. -/
+def predsHold (db : DB) (ws : List WherePart) (params : List Val) (rest : List Row) : Bool :=
   ws.all fun w =>
     match w with
-    | .pred p => (p.eval [[], t] params).isTrue
+    | .pred p => (p.eval db params ([] :: rest)).isTrue
     | .policy _ => true
 
+/-- A join on source `k + 1` as a join on source `k`. -/
+def Join.down (j : Join) : Join := { j with onSrc := j.onSrc - 1 }
+
+/-- The tuples that start with the slice row `t`: the row with the joins
+after the policy join. -/
+def sliceExt (db : DB) (js : List Join) (t : Row) : List (List Row) :=
+  js.foldl (fun tups m => joinStep db m.down tups) [[t]]
+
+/-- The tuples of the slice table of a join slice with the joins after the
+policy join: sources 1, 2, … of the statement. -/
+def Select.sliceTuples (db : DB) (sel : Select) : List (List Row) :=
+  match sel.joins with
+  | j :: js => (db j.tbl).flatMap (sliceExt db js)
+  | [] => []
+
 /-- Whether a `SELECT` is the join form of a slice read filter of question
-`l.q`: `FROM P JOIN T ON T.sc = P.jc` with the slice row as the subject and
-the policy row as the local row, relational filters on the slice row only,
-a unique index of `P` named `l.index` over columns among `jc` and
-`l.viewerCol`, a policy part comparing `l.viewerCol` with the viewer id, and
-policy parts that `check` accepts as the body of the question's `EXISTS`. -/
+`l.q`: `FROM P JOIN T ON T.sc = P.jc …` with the slice row as the subject
+and the policy row as the local row, further joins and relational filters
+that do not read the policy row, a unique index of `P` named `l.index` over
+columns among `jc` and `l.viewerCol`, a policy part comparing `l.viewerCol`
+with the viewer id, and policy parts that `check` accepts as the body of
+the question's `EXISTS`. -/
 def Select.joinOK (S : Schema) (R : Rules) (sel : Select) (l : JoinLabel) : Bool :=
   match sel.source, sel.joins with
-  | some src, [j] =>
+  | some src, j :: js =>
     !j.left && decide (j.onSrc = 0) && decide (j.tbl = S.rowTable l.q.table)
       && decide (sel.subj = 1) && decide (sel.locals = [0])
+      && js.all (fun m => decide (0 < m.onSrc))
       && sel.wheres.all (fun w =>
           match w with
-          | .pred p => p.onlySrc 1
+          | .pred p => p.noSrc0
           | .policy _ => true)
       && (andList (condsOf sel.wheres)).pins l.viewerCol
       && (match S.table? src.tbl with
@@ -361,14 +452,15 @@ def Select.joinOK (S : Schema) (R : Rules) (sel : Select) (l : JoinLabel) : Bool
             (andList (condsOf sel.wheres))))
   | _, _ => false
 
-/-- What a join slice guarantees: the slice rows it keeps are, as a bag, the
-rows of the question's table on which the question's meaning is true and the
-relational filters hold. -/
+/-- What a join slice guarantees: the tuples it keeps, without the policy
+row, are, as a bag, the tuples of the slice table with the other joins on
+whose slice row the question's meaning is true and on which the relational
+filters hold. -/
 def Select.JoinSound (S : Schema) (R : Rules) (sel : Select) (q : Question) : Prop :=
   ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
-    ((sel.kept w.db env).map fun tup => tup.getD 1 []).Perm
-      ((w.db (S.rowTable q.table)).filter fun t =>
-        meaning S R w q t && predsHold sel.wheres env.params t)
+    ((sel.kept w.db env).map fun tup => tup.drop 1).Perm
+      ((sel.sliceTuples w.db).filter fun rest =>
+        meaning S R w q (rest.getD 0 []) && predsHold w.db sel.wheres env.params rest)
 
 theorem evalAll_isTrue (db : DB) (ρ : BEnv) (cs : List SqlB) :
     (evalAll db ρ cs).isTrue = cs.all fun c => (c.eval db ρ).isTrue := by
@@ -378,65 +470,196 @@ theorem evalAll_isTrue (db : DB) (ρ : BEnv) (cs : List SqlB) :
     simp only [evalAll, List.foldr_cons, List.all_cons, TV.isTrue_and] at ih ⊢
     rw [ih]
 
-/-- The slice rows a `SELECT` with one inner join on its `FROM` table keeps. -/
-theorem kept_join_shape {db : DB} {env : QEnv} {sel : Select} {src : Source} {j : Join}
-    (hsrc : sel.source = some src) (hj : sel.joins = [j]) (hleft : j.left = false)
-    (hon : j.onSrc = 0) :
-    (sel.kept db env).map (fun tup => tup.getD 1 [])
-      = (db src.tbl).flatMap fun p => (db j.tbl).filter fun t =>
-          (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue
-            && sel.wheres.all (·.holds db env sel [p, t]) := by
-  have htup : sel.tuples db = (db src.tbl).flatMap fun p =>
-      ((db j.tbl).filter fun r => (Val.eq3 (r.col j.col) (p.col j.onCol)).isTrue).map
-        fun r => [p, r] := by
-    simp only [Select.tuples, hsrc, hj, List.foldl_cons, List.foldl_nil, joinStep, hleft, hon,
-      Bool.false_and, Bool.false_eq_true, ite_false, List.flatMap_map]
+theorem joinStep_cons (db : DB) (j : Join) (hj : 0 < j.onSrc) (p : Row)
+    (tups : List (List Row)) :
+    joinStep db j (tups.map (p :: ·)) = (joinStep db j.down tups).map (p :: ·) := by
+  obtain ⟨left, tbl, alias, col, onSrc, onCol⟩ := j
+  cases onSrc with
+  | zero => exact absurd hj (Nat.lt_irrefl 0)
+  | succ o =>
+    simp only [joinStep, List.flatMap_map, List.map_flatMap]
+    apply flatMap_congr_mem
+    intro tup _
+    have key : ∀ (c : Bool) (ms : List Row),
+        (if c = true then [(p :: tup) ++ [([] : Row)]]
+          else ms.map (fun r => (p :: tup) ++ [r]))
+          = (if c = true then [tup ++ [[]]] else ms.map (fun r => tup ++ [r])).map
+              (p :: ·) := by
+      intro c ms
+      cases c <;> simp
+    exact key _ _
+
+theorem flatMap_single {α β} (f : α → β) (l : List α) :
+    l.flatMap (fun a => [f a]) = l.map f := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => simp [ih]
+
+theorem foldl_joins_cons (db : DB) (p : Row) :
+    ∀ (js : List Join) (tups : List (List Row)),
+      js.all (fun m => decide (0 < m.onSrc)) = true →
+      js.foldl (fun tups m => joinStep db m tups) (tups.map (p :: ·))
+        = (js.foldl (fun tups m => joinStep db m.down tups) tups).map (p :: ·)
+  | [], _, _ => rfl
+  | m :: js, tups, h => by
+    simp only [List.all_cons, Bool.and_eq_true, decide_eq_true_eq] at h
+    simp only [List.foldl_cons]
+    rw [joinStep_cons db m h.1 p tups]
+    exact foldl_joins_cons db p js _ h.2
+
+/-- A fold of steps that each work tuple by tuple works part by part. -/
+theorem foldl_flatMap_comm {α β γ} (step : List β → γ → List β)
+    (hstep : ∀ (l : List α) (f : α → List β) (c : γ),
+      step (l.flatMap f) c = l.flatMap (fun x => step (f x) c)) :
+    ∀ (cs : List γ) (l : List α) (f : α → List β),
+      cs.foldl step (l.flatMap f) = l.flatMap (fun x => cs.foldl step (f x))
+  | [], _, _ => rfl
+  | c :: cs, l, f => by
+    simp only [List.foldl_cons]
+    rw [hstep l f c]
+    exact foldl_flatMap_comm step hstep cs l _
+
+theorem sliceExt_head (db : DB) (t : Row) :
+    ∀ (js : List Join) (tups : List (List Row)), (∀ tup ∈ tups, ∃ tl, tup = t :: tl) →
+      ∀ tup ∈ js.foldl (fun tups m => joinStep db m.down tups) tups, ∃ tl, tup = t :: tl
+  | [], _, h => h
+  | m :: js, tups, h => by
+    apply sliceExt_head db t js
+    intro tup htup
+    simp only [joinStep, List.mem_flatMap] at htup
+    obtain ⟨t0, ht0, hin⟩ := htup
+    obtain ⟨tl, rfl⟩ := h t0 ht0
+    split at hin
+    · simp only [List.mem_singleton] at hin
+      exact ⟨tl ++ [[]], by simp [hin]⟩
+    · simp only [List.mem_map] at hin
+      obtain ⟨x, _, rfl⟩ := hin
+      exact ⟨tl ++ [x], rfl⟩
+
+theorem sliceExt_getD (db : DB) (js : List Join) (t : Row) {rest : List Row}
+    (h : rest ∈ sliceExt db js t) : rest.getD 0 [] = t := by
+  obtain ⟨tl, rfl⟩ := sliceExt_head db t js [[t]]
+    (fun tup htup => ⟨[], by simpa using htup⟩) rest h
+  rfl
+
+theorem flatMap_filter_ite {α β} (l : List α) (p : α → Bool) (f : α → List β) :
+    (l.filter p).flatMap f = l.flatMap (fun a => if p a then f a else []) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => by_cases h : p a <;> simp [h, ih]
+
+/-- The tuples of a join slice: for each policy row, each slice row it joins
+with the joins after the policy join. -/
+theorem Select.tuples_join_slice {db : DB} {sel : Select} {src : Source} {j : Join}
+    {js : List Join} (hsrc : sel.source = some src) (hj : sel.joins = j :: js)
+    (hleft : j.left = false) (hon : j.onSrc = 0)
+    (hjs : js.all (fun m => decide (0 < m.onSrc)) = true) :
+    sel.tuples db = (db src.tbl).flatMap fun p =>
+      (((db j.tbl).filter fun t =>
+        (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue).flatMap (sliceExt db js)).map
+          (p :: ·) := by
+  have h1 : joinStep db j ((db src.tbl).map fun r => [r])
+      = (db src.tbl).flatMap fun p =>
+          (((db j.tbl).filter fun t =>
+            (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue).flatMap fun t => [[t]]).map
+              (p :: ·) := by
+    simp only [joinStep, hleft, hon, Bool.false_and, Bool.false_eq_true, ite_false,
+      List.flatMap_map]
+    apply flatMap_congr_mem
+    intro p _
+    rw [flatMap_single, List.map_map]
     rfl
-  simp only [Select.kept, htup, List.filter_flatMap, List.map_flatMap]
+  simp only [Select.tuples, hsrc, hj, List.foldl_cons]
+  rw [h1, foldl_flatMap_comm (fun tups m => joinStep db m tups)
+    (fun l f c => by simp only [joinStep, List.flatMap_assoc])]
   apply flatMap_congr_mem
   intro p _
-  rw [List.filter_map, List.map_map, List.filter_filter]
-  have hid : ((fun tup : List Row => tup.getD 1 []) ∘ fun r => [p, r]) = id := by
-    funext r
-    rfl
-  rw [hid, List.map_id]
-  apply List.filter_congr
-  intro t _
-  simp only [Function.comp, Bool.and_comm]
+  rw [foldl_joins_cons db p js _ hjs]
+  congr 1
+  exact foldl_flatMap_comm (fun tups m => joinStep db m.down tups)
+    (fun l f c => by simp only [joinStep, List.flatMap_assoc]) js _ _
 
 theorem wheres_join_holds {db : DB} {env : QEnv} {sel : Select} (hsubj : sel.subj = 1)
-    (hloc : sel.locals = [0]) (p t : Row) :
+    (hloc : sel.locals = [0]) (p : Row) (rest : List Row) :
     ∀ (ws : List WherePart),
       ws.all (fun w =>
           match w with
-          | .pred p => p.onlySrc 1
+          | .pred p => p.noSrc0
           | .policy _ => true) = true →
-      ws.all (·.holds db env sel [p, t])
-        = ((evalAll db (env.benv t [p]) (condsOf ws)).isTrue && predsHold ws env.params t)
+      ws.all (·.holds db env sel (p :: rest))
+        = ((evalAll db (env.benv (rest.getD 0 []) [p]) (condsOf ws)).isTrue
+            && predsHold db ws env.params rest)
   | [], _ => rfl
   | .pred pr :: ws, h => by
     simp only [List.all_cons, Bool.and_eq_true] at h
-    have ih := wheres_join_holds (db := db) (env := env) hsubj hloc p t ws h.2
-    have hp : pr.eval [p, t] env.params = pr.eval [[], t] env.params :=
-      SqlPred.eval_onlySrc (t1 := [p, t]) (t2 := [[], t]) (k := 1) rfl env.params h.1
+    have ih := wheres_join_holds (db := db) (env := env) hsubj hloc p rest ws h.2
+    have hp : pr.eval db env.params (p :: rest) = pr.eval db env.params ([] :: rest) :=
+      SqlPred.eval_noSrc0 db env.params p [] rest h.1
     simp only [List.all_cons, WherePart.holds, condsOf, List.filterMap_cons, predsHold, hp] at ih ⊢
     rw [ih, Bool.and_left_comm]
   | .policy b :: ws, h => by
     simp only [List.all_cons, Bool.true_and] at h
-    have ih := wheres_join_holds (db := db) (env := env) hsubj hloc p t ws h
-    have hb : sel.benv env sel.subj [p, t] = env.benv t [p] := by
+    have ih := wheres_join_holds (db := db) (env := env) hsubj hloc p rest ws h
+    have hb : sel.benv env sel.subj (p :: rest) = env.benv (rest.getD 0 []) [p] := by
       simp [Select.benv, hsubj, hloc]
     simp only [List.all_cons, WherePart.holds, condsOf, List.filterMap_cons, predsHold, hb,
       evalAll, List.foldr_cons, TV.isTrue_and, Bool.true_and] at ih ⊢
     rw [ih, Bool.and_assoc]
 
+/-- The tuples a join slice keeps, without the policy row. -/
+theorem Select.kept_join_slice {db : DB} {env : QEnv} {sel : Select} {src : Source} {j : Join}
+    {js : List Join} (hsrc : sel.source = some src) (hj : sel.joins = j :: js)
+    (hleft : j.left = false) (hon : j.onSrc = 0)
+    (hjs : js.all (fun m => decide (0 < m.onSrc)) = true) (hsubj : sel.subj = 1)
+    (hloc : sel.locals = [0])
+    (hpreds : sel.wheres.all (fun w =>
+      match w with
+      | .pred p => p.noSrc0
+      | .policy _ => true) = true) :
+    (sel.kept db env).map (fun tup => tup.drop 1)
+      = (db src.tbl).flatMap fun p => ((db j.tbl).flatMap (sliceExt db js)).filter fun rest =>
+          ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
+            && ((andList (condsOf sel.wheres)).eval db (env.benv (rest.getD 0 []) [p])).isTrue)
+            && predsHold db sel.wheres env.params rest := by
+  simp only [Select.kept]
+  rw [Select.tuples_join_slice hsrc hj hleft hon hjs]
+  simp only [List.filter_flatMap, List.map_flatMap]
+  apply flatMap_congr_mem
+  intro p _
+  have hid : ((fun tup : List Row => tup.drop 1) ∘ fun rest => p :: rest) = id := by
+    funext rest
+    rfl
+  rw [flatMap_filter_ite]
+  apply flatMap_congr_mem
+  intro t _
+  by_cases hm : (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue = true
+  · simp only [hm, ite_true]
+    rw [List.filter_map, List.map_map, hid, List.map_id]
+    apply List.filter_congr
+    intro rest hrest
+    simp only [Function.comp]
+    rw [wheres_join_holds hsubj hloc p rest sel.wheres hpreds, sliceExt_getD db js t hrest, hm,
+      Bool.true_and, andList_eval]
+  · simp only [hm, Bool.false_eq_true, ite_false]
+    symm
+    rw [List.filter_eq_nil_iff]
+    intro rest hrest
+    rw [sliceExt_getD db js t hrest]
+    simp [hm]
+
+theorem any_and_right {α} (l : List α) (f : α → Bool) (b : Bool) :
+    l.any (fun a => f a && b) = (l.any f && b) := by
+  induction l with
+  | nil => rfl
+  | cons a l ih => cases b <;> simp_all
+
 theorem Select.joinOK_sound {S : Schema} {R : Rules} {sel : Select} {l : JoinLabel}
     (h : sel.joinOK S R l = true) : sel.JoinSound S R l.q := by
   simp only [Select.joinOK] at h
   split at h
-  · rename_i src j hsrc hj
+  · rename_i src j js hsrc hj
     simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at h
-    obtain ⟨⟨⟨⟨⟨⟨⟨⟨hleft, hon⟩, htbl⟩, hsubj⟩, hloc⟩, hpreds⟩, hpin⟩, hidx⟩, hc⟩ := h
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨hleft, hon⟩, htbl⟩, hsubj⟩, hloc⟩, hjs⟩, hpreds⟩, hpin⟩, hidx⟩, hc⟩ := h
     intro w env hf henv
     cases htd : S.table? src.tbl with
     | none => simp [htd] at hidx
@@ -444,35 +667,41 @@ theorem Select.joinOK_sound {S : Schema} {R : Rules} {sel : Select} {l : JoinLab
       simp only [htd, List.any_eq_true, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true,
         Bool.or_eq_true] at hidx
       obtain ⟨idx, hidxm, ⟨_, huniq⟩, hcols⟩ := hidx
-      have hperm := join_slice hf.wf (env := env) (T := j.tbl) (sc := j.col) htd hidxm huniq
-        hcols hpin
-      rw [kept_join_shape hsrc hj hleft hon]
-      have h1 : ((w.db src.tbl).flatMap fun p => (w.db j.tbl).filter fun t =>
-            (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue
-              && sel.wheres.all (·.holds w.db env sel [p, t]))
-          = (joinSelect w.db env src.tbl j.tbl j.onCol j.col
-              (andList (condsOf sel.wheres))).filter (predsHold sel.wheres env.params) := by
-        simp only [joinSelect, List.filter_flatMap, List.filter_filter]
-        apply flatMap_congr_mem
-        intro p _
+      rw [Select.kept_join_slice hsrc hj hleft hon hjs hsubj hloc hpreds]
+      simp only [Select.sliceTuples, hj]
+      have huniq' : ∀ rest ∈ (w.db j.tbl).flatMap (sliceExt w.db js),
+          ((w.db src.tbl).filter fun p =>
+            ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
+              && ((andList (condsOf sel.wheres)).eval w.db
+                    (env.benv (rest.getD 0 []) [p])).isTrue)
+              && predsHold w.db sel.wheres env.params rest).length ≤ 1 := by
+        intro rest _
+        apply length_filter_le_one
+        refine List.Pairwise.imp ?_ (policy_row_pairwise hf.wf env (sc := j.col) htd hidxm huniq
+          hcols hpin (rest.getD 0 []))
+        intro p q hpq ⟨hp, hq⟩
+        apply hpq
+        simp only [Bool.and_eq_true] at hp hq ⊢
+        exact ⟨hp.1, hq.1⟩
+      refine (flatMap_filter_perm _ _ _ huniq').trans ?_
+      have hfil : ((w.db j.tbl).flatMap (sliceExt w.db js)).filter (fun rest =>
+            (w.db src.tbl).any fun p =>
+              ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
+                && ((andList (condsOf sel.wheres)).eval w.db
+                      (env.benv (rest.getD 0 []) [p])).isTrue)
+                && predsHold w.db sel.wheres env.params rest)
+          = ((w.db j.tbl).flatMap (sliceExt w.db js)).filter fun rest =>
+              meaning S R w l.q (rest.getD 0 [])
+                && predsHold w.db sel.wheres env.params rest := by
         apply List.filter_congr
-        intro t _
-        rw [wheres_join_holds hsubj hloc p t sel.wheres hpreds, andList_eval]
-        cases (Val.eq3 (t.col j.col) (p.col j.onCol)).isTrue <;>
-          cases (evalAll w.db (env.benv t [p]) (condsOf sel.wheres)).isTrue <;>
-          cases predsHold sel.wheres env.params t <;> rfl
-      have h2 : (existsSelect w.db env src.tbl j.tbl j.onCol j.col
-            (andList (condsOf sel.wheres))).filter (predsHold sel.wheres env.params)
-          = (w.db (S.rowTable l.q.table)).filter fun t =>
-              meaning S R w l.q t && predsHold sel.wheres env.params t := by
-        simp only [existsSelect, List.filter_filter]
-        rw [htbl]
-        apply List.filter_congr
-        intro t ht
-        rw [emitted_sound hf hc (hf.wf.subjOK ht) (henv.agree _ _) rfl rfl, TV.isTrue_ofBool,
-          Bool.and_comm]
-      rw [h1, ← h2]
-      exact hperm.filter _
+        intro rest hrest
+        obtain ⟨t, ht, hrt⟩ := List.mem_flatMap.mp hrest
+        have hhead := sliceExt_getD w.db js t hrt
+        rw [hhead, any_and_right, ← exists_join_eval w.db env src.tbl j.onCol j.col
+          (andList (condsOf sel.wheres)) t]
+        rw [htbl] at ht
+        rw [emitted_sound hf hc (hf.wf.subjOK ht) (henv.agree _ _) rfl rfl, TV.isTrue_ofBool]
+      rw [hfil]
   · cases h
 
 /-! ## Statement entries -/

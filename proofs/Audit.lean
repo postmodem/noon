@@ -32,6 +32,15 @@ open Noon
 #print axioms evalJs_eq_eval2
 #print axioms js_bridge
 #print axioms lowerById_sound
+#print axioms SqlB.eval_substId
+#print axioms SqlB.eval2_substId
+#print axioms byId_sound2
+#print axioms SqlB.eval_lift
+#print axioms lifted_sound
+#print axioms exists_join_eval
+#print axioms policy_row_pairwise
+#print axioms SqlPred.eval_erase
+#print axioms Select.kept_join_slice
 #print axioms Select.tuples_join
 #print axioms Noon.Dyadic.le_total
 #print axioms Noon.Dyadic.le_trans

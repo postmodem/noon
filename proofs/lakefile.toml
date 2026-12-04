@@ -6,7 +6,7 @@ name = "Noon"
 
 [[lean_lib]]
 name = "Examples"
-roots = ["Examples.Tiny"]
+roots = ["Examples.Tiny", "Examples.Forms"]
 
 [[lean_exe]]
 name = "orderkey-diff"
@@ -31,3 +31,7 @@ roots = ["Diff.MeaningData"]
 [[lean_lib]]
 name = "Mutants"
 globs = ["Mutants.+"]
+
+[[lean_lib]]
+name = "Goldens"
+globs = ["Goldens.+"]

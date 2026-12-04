@@ -234,5 +234,52 @@ theorem join_slice_ordered {S : Schema} {db : DB} (hwf : S.WF db) {env : QEnv} {
     exact hx
   exact anti a b (hsub a ha) (hsub b hb)
 
+/-- The `EXISTS` of the filter form on a slice row: whether some policy row
+joins the row and passes the rest of the policy. -/
+theorem exists_join_eval (db : DB) (env : QEnv) (P : Table) (jc sc : Col) (rest : SqlB)
+    (t : Row) :
+    ((SqlB.exist P (.and (.cmp (.loc 0 jc) .eq (.subj sc)) rest)).eval db (env.benv t [])).isTrue
+      = (db P).any fun p =>
+          (Val.eq3 (t.col sc) (p.col jc)).isTrue && (rest.eval db (env.benv t [p])).isTrue := by
+  simp only [SqlB.eval_exist, TV.isTrue_ofBool]
+  apply any_congr_mem
+  intro p _
+  have hpush : (env.benv t []).push p = env.benv t [p] := rfl
+  rw [hpush, SqlB.eval_and, TV.isTrue_and, SqlB.eval_cmp]
+  show ((Val.eq3 (((env.benv t [p]).locals.getD 0 []).col jc) (t.col sc)).isTrue && _) = _
+  rw [isTrue_eq3_comm]
+  rfl
+
+/-- No two policy rows both join a slice row and pass the rest of the
+policy, when the policy table has a unique index over the join column and
+the column compared with the viewer id. -/
+theorem policy_row_pairwise {S : Schema} {db : DB} (hwf : S.WF db) (env : QEnv) {P : Table}
+    {jc sc vc : Col} {rest : SqlB} {td : TableDef} (htd : S.table? P = some td) {idx : Index}
+    (hidx : idx ∈ td.indexes) (huniq : idx.unique = true)
+    (hcols : ∀ c ∈ idx.cols, c = jc ∨ c = vc) (hpin : rest.pins vc = true) (t : Row) :
+    (db P).Pairwise fun p q =>
+      ¬ (((Val.eq3 (t.col sc) (p.col jc)).isTrue && (rest.eval db (env.benv t [p])).isTrue) = true
+        ∧ ((Val.eq3 (t.col sc) (q.col jc)).isTrue && (rest.eval db (env.benv t [q])).isTrue)
+            = true) := by
+  have hmem : td ∈ S.tables := List.mem_of_find?_eq_some htd
+  have hname : td.name = P := by
+    have := List.find?_some htd
+    simpa using this
+  have hu := hwf.unique td hmem idx hidx huniq
+  rw [hname] at hu
+  refine List.Pairwise.imp ?_ hu
+  intro p q hpq ⟨hp, hq⟩
+  apply hpq
+  simp only [Bool.and_eq_true] at hp hq
+  have hpj : (Val.eq3 (p.col jc) (t.col sc)).isTrue = true := by rw [isTrue_eq3_comm]; exact hp.1
+  have hqj : (Val.eq3 (q.col jc) (t.col sc)).isTrue = true := by rw [isTrue_eq3_comm]; exact hq.1
+  simp only [Val.isTrue_eq3, Bool.and_eq_true, decide_eq_true_eq] at hpj hqj
+  have hpv := SqlB.pins_sound (db := db) (ρ := env.benv t [p]) hpin hp.2
+  have hqv := SqlB.pins_sound (db := db) (ρ := env.benv t [q]) hpin hq.2
+  intro c hc
+  rcases hcols c hc with rfl | rfl
+  · exact ⟨hpj.1, Val.same_trans hpj.2 (by rw [Val.same_symm]; exact hqj.2)⟩
+  · exact ⟨hpv.1, Val.same_trans hpv.2 (by rw [Val.same_symm]; exact hqv.2)⟩
+
 end Noon
 

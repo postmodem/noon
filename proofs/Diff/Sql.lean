@@ -218,7 +218,7 @@ def genPVal (c : Cls) (params : List Val) : Rnd (PVal × List Val) := do
 
 partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
     Rnd (SqlPred × List Val) := do
-  let k ← next (if depth == 0 then 5 else 7)
+  let k ← next (if depth == 0 then 5 else 8)
   let c ← genCls
   let col := nm (← pick (clsCols "t0" c))
   match k with
@@ -242,10 +242,14 @@ partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
     let (a, params) ← genPred src1 (depth - 1) params
     let (b, params) ← genPred src1 (depth - 1) params
     return (.and a b, params)
-  | _ =>
+  | 6 =>
     let (a, params) ← genPred src1 (depth - 1) params
     let (b, params) ← genPred src1 (depth - 1) params
     return (.or a b, params)
+  | _ =>
+    let key := nm (← pick (clsCols "t0" c))
+    let (a, params) ← genPred false (depth - 1) params
+    return (.inSelect 0 col (nm "t0") key a, params)
 
 def genEnv (params : List Val) : Rnd QEnv := do
   let present ← chance 2 3
@@ -297,12 +301,12 @@ def genSelect : Rnd Case := do
         ← pick #[none, some true, some false]⟩]
     order := order ++ [⟨0, nm "id", ← chance 1 2, ← chance 1 3, none⟩]
     if (← chance 1 3) then
-      if (← chance 1 2) then limit := some (.lit (← next 5))
+      if (← chance 1 2) then limit := some (.lit (← pick #[0, 1, 2, 3, 4, -1]))
       else
         limit := some (.bind params.length)
         params := params ++ [Val.bindInt (Int.ofNat (← next 5))]
       if (← chance 1 2) then
-        if (← chance 1 2) then offset := some (.lit (← next 4))
+        if (← chance 1 2) then offset := some (.lit (← pick #[0, 1, 2, 3, -1]))
         else
           offset := some (.bind params.length)
           params := params ++ [Val.bindInt (Int.ofNat (← next 4))]

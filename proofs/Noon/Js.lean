@@ -15,7 +15,8 @@ namespace Noon
 /-! ## The two-valued reading -/
 
 /-- A boolean read two-valued: `=` and `!=` answer as `IS` and `IS NOT`. This
-is what `===` and `!==` compute. -/
+is what `===` and `!==` compute. An `EXISTS`, which no JavaScript expression
+holds, is whether SQL finds a row: its condition is read three-valued. -/
 def SqlB.eval2 (db : DB) : SqlB → BEnv → Bool
   | .tt, _ => true
   | .ff, _ => false
@@ -23,11 +24,15 @@ def SqlB.eval2 (db : DB) : SqlB → BEnv → Bool
   | .inList a xs, ρ => xs.any (fun x => (a.eval ρ).same (x.eval ρ))
   | .truthy a, ρ => (a.eval ρ).same (.int 1)
   | .isNull a neg, ρ => decide (a.eval ρ = .null) != neg
-  | .exist t c, ρ => (db t).any (fun r => c.eval2 db (ρ.push r))
+  | .exist t c, ρ => (db t).any (fun r => (c.eval db (ρ.push r)).isTrue)
   | .viewerPresent, ρ => decide (ρ.viewerId ≠ .null)
   | .and a b, ρ => a.eval2 db ρ && b.eval2 db ρ
   | .or a b, ρ => a.eval2 db ρ || b.eval2 db ρ
   | .not a, ρ => !a.eval2 db ρ
+
+theorem SqlB.eval2_exist (db : DB) (ρ : BEnv) (t : Table) (c : SqlB) :
+    (SqlB.exist t c).eval2 db ρ = ((SqlB.exist t c).eval db ρ).isTrue := by
+  simp [SqlB.eval2]
 
 theorem andList_eval2 (db : DB) (ρ : BEnv) (cs : List SqlB) :
     (andList cs).eval2 db ρ = cs.all (·.eval2 db ρ) := by
@@ -101,11 +106,18 @@ theorem norm_sound2 (db : DB) : ∀ (b : SqlB) (ρ : BEnv), (norm b).eval2 db ρ
   | exist t c ih =>
     intro ρ
     simp only [norm]
+    have hn := norm_sound db (.exist t c) ρ
+    simp only [norm] at hn
     split
     · rename_i h
-      have : ∀ ρ', c.eval2 db ρ' = false := fun ρ' => by rw [← ih ρ', h]; rfl
-      simp [SqlB.eval2, this, any_false_of]
-    · simp [SqlB.eval2, ih]
+      rw [h] at hn
+      rw [SqlB.eval2_exist, ← hn]
+      rfl
+    · rename_i h
+      split at hn
+      · rename_i h'
+        exact absurd h' (h · )
+      · rw [SqlB.eval2_exist, SqlB.eval2_exist, hn]
   | inList x ys =>
     intro ρ
     simp only [norm, orList_eval2, SqlB.eval2, List.any_map]
@@ -131,24 +143,13 @@ theorem memberSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {σ : List VBi
     {m : Table} {wantTag : Bool} {a : NT} {b : SqlB}
     (h : memberSql S σ m wantTag a ρ.locals.length = some b) :
     b.eval2 w.db ρ = attached S w.db m (a.eval S w rows) := by
+  have h3 := memberSql_sound hf hag hrel h
   simp only [memberSql] at h
   split at h
-  · rename_i a' k ht
-    split at h
-    · rename_i hcond
-      simp only [Bool.and_eq_true] at hcond
-      simp only [Option.some.injEq] at h
+  · split at h
+    · simp only [Option.some.injEq] at h
       subst h
-      obtain ⟨h1, h2, _⟩ := trT_sound hf hag hrel ht
-      obtain ⟨k', hci⟩ := Schema.colInfo_entityId_of_isMember hcond.2
-      simp only [SqlB.eval2, attached]
-      apply any_congr_mem
-      intro r hr
-      have hnn : r.col S.entityIdCol ≠ .null := (hf.wf.rowOK_of_mem m hr).1 _ _ hci
-      rw [Term.eval_push h2, h1]
-      show CmpOp.eq.holds (((ρ.push r).locals.getD ρ.locals.length []).col S.entityIdCol) _ = _
-      rw [BEnv.push_last]
-      simp [CmpOp.holds, hnn]
+      rw [SqlB.eval2_exist, h3, TV.isTrue_ofBool]
     · cases h
   · cases h
 
@@ -295,23 +296,15 @@ theorem tr_sound2 {S : Schema} {w : World} (hf : Fits S w) :
     intro σ rows ρ q hag hrel _ h
     simp only [tr] at h
     simpa [NE.eval] using memberSql_sound2 hf hag hrel h
-  | any t c ih =>
+  | any t c _ =>
     intro σ rows ρ q hag hrel hv h
+    have h3 := tr_sound hf (.any t c) hag hrel hv h
     simp only [tr] at h
     split at h
     · split at h
-      · rename_i c' hc
-        simp only [Option.some.injEq] at h
+      · simp only [Option.some.injEq] at h
         subst h
-        simp only [SqlB.eval2, NE.eval]
-        apply any_congr_mem
-        intro r hr
-        have hc' : tr S c (σ ++ [.row (.loc ρ.locals.length) t]) (ρ.push r).locals.length
-            = some c' := by
-          rw [BEnv.push_length]
-          exact hc
-        exact ih (hag.push r) (hrel.snoc (hf.wf.rowOK_of_mem t hr))
-          (by simpa [NE.usesViewer] using hv) hc'
+        rw [SqlB.eval2_exist, h3, TV.isTrue_ofBool]
       · cases h
     · cases h
   | call args body ih =>
@@ -335,31 +328,15 @@ theorem tr_sound2 {S : Schema} {w : World} (hf : Fits S w) :
     intro σ rows ρ q _ _ _ h
     simp [tr] at h
 
-theorem orList_pure {qs : List SqlB} (h : (orList qs).pure = true) : ∀ q ∈ qs, q.pure = true := by
-  induction qs with
-  | nil => intro q hq; cases hq
-  | cons x xs ih =>
-    cases xs with
-    | nil =>
-      intro q hq
-      simp only [List.mem_singleton] at hq
-      subst hq
-      exact h
-    | cons y ys =>
-      simp only [orList, SqlB.pure, Bool.and_eq_true] at h
-      intro q hq
-      rcases List.mem_cons.mp hq with rfl | hq
-      · exact h.1
-      · exact ih h.2 q hq
-
-/-- A rule's guarded body without an `EXISTS`, read two-valued, says whether
-the rule's audience and condition hold. -/
+/-- A rule's guarded body, read two-valued, says whether the rule's audience
+and condition hold. -/
 theorem ruleSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {r : Rule} {bnd : VBind}
     {row : Row} {ρ : BEnv} {q : SqlB} (hag : Agree S w ρ) (hok : VBind.ok S w.db ρ bnd row)
-    (h : ruleSql S r bnd ρ.locals.length = some q) (hp : q.pure = true) :
+    (h : ruleSql S r bnd ρ.locals.length = some q) :
     q.eval2 w.db ρ = ((r.audience = .pub || w.viewer.isSome) && r.holds S w row) := by
+  have h3 := ruleSql_sound hf hag hok h
   simp only [ruleSql] at h
-  simp only [Rule.holds]
+  simp only [Rule.holds] at h3 ⊢
   cases hc : r.cond with
   | none =>
     simp only [hc, Option.some.injEq] at h
@@ -368,7 +345,7 @@ theorem ruleSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {r : Rule} {bnd 
     | viewer => simp [SqlB.eval2, viewerId_ne_null hf hag]
     | pub => simp [SqlB.eval2]
   | some c =>
-    simp only [hc] at h
+    simp only [hc] at h h3
     split at h
     · cases h
     · rename_i hpub
@@ -384,13 +361,12 @@ theorem ruleSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {r : Rule} {bnd 
           simp [norm_sound2, tr_sound2 hf c hag hrel (Or.inr hnu) hbody]
         | viewer =>
           by_cases hrej : viewerNullRejecting (norm body) = true
-          · exfalso
-            simp only [haud, hrej, Bool.not_true, Bool.and_false, Bool.false_eq_true,
-              ite_false] at hp
+          · simp only [haud, hrej, Bool.not_true, Bool.and_false, Bool.false_eq_true,
+              ite_false] at h3 ⊢
             cases hnb : norm body with
             | exist t c' =>
-              rw [hnb] at hp
-              simp [SqlB.pure] at hp
+              rw [hnb] at h3
+              rw [SqlB.eval2_exist, h3, TV.isTrue_ofBool]
             | _ =>
               rw [hnb] at hrej
               simp [viewerNullRejecting] at hrej
@@ -411,18 +387,18 @@ theorem ruleSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {r : Rule} {bnd 
 theorem rulesSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {eff : Effect} {a : Action}
     {bnd : VBind} {row : Row} {ρ : BEnv} (hag : Agree S w ρ) (hok : VBind.ok S w.db ρ bnd row) :
     ∀ {rules : List Rule} {qs : List SqlB},
-      rulesSql S eff a bnd ρ.locals.length rules = some qs → (∀ q ∈ qs, q.pure = true) →
+      rulesSql S eff a bnd ρ.locals.length rules = some qs →
       qs.any (·.eval2 w.db ρ)
         = rules.any (fun r => decide (r.effect = eff) && r.fires S w a row) := by
   intro rules
   induction rules with
   | nil =>
-    intro qs h _
+    intro qs h
     simp only [rulesSql, Option.some.injEq] at h
     subst h
     rfl
   | cons r rs ih =>
-    intro qs h hp
+    intro qs h
     simp only [rulesSql] at h
     split at h
     · rename_i hsel
@@ -430,15 +406,15 @@ theorem rulesSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {eff : Effect} 
       · rename_i q qs' hq hqs
         simp only [Option.some.injEq] at h
         subst h
-        have h1 := ruleSql_sound2 hf hag hok hq (hp q (List.mem_cons_self))
-        have h2 := ih hqs (fun q' hq' => hp q' (List.mem_cons_of_mem _ hq'))
+        have h1 := ruleSql_sound2 hf hag hok hq
+        have h2 := ih hqs
         simp only [Bool.and_eq_true, decide_eq_true_eq] at hsel
         have hmem : a ∈ r.actions := by simpa using hsel.2
         simp only [List.any_cons, h1, h2]
         simp [Rule.fires, hsel.1, hmem]
       · cases h
     · rename_i hsel
-      rw [ih h hp]
+      rw [ih h]
       have hno : (decide (r.effect = eff) && r.fires S w a row) = false := by
         by_cases he : r.effect = eff
         · have hnm : a ∉ r.actions := by simpa [he] using hsel
@@ -448,8 +424,8 @@ theorem rulesSql_sound2 {S : Schema} {w : World} (hf : Fits S w) {eff : Effect} 
 
 theorem ownSql_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t : Table}
     {a : Action} {bnd : VBind} {row : Row} {ρ : BEnv} {q : SqlB} (hag : Agree S w ρ)
-    (hok : VBind.ok S w.db ρ bnd row) (h : ownSql S R t a bnd ρ.locals.length = some q)
-    (hp : q.pure = true) : q.eval2 w.db ρ = own S R w t a row := by
+    (hok : VBind.ok S w.db ρ bnd row) (h : ownSql S R t a bnd ρ.locals.length = some q) :
+    q.eval2 w.db ρ = own S R w t a row := by
   simp only [ownSql] at h
   cases hpol : R.policy? t with
   | none =>
@@ -463,49 +439,104 @@ theorem ownSql_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t : 
       simp only [Option.some.injEq] at h
       subst h
       simp only [own, hpol, PolicyDef.allows]
+      have ha := rulesSql_sound2 hf hag hok hal
+      have hb := rulesSql_sound2 hf hag hok hfb
       by_cases hemp : fb.isEmpty = true
       · have hnil : fb = [] := by simpa using hemp
         subst hnil
-        simp only [List.isEmpty_nil, ite_true] at hp ⊢
-        have ha := rulesSql_sound2 hf hag hok hal (orList_pure hp)
-        have hb := rulesSql_sound2 hf hag hok hfb (by intro q hq; cases hq)
+        simp only [List.isEmpty_nil, ite_true]
         rw [orList_eval2, ha, ← hb]
         simp
-      · simp only [hemp, Bool.false_eq_true, ite_false, SqlB.pure, Bool.and_eq_true] at hp ⊢
-        have ha := rulesSql_sound2 hf hag hok hal (orList_pure hp.1)
-        have hb := rulesSql_sound2 hf hag hok hfb (orList_pure hp.2)
+      · simp only [hemp, Bool.false_eq_true, ite_false]
         simp [SqlB.eval2, orList_eval2, ha, hb]
     · cases h
 
 theorem withOwn_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t : Table}
     {a : Action} {bnd : VBind} {row : Row} {ρ : BEnv} {parent q : SqlB} {P : Bool}
     (hag : Agree S w ρ) (hok : VBind.ok S w.db ρ bnd row)
-    (hpar : parent.pure = true → parent.eval2 w.db ρ = P)
-    (h : withOwn S R t a bnd ρ.locals.length parent = some q) (hp : q.pure = true) :
+    (hpar : parent.eval2 w.db ρ = P)
+    (h : withOwn S R t a bnd ρ.locals.length parent = some q) :
     q.eval2 w.db ρ = (P && ownOrInherit S R w t a row) := by
   simp only [withOwn] at h
   cases hpol : R.policy? t with
   | none =>
     simp only [hpol, Option.some.injEq] at h
     subst h
-    simp [ownOrInherit, hpol, hpar hp]
+    simp [ownOrInherit, hpol, hpar]
   | some p =>
     simp only [hpol, Option.map_eq_some_iff] at h
     obtain ⟨o, ho, rfl⟩ := h
-    simp only [SqlB.pure, Bool.and_eq_true] at hp
-    have := ownSql_sound2 hf hag hok ho hp.2
-    simp [SqlB.eval2, hpar hp.1, this, ownOrInherit, own, hpol]
+    have := ownSql_sound2 hf hag hok ho
+    simp [SqlB.eval2, hpar, this, ownOrInherit, own, hpol]
+
+/-- A boolean with local row `d` replaced by the id it holds reads
+two-valued as the boolean with the row in place. -/
+theorem SqlB.eval2_substId {d : Nat} {c : Col} {id : Term} (db : DB) (ρ : BEnv)
+    {pre : List Row} {r : Row} (hpre : pre.length = d) (hid : id.bound d = true)
+    (hr : r.col c = id.eval { ρ with locals := pre }) :
+    ∀ (b : SqlB) (post : List Row), b.onlyId d c = true →
+      (b.substId d id).eval2 db { ρ with locals := pre ++ post }
+        = b.eval2 db { ρ with locals := pre ++ r :: post } := by
+  intro b
+  induction b with
+  | tt => intro post _; rfl
+  | ff => intro post _; rfl
+  | viewerPresent => intro post _; rfl
+  | cmp a op b =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval2, Term.eval_substId ρ post hpre hid hr h.1,
+      Term.eval_substId ρ post hpre hid hr h.2]
+  | inList a xs =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true, List.all_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval2, List.any_map,
+      Term.eval_substId ρ post hpre hid hr h.1]
+    apply any_congr_mem
+    intro x hx
+    simp only [Function.comp]
+    rw [Term.eval_substId ρ post hpre hid hr (h.2 x hx)]
+  | truthy a =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval2, Term.eval_substId ρ post hpre hid hr h]
+  | isNull a neg =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval2, Term.eval_substId ρ post hpre hid hr h]
+  | exist t b _ =>
+    intro post h
+    have h3 := SqlB.eval_substId db ρ hpre hid hr (.exist t b) post h
+    show (SqlB.exist t (b.substId d id)).eval2 db _ = _
+    rw [SqlB.eval2_exist, SqlB.eval2_exist]
+    exact congrArg TV.isTrue h3
+  | and a b iha ihb =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval2, iha post h.1, ihb post h.2]
+  | or a b iha ihb =>
+    intro post h
+    simp only [SqlB.onlyId, Bool.and_eq_true] at h
+    simp only [SqlB.substId, SqlB.eval2, iha post h.1, ihb post h.2]
+  | not a iha =>
+    intro post h
+    simp only [SqlB.onlyId] at h
+    simp only [SqlB.substId, SqlB.eval2, iha post h]
 
 theorem byId_sound2 {S : Schema} {w : World} (hf : Fits S w) {t : Table}
     {qf : VBind → Nat → Option SqlB} {Q : Row → Bool}
+    (hq3 : ∀ {bnd : VBind} {row : Row} {ρ' : BEnv} {b' : SqlB}, bnd.table = t → Agree S w ρ' →
+      VBind.ok S w.db ρ' bnd row → qf bnd ρ'.locals.length = some b' →
+      b'.eval w.db ρ' = .ofBool (Q row))
     (hq : ∀ {bnd : VBind} {row : Row} {ρ' : BEnv} {b' : SqlB}, bnd.table = t → Agree S w ρ' →
-      VBind.ok S w.db ρ' bnd row → qf bnd ρ'.locals.length = some b' → b'.pure = true →
+      VBind.ok S w.db ρ' bnd row → qf bnd ρ'.locals.length = some b' →
       b'.eval2 w.db ρ' = Q row)
     {id : Term} {ρ : BEnv} {b : SqlB} (hag : Agree S w ρ)
     (hbound : id.bound ρ.locals.length = true) (hnn : id.eval ρ ≠ .null)
     (hpar : ∃ p ∈ w.db t, p.col S.idCol = id.eval ρ)
-    (h : byId S t qf id ρ.locals.length = some b) (hp : b.pure = true) :
+    (h : byId S t qf id ρ.locals.length = some b) :
     b.eval2 w.db ρ = rowQ S w.db t (id.eval ρ) Q := by
+  have h3 := byId_sound hf (@hq3) hag hbound hnn hpar h
   simp only [byId] at h
   split at h
   · rename_i hrt
@@ -515,19 +546,36 @@ theorem byId_sound2 {S : Schema} {w : World} (hf : Fits S w) {t : Table}
       simp only [Option.some.injEq] at h
       subst h
       obtain ⟨p, hpm, hpid⟩ := hpar
-      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn⟩ hb0 hp]
+      rw [hq (bnd := .id id true t) (row := p) rfl hag ⟨hpid, hbound, fun _ => hnn⟩ hb0]
       simp [rowQ, getRow_of_mem hpk hpm hpid hnn]
     · split at h
-      · simp only [Option.some.injEq] at h
-        subst h
-        simp [SqlB.pure] at hp
+      · rename_i b1 hb1
+        split at h
+        · rename_i honly
+          simp only [Option.some.injEq] at h
+          subst h
+          obtain ⟨p, hpm, hpid⟩ := hpar
+          have key := SqlB.eval2_substId w.db ρ (pre := ρ.locals) (r := p) rfl hbound hpid
+            (norm b1) [] honly
+          rw [List.append_nil] at key
+          have key' : ((norm b1).substId ρ.locals.length id).eval2 w.db ρ
+              = (norm b1).eval2 w.db (ρ.push p) := key
+          have hb1' : qf (.row (.loc ρ.locals.length) t) (ρ.push p).locals.length = some b1 := by
+            rw [BEnv.push_length]
+            exact hb1
+          rw [key', norm_sound2, hq (bnd := .row (.loc ρ.locals.length) t) (row := p) rfl
+            (hag.push p) ⟨by simp [BEnv.push], hf.wf.rowOK_of_mem t hpm⟩ hb1']
+          simp [rowQ, getRow_of_mem hpk hpm hpid hnn]
+        · simp only [Option.some.injEq] at h
+          subst h
+          rw [SqlB.eval2_exist, h3, TV.isTrue_ofBool]
       · cases h
   · cases h
 
 theorem tableSql_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t : Table}
     {a : Action} {bnd : VBind} {row : Row} {ρ : BEnv} {b : SqlB} (hbt : bnd.table = t)
     (hag : Agree S w ρ) (hok : VBind.ok S w.db ρ bnd row)
-    (h : tableSql S R t a bnd ρ.locals.length = some b) (hp : b.pure = true) :
+    (h : tableSql S R t a bnd ρ.locals.length = some b) :
     b.eval2 w.db ρ = tableQ S R w t a row := by
   simp only [tableSql] at h
   cases htd : S.table? t with
@@ -537,14 +585,14 @@ theorem tableSql_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t 
     cases hk : td.kind with
     | scope =>
       simp only [hk] at h
-      simpa [tableQ, htd, hk] using ownSql_sound2 hf hag hok h hp
+      simpa [tableQ, htd, hk] using ownSql_sound2 hf hag hok h
     | component target => simp [hk] at h
     | tag target => simp [hk] at h
     | entity sc =>
       cases sc with
       | none =>
         simp only [hk] at h
-        simpa [tableQ, htd, hk] using ownSql_sound2 hf hag hok h hp
+        simpa [tableQ, htd, hk] using ownSql_sound2 hf hag hok h
       | some s =>
         simp only [hk] at h
         cases bnd with
@@ -564,18 +612,18 @@ theorem tableSql_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {t 
                 simp [Schema.colInfo, htd, hk, hne]
               have hnn : row.col S.scopeCol ≠ .null := hrok.1 _ _ hci
               have href : S.refOf t' S.scopeCol = some s := by simp [Schema.refOf, hci]
-              have hparent := fun hpp => byId_sound2 hf (qf := ownSql S R s (parentAction a))
+              have hparent := byId_sound2 hf (qf := ownSql S R s (parentAction a))
                 (Q := fun p => own S R w s (parentAction a) p)
-                (fun _ hag' hok' hq' hp' => ownSql_sound2 hf hag' hok' hq' hp') hag
+                (fun _ hag' hok' hq' => ownSql_sound hf hag' hok' hq')
+                (fun _ hag' hok' hq' => ownSql_sound2 hf hag' hok' hq') hag
                 (hbound S.scopeCol) (by rw [heval]; exact hnn)
-                (by rw [heval]; exact hrok.2 _ _ href hnn) hpar hpp
-              rw [withOwn_sound2 hf hag hok hparent h hp]
+                (by rw [heval]; exact hrok.2 _ _ href hnn) hpar
+              rw [withOwn_sound2 hf hag hok hparent h]
               simp [tableQ, htd, hk, rowQ, heval]
 
-/-- A lowered boolean without an `EXISTS`, read two-valued, is the
-question's meaning. -/
+/-- A lowered boolean, read two-valued, is the question's meaning. -/
 theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
-    {b : SqlB} (h : lower S R q = .sql b) (hp : b.pure = true) {row : Row}
+    {b : SqlB} (h : lower S R q = .sql b) {row : Row}
     (hrow : S.SubjOK w.db q row) {ρ : BEnv} (hag : Agree S w ρ) (hsubj : ρ.subj = row)
     (hloc : ρ.locals = []) : b.eval2 w.db ρ = meaning S R w q row := by
   have hq : questionSql S R q = some b := by
@@ -595,7 +643,7 @@ theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
     rw [← hd] at hq
     by_cases hown : q.own = true
     · simp only [hown, ite_true] at hq
-      simpa [meaning, hown] using ownSql_sound2 hf hag hok hq hp
+      simpa [meaning, hown] using ownSql_sound2 hf hag hok hq
     · have hown' : q.own = false := by simpa using hown
       simp only [hown', Bool.false_eq_true, ite_false] at hq
       cases hk : td.kind with
@@ -604,13 +652,13 @@ theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
         have hrt : S.rowTable q.table = q.table := by simp [Schema.rowTable, htd, hk]
         rw [hrt] at hq hok
         simpa [meaning, hown', htd, hk] using
-          tableSql_sound2 hf (t := q.table) rfl hag hok hq hp
+          tableSql_sound2 hf (t := q.table) rfl hag hok hq
       | entity sc =>
         simp only [hk] at hq
         have hrt : S.rowTable q.table = q.table := by simp [Schema.rowTable, htd, hk]
         rw [hrt] at hq hok
         simpa [meaning, hown', htd, hk] using
-          tableSql_sound2 hf (t := q.table) rfl hag hok hq hp
+          tableSql_sound2 hf (t := q.table) rfl hag hok hq
       | component target =>
         simp only [hk] at hq
         have hrt : S.rowTable q.table = q.table := by simp [Schema.rowTable, htd, hk]
@@ -626,13 +674,14 @@ theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
             simp [Schema.refOf, hci]
           have heval : (Term.subj S.entityIdCol).eval ρ = row.col S.entityIdCol := by
             simp [Term.eval, hsubj]
-          have hparent := fun hpp => byId_sound2 hf
+          have hparent := byId_sound2 hf
             (qf := tableSql S R target (parentAction q.action))
             (Q := fun p => tableQ S R w target (parentAction q.action) p)
-            (fun hbt hag' hok' hq' hp' => tableSql_sound2 hf hbt hag' hok' hq' hp') hag
+            (fun hbt hag' hok' hq' => tableSql_sound hf hbt hag' hok' hq')
+            (fun hbt hag' hok' hq' => tableSql_sound2 hf hbt hag' hok' hq') hag
             (id := .subj S.entityIdCol) rfl (by rw [heval]; exact hnn)
-            (by rw [heval]; exact hrok.2 _ _ href hnn) hpar hpp
-          rw [withOwn_sound2 hf hag hok hparent hq hp]
+            (by rw [heval]; exact hrok.2 _ _ href hnn) hpar
+          rw [withOwn_sound2 hf hag hok hparent hq]
           simp [meaning, hown', htd, hk, rowQ, heval]
       | tag target =>
         simp only [hk] at hq
@@ -641,7 +690,7 @@ theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
         split at hq
         · cases hq
         · rename_i parent hpar
-          have hparent := fun hpp => tableSql_sound2 hf (t := target) rfl hag hok hpar hpp
+          have hparent := tableSql_sound2 hf (t := target) rfl hag hok hpar
           have hirt := Schema.isRowTable_of_tableSql hpar
           have hmem : row ∈ w.db target := hrow.2 td target htd hk hown'
           have hrok : S.RowOK w.db target row := by simpa [hrt] using hrow.1
@@ -649,7 +698,7 @@ theorem lower_sound2 {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
             hrok.1 _ _ (Schema.colInfo_id_of_isRowTable hirt)
           have hget : getRow S w.db target (row.col S.idCol) = some row :=
             getRow_of_mem (hf.wf.pk_of_isRowTable hirt) hmem rfl hidnn
-          rw [withOwn_sound2 hf hag hok hparent hq hp]
+          rw [withOwn_sound2 hf hag hok hparent hq]
           simp [meaning, hown', htd, hk, hget]
 
 /-! ## The JavaScript fragment -/
@@ -1104,11 +1153,11 @@ theorem evalJs_eq_eval2 {S : Schema} {T : Table} {e : JsEnv} {ρ : BEnv} (hrel :
     simp [SqlB.evalJs, SqlB.eval2, iha h]
 
 /-- Whether a decision's term is the lowering of its question, up to the
-normal form, with a JavaScript form that computes it: the lowering has no
-`EXISTS` and the term is typed for the question's table `T`. -/
+normal form, with a JavaScript form that computes it: the term is typed
+for the question's table `T`, so it has no `EXISTS`. -/
 def checkJs (S : Schema) (T : Table) (l : Lowered) (b : SqlB) : Bool :=
   match l with
-  | .sql g => g.pure && b.jsTyped S T && decide (norm g = norm b)
+  | .sql g => b.jsTyped S T && decide (norm g = norm b)
   | .residual => false
 
 /-- **JavaScript decision site.** For a decision that `checkJs` accepts, the
@@ -1124,8 +1173,8 @@ theorem js_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Ques
   | residual => simp [checkJs, hl] at hc
   | sql g =>
     simp only [checkJs, hl, Bool.and_eq_true, decide_eq_true_eq] at hc
-    obtain ⟨⟨hpure, hty⟩, hnorm⟩ := hc
+    obtain ⟨hty, hnorm⟩ := hc
     rw [evalJs_eq_eval2 hrel w.db hty, ← norm_sound2 w.db b ρ, ← hnorm, norm_sound2,
-      lower_sound2 hf hl hpure hrow hag hsubj hloc]
+      lower_sound2 hf hl hrow hag hsubj hloc]
 
 end Noon
