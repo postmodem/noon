@@ -570,7 +570,7 @@ impl<'a> JsEmitter<'a> {
     /// read decision, plus one `UPDATE` when sliding renewal is due.
     pub fn emit_viewer(&mut self) -> String {
         let Some(u) = self.tir.auth_user else {
-            return "export function resolveViewer(__host, session) { return null; }\n\nfunction __viewerWire(u) { return null; }\n\n".into();
+            return "export function resolveViewer(__host, session, allowRenew = true) { return null; }\n\nfunction __viewerWire(u) { return null; }\n\n".into();
         };
         self.begin_owner(OwnerKind::System, "");
         let t = TableRef::Entity(u);
@@ -656,7 +656,7 @@ impl<'a> JsEmitter<'a> {
         let vhook = self.oracle_row_as(t, PolicyAction::Read, "user.id", "readOk", "__viewer");
         self.end_owner();
         format!(
-            "export function resolveViewer(__host, session) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [{}]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = sessionRenewal(r[{c}], r[{e}], now);\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return [{}]; }}\n\n",
+            "export function resolveViewer(__host, session, allowRenew = true) {{\n  if (session === null) return null;\n  const r = __host.sql.get({s}, [{}]);\n  const now = __host.instant;\n  if (r === null || r[{e}] <= now || r[{c}] + SESSION_ABSOLUTE_TTL_MS <= now) return null;\n  const user = {{ {} }};\n  const __viewer = {{ id: user.id, user }};\n  const readOk = {read_js};\n  {vhook}\n  const renewedExpires = allowRenew ? sessionRenewal(r[{c}], r[{e}], now) : null;\n  if (renewedExpires !== null) __host.sql.run({renew}, [renewedExpires, session.tokenHash]);\n  return {{ id: user.id, tokenHash: session.tokenHash, user, readOk, renewedExpires }};\n}}\n\nfunction __viewerWire(u) {{ return [{}]; }}\n\n",
             viewer_binds.join(", "),
             user_fields.join(", "),
             wire_fields.join(", "),
@@ -2726,6 +2726,17 @@ impl<'a> JsEmitter<'a> {
                             Some(Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)) => {
                                 format!("idOf({})", val(k + 1))
                             }
+                            Some(Ty::Option(inner))
+                                if matches!(
+                                    inner.as_ref(),
+                                    Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)
+                                ) =>
+                            {
+                                format!(
+                                    "((__v) => __v === null ? null : idOf(__v))({})",
+                                    val(k + 1)
+                                )
+                            }
                             _ => val(k + 1),
                         };
                         fields.insert(c.clone(), v);
@@ -3178,6 +3189,11 @@ impl<'a> JsEmitter<'a> {
             } else if let Some(v) = arg(&col.name) {
                 let img = match &col.ty {
                     Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_) => format!("idOf({v})"),
+                    Ty::Option(inner)
+                        if matches!(inner.as_ref(), Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)) =>
+                    {
+                        format!("((__v) => __v === null ? null : idOf(__v))({v})")
+                    }
                     _ => v.clone(),
                 };
                 (JsEmitter::sql_bind_expr(&col.ty, &v), img)

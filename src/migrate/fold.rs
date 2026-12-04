@@ -513,6 +513,7 @@ impl SchemaState {
                             notnull: false,
                             pk: true,
                             enum_variants: None,
+                            check_kind: None,
                         },
                     );
                 }
@@ -525,6 +526,7 @@ impl SchemaState {
                             notnull: false,
                             pk: true,
                             enum_variants: None,
+                            check_kind: None,
                         },
                     );
                     if let Some(sc) = &tbl.parent {
@@ -536,6 +538,7 @@ impl SchemaState {
                                 notnull: true,
                                 pk: false,
                                 enum_variants: None,
+                                check_kind: None,
                             },
                         );
                         fks.push(FkCatalogSnapshot {
@@ -556,6 +559,7 @@ impl SchemaState {
                             notnull: false,
                             pk: true,
                             enum_variants: None,
+                            check_kind: None,
                         },
                     );
                     fks.push(FkCatalogSnapshot {
@@ -576,6 +580,11 @@ impl SchemaState {
                     }
                     _ => None,
                 };
+                let check_kind = match inner {
+                    ColTy::Bool => Some("bool"),
+                    ColTy::Int | ColTy::Instant => Some("safe_int"),
+                    _ => None,
+                };
                 columns.insert(
                     col.name.clone(),
                     ColCatalogSnapshot {
@@ -584,6 +593,7 @@ impl SchemaState {
                         notnull: !nullable,
                         pk: false,
                         enum_variants,
+                        check_kind,
                     },
                 );
                 if let ColTy::Scope(t) | ColTy::Entity(t) = inner {
@@ -645,6 +655,7 @@ impl SchemaState {
                 notnull: false,
                 pk: true,
                 enum_variants: None,
+                check_kind: None,
             },
         );
         nc_cols.insert(
@@ -655,6 +666,7 @@ impl SchemaState {
                 notnull: true,
                 pk: false,
                 enum_variants: None,
+                check_kind: None,
             },
         );
         nc_cols.insert(
@@ -665,6 +677,7 @@ impl SchemaState {
                 notnull: true,
                 pk: false,
                 enum_variants: None,
+                check_kind: None,
             },
         );
         tables.insert(
@@ -689,6 +702,7 @@ impl SchemaState {
                     notnull: false,
                     pk: true,
                     enum_variants: None,
+                    check_kind: None,
                 },
             );
             ns_cols.insert(
@@ -699,6 +713,7 @@ impl SchemaState {
                     notnull: true,
                     pk: false,
                     enum_variants: None,
+                    check_kind: None,
                 },
             );
             ns_cols.insert(
@@ -709,6 +724,7 @@ impl SchemaState {
                     notnull: true,
                     pk: false,
                     enum_variants: None,
+                    check_kind: Some("safe_int"),
                 },
             );
             ns_cols.insert(
@@ -719,6 +735,7 @@ impl SchemaState {
                     notnull: true,
                     pk: false,
                     enum_variants: None,
+                    check_kind: Some("safe_int"),
                 },
             );
             let mut ns_idxs = BTreeMap::new();

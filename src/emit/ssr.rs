@@ -500,10 +500,23 @@ impl<'e, 'a> Ssr<'e, 'a> {
     fn element(&mut self, el: &TElement) {
         self.markup(&format!("<{}", el.tag));
         self.class(&el.class);
+        let is_password_input = el.tag == "input"
+            && el
+                .attrs
+                .iter()
+                .any(|a| matches!(a, TAttr::Static("type", v) if v == "password"));
         for a in &el.attrs {
             match a {
-                TAttr::Static(name, v) => self.markup(&format!(" {name}=\"{}\"", escape_html(v))),
+                TAttr::Static(name, v) => {
+                    if is_password_input && *name == "value" {
+                        continue;
+                    }
+                    self.markup(&format!(" {name}=\"{}\"", escape_html(v)));
+                }
                 TAttr::Dynamic { name, value, .. } => {
+                    if is_password_input && *name == "value" {
+                        continue;
+                    }
                     self.markup(&format!(" {name}=\""));
                     self.text(value);
                     self.markup("\"");

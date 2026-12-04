@@ -68,6 +68,8 @@ export class ClientStore {
     // Registered incremental derives by key
     this.derives = new Map();
     this.deriveStatsByName = new Map();
+    this.maxDerives = 256;
+    this._deriveSeq = 0;
     // The change set of the current batch: `all` after a reset, `keys` of the
     // changed sources (`T:Table`, `D:Derive`, `G:Tag`, `R:Res`, `R:Res.field`,
     // `V`, `P:Action`, `Q`), client tag ids by tag, and relational derive row
@@ -398,9 +400,75 @@ export class ClientStore {
     }
     if (snapshotApplied) this.awaitingSessionSync = false;
 
+    const sweepBefore = snapshotApplied && this.onFlush ? this._deriveSeq : -1;
     this.propagateDeltas(tableDeltas, null, viewerChanged, aggregateDeltas);
     this.flush();
+    if (sweepBefore >= 0) {
+      this._sweepUnusedDerives(sweepBefore);
+    }
     return { notFound };
+  }
+
+  _touchDerive(node) {
+    this._deriveSeq += 1;
+    node.lastUsed = this._deriveSeq;
+  }
+
+  _registerDerive(key, node) {
+    this._touchDerive(node);
+    this.derives.set(key, node);
+    this._evictOverflowDerives(key);
+  }
+
+  _sweepUnusedDerives(beforeSeq) {
+    const pinned = this._pinnedDeriveKeys(beforeSeq);
+    for (const [k, node] of this.derives) {
+      if (k.includes(":") && (node.lastUsed ?? 0) <= beforeSeq && !pinned.has(k)) {
+        this.derives.delete(k);
+      }
+    }
+  }
+
+  _pinnedDeriveKeys(minSeq) {
+    const pinned = new Set();
+    for (const [k, node] of this.derives) {
+      if ((node.lastUsed ?? 0) > minSeq || !k.includes(":")) {
+        this._collectDeriveDeps(node, pinned);
+      }
+    }
+    return pinned;
+  }
+
+  _collectDeriveDeps(node, out) {
+    if (!node || !node.spec) return;
+    const deps = [];
+    if (node.spec.sourceDeriveKey) deps.push(node.spec.sourceDeriveKey);
+    if (Array.isArray(node.spec.depKeys)) deps.push(...node.spec.depKeys);
+    for (const dk of deps) {
+      if (!out.has(dk)) {
+        out.add(dk);
+        this._collectDeriveDeps(this.derives.get(dk), out);
+      }
+    }
+  }
+
+  _evictOverflowDerives(keepKey) {
+    while (this.derives.size > this.maxDerives) {
+      const keep = new Set([keepKey]);
+      this._collectDeriveDeps(this.derives.get(keepKey), keep);
+      let victimKey = null;
+      let victimSeq = Infinity;
+      for (const [k, node] of this.derives) {
+        if (!k.includes(":") || keep.has(k)) continue;
+        const seq = node.lastUsed ?? 0;
+        if (seq < victimSeq) {
+          victimSeq = seq;
+          victimKey = k;
+        }
+      }
+      if (victimKey === null) break;
+      this.derives.delete(victimKey);
+    }
   }
 
   // The row of `table` with `id` as the slice instances hold it, merged over
@@ -426,7 +494,9 @@ export class ClientStore {
         key,
         value: this.getAggregate(key),
       };
-      this.derives.set(key, node);
+      this._registerDerive(key, node);
+    } else {
+      this._touchDerive(node);
     }
     return node.value;
   }
@@ -446,7 +516,9 @@ export class ClientStore {
         spec,
         count,
       };
-      this.derives.set(key, node);
+      this._registerDerive(key, node);
+    } else {
+      this._touchDerive(node);
     }
     return node.count;
   }
@@ -465,7 +537,9 @@ export class ClientStore {
         rows: initialRows,
         lastDeltas: [],
       };
-      this.derives.set(key, node);
+      this._registerDerive(key, node);
+    } else {
+      this._touchDerive(node);
     }
     return node.rows;
   }
@@ -482,7 +556,9 @@ export class ClientStore {
         spec,
         value,
       };
-      this.derives.set(key, node);
+      this._registerDerive(key, node);
+    } else {
+      this._touchDerive(node);
     }
     return node.value;
   }

@@ -2,7 +2,7 @@ schema_version: 06d1954f71bfd840
 tables: 1 scopes, 5 entities, 1 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle, level]
-statement table: 54 statements
+statement table: 53 statements
 
 server actions (3):
   - NoCards(board: Board) -> Int (policy: Public)

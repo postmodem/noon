@@ -1054,14 +1054,30 @@ impl<'a> Interp<'a> {
             }
             Op::RouteUrl(r) => {
                 let route = &tir.routes[*r];
-                let mut url = route.path.clone();
-                for (pp, v) in route.path_params.iter().zip(&a) {
+                let mut arg_by_name = std::collections::HashMap::new();
+                for ((pp, v), ty) in route.path_params.iter().zip(&a).zip(arg_tys.iter()) {
                     let text = match v {
                         Value::Str(s) => s.clone(),
                         Value::Row(row) => row.id.clone(),
-                        other => to_text(tir, text_kind_of(arg_tys.first().copied()), other),
+                        other => to_text(tir, text_kind_of(Some(*ty)), other),
                     };
-                    url = url.replacen(&format!(":{pp}"), &encode_uri_component(&text), 1);
+                    arg_by_name.insert(pp.as_str(), encode_uri_component(&text));
+                }
+                let mut url = String::new();
+                for seg in route.path.split('/').filter(|s| !s.is_empty()) {
+                    url.push('/');
+                    if let Some(pp) = seg.strip_prefix(':') {
+                        let enc = arg_by_name.get(pp).map(String::as_str).unwrap_or("");
+                        if enc.is_empty() {
+                            return Err(Stop::Trap("InvalidRoute"));
+                        }
+                        url.push_str(enc);
+                    } else {
+                        url.push_str(seg);
+                    }
+                }
+                if url.is_empty() {
+                    url.push('/');
                 }
                 Value::Str(url)
             }

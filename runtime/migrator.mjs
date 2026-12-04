@@ -50,6 +50,27 @@ function parseTableEnumChecks(createSql) {
   return out;
 }
 
+function parseTableCheckKinds(createSql) {
+  const out = new Map();
+  if (!createSql) return out;
+  const boolRe = /CHECK\s*\(\s*["`]?([A-Za-z0-9_]+)["`]?\s+IN\s*\(\s*0\s*,\s*1\s*\)\s*\)/gi;
+  let m;
+  while ((m = boolRe.exec(createSql)) !== null) {
+    out.set(m[1], "bool");
+  }
+  const intRangeRe =
+    /CHECK\s*\(\s*["`]?([A-Za-z0-9_]+)["`]?\s*>=\s*-9007199254740991\s+AND\s+["`]?([A-Za-z0-9_]+)["`]?\s*<=\s*9007199254740991\s*\)/gi;
+  while ((m = intRangeRe.exec(createSql)) !== null) {
+    if (m[1] === m[2]) out.set(m[1], "safe_int");
+  }
+  const intBetweenRe =
+    /CHECK\s*\(\s*["`]?([A-Za-z0-9_]+)["`]?\s+BETWEEN\s+-9007199254740991\s+AND\s+9007199254740991\s*\)/gi;
+  while ((m = intBetweenRe.exec(createSql)) !== null) {
+    out.set(m[1], "safe_int");
+  }
+  return out;
+}
+
 function isStrictTableSql(createSql) {
   if (!createSql) return false;
   const trimmed = strTrim(createSql).replace(/;+\s*$/, "");
@@ -102,6 +123,7 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
       });
     }
     const liveEnumChecks = parseTableEnumChecks(createSql);
+    const liveCheckKinds = parseTableCheckKinds(createSql);
 
     for (const [cname, ec] of Object.entries(exp.columns)) {
       const lc = liveCols.get(cname);
@@ -138,6 +160,11 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
           );
         }
       }
+      if (ec.check_kind && liveCheckKinds.get(cname) !== ec.check_kind) {
+        throw new Error(
+          `database schema drift detected on table \`${tname}\`: column \`${cname}\` CHECK constraint mismatch`
+        );
+      }
     }
     for (const cname of liveCols.keys()) {
       if (!Object.prototype.hasOwnProperty.call(exp.columns, cname)) {
@@ -150,7 +177,12 @@ export function verifyCatalogDrift(sql, expectedCatalog) {
     // 2. Non-autoindex indexes (map by index name; column order within each index preserved).
     const liveIdxs = new Map();
     for (const idx of sql.all(`PRAGMA index_list(${qIdent(tname)})`)) {
-      if (idx.origin === "pk" || idx.origin === "u" || String(idx.name).startsWith("sqlite_autoindex_")) {
+      if (idx.origin === "u") {
+        throw new Error(
+          `database schema drift detected on table \`${tname}\`: unexpected inline UNIQUE constraint \`${idx.name}\``
+        );
+      }
+      if (idx.origin === "pk" || String(idx.name).startsWith("sqlite_autoindex_")) {
         continue;
       }
       const cols = sql

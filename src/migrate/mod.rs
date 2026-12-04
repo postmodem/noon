@@ -190,6 +190,7 @@ pub struct ColCatalogSnapshot {
     pub notnull: bool,
     pub pk: bool,
     pub enum_variants: Option<Vec<String>>,
+    pub check_kind: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]

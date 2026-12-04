@@ -1,6 +1,6 @@
 schema_version: a4d8d2ff10082522
 tables: 0 scopes, 1 entities, 0 components, 0 tags
-statement table: 22 statements
+statement table: 21 statements
 
 server actions (1):
   - Fill(count: Int) -> Int (policy: Public)

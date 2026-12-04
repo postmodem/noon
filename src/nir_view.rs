@@ -583,7 +583,6 @@ impl ViewLower<'_> {
             attrs.push(TAttr::Disabled { slot, cond });
         }
         if el == "Input"
-            && input_kind_type(args) != "password"
             && let Some(v) = find_named_arg(args, "value")
         {
             attrs.push(self.attr("value", SlotKind::Value, v));

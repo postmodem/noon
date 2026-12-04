@@ -845,8 +845,16 @@ impl JsEmitter<'_> {
         let tname = tir.table_name(*table).to_string();
         let sql_tbl = sql_table_name(&tname);
         let col_info = |n: &str| tir.table_columns(*table).iter().find(|c| c.name == n);
-        let is_ref = |n: &str| {
-            col_info(n).is_some_and(|c| matches!(c.ty, Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)))
+        let ref_val = |n: &str, raw: String| -> String {
+            match col_info(n).map(|c| &c.ty) {
+                Some(Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)) => format!("idOf({raw})"),
+                Some(Ty::Option(inner))
+                    if matches!(inner.as_ref(), Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)) =>
+                {
+                    format!("((__v) => __v === null ? null : idOf(__v))({raw})")
+                }
+                _ => raw,
+            }
         };
         let null_lit = |i: usize| {
             ops.get(i)
@@ -885,11 +893,7 @@ impl JsEmitter<'_> {
                     } else {
                         a[j].clone()
                     };
-                    let ov = if is_ref(c) {
-                        format!("idOf({raw})")
-                    } else {
-                        raw
-                    };
+                    let ov = ref_val(c, raw);
                     obj.push(format!("{c}: {ov}"));
                 }
                 let ph = vec!["?"; names.len()].join(", ");
@@ -920,7 +924,12 @@ impl JsEmitter<'_> {
                 for (k, c) in cols.iter().enumerate() {
                     sets.push(format!("{} = ?", q_ident(c)));
                     vals.push(bind(k + 1, c));
-                    patch.push(format!("{c}: {}", a[k + 1]));
+                    let raw = if null_lit(k + 1) {
+                        "null".to_string()
+                    } else {
+                        a[k + 1].clone()
+                    };
+                    patch.push(format!("{c}: {}", ref_val(c, raw)));
                 }
                 let sql = format!(
                     "UPDATE {} SET {} WHERE \"id\" = ?",

@@ -274,6 +274,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   }
 
   const lines = scriptText.split(/\r?\n/);
+  try {
   for (let lineNo = 0; lineNo < lines.length; lineNo++) {
     const raw = strTrim(lines[lineNo]);
     if (!raw || raw.startsWith("#")) continue;
@@ -689,8 +690,9 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       throw new Error(`line ${lineNo + 1}: unknown drive command \`${cmd}\``);
     }
   }
-
-  host.sql.close();
+  } finally {
+    host.sql.close();
+  }
 }
 
 function formatMigrationTrap(err) {

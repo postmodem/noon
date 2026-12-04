@@ -2,7 +2,7 @@ schema_version: 05cd4028eaaf7937
 tables: 1 scopes, 4 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 viewer wire: [id, email, display_name]
-statement table: 48 statements
+statement table: 47 statements
 
 server actions (5):
   - ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> (policy: Viewer) [Password, Session]

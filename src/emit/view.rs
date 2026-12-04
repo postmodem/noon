@@ -249,7 +249,11 @@ if (typeof window !== "undefined" && typeof document !== "undefined") {
       {
         schemaVersion: init.schema_version,
         path: init.path ?? null,
-        newClientId: () => "browser_" + Math.random().toString(36).slice(2, 10),
+        newClientId: () =>
+          "browser_" +
+          (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : Math.random().toString(36).slice(2, 10)),
         autoServe: true,
       }
     );

@@ -2,7 +2,7 @@ schema_version: 9ce9adde0d16dd4c
 tables: 0 scopes, 5 entities, 0 components, 0 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle]
-statement table: 29 statements
+statement table: 28 statements
 
 server actions (10):
   - CheckHandle(handle: String) -> Bool (policy: Public)

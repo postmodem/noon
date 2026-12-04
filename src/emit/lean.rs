@@ -1833,6 +1833,51 @@ mod tests {
                     b.name
                 );
             }
+            // Every server action has a deny-by-default `policy_action_<Name>`
+            // checked both before execution and inside `ensureTx` after `await`.
+            for act in &b.tir.server_actions {
+                let fn_hdr = format!(
+                    "function policy_action_{}(__host, __viewer, action, __args) {{",
+                    act.name
+                );
+                let Some(start) = js.find(&fn_hdr) else {
+                    panic!("{}: missing `policy_action_{}`", b.name, act.name);
+                };
+                let body = &js[start..];
+                let end = body.find("\n}\n").unwrap_or(body.len());
+                let body = &body[..end];
+                assert!(
+                    body.contains("return __allowed && !__forbidden;")
+                        || body.contains("return false;"),
+                    "{}: `policy_action_{}` is not deny-by-default",
+                    b.name,
+                    act.name
+                );
+                assert!(
+                    !body.contains("sql.raw"),
+                    "{}: `policy_action_{}` uses raw SQL",
+                    b.name,
+                    act.name
+                );
+                assert!(
+                    js.contains(&format!("policy: policy_action_{}", act.name)),
+                    "{}: `__SERVER_ACTIONS` does not wire `policy_action_{}`",
+                    b.name,
+                    act.name
+                );
+            }
+            if !b.tir.server_actions.is_empty() {
+                assert!(
+                    js.contains("if (!desc.policy(__host, __viewer, \"call\", resolvedArgs))"),
+                    "{}: `executeServerAction` missing entry `call` policy check",
+                    b.name
+                );
+                assert!(
+                    js.contains("if (!desc.policy(actHost, freshViewer, \"call\", resolvedArgs))"),
+                    "{}: `executeServerAction` missing post-await `call` policy re-check",
+                    b.name
+                );
+            }
             // Every policy boolean of every statement carries a label.
             for (i, e) in b.plan.entries.iter().enumerate() {
                 let n = match &e.stmt {

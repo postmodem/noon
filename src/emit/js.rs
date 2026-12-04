@@ -276,7 +276,9 @@ impl<'a> JsEmitter<'a> {
 
     /// Route URL builders (`Routes.<ViewName>(args)`), sorted canonically by view name.
     pub(super) fn emit_routes(&self) -> String {
-        let mut out = String::from("export const Routes = {\n");
+        let mut out = String::from(
+            "function __routeSeg(v) {\n  const s = encodeURIComponent(idOf(v));\n  if (s.length === 0) throw new NoonTrap(\"InvalidRoute\");\n  return s;\n}\n\nexport const Routes = {\n",
+        );
         let mut route_idxs: Vec<usize> = (0..self.tir.routes.len()).collect();
         route_idxs.sort_by(|a, b| {
             let va = &self.tir.views[self.tir.routes[*a].view_idx].name;
@@ -287,11 +289,28 @@ impl<'a> JsEmitter<'a> {
             let route = &self.tir.routes[r_idx];
             let vname = &self.tir.views[route.view_idx].name;
             let pnames: Vec<String> = route.params.iter().map(|(n, _)| js_var(n)).collect();
-            let mut expr = format!("{:?}", route.path);
-            for pp in &route.path_params {
-                let jp = js_var(pp);
-                expr = format!("{expr}.replace(\":{pp}\", encodeURIComponent(idOf({jp})))");
-            }
+            let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
+            let expr = if segs.is_empty() {
+                "\"/\"".to_string()
+            } else {
+                let mut parts: Vec<String> = Vec::new();
+                let mut static_buf = String::new();
+                for seg in segs {
+                    if let Some(pp) = seg.strip_prefix(':') {
+                        static_buf.push('/');
+                        parts.push(format!("{static_buf:?}"));
+                        static_buf.clear();
+                        parts.push(format!("__routeSeg({})", js_var(pp)));
+                    } else {
+                        static_buf.push('/');
+                        static_buf.push_str(seg);
+                    }
+                }
+                if !static_buf.is_empty() {
+                    parts.push(format!("{static_buf:?}"));
+                }
+                parts.join(" + ")
+            };
             out.push_str(&format!(
                 "  {vname}({}) {{ return {expr}; }},\n",
                 pnames.join(", ")
@@ -2444,12 +2463,22 @@ impl<'a> JsEmitter<'a> {
                 "async function act_{}(__host, __viewer, __args, __rt) {{\n",
                 info.name
             ));
-            out.push_str("  const { ensureTx: __ensureTx, markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
+            out.push_str("  const { markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
             out.push_str("  const __tx = __rt.tx;\n");
+            let mut refresh_lines = String::new();
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
-                out.push_str(&format!("  const {} = __args[{pname:?}];\n", js_var(pname)));
+                let jp = js_var(pname);
+                if matches!(pty, Ty::Scope(_) | Ty::Entity(_)) {
+                    out.push_str(&format!("  let {jp} = __args[{pname:?}];\n"));
+                    refresh_lines.push_str(&format!("    {jp} = __args[{pname:?}];\n"));
+                } else {
+                    out.push_str(&format!("  const {jp} = __args[{pname:?}];\n"));
+                }
             }
+            out.push_str(&format!(
+                "  const __ensureTx = () => {{\n    __viewer = __rt.ensureTx();\n{refresh_lines}  }};\n"
+            ));
             let fid = self.nir.action_fns[&a_idx];
             self.begin_tx_body(fid, false);
             let body = self.nir_body(fid, FxCtx::Action, 2);
@@ -2536,6 +2565,7 @@ impl<'a> JsEmitter<'a> {
   let didAwait = false;
   let sessionEffect = null;
   let sessionChanged = false;
+  let currentViewer = __viewer;
   let activeTokenHash = __viewer ? __viewer.tokenHash : null;
   let instant = __host.instant;
   let instantPending = false;
@@ -2553,21 +2583,29 @@ impl<'a> JsEmitter<'a> {
   const actHost = Object.create(__host, { instant: { get: txInstant } });
 
   function ensureTx() {
-    if (txOpen) return;
+    if (txOpen) return currentViewer;
     __host.sql.exec("BEGIN IMMEDIATE");
     txOpen = true;
-    const now = txInstant();
-    if (didAwait && __viewer && __viewer.tokenHash) {
-      const srow = __host.sql.get(
-        "SELECT token_hash, created_at, expires_at FROM noon_sessions WHERE token_hash = ?",
-        [__viewer.tokenHash]
-      );
-      if (!srow || srow[2] <= now || srow[1] + SESSION_ABSOLUTE_TTL_MS <= now) {
-        if (!desc.policy(__host, null, "call", resolvedArgs)) {
-          throw new __NoonDenied();
+    txInstant();
+    if (didAwait) {
+      const freshViewer =
+        currentViewer && currentViewer.tokenHash
+          ? resolveViewer(actHost, { tokenHash: currentViewer.tokenHash }, false)
+          : null;
+      for (const r of desc.resolvers) {
+        const row = r.resolve(actHost, freshViewer, rawArgs[r.name]);
+        if (row === null) {
+          throw new __NoonNotFound();
         }
+        resolvedArgs[r.name] = row;
       }
+      if (!desc.policy(actHost, freshViewer, "call", resolvedArgs)) {
+        throw new __NoonDenied();
+      }
+      currentViewer = freshViewer;
+      activeTokenHash = currentViewer ? currentViewer.tokenHash : null;
     }
+    return currentViewer;
   }
 
   function markAwait() {
@@ -2614,7 +2652,7 @@ impl<'a> JsEmitter<'a> {
     ensureTx();
     const uid = idOf(user);
     __host.sql.run("DELETE FROM noon_sessions WHERE user_id = ?", [uid]);
-    if (__viewer && __viewer.id === uid) {
+    if (currentViewer && currentViewer.id === uid) {
       activeTokenHash = null;
       sessionEffect = {
         setCookie: formatClearSessionCookie(secureCookies),
@@ -2626,8 +2664,8 @@ impl<'a> JsEmitter<'a> {
 
   const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll, tx: __txNew() };
   try {
-    const rawVal = await desc.fn(actHost, __viewer, resolvedArgs, rt);
-    const reply = txOpen && !sessionChanged ? __replyFrames(__host, __viewer, rt.tx, payload.path) : null;
+    const rawVal = await desc.fn(actHost, currentViewer, resolvedArgs, rt);
+    const reply = txOpen && !sessionChanged ? __replyFrames(__host, currentViewer, rt.tx, payload.path) : null;
     if (txOpen) {
       __host.sql.exec("COMMIT");
       txOpen = false;
@@ -2651,6 +2689,9 @@ impl<'a> JsEmitter<'a> {
     if (err instanceof __NoonDenied) {
       return { httpStatus: 403, body: { status: "denied", reason: "policy" } };
     }
+    if (err && err.httpStatus === 503) {
+      return { httpStatus: 503, retryAfter: err.retryAfter || "1", body: { status: "unavailable" } };
+    }
     if (err && (err.errcode === 2067 || err.errcode === 1555)) {
       return { httpStatus: 409, body: { status: "conflict", reason: "unique_violation" } };
     }
@@ -2659,7 +2700,10 @@ impl<'a> JsEmitter<'a> {
     }
     return {
       httpStatus: 500,
-      body: { status: "error", message: (err && (err.noonTrap || err.message)) || "internal error" },
+      body: {
+        status: "error",
+        message: (err && (err.noonTrap || (err instanceof NoonTrap ? err.code : null))) || "internal error",
+      },
     };
   }
 }

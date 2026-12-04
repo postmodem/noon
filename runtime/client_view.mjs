@@ -294,8 +294,10 @@ function adoptNode(cx, range, parts, nd, parent, cur) {
     case 4: {
       const items = nd.it(s, store);
       const p = { k: 4, d: nd, rows: [], byKey: new Map(), mk: null };
+      const seen = new Map();
       for (let i = 0; i < items.length; i++) {
-        const row = newRow(nd, s, items[i], listKey(nd, s, store, items[i], i), range.view);
+        const key = uniqueKey(listKey(nd, s, store, items[i], i), seen);
+        const row = newRow(nd, s, items[i], key, range.view);
         cur = adoptList(cx, row, row.parts, nd.r.nodes, parent, cur);
         p.rows.push(row);
         p.byKey.set(row.key, row);
@@ -409,8 +411,10 @@ function createNode(cx, range, parts, nd, parent, before) {
     case 4: {
       const items = nd.it(s, store);
       const p = { k: 4, d: nd, rows: [], byKey: new Map(), mk: null };
+      const seen = new Map();
       for (let i = 0; i < items.length; i++) {
-        const row = newRow(nd, s, items[i], listKey(nd, s, store, items[i], i), range.view);
+        const key = uniqueKey(listKey(nd, s, store, items[i], i), seen);
+        const row = newRow(nd, s, items[i], key, range.view);
         createList(cx, row, row.parts, nd.r.nodes, parent, before);
         p.rows.push(row);
         p.byKey.set(row.key, row);
@@ -801,6 +805,12 @@ function rowNames(nd, names, cols) {
   return out;
 }
 
+function uniqueKey(raw, seen) {
+  const n = seen.get(raw) ?? 0;
+  seen.set(raw, n + 1);
+  return n === 0 ? raw : `\0dup\0${typeof raw}:${String(raw)}\0${n}`;
+}
+
 // Brings a list's rows to `items`: removed keys lose their nodes, new keys
 // are created before their successor, and kept rows outside the longest
 // increasing run of old positions move with one `insertBefore` per top-level
@@ -811,8 +821,9 @@ function reconcile(cx, r, p, items, ch) {
   const store = cx.store;
   const keys = new Array(items.length);
   const next = new Map();
+  const seen = new Map();
   for (let i = 0; i < items.length; i++) {
-    keys[i] = listKey(nd, s, store, items[i], i);
+    keys[i] = uniqueKey(listKey(nd, s, store, items[i], i), seen);
     next.set(keys[i], i);
   }
   const kept = [];

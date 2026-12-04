@@ -2,7 +2,7 @@ schema_version: 8e5b5eac13fdb056
 tables: 0 scopes, 4 entities, 3 components, 0 tags
 auth: User (noon_sessions)
 viewer wire: [id]
-statement table: 31 statements
+statement table: 30 statements
 
 reveal points: none
 

@@ -5,7 +5,6 @@ import {
   createHash,
   randomBytes as nodeRandomBytes,
   scrypt as nodeScrypt,
-  scryptSync as nodeScryptSync,
   timingSafeEqual,
 } from "node:crypto";
 import http from "node:http";
@@ -22,13 +21,27 @@ const SCRYPT_SIM = { N: 1024, r: 8, p: 1, saltLen: 16, dkLen: 32 };
 const MAX_PASSWORD_BYTES = 256;
 const MAX_VERIFY_MEM = 256 * 1024 * 1024;
 const MAX_SCRYPT_CONCURRENCY = 4;
+export const MAX_SCRYPT_QUEUE = 64;
+export const MAX_REQUEST_BODY_BYTES = 1024 * 1024;
+const DEFAULT_MAX_CLIENTS = 10_000;
+const DEFAULT_CLIENT_PRUNE_EVERY = 64;
 const DUMMY_SALT = Buffer.from("000102030405060708090a0b0c0d0e0f", "hex");
 const NOON_NAMED_ID_NS = Buffer.from("6f2e8c1a4b7d5c9e8a1f0d3e5b7c9a2e", "hex");
 const PHC_B64_RE = /^[A-Za-z0-9+/]+$/;
 
+const SECURITY_HEADERS = {
+  "x-content-type-options": "nosniff",
+  "x-frame-options": "DENY",
+  "referrer-policy": "same-origin",
+};
+
+const HTML_CSP =
+  "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+
 const DYNAMIC_HEADERS = {
   "cache-control": "private, no-store",
   vary: "Cookie",
+  ...SECURITY_HEADERS,
 };
 
 const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
@@ -161,11 +174,17 @@ function parseScryptPhc(stored) {
   return { N, r, p, maxmem, salt, hash };
 }
 
-function createSemaphore(limit) {
+function createSemaphore(limit, maxQueue = MAX_SCRYPT_QUEUE) {
   let active = 0;
   const queue = [];
   return async function withSlot(fn) {
     if (active >= limit) {
+      if (queue.length >= maxQueue) {
+        const err = new Error("service unavailable");
+        err.httpStatus = 503;
+        err.retryAfter = "1";
+        throw err;
+      }
       await new Promise((resolve) => queue.push(resolve));
     }
     active += 1;
@@ -179,10 +198,10 @@ function createSemaphore(limit) {
   };
 }
 
-const withScryptSlot = createSemaphore(MAX_SCRYPT_CONCURRENCY);
+const defaultScryptSlot = createSemaphore(MAX_SCRYPT_CONCURRENCY, MAX_SCRYPT_QUEUE);
 
-function deriveScryptAsync(passwordBuf, salt, dkLen, opts) {
-  return withScryptSlot(
+function deriveScryptAsync(passwordBuf, salt, dkLen, opts, withSlot = defaultScryptSlot) {
+  return withSlot(
     () =>
       new Promise((resolve, reject) => {
         nodeScrypt(passwordBuf, salt, dkLen, opts, (err, derived) => {
@@ -199,20 +218,29 @@ function getDummyParsed(params) {
   let cached = dummyPhcCache.get(key);
   if (!cached) {
     const maxmem = scryptMaxMem(params.N, params.r, params.p);
-    const derived = nodeScryptSync(Buffer.from("noon-dummy-password", "utf8"), DUMMY_SALT, params.dkLen, {
-      N: params.N,
-      r: params.r,
-      p: params.p,
-      maxmem,
+    cached = new Promise((resolve, reject) => {
+      nodeScrypt(
+        Buffer.from("noon-dummy-password", "utf8"),
+        DUMMY_SALT,
+        params.dkLen,
+        { N: params.N, r: params.r, p: params.p, maxmem },
+        (err, derived) => {
+          if (err) {
+            dummyPhcCache.delete(key);
+            reject(err);
+          } else {
+            resolve({
+              N: params.N,
+              r: params.r,
+              p: params.p,
+              maxmem,
+              salt: DUMMY_SALT,
+              hash: derived,
+            });
+          }
+        }
+      );
     });
-    cached = {
-      N: params.N,
-      r: params.r,
-      p: params.p,
-      maxmem,
-      salt: DUMMY_SALT,
-      hash: derived,
-    };
     dummyPhcCache.set(key, cached);
   }
   return cached;
@@ -311,6 +339,13 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
   let virtualTime = opts.initialTime ?? null;
   let seededRng = opts.seed !== undefined ? createSeededRng(opts.seed) : null;
   const scryptParams = opts.deterministicCrypto === true ? SCRYPT_SIM : SCRYPT_PROD;
+  const withScryptSlot =
+    opts.maxScryptConcurrency !== undefined || opts.maxScryptQueue !== undefined
+      ? createSemaphore(
+          opts.maxScryptConcurrency ?? MAX_SCRYPT_CONCURRENCY,
+          opts.maxScryptQueue ?? MAX_SCRYPT_QUEUE
+        )
+      : defaultScryptSlot;
 
   // The program's statement table: each statement is prepared on its first
   // use and its handle kept for the life of the connection.
@@ -421,7 +456,7 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
       const { N, r, p, saltLen, dkLen } = scryptParams;
       const salt = randomBytes(saltLen);
       const maxmem = scryptMaxMem(N, r, p);
-      const derived = await deriveScryptAsync(pwBuf, salt, dkLen, { N, r, p, maxmem });
+      const derived = await deriveScryptAsync(pwBuf, salt, dkLen, { N, r, p, maxmem }, withScryptSlot);
       return `$scrypt$n=${N},r=${r},p=${p}$${toPhcB64(salt)}$${toPhcB64(derived)}`;
     },
     async verifyPassword(plaintext, storedOpt) {
@@ -433,24 +468,36 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
       const parsed =
         storedOpt !== null && storedOpt !== undefined ? parseScryptPhc(storedOpt) : null;
       if (!parsed) {
-        const dummy = getDummyParsed(scryptParams);
-        const derived = await deriveScryptAsync(pwBuf, dummy.salt, dummy.hash.length, {
-          N: dummy.N,
-          r: dummy.r,
-          p: dummy.p,
-          maxmem: dummy.maxmem,
-        });
+        const dummy = await getDummyParsed(scryptParams);
+        const derived = await deriveScryptAsync(
+          pwBuf,
+          dummy.salt,
+          dummy.hash.length,
+          {
+            N: dummy.N,
+            r: dummy.r,
+            p: dummy.p,
+            maxmem: dummy.maxmem,
+          },
+          withScryptSlot
+        );
         if (derived.length === dummy.hash.length) {
           timingSafeEqual(derived, dummy.hash);
         }
         return false;
       }
-      const derived = await deriveScryptAsync(pwBuf, parsed.salt, parsed.hash.length, {
-        N: parsed.N,
-        r: parsed.r,
-        p: parsed.p,
-        maxmem: parsed.maxmem,
-      });
+      const derived = await deriveScryptAsync(
+        pwBuf,
+        parsed.salt,
+        parsed.hash.length,
+        {
+          N: parsed.N,
+          r: parsed.r,
+          p: parsed.p,
+          maxmem: parsed.maxmem,
+        },
+        withScryptSlot
+      );
       if (derived.length !== parsed.hash.length) {
         return false;
       }
@@ -468,17 +515,37 @@ export function createSqliteHost(dbPath, ddl, opts = {}) {
 }
 
 function parseCookies(header) {
-  const out = {};
+  const out = Object.create(null);
   if (!header) return out;
   for (const part of header.split(";")) {
     const idx = part.indexOf("=");
     if (idx > 0) {
       const k = strTrim(part.slice(0, idx));
       const v = strTrim(part.slice(idx + 1));
-      out[k] = v;
+      if (!(k in out)) out[k] = v;
     }
   }
   return out;
+}
+
+// Deletes up to `limit` expired rows from `noon_sessions` using `idx_noon_sessions_expires_at`.
+export function pruneExpiredSessions(rawSql, now, limit = 64) {
+  if (!hasTable(rawSql, "noon_sessions")) return 0;
+  const res = rawSql.run(
+    "DELETE FROM noon_sessions WHERE token_hash IN (SELECT token_hash FROM noon_sessions WHERE expires_at <= ? LIMIT ?)",
+    [now, limit]
+  );
+  return Number(res?.changes ?? 0);
+}
+
+// Deletes up to `limit` oldest rows from `noon_clients` beyond `maxClients`.
+export function pruneStaleClients(rawSql, maxClients = DEFAULT_MAX_CLIENTS, limit = 64) {
+  if (!hasTable(rawSql, "noon_clients")) return 0;
+  const res = rawSql.run(
+    "DELETE FROM noon_clients WHERE rowid IN (SELECT rowid FROM noon_clients ORDER BY rowid DESC LIMIT ? OFFSET ?)",
+    [limit, maxClients]
+  );
+  return Number(res?.changes ?? 0);
 }
 
 // The request's session cookie as `{ token, tokenHash }`, or `null`.
@@ -591,6 +658,9 @@ function staticAssetTable(app, assets) {
 
 export function createServerHandler(app, appHost, assets, opts = {}) {
   const secureCookies = opts.secureCookies === true;
+  const maxClients = opts.maxClients ?? DEFAULT_MAX_CLIENTS;
+  const clientPruneEvery = opts.clientPruneEvery ?? DEFAULT_CLIENT_PRUNE_EVERY;
+  let mutateCount = 0;
   const staticAssets = staticAssetTable(app, assets);
   const assetPaths = app.assetPaths ?? { client: "", css: "" };
 
@@ -598,7 +668,16 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
     const host = Object.create(appHost, { instant: { value: appHost.clock.now() } });
     const method = asciiUpper(req.method || "GET");
     const rawUrl = req.url || "/";
-    const urlObj = new URL(rawUrl, "http://127.0.0.1");
+    let urlObj;
+    try {
+      urlObj = new URL(rawUrl, "http://127.0.0.1");
+    } catch {
+      return {
+        status: 400,
+        headers: { "content-type": "text/plain; charset=utf-8", ...DYNAMIC_HEADERS },
+        body: "Bad Request",
+      };
+    }
     const pathname = urlObj.pathname;
     const headers = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
@@ -610,7 +689,11 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
       if (asset !== undefined) {
         return {
           status: 200,
-          headers: { "content-type": asset.contentType, "cache-control": IMMUTABLE_CACHE },
+          headers: {
+            "content-type": asset.contentType,
+            "cache-control": IMMUTABLE_CACHE,
+            "x-content-type-options": "nosniff",
+          },
           body: asset.body,
           staticAsset: pathname,
         };
@@ -631,6 +714,12 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
 
       const session = readSessionCookie(app, host, headers["cookie"]);
       const res = app.executeMutation(host, session, payload);
+      if (res.httpStatus === 200 && clientPruneEvery > 0) {
+        mutateCount += 1;
+        if (mutateCount % clientPruneEvery === 0) {
+          pruneStaleClients(host.sql.raw, maxClients);
+        }
+      }
       const outHeaders = {
         "content-type": "application/json; charset=utf-8",
         ...DYNAMIC_HEADERS,
@@ -653,6 +742,30 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
       const payload = parseJsonBody(req.body);
       if (payload === undefined) return badRequestJson();
 
+      // Validate the action envelope and schema version before touching the database.
+      if (
+        payload === null ||
+        typeof payload !== "object" ||
+        Array.isArray(payload) ||
+        Object.keys(payload).length !== 4 ||
+        typeof payload.action !== "string" ||
+        typeof payload.schema_version !== "string" ||
+        !Object.prototype.hasOwnProperty.call(payload, "args") ||
+        !Object.prototype.hasOwnProperty.call(payload, "path")
+      ) {
+        return badRequestJson();
+      }
+      if (payload.schema_version !== app.schemaVersion) {
+        return {
+          status: 409,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            ...DYNAMIC_HEADERS,
+          },
+          body: JSON.stringify({ status: "schema_mismatch" }),
+        };
+      }
+
       const session = readSessionCookie(app, host, headers["cookie"]);
       const viewer = app.resolveViewer(host, session);
       const res =
@@ -660,10 +773,17 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
           ? await app.executeServerAction(host, viewer, payload, { secureCookies })
           : { httpStatus: 400, body: { status: "bad_request" } };
 
+      if (app.hasAuth && res.sessionEffect) {
+        pruneExpiredSessions(host.sql.raw, host.instant);
+      }
+
       const outHeaders = {
         "content-type": "application/json; charset=utf-8",
         ...DYNAMIC_HEADERS,
       };
+      if (res.retryAfter) {
+        outHeaders["retry-after"] = String(res.retryAfter);
+      }
       if (res.sessionEffect) {
         if (res.sessionEffect.setCookie) {
           outHeaders["set-cookie"] = res.sessionEffect.setCookie;
@@ -772,7 +892,11 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
 
       return {
         status: snap.status === "ok" ? 200 : 404,
-        headers: { "content-type": "text/html; charset=utf-8", ...baseHeaders },
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": HTML_CSP,
+          ...baseHeaders,
+        },
         body: html,
       };
     }
@@ -819,12 +943,37 @@ async function encodeResponse(out, acceptEncoding, compressed) {
 }
 
 export function startHttpServer(app, host, assets, port = 3000, opts = {}) {
+  const maxBodyBytes = opts.maxBodyBytes ?? MAX_REQUEST_BODY_BYTES;
   const { handleRequest, staticAssets } = createServerHandler(app, host, assets, opts);
   const compressed = precompressAssets(staticAssets);
   const server = http.createServer((req, res) => {
     const chunks = [];
-    req.on("data", (c) => chunks.push(c));
+    let totalBytes = 0;
+    let tooLarge = false;
+    req.on("error", () => {
+      if (!res.writableEnded) res.destroy();
+    });
+    req.on("data", (c) => {
+      if (tooLarge) return;
+      totalBytes += c.length;
+      if (totalBytes > maxBodyBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        const body = Buffer.from(JSON.stringify({ status: "payload_too_large" }), "utf8");
+        res.writeHead(413, {
+          "content-type": "application/json; charset=utf-8",
+          "content-length": String(body.length),
+          connection: "close",
+          ...DYNAMIC_HEADERS,
+        });
+        res.end(body);
+        req.resume();
+        return;
+      }
+      chunks.push(c);
+    });
     req.on("end", async () => {
+      if (tooLarge || res.writableEnded) return;
       const body = Buffer.concat(chunks);
       try {
         const out = await encodeResponse(
@@ -848,6 +997,10 @@ export function startHttpServer(app, host, assets, port = 3000, opts = {}) {
       }
     });
   });
+
+  server.headersTimeout = opts.headersTimeout ?? 15_000;
+  server.requestTimeout = opts.requestTimeout ?? 30_000;
+  server.keepAliveTimeout = opts.keepAliveTimeout ?? 5_000;
 
   server.listen(port, "127.0.0.1", () => {
     const addr = server.address();

@@ -1089,7 +1089,6 @@ pub fn build_harness(
 
     let mut out = String::new();
     out.push_str(super::CORE_IMPORTS);
-    out.push_str("import { NoonTrap } from \"./core.mjs\";\n");
     out.push_str(super::TEXT_IMPORTS);
     out.push('\n');
     out.push_str(js.emit_case_table());

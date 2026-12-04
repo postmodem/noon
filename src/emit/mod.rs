@@ -43,7 +43,7 @@ const DRIVER_MJS: &str = include_str!("../../runtime/driver.mjs");
 const TEXT_IMPORTS: &str = "import { NoonCaseTable, strTrim, asciiLower } from \"./core.mjs\";\n";
 
 /// Core primitives imported by `server.mjs`, `client.mjs`, and the differential harness.
-const CORE_IMPORTS: &str = "import { intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatAddNoNegZero, floatSubNoNegZero, floatMul, floatDiv, floatRem, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, checkLimit, checkOffset, NoonMap, NoonRegex, hydrateWireVal, OrderKey, newUuidV7, idOf, escapeHtml } from \"./core.mjs\";\n";
+const CORE_IMPORTS: &str = "import { NoonTrap, intAdd, intSub, intMul, intDiv, intRem, intNeg, intAbs, intMin, intMax, floatAddNoNegZero, floatSubNoNegZero, floatMul, floatDiv, floatRem, floatCanon, floatFinite, floatAbs, floatMin, floatMax, floatToInt, floatFloor, floatCeil, floatRound, strLen, strSlice, strCmp, strIndexOf, strSplit, strReplace, parseIntStrict, parseFloatStrict, listGet, listSlice, listFirst, listLast, checkLimit, checkOffset, NoonMap, NoonRegex, hydrateWireVal, OrderKey, newUuidV7, idOf, escapeHtml } from \"./core.mjs\";\n";
 
 /// Seed of the differential harness's random inputs.
 #[cfg(test)]
@@ -240,8 +240,12 @@ fn serialize_catalog_js(cat: &CatalogSnapshot) -> String {
                 }
                 None => "null".into(),
             };
+            let ck = match col.check_kind {
+                Some(k) => format!("{k:?}"),
+                None => "null".into(),
+            };
             c_entries.push(format!(
-                "{cname:?}: {{ sqlite_type: {:?}, notnull: {}, pk: {}, enum_variants: {ev} }}",
+                "{cname:?}: {{ sqlite_type: {:?}, notnull: {}, pk: {}, enum_variants: {ev}, check_kind: {ck} }}",
                 col.sqlite_type, col.notnull, col.pk
             ));
         }

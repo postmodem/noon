@@ -1,5 +1,5 @@
 -- noon 0.8.0 certificate for v07_policy_join.noon
--- schema_version e43b45f5c2074971, statements 29, stmt_table_sha256 9b355ce9622e4cc885617e9873150cc14a0f083370c1e2fd0107ad9b9a3bfd57
+-- schema_version e43b45f5c2074971, statements 28, stmt_table_sha256 6aba7713b3ee8c19e50764c4a67155b0ba8f950391872c01c64937df683971b5
 import Noon
 open Noon
 
@@ -79,22 +79,13 @@ def s2 : StmtEntry := {
   policyOf := [] }
 
 def s3 : StmtEntry := {
-  stmt := .runtime .sessionGet
-  text := List.flatten [
-    [83, 69, 76, 69, 67, 84, 32, 116, 111, 107, 101, 110, 95, 104, 97, 115, 104, 44, 32, 99, 114, 101, 97, 116, 101, 100, 95, 97, 116, 44, 32, 101, 120, 112, 105, 114, 101, 115, 95, 97, 116, 32, 70, 82, 79, 77, 32, 110, 111, 111, 110, 95, 115, 101, 115, 115, 105, 111, 110, 115, 32, 87, 72, 69],
-    [82, 69, 32, 116, 111, 107, 101, 110, 95, 104, 97, 115, 104, 32, 61, 32, 63]]
-  labels := []
-  join := none
-  policyOf := [] }
-
-def s4 : StmtEntry := {
   stmt := .runtime .sessionDelete
   text := [68, 69, 76, 69, 84, 69, 32, 70, 82, 79, 77, 32, 110, 111, 111, 110, 95, 115, 101, 115, 115, 105, 111, 110, 115, 32, 87, 72, 69, 82, 69, 32, 116, 111, 107, 101, 110, 95, 104, 97, 115, 104, 32, 61, 32, 63]
   labels := []
   join := none
   policyOf := [] }
 
-def s5 : StmtEntry := {
+def s4 : StmtEntry := {
   stmt := .runtime .sessionInsert
   text := List.flatten [
     [73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 110, 111, 111, 110, 95, 115, 101, 115, 115, 105, 111, 110, 115, 40, 116, 111, 107, 101, 110, 95, 104, 97, 115, 104, 44, 32, 117, 115, 101, 114, 95, 105, 100, 44, 32, 99, 114, 101, 97, 116, 101, 100, 95, 97, 116, 44, 32, 101, 120, 112, 105, 114],
@@ -103,28 +94,28 @@ def s5 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s6 : StmtEntry := {
+def s5 : StmtEntry := {
   stmt := .runtime .sessionDeleteUser
   text := [68, 69, 76, 69, 84, 69, 32, 70, 82, 79, 77, 32, 110, 111, 111, 110, 95, 115, 101, 115, 115, 105, 111, 110, 115, 32, 87, 72, 69, 82, 69, 32, 117, 115, 101, 114, 95, 105, 100, 32, 61, 32, 63]
   labels := []
   join := none
   policyOf := [] }
 
-def s7 : StmtEntry := {
+def s6 : StmtEntry := {
   stmt := .tx .commit
   text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
 
-def s8 : StmtEntry := {
+def s7 : StmtEntry := {
   stmt := .tx .rollback
   text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
-def s9 : StmtEntry := {
+def s8 : StmtEntry := {
   stmt := .runtime .metaProbe
   text := List.flatten [
     [83, 69, 76, 69, 67, 84, 32, 49, 32, 65, 83, 32, 111, 107, 32, 70, 82, 79, 77, 32, 115, 113, 108, 105, 116, 101, 95, 115, 99, 104, 101, 109, 97, 32, 87, 72, 69, 82, 69, 32, 116, 121, 112, 101, 32, 61, 32, 39, 116, 97, 98, 108, 101, 39, 32, 65, 78, 68, 32, 110, 97, 109, 101, 32],
@@ -133,14 +124,14 @@ def s9 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s10 : StmtEntry := {
+def s9 : StmtEntry := {
   stmt := .runtime .metaEnv
   text := [83, 69, 76, 69, 67, 84, 32, 118, 97, 108, 117, 101, 32, 70, 82, 79, 77, 32, 110, 111, 111, 110, 95, 109, 101, 116, 97, 32, 87, 72, 69, 82, 69, 32, 107, 101, 121, 32, 61, 32, 39, 101, 110, 118, 39]
   labels := []
   join := none
   policyOf := [] }
 
-def s11 : StmtEntry := {
+def s10 : StmtEntry := {
   stmt := .runtime .clientGet
   text := List.flatten [
     [83, 69, 76, 69, 67, 84, 32, 108, 97, 115, 116, 95, 109, 117, 116, 97, 116, 105, 111, 110, 95, 105, 100, 44, 32, 108, 97, 115, 116, 95, 114, 101, 115, 112, 111, 110, 115, 101, 95, 106, 115, 111, 110, 32, 70, 82, 79, 77, 32, 110, 111, 111, 110, 95, 99, 108, 105, 101, 110, 116, 115, 32, 87, 72],
@@ -149,28 +140,28 @@ def s11 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s12 : StmtEntry := {
+def s11 : StmtEntry := {
   stmt := .tx (.savepoint 13)
   text := [83, 65, 86, 69, 80, 79, 73, 78, 84, 32, 109, 95, 98, 111, 100, 121]
   labels := []
   join := none
   policyOf := [] }
 
-def s13 : StmtEntry := {
+def s12 : StmtEntry := {
   stmt := .tx (.release 13)
   text := [82, 69, 76, 69, 65, 83, 69, 32, 109, 95, 98, 111, 100, 121]
   labels := []
   join := none
   policyOf := [] }
 
-def s14 : StmtEntry := {
+def s13 : StmtEntry := {
   stmt := .tx (.rollbackTo 13)
   text := [82, 79, 76, 76, 66, 65, 67, 75, 32, 84, 79, 32, 109, 95, 98, 111, 100, 121]
   labels := []
   join := none
   policyOf := [] }
 
-def s15 : StmtEntry := {
+def s14 : StmtEntry := {
   stmt := .runtime .clientUpsert
   text := List.flatten [
     [73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 110, 111, 111, 110, 95, 99, 108, 105, 101, 110, 116, 115, 40, 99, 108, 105, 101, 110, 116, 95, 105, 100, 44, 32, 108, 97, 115, 116, 95, 109, 117, 116, 97, 116, 105, 111, 110, 95, 105, 100, 44, 32, 108, 97, 115, 116, 95, 114, 101, 115, 112, 111],
@@ -181,14 +172,14 @@ def s15 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s16 : StmtEntry := {
+def s15 : StmtEntry := {
   stmt := .tx .beginDeferred
   text := [66, 69, 71, 73, 78, 32, 68, 69, 70, 69, 82, 82, 69, 68]
   labels := []
   join := none
   policyOf := [] }
 
-def s17 : StmtEntry := {
+def s16 : StmtEntry := {
   stmt := .select {
       projs := [.col 1 0, .col 1 4]
       source := (some ⟨5, (some (.p 1))⟩)
@@ -208,7 +199,7 @@ def s17 : StmtEntry := {
   join := (some ⟨⟨3, .read, false⟩, 7, 6⟩)
   policyOf := [] }
 
-def s18 : StmtEntry := {
+def s17 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 4]
       source := (some ⟨3, (some .t)⟩)
@@ -227,7 +218,7 @@ def s18 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s19 : StmtEntry := {
+def s18 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 3, .col 0 6]
       source := (some ⟨5, (some .t)⟩)
@@ -246,7 +237,7 @@ def s19 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s20 : StmtEntry := {
+def s19 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 3, .col 0 6]
       source := (some ⟨5, (some .t)⟩)
@@ -265,7 +256,7 @@ def s20 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s21 : StmtEntry := {
+def s20 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 4]
       source := (some ⟨3, (some .t)⟩)
@@ -282,7 +273,7 @@ def s21 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s22 : StmtEntry := {
+def s21 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 9, .col 0 10]
       source := (some ⟨6, (some .t)⟩)
@@ -301,7 +292,7 @@ def s22 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s23 : StmtEntry := {
+def s22 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 9, .col 0 10]
       source := (some ⟨6, (some .t)⟩)
@@ -320,21 +311,21 @@ def s23 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s24 : StmtEntry := {
+def s23 : StmtEntry := {
   stmt := .insert .plain 6 [0, 9, 10]
   text := [73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 34, 117, 115, 101, 114, 34, 40, 34, 105, 100, 34, 44, 32, 34, 101, 109, 97, 105, 108, 34, 44, 32, 34, 110, 97, 109, 101, 34, 41, 32, 86, 65, 76, 85, 69, 83, 32, 40, 63, 44, 32, 63, 44, 32, 63, 41]
   labels := []
   join := none
   policyOf := [] }
 
-def s25 : StmtEntry := {
+def s24 : StmtEntry := {
   stmt := .insert .plain 3 [0, 4]
   text := [73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 34, 112, 114, 111, 106, 101, 99, 116, 34, 40, 34, 105, 100, 34, 44, 32, 34, 116, 105, 116, 108, 101, 34, 41, 32, 86, 65, 76, 85, 69, 83, 32, 40, 63, 44, 32, 63, 41]
   labels := []
   join := none
   policyOf := [] }
 
-def s26 : StmtEntry := {
+def s25 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 3, .col 0 6]
       source := (some ⟨5, (some .t)⟩)
@@ -353,14 +344,14 @@ def s26 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s27 : StmtEntry := {
+def s26 : StmtEntry := {
   stmt := .insert .plain 5 [0, 3, 6]
   text := [73, 78, 83, 69, 82, 84, 32, 73, 78, 84, 79, 32, 34, 109, 101, 109, 98, 101, 114, 34, 40, 34, 105, 100, 34, 44, 32, 34, 112, 114, 111, 106, 101, 99, 116, 34, 44, 32, 34, 117, 115, 101, 114, 34, 41, 32, 86, 65, 76, 85, 69, 83, 32, 40, 63, 44, 32, 63, 44, 32, 63, 41]
   labels := []
   join := none
   policyOf := [] }
 
-def s28 : StmtEntry := {
+def s27 : StmtEntry := {
   stmt := .image 3 [((.exist 5 (.and (.cmp (.loc 0 3) .eq (.subj 0)) (.cmp (.loc 0 6) .eq .viewer))), 14)]
   text := List.flatten [
     [83, 69, 76, 69, 67, 84, 32, 69, 88, 73, 83, 84, 83, 32, 40, 83, 69, 76, 69, 67, 84, 32, 49, 32, 70, 82, 79, 77, 32, 34, 109, 101, 109, 98, 101, 114, 34, 32, 65, 83, 32, 112, 49, 32, 87, 72, 69, 82, 69, 32, 112, 49, 46, 34, 112, 114, 111, 106, 101, 99, 116, 34, 32, 61],
@@ -375,9 +366,9 @@ def cert : Certificate := {
   ddl := ddl
   rules := rules
   stmts := [
-  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28]]
+  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27]]
   decisions := []
-  routes := [⟨[47], [0, 16, 7, 8, 17], ⟨[], []⟩⟩]
+  routes := [⟨[47], [0, 15, 6, 7, 16], ⟨[], []⟩⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

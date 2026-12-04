@@ -2104,8 +2104,8 @@ db.exec(`
   CREATE TABLE noon_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
-    created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    created_at INTEGER NOT NULL CHECK (created_at BETWEEN -9007199254740991 AND 9007199254740991),
+    expires_at INTEGER NOT NULL CHECK (expires_at BETWEEN -9007199254740991 AND 9007199254740991)
   ) STRICT;
   CREATE INDEX idx_noon_sessions_user_id ON noon_sessions(user_id);
   CREATE INDEX idx_noon_sessions_expires_at ON noon_sessions(expires_at);
@@ -8256,5 +8256,621 @@ fn v08_prove_toolchain_and_failures() {
     // A usage error: exit 2.
     let out = Command::new(noon_bin()).args(["prove"]).output().unwrap();
     assert_eq!(out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Regression lock: updating an `Option<Entity>` column unwraps to a string ID
+/// in both the in-memory row image (for post-update policy checks) and the wire
+/// reply frame (never leaking an entity object or its `server` columns).
+#[test]
+fn v08_option_entity_update_wire_and_policy() {
+    let base = std::env::temp_dir().join(format!("noon_v08_opt_ent_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("app.noon");
+    let bundle = base.join("dist");
+    std::fs::write(
+        &app,
+        r##"synced entity User
+  email: String
+  server password_hash: String
+end
+
+policy User
+  allow Action::Read, for: Public
+end
+
+synced entity Task
+  title: String
+  owner: User
+  assignee: Option<User>
+end
+
+policy Task
+  allow Action::Read, Action::Insert, Action::Delete, for: Public
+  allow Action::Update, for: Public do |t|
+    t.assignee == None || t.assignee == Some(t.owner)
+  end
+end
+
+derive AllTasks
+  Task.all
+end
+
+mutation AssignTask(task: Task, user: User)
+  task.update(assignee: Some(user))
+end
+
+seed Demo -> (alice: User, task: Task)
+  alice = ensure User(by: id, id: Id.named("u1"), email: "a@example.com", password_hash: "TOP_SECRET_HASH")
+  task = ensure Task(by: id, id: Id.named("t1"), title: "Ship", owner: alice, assignee: None)
+  (alice: alice, task: task)
+end
+
+view TasksView
+  tasks = AllTasks
+  Main do
+    tasks.each do |t|
+      P("#{t.title}:#{t.assignee != None}")
+    end
+  end
+end
+
+route "/tasks" -> TasksView
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+"##,
+    )
+    .unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+const demo = (await app.executeSeed(host, "Demo", {})).result;
+const server = createServerHandler(app, host, { css: "", modules: {} });
+const res = await server.handleRequest({
+  method: "POST",
+  url: "/_noon/mutate",
+  headers: { "content-type": "application/json", "x-noon-request": "1" },
+  body: JSON.stringify({
+    client_id: "c1",
+    mutation_id: 1,
+    schema_version: app.schemaVersion,
+    path: "/tasks",
+    mutation: "AssignTask",
+    args: { task: demo.task, user: demo.alice },
+  }),
+});
+assert.equal(res.status, 200, res.body);
+assert.ok(!res.body.includes("TOP_SECRET_HASH"), "server column leaked in reply frame: " + res.body);
+const parsed = JSON.parse(res.body);
+assert.equal(parsed.status, "ok", res.body);
+// The Task wire row in the reply frame must hold the string user ID, never an object.
+const taskFrame = parsed.frames.find((f) => Array.isArray(f.u));
+assert.ok(taskFrame, "expected reply frame: " + res.body);
+const assigneeVal = taskFrame.u[2][0];
+assert.equal(typeof assigneeVal, "string", "expected string id for Option<User>, got: " + JSON.stringify(assigneeVal));
+assert.equal(assigneeVal, demo.alice);
+host.sql.close();
+"#;
+    run_bundle_script("v08_option_entity_update_wire_and_policy", &bundle, script);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Regression locks for HTTP DoS caps, scrypt saturation (`503`), generic `500`
+/// errors, security headers, malformed URLs (`400`), cookie first-match,
+/// envelope validation before DB access, and post-`await` viewer/`call` policy
+/// revocation inside `ensureTx()`.
+#[test]
+fn v08_http_security_and_runtime_hardening() {
+    let base = std::env::temp_dir().join(format!("noon_v08_http_sec_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("app.noon");
+    let bundle = base.join("dist");
+    std::fs::write(
+        &app,
+        r#"synced entity User
+  email: String
+  active: Bool
+  server password_hash: String
+
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Viewer do |v, u|
+    v.id == u.id
+  end
+end
+
+auth User
+
+synced entity Log
+  note: String
+end
+
+policy Log
+  allow Action::Read, Action::Insert, for: Public
+end
+
+server action SensitiveWrite(secret: String, note: String) -> Bool
+  _h = Password.hash(secret)
+  spawn Log(id: Id.new, note: note)
+  true
+end
+
+policy SensitiveWrite
+  allow Action::Call, for: Viewer do |v|
+    v.active
+  end
+end
+
+server action HashOnly(secret: String) -> Bool
+  _h = Password.hash(secret)
+  true
+end
+
+policy HashOnly
+  allow Action::Call, for: Public
+end
+
+seed Demo -> User
+  alice = ensure User(by: by_email, email: "alice@example.com", active: true, password_hash: "x")
+  alice
+end
+
+view Home
+  Main do
+    P("hello")
+  end
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+"#,
+    )
+    .unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS, pruneExpiredSessions, pruneStaleClients } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", {
+  stmts: app.__STMTS,
+  initialTime: 1700000000000,
+  seed: 1n,
+  deterministicCrypto: true,
+});
+await prepareRuntimeDb(host, app, { env: "dev" });
+const demo = { alice: (await app.executeSeed(host, "Demo", {})).result };
+const tok = "tok_alice_sec";
+host.sql.raw.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+  [host.crypto.sha256Hex(tok), demo.alice, 1700000000000, 1700000000000 + SESSION_IDLE_TTL_MS]
+);
+const server = createServerHandler(app, host, { css: "body{}", client: "export{};" }, { clientPruneEvery: 1, maxClients: 2 });
+
+// 1. Security headers on HTML SSR and static assets.
+const htmlRes = await server.handleRequest({ method: "GET", url: "/", headers: {} });
+assert.equal(htmlRes.status, 200);
+assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
+assert.equal(htmlRes.headers["x-frame-options"], "DENY");
+assert.equal(htmlRes.headers["referrer-policy"], "same-origin");
+assert.ok(htmlRes.headers["content-security-policy"]?.includes("script-src 'self'"));
+
+const cssRes = await server.handleRequest({ method: "GET", url: app.assetPaths.css, headers: {} });
+assert.equal(cssRes.status, 200);
+assert.equal(cssRes.headers["x-content-type-options"], "nosniff");
+
+// 2. Malformed URL returns 400 (does not throw).
+const badUrlRes = await server.handleRequest({ method: "GET", url: "http://[invalid", headers: {} });
+assert.equal(badUrlRes.status, 400);
+
+// 3. Duplicate cookie first-match + prototype pollution guard.
+const cookieRes = await server.handleRequest({
+  method: "GET",
+  url: "/",
+  headers: { cookie: `__proto__=polluted; noon_session=${tok}; noon_session=attacker_bad` },
+});
+assert.equal(cookieRes.status, 200);
+assert.equal(({}).polluted, undefined);
+const viewerCheck = app.resolveViewer(
+  Object.create(host, { instant: { value: 1700000000000 } }),
+  { tokenHash: host.crypto.sha256Hex(tok) }
+);
+assert.equal(viewerCheck.id, demo.alice);
+
+// 4. `/_noon/action` validates envelope & schema_version BEFORE touching DB.
+let sqlTouched = 0;
+const origGet = host.sql.get;
+host.sql.get = (...args) => { sqlTouched += 1; return origGet(...args); };
+const badEnv = await server.handleRequest({
+  method: "POST",
+  url: "/_noon/action",
+  headers: { "content-type": "application/json", "x-noon-request": "1", cookie: `noon_session=${tok}` },
+  body: JSON.stringify({ bogus: true }),
+});
+assert.equal(badEnv.status, 400);
+assert.equal(sqlTouched, 0, "malformed action envelope must not touch DB");
+const badSchema = await server.handleRequest({
+  method: "POST",
+  url: "/_noon/action",
+  headers: { "content-type": "application/json", "x-noon-request": "1", cookie: `noon_session=${tok}` },
+  body: JSON.stringify({ schema_version: "wrong", path: null, action: "HashOnly", args: {} }),
+});
+assert.equal(badSchema.status, 409);
+assert.equal(sqlTouched, 0, "wrong schema_version must not touch DB");
+host.sql.get = origGet;
+
+// 5. Generic 500 error in executeServerAction (never leaks raw err.message).
+const brokenHost = Object.create(host, {
+  instant: { value: 1700000000000 },
+  crypto: {
+    value: {
+      ...host.crypto,
+      async hashPassword() { throw new Error("SENSITIVE_INTERNAL_PATH_/etc/secret"); },
+    },
+  },
+});
+const errRes = await app.executeServerAction(brokenHost, null, {
+  schema_version: app.schemaVersion,
+  path: null,
+  action: "HashOnly",
+  args: { secret: "pw" },
+});
+assert.equal(errRes.httpStatus, 500);
+assert.equal(errRes.body.message, "internal error");
+
+// 6. Q4: Post-await viewer column revocation inside ensureTx() denies write.
+const revokingHost = Object.create(host, {
+  crypto: {
+    value: {
+      ...host.crypto,
+      async hashPassword(p) {
+        const h = await host.crypto.hashPassword(p);
+        // Simulate concurrent revocation of viewer's `active` flag while awaiting scrypt.
+        host.sql.raw.run('UPDATE "user" SET "active" = 0 WHERE "id" = ?', [demo.alice]);
+        return h;
+      },
+    },
+  },
+});
+const revokingServer = createServerHandler(app, revokingHost, { css: "", client: "" });
+const revokedRes = await revokingServer.handleRequest({
+  method: "POST",
+  url: "/_noon/action",
+  headers: { "content-type": "application/json", "x-noon-request": "1", cookie: `noon_session=${tok}` },
+  body: JSON.stringify({
+    schema_version: app.schemaVersion,
+    path: null,
+    action: "SensitiveWrite",
+    args: { secret: "long-enough", note: "should-not-commit" },
+  }),
+});
+assert.equal(revokedRes.status, 403, revokedRes.body);
+const logs = host.sql.raw.all('SELECT * FROM "log"');
+assert.equal(logs.length, 0, "revoked post-await action must roll back without writing");
+
+// 7. Scrypt queue cap returns 503 + Retry-After when saturated.
+const tightHost = createSqliteHost(":memory:", "", {
+  stmts: app.__STMTS,
+  initialTime: 1700000000000,
+  seed: 1n,
+  deterministicCrypto: false, // N=65536 so concurrent call overlaps
+  maxScryptConcurrency: 1,
+  maxScryptQueue: 0,
+});
+await prepareRuntimeDb(tightHost, app, { env: "dev" });
+const tightServer = createServerHandler(app, tightHost, { css: "", client: "" });
+const reqBody = JSON.stringify({
+  schema_version: app.schemaVersion,
+  path: null,
+  action: "HashOnly",
+  args: { secret: "password123" },
+});
+const reqHeaders = { "content-type": "application/json", "x-noon-request": "1" };
+const [p1, p2] = await Promise.all([
+  tightServer.handleRequest({ method: "POST", url: "/_noon/action", headers: reqHeaders, body: reqBody }),
+  tightServer.handleRequest({ method: "POST", url: "/_noon/action", headers: reqHeaders, body: reqBody }),
+]);
+const statuses = [p1.status, p2.status].sort((a, b) => a - b);
+assert.deepEqual(statuses, [200, 503], `expected [200, 503], got ${JSON.stringify([p1, p2])}`);
+const busy = p1.status === 503 ? p1 : p2;
+assert.equal(busy.headers["retry-after"], "1");
+tightHost.sql.close();
+
+// 8. Bounded expired session pruning & stale noon_clients pruning.
+host.sql.raw.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?), (?, ?, ?, ?)",
+  ["exp1", demo.alice, 100, 200, "exp2", demo.alice, 100, 300]
+);
+const prunedSess = pruneExpiredSessions(host.sql.raw, 500, 1);
+assert.equal(prunedSess, 1, "pruneExpiredSessions must honor limit");
+const prunedSess2 = pruneExpiredSessions(host.sql.raw, 500, 64);
+assert.equal(prunedSess2, 1, "second prune deletes remaining expired session");
+const remSess = host.sql.raw.all("SELECT token_hash FROM noon_sessions");
+assert.equal(remSess.length, 1, "valid session must remain");
+
+for (let i = 1; i <= 5; i++) {
+  host.sql.raw.run(
+    "INSERT INTO noon_clients(client_id, last_mutation_id, last_response_json) VALUES (?, 1, '{}')",
+    [`c_${i}`]
+  );
+}
+const prunedClients = pruneStaleClients(host.sql.raw, 2, 64);
+assert.equal(prunedClients, 3);
+assert.equal(host.sql.raw.all("SELECT client_id FROM noon_clients").length, 2);
+
+host.sql.close();
+"#;
+    run_bundle_script("v08_http_security_and_runtime_hardening", &bundle, script);
+
+    // 9. Live HTTP 413 oversized body cap via real `startHttpServer`.
+    let http_413_script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, startHttpServer } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+const srv = startHttpServer(app, host, { css: "", client: "" }, 0, { maxBodyBytes: 32 });
+await new Promise((r) => srv.once("listening", r));
+const { port } = srv.address();
+try {
+  const res = await fetch(`http://127.0.0.1:${port}/_noon/action`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-noon-request": "1" },
+    body: "x".repeat(256),
+  });
+  assert.equal(res.status, 413);
+  const json = await res.json();
+  assert.equal(json.status, "payload_too_large");
+} finally {
+  await new Promise((r) => srv.close(r));
+  host.sql.close();
+}
+"#;
+    run_bundle_script("v08_http_413_cap", &bundle, http_413_script);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Regression locks for controlled `InputKind::Password` (SSR-omitted `value`,
+/// client-side clear), duplicate-key list reconciliation, `Routes.<View>`
+/// segment assembly & `//` guard, `SimDOM` property/disabled behavior,
+/// `migrator.mjs` `CHECK`/inline-`UNIQUE` drift detection, UUID `client_id`,
+/// and `ClientStore` parameterized derive eviction.
+#[test]
+fn v08_client_password_dupkey_routes_simdom_and_scaling() {
+    let base = std::env::temp_dir().join(format!("noon_v08_client_lock_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("app.noon");
+    let bundle = base.join("dist");
+    std::fs::write(
+        &app,
+        r#"synced entity Item
+  title: String
+  flag: Bool
+  rank: Int
+end
+
+policy Item
+  allow Action::Read, Action::Insert, Action::Update, for: Public
+end
+
+client resource FormState
+  pw: String = "initial_secret"
+  items: [String] = ["dup", "dup", "uniq"]
+end
+
+derive ByPrefix(p: String)
+  Item.all.where do |i| i.title == p end
+end
+
+view Page(a: String, b: String)
+  Main do
+    Input(label: "Password", kind: InputKind::Password, value: FormState.pw, on_input: do |v| FormState.pw = v end)
+    Button("Clear", on_click: do FormState.pw = "" end)
+    Button("Shrink", on_click: do FormState.items = ["dup"] end)
+    Section do
+      FormState.items.each(key: |x| x) do |x|
+        P(x)
+      end
+    end
+  end
+end
+
+route "/:a/:b" -> Page(a: String, b: String)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+"#,
+    )
+    .unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const client = await load("client.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { createSimDocument, loadSsrBody, querySelector } = await load("sim_dom.mjs");
+const { prepareRuntimeDb, verifyCatalogDrift } = await load("migrator.mjs");
+
+// 1. Routes.<View> segment assembly preserves `$$` and traps empty segment (`//evil.com`).
+assert.equal(app.Routes.Page("a$$b", "c"), "/a%24%24b/c");
+assert.equal(client.Routes.Page("a$$b", "c"), "/a%24%24b/c");
+assert.throws(() => app.Routes.Page("", "evil.com"), (e) => e.name === "NoonTrap" && e.code === "InvalidRoute");
+assert.throws(() => client.Routes.Page("", "evil.com"), (e) => e.name === "NoonTrap" && e.code === "InvalidRoute");
+
+// 2. Controlled InputKind::Password: SSR omits value, client clears el.value.
+// 3. Duplicate-key list reconciliation: shrinking ["dup", "dup", "uniq"] -> ["dup"] leaves 1 <p>, no orphans.
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+const server = createServerHandler(app, host, { css: "", client: "" });
+const res = await server.handleRequest({ method: "GET", url: "/x/y", headers: {} });
+assert.equal(res.status, 200);
+assert.ok(!res.body.includes("initial_secret"), "SSR must never echo password value: " + res.body);
+
+const doc = createSimDocument();
+loadSsrBody(doc, res.body);
+const store = client.createStore();
+const initJson = res.body.match(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/)[1];
+const init = JSON.parse(initJson);
+store.applyWireSnapshot(init);
+client.mountRoute(doc.body, store, { clock: { now: () => 1700000000000 }, doc, strictAdopt: true }, init, true);
+
+const pwInput = querySelector(doc.body, 'input[type="password"]');
+assert.ok(pwInput);
+pwInput.setValueAsUser("typed_pw");
+assert.equal(pwInput.value, "typed_pw");
+assert.equal(pwInput.getAttribute("value"), null, "setValueAsUser must not mutate HTML value attr");
+
+// Disabled input ignores input/click events.
+let fired = false;
+pwInput.addEventListener("input", () => { fired = true; });
+pwInput.disabled = true;
+await pwInput.dispatchEvent("input");
+assert.equal(fired, false, "disabled input must ignore input events");
+pwInput.disabled = false;
+
+// Clicking Clear sets FormState.pw = "" -> controlled password el.value clears to "".
+const clearBtn = querySelector(doc.body, "button:nth-of-type(1)");
+await clearBtn.dispatchEvent("click");
+assert.equal(pwInput.value, "", "controlled password input must clear when state resets");
+
+// Duplicate keys: initially 3 <p> inside <section>, after Shrink must be exactly 1 <p> (zero orphaned DOM nodes).
+const sec = querySelector(doc.body, "section");
+const countPs = () => sec.childNodes.filter((n) => n.nodeType === 1 && n.tagName === "p").length;
+assert.equal(countPs(), 3);
+const shrinkBtn = querySelector(doc.body, "button:nth-of-type(2)");
+await shrinkBtn.dispatchEvent("click");
+assert.equal(countPs(), 1, "duplicate-key shrink must not orphan DOM nodes");
+
+// 4. ClientStore evicts unreferenced parameterized derives beyond maxDerives.
+store.maxDerives = 16;
+for (let i = 0; i < 60; i++) {
+  store.evalRelationalDerive("ByPrefix", `ByPrefix:p_${i}`, {
+    sourceTable: "Item",
+    computeFull: () => [],
+    matches: () => false,
+  });
+}
+assert.ok(store.derives.size <= 16, `expected <= 16 derives, got ${store.derives.size}`);
+
+// 5. Migrator drift detection catches dropped Bool CHECK, dropped Int CHECK, and inline UNIQUE.
+const mkDb = (ddl) => {
+  const h = createSqliteHost(":memory:", ddl);
+  return h;
+};
+const hBool = mkDb(`
+  CREATE TABLE "item" ("id" TEXT PRIMARY KEY, "title" TEXT NOT NULL, "flag" INTEGER NOT NULL, "rank" INTEGER NOT NULL CHECK("rank" >= -9007199254740991 AND "rank" <= 9007199254740991)) STRICT;
+  CREATE TABLE noon_clients (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL, last_response_json TEXT NOT NULL) STRICT;
+`);
+assert.throws(() => verifyCatalogDrift(hBool.sql.raw, app.expectedDirectCatalog), /CHECK constraint mismatch/);
+hBool.sql.close();
+
+const hInt = mkDb(`
+  CREATE TABLE "item" ("id" TEXT PRIMARY KEY, "title" TEXT NOT NULL, "flag" INTEGER NOT NULL CHECK("flag" IN (0, 1)), "rank" INTEGER NOT NULL) STRICT;
+  CREATE TABLE noon_clients (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL, last_response_json TEXT NOT NULL) STRICT;
+`);
+assert.throws(() => verifyCatalogDrift(hInt.sql.raw, app.expectedDirectCatalog), /CHECK constraint mismatch/);
+hInt.sql.close();
+
+const hUniq = mkDb(`
+  CREATE TABLE "item" ("id" TEXT PRIMARY KEY, "title" TEXT NOT NULL UNIQUE, "flag" INTEGER NOT NULL CHECK("flag" IN (0, 1)), "rank" INTEGER NOT NULL CHECK("rank" >= -9007199254740991 AND "rank" <= 9007199254740991)) STRICT;
+  CREATE TABLE noon_clients (client_id TEXT PRIMARY KEY, last_mutation_id INTEGER NOT NULL, last_response_json TEXT NOT NULL) STRICT;
+`);
+assert.throws(() => verifyCatalogDrift(hUniq.sql.raw, app.expectedDirectCatalog), /inline UNIQUE/);
+hUniq.sql.close();
+
+// 6. UUID client_id in client.mjs.
+const fs = await import("node:fs");
+const clientSrc = fs.readFileSync(path.join(bundle, "client.mjs"), "utf8");
+assert.ok(clientSrc.includes("crypto.randomUUID"), "client.mjs should use crypto.randomUUID for client_id");
+
+host.sql.close();
+"#;
+    run_bundle_script(
+        "v08_client_password_dupkey_routes_simdom_and_scaling",
+        &bundle,
+        script,
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

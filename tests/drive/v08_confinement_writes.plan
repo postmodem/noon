@@ -2,7 +2,7 @@ schema_version: ad77618dd938c6c6
 tables: 0 scopes, 4 entities, 0 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle]
-statement table: 35 statements
+statement table: 34 statements
 
 server actions (13):
   - CopyNote -> Unit (policy: Viewer)

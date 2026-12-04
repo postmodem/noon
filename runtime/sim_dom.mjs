@@ -203,16 +203,9 @@ export class SimElement extends SimNode {
     this.setValueAsUser(v);
   }
 
-  // Sets `.value` the way typing does, without counting a mutation.
+  // Sets `.value` the way typing does, without counting a mutation or mutating the HTML attribute.
   setValueAsUser(v) {
-    const s = String(v);
-    this._value = s;
-    if (
-      this.tagName === "textarea" ||
-      (this.tagName === "input" && this.attributes.get("type") !== "password")
-    ) {
-      this.attributes.set("value", s);
-    }
+    this._value = String(v);
   }
 
   get disabled() {
@@ -277,7 +270,11 @@ export class SimElement extends SimNode {
   // The returned promise settles when every handler has finished, with
   // `false` when a listener called `preventDefault()`.
   async dispatchEvent(type, payload = {}) {
-    if (type === "click" && this.tagName === "button" && this._disabled) {
+    if (
+      this._disabled &&
+      ((type === "click" && (this.tagName === "button" || this.tagName === "input" || this.tagName === "textarea")) ||
+        (type === "input" && (this.tagName === "input" || this.tagName === "textarea")))
+    ) {
       return true;
     }
     const ev = new SimEvent(type, this, payload);
@@ -595,7 +592,16 @@ export function serializeSimDOM(root, indent = 0) {
       return;
     }
     if (node.nodeType === 1) {
-      const attrs = Array.from(node.attributes.entries())
+      const attrMap = new Map(node.attributes);
+      if (
+        node.tagName === "textarea" ||
+        (node.tagName === "input" &&
+          node.attributes.get("type") !== "password" &&
+          (node.attributes.has("value") || node._value !== ""))
+      ) {
+        attrMap.set("value", node._value);
+      }
+      const attrs = Array.from(attrMap.entries())
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([k, v]) => (k === "disabled" ? "disabled" : `${k}=${JSON.stringify(v)}`));
       const attrPart = attrs.length > 0 ? " " + attrs.join(" ") : "";

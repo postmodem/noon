@@ -2,7 +2,7 @@ schema_version: 407bb9d763b53761
 tables: 1 scopes, 2 entities, 0 components, 0 tags
 auth: User (noon_sessions)
 viewer wire: [id]
-statement table: 25 statements
+statement table: 24 statements
 
 server actions (1):
   - CountOpenOrArchived(board: Board) -> Int (policy: Viewer)
