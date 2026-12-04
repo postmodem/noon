@@ -28,12 +28,34 @@ The default shell does not contain Lean.
 ## Verification & checks
 
 Run the complete flake check suite (package build + unit/golden tests, `clippy
--D warnings`, `rustfmt --check`, `nixfmt --check`, and sandboxed `sim`
-simulations):
+-D warnings`, `rustfmt --check`, `nixfmt --check`, sandboxed `sim`
+simulations, and `proofs`):
 
 ```sh
 nix flake check -L
 ```
+
+`checks.proofs` builds the Lean prelude in `proofs/` (`lake build --wfail`),
+rejects `sorry`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, and
+`@[extern]`, prints the axioms of every exported theorem (only `propext`,
+`Classical.choice`, and `Quot.sound` are allowed), re-checks with
+`leanchecker`, rejects every mutant (the prelude and certificate mutants of
+`proofs/Mutants/` and the text-level certificate mutants), runs the
+`OrderKey`, SQL, JavaScript, and meaning differentials, and runs
+`noon prove` on the screenplay through the prove app. It runs offline in the
+sandbox, but `nix flake check` now fetches the Lean toolchain (about 0.8 GB
+on `x86_64-linux`, a 3.2 GB closure); the default shell stays Lean-free.
+
+The flake also offers:
+
+- `packages.proofs`: the prelude built with `lake build`, with its source hash
+  in `noon-prelude.sha256` (the SHA-256 of, for each embedded file in path
+  order, its path, a NUL byte, its length in decimal, a NUL byte, and its
+  bytes). The compiler embeds the same files (`proofs/lakefile.toml`,
+  `proofs/Noon.lean`, and `proofs/Noon/`) through `build.rs`.
+- `apps.prove`: `nix run .#prove -- FILE` runs `noon prove` with the pinned
+  Lean (`NOON_LEAN`), the prebuilt prelude (`NOON_LEAN_PRELUDE`), and the
+  pinned Node (`NOON_NODE`), on a clean machine with flakes enabled.
 
 To verify dev shell isolation (every tool resolves inside `/nix/store/`):
 
@@ -59,6 +81,10 @@ nix run . -- plan examples/screenplay.noon
 nix run . -- emit-sql examples/screenplay.noon
 nix run . -- emit-css examples/screenplay.noon
 
+# Print the Lean certificate, or check it and print the guarantees report
+nix run . -- emit-lean examples/screenplay.noon
+nix run .#prove -- examples/screenplay.noon
+
 # Build an ESM bundle into ./dist
 nix run . -- build examples/screenplay.noon -o dist
 
@@ -77,6 +103,7 @@ nix run . -- drive examples/screenplay.noon examples/screenplay.drive
 | `client.mjs` | One self-contained browser module with no imports: the compiled client program and only the runtime parts it reaches |
 | `app.css` | The atomic stylesheet |
 | `schema.sql` | The SQLite DDL |
+| `manifest.json` | `noon`, `schema_version`, and `stmt_table_sha256` (see `docs/runtime.md`) |
 | `core.mjs`, `server_host.mjs`, `migrator.mjs`, `driver.mjs`, `sim_dom.mjs` | The Node runtime modules |
 | `run.mjs`, `drive_entry.mjs`, `seed_entry.mjs`, `migrate_entry.mjs` | Entry modules for `noon run`, `noon drive`, `noon seed`, and `noon migrate` |
 

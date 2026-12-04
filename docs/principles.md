@@ -5,6 +5,24 @@ AI agents and read by agents and people. These principles come before any
 single spec: a spec says how it serves them, and a change that works against
 one says so and why.
 
+## Proven where it can be, checked everywhere else
+
+For every program, the compiler emits a Lean certificate of the guarantees it
+can prove, and a pinned Lean kernel checks it. Next to it, the compiler states
+what is tested, what is assumed, and what is not claimed. A claim without a
+status is not made:
+
+- What can be proved once and checked per program is proved: that policy SQL
+  means what the rules say, that route loads reveal `server` data only through
+  their reveal points, and that the statements that run are the ones proved.
+- What is not proved is tested, and the report names the test.
+- What Noon depends on (SQLite, Node, the Lean kernel, the hardware) is
+  assumed and listed, and what it does not cover (timing channels, other
+  deployments) is stated as not claimed.
+- The program's author writes no proof.
+
+`docs/guarantees.md` lists every claim with its status.
+
 ## Agents write, people review
 
 Most Noon code is written by agents, through agentic engineering, and reviewed
@@ -47,13 +65,15 @@ tries to hide the network or the trust boundary:
 
 - The boundary between database, server, and client is syntactically
   unmistakable.
-- Server-only data cannot leak into client views or wire payloads; the compiler
-  rejects it.
+- Server-only data reaches clients only through reveal points: the ones a
+  server action declares (`reveals: [User.banned]`) and the built-in ones
+  (policy reads, `Password.verify`). The compiler rejects every other flow,
+  and `noon plan` lists every reveal point.
 - Every query, sync slice, and mutation declares its authorization policy
   explicitly.
 - The compiler explains its decisions: `noon plan` prints the queries, wire
-  payloads, access-control matrix, and client/server splits of the whole
-  program.
+  payloads, access-control matrix, reveal points, and client/server splits of
+  the whole program.
 
 ## Local-first where it fits, server-authoritative where it must
 
@@ -78,9 +98,9 @@ exact:
 - Time, randomness, network delivery, and external services are explicit
   boundaries that can be controlled deterministically.
 - The entire full-stack application—database, server, and multiple simulated
-  clients—runs headlessly in a single deterministic process via `noon session`
-  and `noon drive`, stepping user inputs, clock advances, network delays, and
-  offline partitions without needing a live browser or external services.
+  clients—runs headlessly in a single deterministic process via `noon drive`,
+  stepping user inputs, clock advances, network delays, and offline
+  partitions without needing a live browser or external services.
 - Both the compiler and driven programs emit structured JSON lines when asked.
 
 ## Errors teach

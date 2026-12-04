@@ -20,6 +20,11 @@ workflow.
   claimed**. The Outcome reports any status that changed during
   implementation.
 - `docs/language.md` is the authoritative definition of the language.
+- `proofs/` holds the Lean prelude: the SQL and policy models, the reference
+  lowering, the certificate format, and every statement of what a certificate
+  proves. A change to a form the compiler proves (a statement shape, a policy
+  lowering, a JavaScript decision form, a route load) changes the prelude in
+  the same commit, and `docs/guarantees.md` lists each claim with its status.
 
 ## Style
 

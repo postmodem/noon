@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.7`)
+# Noon Language Reference (`0.8`)
 
 Noon (`.noon`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, relational
@@ -506,6 +506,9 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     (the general definition, which runs policy statements for each row the
     slice considers) prints `unbounded (row-by-row policy on slice <n>)`, and
     the slice lists those statements under `policy statements (row by row):`.
+    A mutation, server action, route guard, or viewer load that decides a
+    question with the general definition adds that policy's statements as
+    `at most N` and lists them under `policy statements (row by row): <Table>`.
     Counts assume a signed-in request with no session renewal: renewal adds
     one statement, a public request drops the viewer statement, and a route
     with an `authenticated:` gate prints its signed-in redirect,
@@ -543,12 +546,42 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     `reveal points: none` when there are none.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
+- `noon emit-lean FILE [--migrations DIR]` — print the program's Lean
+  certificate: a module importing the prelude in `proofs/` that holds the
+  name table, schema, DDL text, rules, every statement of the statement table
+  with its text and the labels of its policy booleans, the JavaScript policy
+  decisions, each route load with its reveal points, and the questions decided
+  row by row, then `theorem certified : certify cert = true := by decide
+  +kernel` and `theorem guarantees : Guarantees cert := certify_sound
+  certified`. Its header names the entry file by base name, `schema_version`,
+  the statement count, and `stmt_table_sha256`. The output is a
+  byte-deterministic function of the source, the migrations, and the compiler
+  version; it holds no other path, clock value, environment variable, seed, or
+  database content.
+- `noon prove FILE [--migrations DIR] [--json]` — emit the certificate, build
+  it with the embedded prelude in a temporary Lake project (`lake build`),
+  re-check it with `leanchecker`, check that `guarantees` depends only on
+  `propext`, `Classical.choice`, and `Quot.sound`, remove the project, and
+  print the guarantees report: a header (entry file, `noon`, Lean, and SQLite
+  versions, `schema_version`, statement count, `stmt_table_sha256`), then
+  `proved`, `tested`, `assumed`, and `not claimed` lines and the reveal points
+  (`--json`: one object with keys `certificate`, `proved`, `tested`,
+  `assumed`, `not_claimed`, `reveal_points`). The toolchain comes from
+  `NOON_LEAN` (a directory with `lean`, `lake`, and `leanchecker`) or `PATH`;
+  `NOON_LEAN_PRELUDE` names a prebuilt prelude, used only when its recorded
+  source hash equals the embedded prelude's. Exit 0 when every check passes,
+  1 when the program has errors or a check fails (printing the first failing
+  item, statement, and question, and Lean's first error), 2 on a usage error
+  or when `lean`, `lake`, or `leanchecker` is missing or not version 4.35.0.
+  [`guarantees.md`](guarantees.md) explains each line of the report.
 - `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22.16+
   ESM bundle (including `migrator.mjs`, `migrate_entry.mjs`, and
-  `seed_entry.mjs`).
+  `seed_entry.mjs`) and `manifest.json` (`noon`, `schema_version`,
+  `stmt_table_sha256`).
 - `noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]` —
   compile and serve locally (initializes empty DBs, fails closed on populated
-  DBs with pending migrations/drift/checksum mismatches, runs optional `--seed`).
+  DBs with pending migrations/drift/checksum mismatches, runs optional
+  `--seed`); its first line is `schema_version <v>, stmt_table_sha256 <h>`.
 - `noon seed FILE <SeedName> --db PATH [--migrations DIR] [--env dev|prod] [--arg JSON] [--json]` —
   execute a compiled seed deterministically against SQLite.
 - `noon migrate create FILE --name <slug> [--migrations DIR] [--rename T.a=b] [--rename-table A=B] [--rename-variant E::A=B] [--map-variant E::A=B] [--fill T.c=expr] [--accept-drops] [--json]` —

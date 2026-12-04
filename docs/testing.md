@@ -105,6 +105,18 @@ suites run via `cargo test` and `nix flake check`.
   index, a one-byte text edit, a DDL with an extra `UNIQUE`, a route
   projecting a `server` column, a route omitting a revealed column, and a
   JavaScript decision with `===` as `!==` or without its viewer guard.
+- **Proof checks (`checks.proofs`, with Lean):** the prelude builds with
+  `--wfail` and holds no `sorry`, `axiom`, `native_decide`, `unsafe`,
+  `implemented_by`, or `@[extern]`; `proofs/Audit.lean` prints the axioms of
+  every exported theorem (only `propext`, `Classical.choice`, `Quot.sound`);
+  `leanchecker` re-checks the prelude; `proofs/Mutants/run.sh` checks that a
+  certificate proved with `sorry` or `native_decide` fails the audit, one with
+  the kernel turned off fails `leanchecker`, and a prelude whose `meaning`
+  ignores `forbid` or whose `Guarantees` is `True` fails to build.
+  Differentials, each from compiled Lean executables in `proofs/Diff/`: the SQL
+  model against `node:sqlite` and the printed JavaScript fragment against Node
+  (100,000 cases each from seed `0x9e3779b9`), `OrderKey` against Rust and
+  `runtime/core.mjs` (8,910,936 results), and the meaning differential above.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both
