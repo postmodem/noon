@@ -1,0 +1,44 @@
+certificate screenplay.noon
+  noon 0.7.1, Lean 4.35.0, SQLite 3.54.0
+  schema_version 05cd4028eaaf7937, statements 48, stmt_table_sha256 3ec6fb875b9e53b05769ecc21e5cc2e8f0ea95dabf4759a4a9a37df311f39a79
+proved (kernel-checked; re-checked in a separate process):
+  policy SQL equals the policy rules: 5 questions at 8 statement positions
+  JavaScript policy checks equal the policy rules: 0 questions at 0 sites
+  every policy position is checked: 0 decided row by row
+  route loads send server data only through reveal points: 4 of 4 routes
+  statement texts and DDL are the printed forms of the proved terms: 48 statements
+  OrderKey model: results are valid and ordered; traps exactly as documented
+tested:
+  server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
+  the Rust and JavaScript OrderKey agree with the model: 1,485,156 key pairs (OrderKey differential)
+  questions decided row by row agree with the general definition: none
+  the certificate's statement texts and DDL are the bundle's, and each JavaScript decision text is at its site (v08_certificate_matches_bundle)
+  the Lean model of the printed JavaScript fragment agrees with Node (JavaScript differential)
+  every statement has a certificate term (v08_statement_shapes)
+  the Lean SQL model agrees with SQLite on the modeled fragment (SQLite differential)
+  the Lean meaning agrees with the general definition the oracle runs (meaning differential)
+  every policy decision comes from a labeled statement position, a labeled JavaScript site, or a listed row-by-row question (v08_question_coverage, oracle drive run)
+  each statement's binds are passed in the order and with the meaning of its term (oracle drive run)
+  route loads run the statements their certificate entry lists, snapshot only wire-projected columns, and bind only route parameters, the viewer id, constants, or observed columns (v08_route_statements_match_plan)
+  the reveal points noon plan prints are those the certificate computes (v08_reveal_points_match_certificate)
+  atoms of mixed questions agree with the general definition (oracle drive run)
+  emitted JavaScript runs the statements the plan prints, checks policies before writes, and matches NIR (Spec 0007 oracle and drive suites)
+  runtime-owned tables are read only by fixed runtime statements (v08_runtime_tables_fixed)
+  the certificate holds no path beyond the entry file's base name, no clock value, environment variable, seed, or database content (v08_certificate_is_source_only)
+assumed:
+  SQLite enforces STRICT, NOT NULL, UNIQUE, primary keys, and foreign keys, and parses statement text as printed (noon run checks STRICT tables, columns, indexes, foreign keys, and PRAGMA foreign_keys = ON at start-up)
+  node:sqlite binds Int, Bool, and Instant arguments as REAL values equal to the integer (exercised by the SQLite differential)
+  the Lean 4.35.0 kernel is sound (leanchecker runs the same kernel)
+  a prebuilt prelude, when used, was built from the embedded sources (its recorded source hash is checked)
+  one SQLite database file on a local filesystem, serializable transactions, policy checks and their writes in one transaction, one instant per transaction, synchronous Host.sql, no I/O inside a transaction
+  network filesystems, disk durability, and processes writing the database outside Noon are outside the model
+  Node, V8, the operating system, and hardware
+not claimed:
+  timing, statement counts, and traps as channels for server data
+  confinement of mutations and server actions as a theorem, and the transaction model of server actions
+  server data published by a migration that changes a tier, or by a backfill or seed writing synced columns
+  deployments other than one local SQLite file (LiteFS, Turso, D1, remote libSQL, rqlite, dqlite, cr-sqlite)
+  signed provenance from certificate to bundle, and attestation of a running server
+reveal points (2):
+  - server action ChangePassword: Password.verify hash (User.password_hash)
+  - server action Login: Password.verify hash (User.password_hash)

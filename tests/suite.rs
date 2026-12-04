@@ -8142,3 +8142,84 @@ fn v08_certificate_is_source_only() {
     }
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Writes an executable shell script.
+fn write_script(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// A fake toolchain directory: `lean` and `lake` report `version`; `lake
+/// build` fails with a Lean error and `lake env lean Explain.lean` prints an
+/// explain line.
+fn fake_toolchain(dir: &Path, version: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    write_script(
+        &dir.join("lean"),
+        &format!("echo \"Lean (version {version}, Release)\"\n"),
+    );
+    write_script(
+        &dir.join("lake"),
+        &format!(
+            "case \"$1\" in\n  --version) echo \"Lake version 5.0.0-src (Lean version {version})\" ;;\n  build) echo \"error: Cert.lean:12:4: the fake kernel rejects this\"; echo \"Some required targets logged failures:\"; exit 1 ;;\n  env) if [ \"$3\" = Explain.lean ]; then echo \"item 3: statement 7: question read on \\`doc\\`: fake\"; else exit 1; fi ;;\nesac\n"
+        ),
+    );
+    write_script(&dir.join("leanchecker"), "exit 0\n");
+}
+
+#[test]
+fn v08_prove_toolchain_and_failures() {
+    let base = std::env::temp_dir().join(format!("noon_v08_prove_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let empty = base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let message = "noon: `noon prove` needs Lean 4.35.0: run `nix run .#prove -- FILE` or use `nix develop .#proofs`\n";
+    let prove = |lean_dir: &Path, tmp: &Path| {
+        std::fs::create_dir_all(tmp).unwrap();
+        Command::new(noon_bin())
+            .args(["prove", "examples/screenplay.noon"])
+            .env("NOON_LEAN", lean_dir)
+            .env("TMPDIR", tmp)
+            .env_remove("NOON_LEAN_PRELUDE")
+            .output()
+            .expect("run noon prove")
+    };
+
+    // Missing toolchain: exit 2 with the version message.
+    let out = prove(&empty, &base.join("tmp1"));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+    assert!(out.stdout.is_empty());
+
+    // Another Lean version: exit 2 with the same message.
+    let old = base.join("old");
+    fake_toolchain(&old, "4.30.0");
+    let out = prove(&old, &base.join("tmp2"));
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), message);
+
+    // A certificate that does not check: exit 1 with the explain line and
+    // Lean's first error, paths relative to the project, and no temporary
+    // directory left behind.
+    let fake = base.join("fake");
+    fake_toolchain(&fake, "4.35.0");
+    let tmp = base.join("tmp3");
+    let out = prove(&fake, &tmp);
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stderr,
+        "noon: the certificate does not check: item 3: statement 7: question read on `doc`: fake\nerror: Cert.lean:12:4: the fake kernel rejects this\n"
+    );
+    assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(&tmp).unwrap().count(), 0);
+
+    // A usage error: exit 2.
+    let out = Command::new(noon_bin()).args(["prove"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(&base);
+}

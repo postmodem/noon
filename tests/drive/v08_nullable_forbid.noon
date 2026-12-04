@@ -1,0 +1,40 @@
+# A `forbid` comparing a nullable column: `IS NOT` keeps rows whose status
+# is missing out of the comparison's `NULL`.
+
+synced entity Doc
+  title: String
+  status: Option<String>
+end
+
+policy Doc
+  allow Action::Read, Action::Insert, for: Public
+  forbid Action::Read do |d|
+    d.status != Some("open") && d.status != None
+  end
+end
+
+derive Docs
+  Doc.all.order do |d| d.title end
+end
+
+mutation AddDoc(id: Id<Doc>, title: String, status: Option<String>)
+  spawn Doc(id: id, title: title, status: status)
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  docs = Docs
+  Main do
+    docs.each do |d|
+      P(d.title)
+    end
+  end
+end

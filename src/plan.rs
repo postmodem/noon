@@ -422,6 +422,23 @@ fn reveal_list(tir: &TirProgram, action: &crate::tir::ServerActionInfo) -> Strin
 /// order), then the policy questions that read `server` data, by table and
 /// action.
 fn format_reveal_points(tir: &TirProgram) -> String {
+    let mut lines = action_reveal_points(tir);
+    for (question, reads) in crate::check::confine::policy_reveal_points(tir) {
+        lines.push(format!("policy {question}: reads {}", reads.join(", ")));
+    }
+    if lines.is_empty() {
+        return "reveal points: none\n".into();
+    }
+    let mut out = format!("reveal points ({}):\n", lines.len());
+    for l in lines {
+        out.push_str(&format!("  - {l}\n"));
+    }
+    out
+}
+
+/// The server actions' reveal points: each action's `reveals:` entry, then
+/// its `Password.verify` call sites, actions by name.
+pub(crate) fn action_reveal_points(tir: &TirProgram) -> Vec<String> {
     let mut lines = Vec::new();
     let mut idxs: Vec<usize> = (0..tir.server_actions.len()).collect();
     idxs.sort_by(|a, b| {
@@ -448,17 +465,7 @@ fn format_reveal_points(tir: &TirProgram) -> String {
             ));
         }
     }
-    for (question, reads) in crate::check::confine::policy_reveal_points(tir) {
-        lines.push(format!("policy {question}: reads {}", reads.join(", ")));
-    }
-    if lines.is_empty() {
-        return "reveal points: none\n".into();
-    }
-    let mut out = format!("reveal points ({}):\n", lines.len());
-    for l in lines {
-        out.push_str(&format!("  - {l}\n"));
-    }
-    out
+    lines
 }
 
 /// The count of parts that run one after another.

@@ -23,6 +23,7 @@ mod order_key;
 mod parser;
 mod plan;
 mod policy_sql;
+mod prove;
 mod regex_vm;
 mod rir;
 mod routing;
@@ -53,10 +54,13 @@ Usage:
   noon emit-sql FILE                                         print generated SQLite DDL and query SQL
   noon emit-css FILE                                         print generated @layer atomic CSS
   noon emit-lean FILE [--migrations DIR]                     print the program's Lean certificate
+  noon prove FILE [--migrations DIR] [--json]                check the certificate with Lean and print the guarantees report
   noon --version | --help
 
 Environment:
   NOON_NODE    path to the Node 22.16+ executable (default: node)
+  NOON_LEAN    directory holding the pinned `lean`, `lake`, and `leanchecker` (default: PATH)
+  NOON_LEAN_PRELUDE  a prebuilt prelude (`packages.proofs`) for `noon prove`
 ";
 
 const FAILURE: u8 = 1;
@@ -120,6 +124,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             | "emit-sql"
             | "emit-css"
             | "emit-lean"
+            | "prove"
     ) {
         return Err(format!("unknown command `{command}`"));
     }
@@ -182,7 +187,15 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--migrations"
                 if matches!(
                     command.as_str(),
-                    "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-lean"
+                    "check"
+                        | "plan"
+                        | "build"
+                        | "run"
+                        | "seed"
+                        | "migrate"
+                        | "drive"
+                        | "emit-lean"
+                        | "prove"
                 ) =>
             {
                 let p = iter.next().ok_or("`--migrations` needs a directory path")?;
@@ -209,7 +222,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
                 let j = iter.next().ok_or("`--arg` needs a JSON object")?;
                 arg_json = Some(j.clone());
             }
-            "--json" if command == "seed" || command == "migrate" => {
+            "--json" if command == "seed" || command == "migrate" || command == "prove" => {
                 json_out = true;
                 migrate_create.json = true;
             }
@@ -446,7 +459,7 @@ fn dispatch(args: &Args) -> u8 {
 
     let migrations = if matches!(
         args.command.as_str(),
-        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-lean"
+        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-lean" | "prove"
     ) {
         match migrate::load_and_verify_migrations(
             &mut sources,
@@ -506,6 +519,11 @@ fn dispatch(args: &Args) -> u8 {
                 }
             }
             0
+        }
+        "prove" => {
+            let rir = rir::build(&tir);
+            let server = emit::server_plan(&tir, &rir, &nir);
+            prove::run(&tir, &rir, &server, &args.file, args.json_out)
         }
         "emit-lean" => {
             let rir = rir::build(&tir);

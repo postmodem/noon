@@ -1,0 +1,15 @@
+seed 3
+clock 1700000000000
+
+sql INSERT INTO doc(id, title, status) VALUES ('a', 'Alpha', 'open')
+sql INSERT INTO doc(id, title, status) VALUES ('b', 'Beta', 'closed')
+sql INSERT INTO doc(id, title, status) VALUES ('c', 'Gamma', NULL)
+
+client c as public
+connect c /
+dom c
+
+# A new open document shows; a closed one is written but stays hidden.
+mutate c AddDoc {"id":"d","title":"Delta","status":"open"}
+mutate c AddDoc {"id":"e","title":"Epsilon","status":"closed"}
+dom c

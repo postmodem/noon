@@ -22,6 +22,7 @@
       crateFiles = lib.fileset.unions [
         ./Cargo.toml
         ./Cargo.lock
+        ./build.rs
         ./src
         (lib.fileset.maybeMissing ./runtime)
         (lib.fileset.maybeMissing ./docs/language.md)
@@ -43,6 +44,7 @@
           ./runtime/core.mjs
           ./examples/screenplay.lean
           ./tests/lean
+          ./tools/cert-mutants.sh
         ];
       };
 
@@ -68,6 +70,12 @@
           installPhase = ''
             mkdir -p $out
             cp -r lakefile.toml lean-toolchain Noon.lean Noon .lake $out/
+            # The source hash `noon prove` checks: for each embedded file in path
+            # order, its path, NUL, its length in decimal, NUL, and its bytes.
+            for f in $(find lakefile.toml Noon.lean Noon -type f | LC_ALL=C sort); do
+              printf '%s\0%s\0' "$f" "$(stat -c %s "$f")"
+              cat "$f"
+            done | sha256sum | cut -d' ' -f1 > $out/noon-prelude.sha256
           '';
         };
 
@@ -102,6 +110,15 @@
             mainProgram = "noon";
           };
         };
+
+      proveFor =
+        pkgs:
+        pkgs.writeShellScriptBin "noon-prove" ''
+          export NOON_LEAN=${lib.getBin pkgs.lean4}/bin
+          export NOON_LEAN_PRELUDE=${proofsFor pkgs}
+          export NOON_NODE=${lib.getExe pkgs.nodejs_22}
+          exec ${lib.getExe (noonFor pkgs)} prove "$@"
+        '';
 
       suiteFor =
         pkgs:
@@ -163,6 +180,11 @@
           type = "app";
           program = lib.getExe (noonFor pkgs);
           meta = (noonFor pkgs).meta;
+        };
+        prove = {
+          type = "app";
+          program = lib.getExe (proveFor pkgs);
+          meta.description = "Check a Noon program's certificate and print its guarantees report";
         };
       });
 
@@ -334,6 +356,32 @@
                   cd ${src}
                   NOON_MEANING_DIR=$TMPDIR/meaning NOON_NODE=${lib.getExe pkgs.nodejs_22} \
                     ${lib.getExe (unitFor pkgs)} --exact emit::oracle::tests::v08_meaning_differential --nocapture
+                )
+
+                # Text-level mutants of real certificates, each rejected by its item.
+                (
+                  cd ${src}
+                  NOON_MUTANTS_DIR=$TMPDIR/cert-mutants \
+                    ${lib.getExe (unitFor pkgs)} --exact emit::lean::tests::v08_certificate_mutants
+                )
+                bash ../tools/cert-mutants.sh . $TMPDIR/cert-mutants
+
+                # `noon prove` through the prove app: the screenplay report is its
+                # golden; `--json` is one JSON object; a prebuilt prelude whose
+                # recorded hash differs is not used.
+                (
+                  cd ${src}
+                  ${lib.getExe (proveFor pkgs)} examples/screenplay.noon > $TMPDIR/screenplay.prove
+                  diff -u examples/screenplay.prove $TMPDIR/screenplay.prove
+                  ${lib.getExe (proveFor pkgs)} examples/screenplay.noon --json > $TMPDIR/screenplay.json
+                  ${lib.getExe pkgs.nodejs_22} -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); if (Object.keys(r).join() !== "certificate,proved,tested,assumed,not_claimed,reveal_points") process.exit(1);' $TMPDIR/screenplay.json
+                  cp -r ${proofsFor pkgs} $TMPDIR/stale-prelude
+                  chmod -R u+w $TMPDIR/stale-prelude
+                  echo 0000 > $TMPDIR/stale-prelude/noon-prelude.sha256
+                  NOON_LEAN=${lib.getBin pkgs.lean4}/bin NOON_LEAN_PRELUDE=$TMPDIR/stale-prelude \
+                    ${lib.getExe (noonFor pkgs)} prove examples/screenplay.noon > $TMPDIR/stale.prove 2> $TMPDIR/stale.err
+                  grep -q -F 'noon: the prebuilt prelude in NOON_LEAN_PRELUDE does not match this compiler; building the embedded prelude' $TMPDIR/stale.err
+                  diff -u examples/screenplay.prove $TMPDIR/stale.prove
                 )
 
                 touch $out

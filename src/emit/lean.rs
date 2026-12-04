@@ -1398,6 +1398,33 @@ pub fn stmt_table_sha256(stmts: &[String]) -> String {
 
 /// The program's certificate module.
 pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: &str) -> String {
+    emit_lean_with(tir, rir, server, base, &mut |_| {})
+}
+
+/// A route load: its path, statements, and stated reveal points (columns,
+/// tables).
+pub type RoutePart = (String, Vec<usize>, Vec<(String, String)>, Vec<String>);
+
+/// What a certificate states besides its schema and rules, before printing.
+pub struct Parts {
+    pub entries: Vec<Entry>,
+    /// Statement texts that are not the printed form of their term.
+    pub texts: Vec<(usize, String)>,
+    pub decisions: Vec<crate::sqlterm::Decision>,
+    pub ddl: String,
+    /// Each route's path, statements, and stated reveal points.
+    pub routes: Vec<RoutePart>,
+}
+
+/// The certificate module after `edit` changes its parts; a decision's text
+/// is the printed form of its (edited) term.
+pub fn emit_lean_with(
+    tir: &TirProgram,
+    rir: &RirProgram,
+    server: &ServerPlan,
+    base: &str,
+    edit: &mut dyn FnMut(&mut Parts),
+) -> String {
     let mut p = Lean {
         tir,
         names: Names::default(),
@@ -1413,13 +1440,39 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
             ..e.clone()
         })
         .collect();
+    let routes = rir
+        .routes
+        .iter()
+        .map(|r| {
+            let stmts = route_statements(server, &r.path);
+            let (cols, tables) = route_reveals(tir, &entries, &stmts);
+            (r.path.clone(), stmts, cols, tables)
+        })
+        .collect();
+    let mut parts = Parts {
+        entries,
+        texts: Vec::new(),
+        decisions: server.decisions.clone(),
+        ddl: rir.ddl.clone(),
+        routes,
+    };
+    edit(&mut parts);
+    for d in &mut parts.decisions {
+        if let Some(t) = d.term.js(&d.img, &|i| tir.consts[i].name.clone()) {
+            d.text = t;
+        }
+    }
+    let entries = parts.entries;
     let schema = p.schema();
     let rules = p.rules();
     let mut defs = Vec::new();
     let mut max_text = 0;
     for (i, e) in entries.iter().enumerate() {
         let stmt = p.stmt(&e.stmt);
-        let text = e.stmt.sql();
+        let text = match parts.texts.iter().find(|(k, _)| *k == i) {
+            Some((_, t)) => t.clone(),
+            None => e.stmt.sql(),
+        };
         max_text = max_text.max(text.len());
         let labels: Vec<String> = e.stmt.labels().iter().map(|l| p.label(l)).collect();
         let join = match &e.join {
@@ -1439,7 +1492,7 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
             list(pof)
         ));
     }
-    let decisions: Vec<String> = server
+    let decisions: Vec<String> = parts
         .decisions
         .iter()
         .map(|d| {
@@ -1449,9 +1502,7 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
         })
         .collect();
     let mut routes = Vec::new();
-    for r in &rir.routes {
-        let stmts = route_statements(server, &r.path);
-        let (cols, tables) = route_reveals(tir, &entries, &stmts);
+    for (path, stmts, cols, tables) in &parts.routes {
         let cols: Vec<String> = cols
             .iter()
             .map(|(t, c)| {
@@ -1463,7 +1514,7 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
         let ids: Vec<String> = stmts.iter().map(|i| i.to_string()).collect();
         routes.push(format!(
             "⟨{}, {}, ⟨{}, {}⟩⟩",
-            bytes(&r.path),
+            bytes(path),
             list(ids),
             list(cols),
             list(tables)
@@ -1497,7 +1548,7 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
         name_rows.join(",\n  ")
     ));
     out.push_str(&format!("def schema : Schema := {schema}\n\n"));
-    out.push_str(&format!("def ddl : Bytes := {}\n\n", bytes(&rir.ddl)));
+    out.push_str(&format!("def ddl : Bytes := {}\n\n", bytes(&parts.ddl)));
     out.push_str(&format!("def rules : Rules := {rules}\n\n"));
     for d in &defs {
         out.push_str(d);
@@ -2101,6 +2152,246 @@ mod tests {
                 add("position JavaScript decision site");
             }
         }
+    }
+
+    /// Applies `f` to the first boolean (preorder) of the statements'
+    /// question-labeled policy positions that it changes.
+    fn edit_first_bool(entries: &mut [Entry], f: &mut dyn FnMut(&mut B) -> bool) -> bool {
+        fn walk(b: &mut B, f: &mut dyn FnMut(&mut B) -> bool) -> bool {
+            if f(b) {
+                return true;
+            }
+            match b {
+                B::Exist(_, c) | B::Not(c) => walk(c, f),
+                B::And(a, c) | B::Or(a, c) => walk(a, f) || walk(c, f),
+                _ => false,
+            }
+        }
+        for e in entries {
+            let bools: Vec<&mut B> = match &mut e.stmt {
+                Stmt::Select(s) => {
+                    let mut v: Vec<&mut B> = Vec::new();
+                    for p in &mut s.projs {
+                        if let Proj::Named(b, _, Label::Question(_))
+                        | Proj::Present(_, _, _, b, _, Label::Question(_)) = p
+                        {
+                            v.push(b);
+                        }
+                    }
+                    for w in &mut s.wheres {
+                        if let WherePart::Policy(b, Label::Question(_)) = w {
+                            v.push(b);
+                        }
+                    }
+                    v
+                }
+                Stmt::Guard(_, _, b, _, Label::Question(_)) => vec![b],
+                Stmt::Image(_, cols) => cols
+                    .iter_mut()
+                    .filter(|(_, _, l)| matches!(l, Label::Question(_)))
+                    .map(|(b, _, _)| b)
+                    .collect(),
+                Stmt::Viewer(v) => v.extra.iter_mut().map(|(b, _, _)| b).collect(),
+                _ => Vec::new(),
+            };
+            for b in bools {
+                if walk(b, f) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// The text-level mutants of Spec 0008 §5.2 as certificates, each with
+    /// the `certify` item that must reject it: written to
+    /// `NOON_MUTANTS_DIR` as `NAME.lean` plus `expected` (`NAME ITEM` lines)
+    /// for `checks.proofs`. Without it the test only builds them.
+    #[test]
+    fn v08_certificate_mutants() {
+        // Relative to the working directory: the crate root under `cargo test`,
+        // the source tree in `checks.proofs`.
+        let root = Path::new(".");
+        let screenplay = build(&root.join("examples/screenplay.noon"));
+        let nullable = build(&root.join("tests/drive/v08_nullable_forbid.noon"));
+        let reveals = build(&root.join("tests/drive/v08_confinement_results.noon"));
+        let js = build(&root.join("tests/drive/v08_or_precedence.noon"));
+        let mut out: Vec<(&str, u8, String)> = Vec::new();
+        let emit = |b: &Built, edit: &mut dyn FnMut(&mut Parts) -> bool| {
+            let mut applied = false;
+            let text = emit_lean_with(&b.tir, &b.rir, &b.plan, "mutant.noon", &mut |p| {
+                applied = edit(p);
+            });
+            assert!(applied, "a mutant of `{}` found nothing to change", b.name);
+            text
+        };
+        out.push((
+            "is_not_to_ne",
+            3,
+            emit(&nullable, &mut |p| {
+                edit_first_bool(&mut p.entries, &mut |b| match b {
+                    B::Cmp(_, op @ CmpOp::IsNot, _) => {
+                        *op = CmpOp::Ne;
+                        true
+                    }
+                    _ => false,
+                })
+            }),
+        ));
+        out.push((
+            "forbid_dropped",
+            3,
+            emit(&screenplay, &mut |p| {
+                edit_first_bool(&mut p.entries, &mut |b| match b {
+                    B::And(a, c) if matches!(**c, B::Not(_)) => {
+                        *b = (**a).clone();
+                        true
+                    }
+                    _ => false,
+                })
+            }),
+        ));
+        out.push((
+            "viewer_column_moved",
+            3,
+            emit(&screenplay, &mut |p| {
+                edit_first_bool(&mut p.entries, &mut |b| match b {
+                    B::Cmp(Term::Loc(_, c), CmpOp::Eq, Term::Viewer) if c == "user" => {
+                        *c = "screenplay".into();
+                        true
+                    }
+                    _ => false,
+                })
+            }),
+        ));
+        {
+            // The schema's (and DDL's) unique index of the join slice widened.
+            let mut tir = build(&root.join("examples/screenplay.noon")).tir;
+            let m = tir
+                .entities
+                .iter()
+                .position(|e| e.name == "Membership")
+                .unwrap();
+            let idx = tir.entities[m]
+                .indexes
+                .iter_mut()
+                .find(|i| i.name == "by_script_user")
+                .unwrap();
+            idx.columns.push("role".into());
+            let rir = crate::rir::build(&tir);
+            assert!(screenplay.plan.entries.iter().any(|e| e.join.is_some()));
+            out.push((
+                "join_index_widened",
+                3,
+                emit_lean_with(&tir, &rir, &screenplay.plan, "mutant.noon", &mut |_| {}),
+            ));
+        }
+        out.push((
+            "statement_text_byte",
+            1,
+            emit(&screenplay, &mut |p| {
+                let i = p
+                    .entries
+                    .iter()
+                    .position(|e| matches!(e.stmt, Stmt::Select(_)))
+                    .unwrap();
+                let text = p.entries[i].stmt.sql().replacen("SELECT", "SELECt", 1);
+                p.texts.push((i, text));
+                true
+            }),
+        ));
+        out.push((
+            "ddl_extra_unique",
+            1,
+            emit(&screenplay, &mut |p| {
+                let from = "CREATE INDEX IF NOT EXISTS idx_membership_by_user";
+                let to = "CREATE UNIQUE INDEX IF NOT EXISTS idx_membership_by_user";
+                let found = p.ddl.contains(from);
+                p.ddl = p.ddl.replacen(from, to, 1);
+                found
+            }),
+        ));
+        out.push((
+            "route_projects_server_column",
+            5,
+            emit(&screenplay, &mut |p| {
+                for e in &mut p.entries {
+                    if let Stmt::Viewer(v) = &mut e.stmt
+                        && let Some(i) = v.cols.iter().position(|c| c == "password_hash")
+                    {
+                        v.wire.push(i);
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        out.push((
+            "route_reveal_omitted",
+            5,
+            emit(&reveals, &mut |p| {
+                for r in &mut p.routes {
+                    if !r.2.is_empty() {
+                        r.2.remove(0);
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        out.push((
+            "js_eq_to_ne",
+            3,
+            emit(&js, &mut |p| {
+                for d in &mut p.decisions {
+                    let mut e = vec![Entry::new(Stmt::Guard(
+                        String::new(),
+                        String::new(),
+                        d.term.clone(),
+                        String::new(),
+                        d.label.clone(),
+                    ))];
+                    if edit_first_bool(&mut e, &mut |b| match b {
+                        B::Cmp(_, op @ CmpOp::Eq, _) => {
+                            *op = CmpOp::Ne;
+                            true
+                        }
+                        _ => false,
+                    }) && let Stmt::Guard(_, _, t, _, _) = &e[0].stmt
+                    {
+                        d.term = t.clone();
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        out.push((
+            "js_viewer_guard_dropped",
+            3,
+            emit(&js, &mut |p| {
+                for d in &mut p.decisions {
+                    if let B::And(a, c) = &d.term
+                        && **a == B::ViewerPresent
+                    {
+                        d.term = (**c).clone();
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        let Ok(dir) = std::env::var("NOON_MUTANTS_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut expected = String::new();
+        for (name, item, text) in &out {
+            std::fs::write(dir.join(format!("{name}.lean")), text).unwrap();
+            expected.push_str(&format!("{name} {item}\n"));
+        }
+        std::fs::write(dir.join("expected"), expected).unwrap();
     }
 
     #[test]

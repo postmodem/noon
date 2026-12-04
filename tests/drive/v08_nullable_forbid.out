@@ -1,0 +1,14 @@
+connect c / -> ok
+dom c:
+  <main>
+    <p>Alpha</p>
+    <p>Gamma</p>
+  </main>
+mutate c AddDoc -> ok
+mutate c AddDoc -> ok
+dom c:
+  <main>
+    <p>Alpha</p>
+    <p>Delta</p>
+    <p>Gamma</p>
+  </main>
