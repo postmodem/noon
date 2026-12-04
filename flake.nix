@@ -1,7 +1,7 @@
 {
   description = "Noon: a compiled full-stack web language built around scopes, entities, components, policies, and reactive views";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
 
   outputs =
     { self, nixpkgs }:
