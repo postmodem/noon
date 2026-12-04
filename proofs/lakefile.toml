@@ -1,0 +1,9 @@
+name = "noon"
+defaultTargets = ["Noon"]
+
+[[lean_lib]]
+name = "Noon"
+
+[[lean_exe]]
+name = "orderkey-diff"
+root = "Diff.OrderKey"
