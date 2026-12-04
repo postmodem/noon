@@ -13,6 +13,12 @@ workflow.
 - `specs/NNNN-name.md` holds one spec per change, with a status line,
   acceptance criteria, and—once implemented—an Outcome. Work starts from an
   approved spec; a draft spec is not to be implemented.
+- Every spec has a **Guarantees** section: a table of each claim the spec
+  makes and its status. The statuses are **proved** (machine-checked
+  certificate), **tested** (named tests or drive assertions), **assumed**
+  (stated dependency on the environment, such as SQLite or Node), and **not
+  claimed**. The Outcome reports any status that changed during
+  implementation.
 - `docs/language.md` is the authoritative definition of the language.
 
 ## Style
