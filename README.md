@@ -11,7 +11,7 @@ server and multiple browser clients together deterministically.
 
 [`docs/principles.md`](docs/principles.md) has the whole idea.
 
-Source files end in `.12pm`.
+Source files end in `.noon`.
 
 ## A first look
 
@@ -65,7 +65,7 @@ end
 ```
 
 Ask the compiler what a program will query, guard, and style before running it
-(`noon plan examples/screenplay.12pm`):
+(`noon plan examples/screenplay.noon`):
 
 ```
 schema_version: 05cd4028eaaf7937
@@ -147,7 +147,7 @@ unauthorized rows so protected routes never leak existence.
 
 ### Route-coalesced queries and incremental derives
 
-Applications split cleanly across `.12pm` files with top-of-file `require
+Applications split cleanly across `.noon` files with top-of-file `require
 "rel/path"` while preserving byte-for-byte identical builds. Relational chains
 (`Block.in(script).order ...`, `OrderedBlocks(script).where ...`, `.join`,
 `.offset`, `.limit`, `.select`, `.first`, `.count`) and direct ECS view loops
@@ -225,7 +225,7 @@ Schema evolution and database seeding live inside the compiler rather than
 external scripts:
 
 - **Compiler-verified migrations (`migrations/`):** Versioned dialect-free
-  `.12pm` migration files (`0001_initial.12pm`, …) are folded symbolically by
+  `.noon` migration files (`0001_initial.noon`, …) are folded symbolically by
   `noon check` to prove they construct the declared schema. `noon migrate
   create` scaffolds unambiguous diffs without guessing destructive renames;
   `noon migrate up` runs SQLite's exact 12-step table rebuild with mandatory
@@ -258,29 +258,29 @@ else needs to be installed.
 
 ```sh
 # Check types, policies, migrations, styles, and HTML5 nesting
-nix run . -- check examples/screenplay.12pm
+nix run . -- check examples/screenplay.noon
 
 # Inspect statement counts, policy SQL, slices, wire columns, seeds, and CSS budget
-nix run . -- plan examples/screenplay.12pm
+nix run . -- plan examples/screenplay.noon
 
 # Run the deterministic multi-client screenplay simulation
-nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
+nix run . -- drive examples/screenplay.noon examples/screenplay.drive
 
 # Seed a local SQLite database deterministically
-nix run . -- seed examples/screenplay.12pm DemoScreenplay --db screenplay.db --json
+nix run . -- seed examples/screenplay.noon DemoScreenplay --db screenplay.db --json
 
 # Inspect generated SQLite DDL + route queries, or @layer atomic CSS
-nix run . -- emit-sql examples/screenplay.12pm
-nix run . -- emit-css examples/screenplay.12pm
+nix run . -- emit-sql examples/screenplay.noon
+nix run . -- emit-css examples/screenplay.noon
 
 # Build a self-contained Node 22.16+ ESM bundle into ./dist
-nix run . -- build examples/screenplay.12pm -o dist
+nix run . -- build examples/screenplay.noon -o dist
 
 # Serve locally with SQLite persistence
-nix run . -- run examples/screenplay.12pm --port 3000 --db screenplay.db --seed DemoScreenplay
+nix run . -- run examples/screenplay.noon --port 3000 --db screenplay.db --seed DemoScreenplay
 ```
 
-[`examples/screenplay.12pm`](examples/screenplay.12pm) is the full multi-pane
+[`examples/screenplay.noon`](examples/screenplay.noon) is the full multi-pane
 collaborative screenplay workspace, paired with
 [`examples/screenplay.plan`](examples/screenplay.plan),
 [`examples/screenplay.drive`](examples/screenplay.drive), and
@@ -308,7 +308,7 @@ Errors point to the exact source line with a fix hint where possible:
 
 ```
 error: cannot read `server` column `User.password_hash` in this context
-  --> app.12pm:13:7
+  --> app.noon:13:7
    |
 13 |   P(u.password_hash)
    |       ^^^^^^^^^^^^^ `server` columns cannot cross into client views, derives, or synced mutations

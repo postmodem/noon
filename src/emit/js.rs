@@ -1,4 +1,4 @@
-//! Shared `.12pm` → ESM JavaScript emitter for policies, mutations, server
+//! Shared `.noon` → ESM JavaScript emitter for policies, mutations, server
 //! actions, queries, and incremental client derives; code prints from NIR.
 
 use std::collections::{BTreeSet, HashMap, HashSet};

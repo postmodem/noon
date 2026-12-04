@@ -98,7 +98,7 @@ pub fn run_migrate_create(
     content.push_str("end\n");
 
     // Self-verify by parsing and folding existing + generated migration BEFORE writing to disk!
-    let out_filename = format!("{next_ver}_{}.12pm", opts.name);
+    let out_filename = format!("{next_ver}_{}.noon", opts.name);
     let out_path = migrations_dir.join(&out_filename);
     let gen_checksum = canonical_checksum(&content);
     let gen_fid = sources.add(
@@ -551,7 +551,7 @@ fn generate_diff_steps(
                 format!(", fill: {slice}")
             } else {
                 return Err(format!(
-                    "adding non-`Option` column `{tname}.{}` requires a fill value\n  hint: pass `--fill {tname}.{}=<expr>` or add a `= default` in the `.12pm` file",
+                    "adding non-`Option` column `{tname}.{}` requires a fill value\n  hint: pass `--fill {tname}.{}=<expr>` or add a `= default` in the `.noon` file",
                     acol.name, acol.name
                 ));
             };

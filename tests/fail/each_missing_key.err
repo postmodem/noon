@@ -1,5 +1,5 @@
 error: `.each` over `[String]` in a `view` requires an explicit `key:` clause
- --> tests/fail/each_missing_key.12pm:3:5
+ --> tests/fail/each_missing_key.noon:3:5
   |
 3 |     items.each do |item|
   |     ^^^^^^^^^^^^^^^^^^^^ write `collection.each(key: |item| item.<field>) do |item| ... end`

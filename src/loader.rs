@@ -1,4 +1,4 @@
-//! Multi-file `.12pm` loader with portable path validation, disk-case matching,
+//! Multi-file `.noon` loader with portable path validation, disk-case matching,
 //! symlink confinement, diamond DAG deduplication, and cycle diagnostics.
 
 use std::collections::{BTreeSet, HashMap};
@@ -14,7 +14,7 @@ pub enum LoadError {
     Diagnostics(Vec<Diagnostic>),
 }
 
-/// Loads the entry `.12pm` file and its transitive `require` closure into `sources`,
+/// Loads the entry `.noon` file and its transitive `require` closure into `sources`,
 /// returning the merged whole-program AST and root `FileId`.
 pub fn load_program(
     sources: &mut SourceMap,
@@ -174,7 +174,7 @@ impl<'a> Loader<'a> {
             Ok(c) => c,
             Err(e) => {
                 self.errors.push(Diagnostic::new(
-                    format!("cannot resolve required file `{}.12pm`: {e}", req.path),
+                    format!("cannot resolve required file `{}.noon`: {e}", req.path),
                     req.path_span,
                 ));
                 return;
@@ -254,7 +254,7 @@ impl<'a> Loader<'a> {
             Ok(t) => t,
             Err(e) => {
                 self.errors.push(Diagnostic::new(
-                    format!("cannot read required file `{}.12pm`: {e}", req.path),
+                    format!("cannot read required file `{}.noon`: {e}", req.path),
                     req.path_span,
                 ));
                 return;
@@ -264,7 +264,7 @@ impl<'a> Loader<'a> {
         let rel_posix = canonical_target
             .strip_prefix(&self.program_dir)
             .map(path_to_posix)
-            .unwrap_or_else(|_| format!("{}.12pm", req.path));
+            .unwrap_or_else(|_| format!("{}.noon", req.path));
         let display = match &self.cli_dir_prefix {
             Some(prefix) => format!("{prefix}/{rel_posix}"),
             None => rel_posix,
@@ -337,13 +337,10 @@ fn validate_require_path(raw: &str, span: Span) -> Result<Vec<&str>, Diagnostic>
                 .label("replace `\\` with `/`"),
         );
     }
-    if raw.len() >= 5 && raw[raw.len() - 5..].eq_ignore_ascii_case(".12pm") {
+    if raw.len() >= 5 && raw[raw.len() - 5..].eq_ignore_ascii_case(".noon") {
         let stem = &raw[..raw.len() - 5];
-        return Err(Diagnostic::new(
-            format!("omit `.12pm` from `require` path; write `require \"{stem}\"`"),
-            span,
-        )
-        .label("Noon appends `.12pm` automatically"));
+        return Err(Diagnostic::new("omit `.noon` from `require` path", span)
+            .label(format!("write `require \"{stem}\"`")));
     }
 
     let mut segments = Vec::new();
@@ -431,7 +428,7 @@ fn resolve_exact_case(
 
     for (i, &seg) in segments.iter().enumerate() {
         let wanted = if i == last_idx {
-            format!("{seg}.12pm")
+            format!("{seg}.noon")
         } else {
             seg.to_string()
         };
@@ -441,7 +438,7 @@ fn resolve_exact_case(
                 if i == last_idx {
                     if actual_path.is_dir() {
                         return Err(Diagnostic::new(
-                            format!("`{raw}.12pm` is a directory, not a `.12pm` file"),
+                            format!("`{raw}.noon` is a directory, not a `.noon` file"),
                             span,
                         ));
                     }
@@ -449,7 +446,7 @@ fn resolve_exact_case(
                 } else {
                     if !actual_path.is_dir() {
                         return Err(Diagnostic::new(
-                            format!("cannot find required file `{raw}.12pm`"),
+                            format!("cannot find required file `{raw}.noon`"),
                             span,
                         ));
                     }
@@ -458,14 +455,14 @@ fn resolve_exact_case(
             }
             MatchEntry::CaseMismatch(actual_name) => {
                 return Err(Diagnostic::new(
-                    format!("file `{raw}.12pm` does not match on-disk casing"),
+                    format!("file `{raw}.noon` does not match on-disk casing"),
                     span,
                 )
                 .label(format!("the file on disk is named `{actual_name}`")));
             }
             MatchEntry::Missing => {
                 return Err(Diagnostic::new(
-                    format!("cannot find required file `{raw}.12pm`"),
+                    format!("cannot find required file `{raw}.noon`"),
                     span,
                 ));
             }
@@ -473,7 +470,7 @@ fn resolve_exact_case(
     }
 
     Err(Diagnostic::new(
-        format!("cannot find required file `{raw}.12pm`"),
+        format!("cannot find required file `{raw}.noon`"),
         span,
     ))
 }
@@ -512,10 +509,10 @@ fn match_dir_entry(dir: &Path, wanted: &str) -> MatchEntry {
 fn directory_entry_hint(dir: &Path) -> String {
     let display = normalize_slashes(&dir.to_string_lossy());
     let trimmed = display.trim_end_matches('/');
-    let app_candidate = dir.join("app.12pm");
+    let app_candidate = dir.join("app.noon");
     if app_candidate.is_file() {
         return format!(
-            "`{display}` is a directory; pass the entry `.12pm` file (e.g. `{trimmed}/app.12pm`)"
+            "`{display}` is a directory; pass the entry `.noon` file (e.g. `{trimmed}/app.noon`)"
         );
     }
     if let Ok(entries) = std::fs::read_dir(dir) {
@@ -524,7 +521,7 @@ fn directory_entry_hint(dir: &Path) -> String {
             .filter_map(|e| {
                 let p = e.path();
                 if p.is_file()
-                    && p.extension().and_then(|s| s.to_str()) == Some("12pm")
+                    && p.extension().and_then(|s| s.to_str()) == Some("noon")
                     && let Some(name) = p.file_name().and_then(|n| n.to_str())
                 {
                     return Some(name.to_string());
@@ -535,12 +532,12 @@ fn directory_entry_hint(dir: &Path) -> String {
         noon_files.sort();
         if noon_files.len() == 1 {
             return format!(
-                "`{display}` is a directory; pass the entry `.12pm` file (e.g. `{trimmed}/{}`)",
+                "`{display}` is a directory; pass the entry `.noon` file (e.g. `{trimmed}/{}`)",
                 noon_files[0]
             );
         }
     }
-    format!("`{display}` is a directory; pass the entry `.12pm` file")
+    format!("`{display}` is a directory; pass the entry `.noon` file")
 }
 
 fn entry_cli_dir_prefix(entry_path: &Path) -> Option<String> {

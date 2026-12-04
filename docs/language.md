@@ -1,16 +1,16 @@
 # Noon Language Reference (`0.7`)
 
-Noon (`.12pm`) is a compiled full-stack web language spanning multi-file
+Noon (`.noon`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, relational
 derivations, pure deterministic mutations, server actions with first-party
 authentication, compiler-owned styling, and compiled reactive views.
 
 ## 1. Lexical structure
 
-- Source files are UTF-8 with extension `.12pm`.
+- Source files are UTF-8 with extension `.noon`.
 - Multi-file applications compose files using top-of-file `require "rel/path"`
   directives into one flat whole-program namespace (relative POSIX paths
-  without `.12pm`, `.`, `..`, backslashes, symlink escapes, or case mismatches;
+  without `.noon`, `.`, `..`, backslashes, symlink escapes, or case mismatches;
   diamond DAGs deduplicate; cycles are compile errors). Splitting declarations
   across files or reordering `require` lines produces byte-for-byte identical
   build outputs.
@@ -384,8 +384,8 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
 
 ## 7. Dialect-free migrations (`migrations/`)
 
-- Versioned `.12pm` migration files live in a sibling `migrations/` directory
-  (or `--migrations DIR`) named `NNNN_<snake_name>.12pm` (`0001`..`9999`), each
+- Versioned `.noon` migration files live in a sibling `migrations/` directory
+  (or `--migrations DIR`) named `NNNN_<snake_name>.noon` (`0001`..`9999`), each
   starting with `migration NNNN, name: "<snake_name>" ... end`.
 - `noon check` symbolically folds $S_0 \to S_k$ and verifies $S_k \equiv
   S_{\text{program}}$ statically without a shadow database. Apps without a

@@ -1,4 +1,4 @@
-//! Lexer for Noon (`.12pm`) source files.
+//! Lexer for Noon (`.noon`) source files.
 
 use crate::ast::DimUnit;
 use crate::diag::Diagnostic;
@@ -158,7 +158,7 @@ pub fn int_too_large(span: Span) -> Diagnostic {
     )
 }
 
-/// Lexes a complete `.12pm` file into tokens with statement-terminating newlines filtered.
+/// Lexes a complete `.noon` file into tokens with statement-terminating newlines filtered.
 pub fn lex(file: FileId, text: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     if let Some(p) = text.find('\0') {
         return Err(vec![

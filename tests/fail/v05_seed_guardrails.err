@@ -1,101 +1,101 @@
 error: empty `()` is not allowed on zero-parameter `seed` `BadZeroArg`
-  --> tests/fail/v05_seed_guardrails.12pm:61:16
+  --> tests/fail/v05_seed_guardrails.noon:61:16
    |
 61 | seed BadZeroArg()
    |                ^^ write `BadZeroArg` without `()`
 
 error: cannot call `Password.hash` inside `bootstrap seed`
-  --> tests/fail/v05_seed_guardrails.12pm:44:7
+  --> tests/fail/v05_seed_guardrails.noon:44:7
    |
 44 |   h = Password.hash("hardcoded")
    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^ bootstrap seeds populate reference data, not hardcoded credentials
 
 error: cannot call `.despawn` inside `bootstrap seed`
-  --> tests/fail/v05_seed_guardrails.12pm:46:3
+  --> tests/fail/v05_seed_guardrails.noon:46:3
    |
 46 |   u.despawn
    |   ^^^^^^^^^ bootstrap seeds must be non-destructive
 
 error: cannot apply dev/test seed `DevUsers` from `bootstrap seed`
-  --> tests/fail/v05_seed_guardrails.12pm:47:9
+  --> tests/fail/v05_seed_guardrails.noon:47:9
    |
 47 |   apply DevUsers
    |         ^^^^^^^^ bootstrap seeds may only apply other `bootstrap seed` declarations
 
 error: cannot use `ensure` on `component Profile`
-  --> tests/fail/v05_seed_guardrails.12pm:51:14
+  --> tests/fail/v05_seed_guardrails.noon:51:14
    |
 51 |   _ = ensure Profile(by: id, id: Id.named("p1"), bio: "x")
    |              ^^^^^^^ use `entity.add(Profile(...))` instead
 
 error: cannot use `ensure` on `tag Verified`
-  --> tests/fail/v05_seed_guardrails.12pm:52:14
+  --> tests/fail/v05_seed_guardrails.noon:52:14
    |
 52 |   _ = ensure Verified(by: id, id: Id.named("v1"))
    |              ^^^^^^^^ use `entity.add(Verified)` instead
 
 error: `ensure` requires `by: id` or a `unique index` on `User`
-  --> tests/fail/v05_seed_guardrails.12pm:53:23
+  --> tests/fail/v05_seed_guardrails.noon:53:23
    |
 53 |   _ = ensure User(by: by_email_nonuniq, email: "c@example.com", password_hash: "x")
    |                       ^^^^^^^^^^^^^^^^
 
 error: `ensure` index `by_ext` contains nullable column `ext_id`
-  --> tests/fail/v05_seed_guardrails.12pm:54:23
+  --> tests/fail/v05_seed_guardrails.noon:54:23
    |
 54 |   _ = ensure User(by: by_ext, ext_id: Some("e1"), email: "d@example.com", password_hash: "x")
    |                       ^^^^^^ use `by: id` with `Id.named(...)` or a `unique index` over non-`Option` columns
 
 error: cannot infer type of `Id.named`
-  --> tests/fail/v05_seed_guardrails.12pm:55:7
+  --> tests/fail/v05_seed_guardrails.noon:55:7
    |
 55 |   _ = Id.named("untyped")
    |       ^^^^^^^^^^^^^^^^^^^ add a type annotation such as `id: Id<Screenplay> = Id.named("...")`
 
 error: `Viewer.current` is not allowed in `seed`
-  --> tests/fail/v05_seed_guardrails.12pm:56:7
+  --> tests/fail/v05_seed_guardrails.noon:56:7
    |
 56 |   _ = Viewer.current
    |       ^^^^^^^^^^^^^^ seeds run outside an authenticated HTTP session
 
 error: cannot call query/derive `MyProfile` in a seed because it reads `Viewer.current`
-  --> tests/fail/v05_seed_guardrails.12pm:57:7
+  --> tests/fail/v05_seed_guardrails.noon:57:7
    |
 57 |   _ = MyProfile
    |       ^^^^^^^^^
 
 error: `TouchUser` is a `mutation`, not a `seed`
-  --> tests/fail/v05_seed_guardrails.12pm:58:9
+  --> tests/fail/v05_seed_guardrails.noon:58:9
    |
 58 |   apply TouchUser
    |         ^^^^^^^^^ use `run TouchUser(...)` in an event handler
 
 error: empty `()` is not allowed on zero-argument call `apply DevUsers`
-  --> tests/fail/v05_seed_guardrails.12pm:62:21
+  --> tests/fail/v05_seed_guardrails.noon:62:21
    |
 62 |   _ = apply DevUsers()
    |                     ^^ write `apply DevUsers` without `()`
 
 error: seed cycle: CycleA -> CycleB -> CycleA
-  --> tests/fail/v05_seed_guardrails.12pm:70:3
+  --> tests/fail/v05_seed_guardrails.noon:70:3
    |
 70 |   apply CycleA
    |   ^^^^^^^^^^^^ seed `apply` graph must be acyclic
 
 error: cannot call `Password.hash` or hashing seed `DevUsers` after a database write
-  --> tests/fail/v05_seed_guardrails.12pm:47:3
+  --> tests/fail/v05_seed_guardrails.noon:47:3
    |
 47 |   apply DevUsers
    |   ^^^^^^^^^^^^^^ hash passwords and apply user-hashing seeds before writing to the database
 
 error: cannot call `Password.hash` after a database write
-  --> tests/fail/v05_seed_guardrails.12pm:75:7
+  --> tests/fail/v05_seed_guardrails.noon:75:7
    |
 75 |   _ = Password.hash("too-late")
    |       ^^^^^^^^^^^^^^^^^^^^^^^^^ hash passwords and apply user-hashing seeds before writing to the database
 
 error: cannot call `Password.hash` or hashing seed `DevUsers` after a database write
-  --> tests/fail/v05_seed_guardrails.12pm:76:3
+  --> tests/fail/v05_seed_guardrails.noon:76:3
    |
 76 |   apply DevUsers
    |   ^^^^^^^^^^^^^^ hash passwords and apply user-hashing seeds before writing to the database

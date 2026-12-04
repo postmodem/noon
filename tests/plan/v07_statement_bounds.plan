@@ -4,7 +4,7 @@ statement table: 22 statements
 
 server actions (1):
   - Fill(count: Int) -> Int (policy: Public)
-    statements: unbounded (loop at tests/plan/v07_statement_bounds.12pm:26:3)
+    statements: unbounded (loop at tests/plan/v07_statement_bounds.noon:26:3)
     body:
       1. INSERT INTO note(id, text, edited_at) VALUES (?, ?, ?)
     args wire: [count: Int]

@@ -53,15 +53,15 @@ fn fail_programs() {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&fail_dir)
         .expect("read tests/fail")
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("noon"))
         .collect();
     entries.sort();
-    assert!(!entries.is_empty(), "tests/fail must contain .12pm tests");
+    assert!(!entries.is_empty(), "tests/fail must contain .noon tests");
 
     for path in entries {
         let mut cmd = Command::new(noon_bin());
         cmd.args(["check", path.to_str().unwrap()]);
-        // `tests/fail/NAME/migrations/` holds the migrations of `NAME.12pm`, when present.
+        // `tests/fail/NAME/migrations/` holds the migrations of `NAME.noon`, when present.
         let mig_dir = path.with_extension("").join("migrations");
         if mig_dir.is_dir() {
             cmd.arg("--migrations").arg(&mig_dir);
@@ -89,7 +89,7 @@ fn plan_programs() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .expect("read plan dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("noon"))
             .collect();
         entries.sort();
         for path in entries {
@@ -132,7 +132,7 @@ fn sim_programs() {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir)
             .expect("read drive dir")
             .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("12pm"))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("noon"))
             .collect();
         entries.sort();
 
@@ -195,7 +195,7 @@ fn sim_programs_expected_failures() {
     );
 
     for err_path in entries {
-        let program = err_path.with_extension("12pm");
+        let program = err_path.with_extension("noon");
         let drive_path = err_path.with_extension("drive");
         let out = Command::new(noon_bin())
             .args([
@@ -217,7 +217,7 @@ fn sim_programs_expected_failures() {
 
 #[test]
 fn v07_screenplay_drives() {
-    let program = PathBuf::from("examples/screenplay.12pm");
+    let program = PathBuf::from("examples/screenplay.noon");
     let mut scripts: Vec<PathBuf> = std::fs::read_dir("tests/drive/v07")
         .expect("read tests/drive/v07")
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -323,8 +323,8 @@ fn build_determinism() {
     let _ = std::fs::remove_dir_all(&base);
 
     for (idx, prog) in [
-        "tests/drive/reactivity_and_ssr.12pm",
-        "examples/screenplay.12pm",
+        "tests/drive/reactivity_and_ssr.noon",
+        "examples/screenplay.noon",
     ]
     .iter()
     .enumerate()
@@ -400,11 +400,11 @@ fn live_http_server_smoke() {
     std::fs::create_dir_all(&base).unwrap();
     let db_path = base.join("app.db");
 
-    // Pick examples/screenplay.12pm once it exists, otherwise tests/drive/auth_and_policies.12pm.
-    let prog = if Path::new("examples/screenplay.12pm").exists() {
-        "examples/screenplay.12pm"
+    // Pick examples/screenplay.noon once it exists, otherwise tests/drive/auth_and_policies.noon.
+    let prog = if Path::new("examples/screenplay.noon").exists() {
+        "examples/screenplay.noon"
     } else {
-        "tests/drive/auth_and_policies.12pm"
+        "tests/drive/auth_and_policies.noon"
     };
 
     // Build DDL + schema_version first so we can seed SQLite cleanly.
@@ -867,8 +867,8 @@ view Home
 end
 "##;
 
-    let path_a = base.join("a.12pm");
-    let path_b = base.join("b.12pm");
+    let path_a = base.join("a.noon");
+    let path_b = base.join("b.noon");
     std::fs::write(&path_a, prog_a).unwrap();
     std::fs::write(&path_b, prog_b).unwrap();
 
@@ -940,7 +940,7 @@ view Feed
   end
 end
 "#;
-    let qpath = base.join("zero_arg_query.12pm");
+    let qpath = base.join("zero_arg_query.noon");
     std::fs::write(&qpath, query_prog).unwrap();
     let check_out = Command::new(noon_bin())
         .args(["check", qpath.to_str().unwrap()])
@@ -954,7 +954,7 @@ end
 
     // Spec 0003 style properties emit canonical CSS.
     let css_out = Command::new(noon_bin())
-        .args(["emit-css", "tests/drive/v03_cleanup.12pm"])
+        .args(["emit-css", "tests/drive/v03_cleanup.noon"])
         .output()
         .expect("emit-css v03_cleanup");
     assert!(
@@ -1109,10 +1109,10 @@ end
     // Toggling `stamped` must change schema_version.
     let prog_d = prog_a.replace("stamped updated_at: Instant", "updated_at: Instant");
 
-    let pa = base.join("a.12pm");
-    let pb = base.join("b.12pm");
-    let pc = base.join("c.12pm");
-    let pd = base.join("d.12pm");
+    let pa = base.join("a.noon");
+    let pb = base.join("b.noon");
+    let pc = base.join("c.noon");
+    let pd = base.join("d.noon");
     std::fs::write(&pa, prog_a).unwrap();
     std::fs::write(&pb, prog_b).unwrap();
     std::fs::write(&pc, &prog_c).unwrap();
@@ -1213,7 +1213,7 @@ fn v05_slice2_seed_cli_and_prod_guard() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let prog = "tests/drive/v05_seeding.12pm";
+    let prog = "tests/drive/v05_seeding.noon";
 
     // 1. `noon plan` includes sorted `seeds:` section.
     let plan_out = Command::new(noon_bin())
@@ -1377,7 +1377,7 @@ fn v05_slice3_migration_fold_and_create() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let app_path = base.join("app.12pm");
+    let app_path = base.join("app.noon");
     let mig_dir = base.join("migrations");
 
     let v1 = r#"
@@ -1434,7 +1434,7 @@ end
 "#;
     std::fs::write(&app_path, v1).unwrap();
 
-    // 1. `noon migrate create` scaffolds `0001_initial.12pm` cleanly and passes `noon check`.
+    // 1. `noon migrate create` scaffolds `0001_initial.noon` cleanly and passes `noon check`.
     let c1 = Command::new(noon_bin())
         .args([
             "migrate",
@@ -1456,7 +1456,7 @@ end
         c1_out.contains("\"version\":\"0001\"") && c1_out.contains("\"risk\":\"safe\""),
         "{c1_out}"
     );
-    let m1_src = std::fs::read_to_string(mig_dir.join("0001_initial.12pm")).unwrap();
+    let m1_src = std::fs::read_to_string(mig_dir.join("0001_initial.noon")).unwrap();
     assert!(
         !m1_src.contains("UiTone"),
         "UI-only enum must not appear in migration:\n{m1_src}"
@@ -1523,7 +1523,7 @@ end
         .output()
         .unwrap();
     assert!(!amb.status.success());
-    assert!(!mig_dir.join("0002_v2_evolve.12pm").exists());
+    assert!(!mig_dir.join("0002_v2_evolve.noon").exists());
 
     // With explicit `--rename`, `--map-variant`, `--fill`, `migrate create` succeeds!
     let c2 = Command::new(noon_bin())
@@ -1584,7 +1584,7 @@ end
     assert!(!narrow_refuse.status.success());
     assert!(String::from_utf8_lossy(&narrow_refuse.stderr).contains("using: |r|"));
 
-    let m3_path = mig_dir.join("0003_narrow_sub.12pm");
+    let m3_path = mig_dir.join("0003_narrow_sub.noon");
     std::fs::write(
         &m3_path,
         r##"migration 0003, name: "narrow_sub"
@@ -1614,17 +1614,17 @@ end
     let bad_dir = base.join("bad_migs");
     std::fs::create_dir_all(&bad_dir).unwrap();
     std::fs::copy(
-        mig_dir.join("0001_initial.12pm"),
-        bad_dir.join("0001_initial.12pm"),
+        mig_dir.join("0001_initial.noon"),
+        bad_dir.join("0001_initial.noon"),
     )
     .unwrap();
     std::fs::copy(
-        mig_dir.join("0002_v2_evolve.12pm"),
-        bad_dir.join("0002_v2_evolve.12pm"),
+        mig_dir.join("0002_v2_evolve.noon"),
+        bad_dir.join("0002_v2_evolve.noon"),
     )
     .unwrap();
     std::fs::write(
-        bad_dir.join("0003_bad_backfill.12pm"),
+        bad_dir.join("0003_bad_backfill.noon"),
         r#"migration 0003, name: "bad_backfill"
   alter_column Screenplay.subtitle: String, using: |r| case r.subtitle when Some(v) then v when None then "" end
   backfill
@@ -1670,7 +1670,7 @@ end
     let bad_hdr_dir = base.join("bad_hdr");
     std::fs::create_dir_all(&bad_hdr_dir).unwrap();
     std::fs::write(
-        bad_hdr_dir.join("0001_bad.12pm"),
+        bad_hdr_dir.join("0001_bad.noon"),
         "migration 1, name: \"bad\"\nend\n",
     )
     .unwrap();
@@ -1699,7 +1699,7 @@ fn v05_slice4_multi_version_migrations_and_drive() {
     let mig_dir = base.join("migrations");
     std::fs::create_dir_all(&mig_dir).unwrap();
 
-    let app_path = base.join("app.12pm");
+    let app_path = base.join("app.noon");
     std::fs::write(
         &app_path,
         r##"
@@ -1851,7 +1851,7 @@ end
 
     // 0001_initial: Board, Card(title, body: Option<String>, legacy_note, priority: Low|Med|High), Note, User.
     std::fs::write(
-        mig_dir.join("0001_initial.12pm"),
+        mig_dir.join("0001_initial.noon"),
         r##"
 migration 0001, name: "initial"
   create_enum Priority
@@ -1891,7 +1891,7 @@ end
     // 0002_evolve_schema: rename_table, rename_column, add_column (Option w/ & w/o fill, NOT NULL w/ fill, stamped),
     // alter_column Option<String> -> String, enum add/rename/drop with map_to, add_unique_index, drop_column, and backfill.
     std::fs::write(
-        mig_dir.join("0002_evolve_schema.12pm"),
+        mig_dir.join("0002_evolve_schema.noon"),
         r##"
 migration 0002, name: "evolve_schema"
   rename_table Board, to: Project
@@ -1922,7 +1922,7 @@ end
 
     // 0003_hash_passwords: sole-step Password.hash backfill hashing a placeholder password for existing users.
     std::fs::write(
-        mig_dir.join("0003_hash_passwords.12pm"),
+        mig_dir.join("0003_hash_passwords.noon"),
         r##"
 migration 0003, name: "hash_passwords"
   backfill
@@ -2371,8 +2371,8 @@ fn v05_slice4_drift_tamper_startup_and_baseline() {
     let mig_dir = base.join("migrations");
     std::fs::create_dir_all(&mig_dir).unwrap();
 
-    let app_v1 = base.join("app_v1.12pm");
-    let app_v2 = base.join("app_v2.12pm");
+    let app_v1 = base.join("app_v1.noon");
+    let app_v2 = base.join("app_v2.noon");
     std::fs::write(
         &app_v1,
         r#"
@@ -2427,7 +2427,7 @@ end
     )
     .unwrap();
 
-    let m1_path = mig_dir.join("0001_initial.12pm");
+    let m1_path = mig_dir.join("0001_initial.noon");
     let m1_src = r#"migration 0001, name: "initial"
   create_entity synced Item
     title: String
@@ -2436,7 +2436,7 @@ end
 "#;
     std::fs::write(&m1_path, m1_src).unwrap();
     std::fs::write(
-        mig_dir.join("0002_add_note.12pm"),
+        mig_dir.join("0002_add_note.noon"),
         r#"migration 0002, name: "add_note"
   add_column Item.note: Option<String>
 end
@@ -2464,7 +2464,7 @@ end
         String::from_utf8_lossy(&up.stderr)
     );
 
-    // 2. Checksum tampering: edit 0001_initial.12pm -> verify, migrate up, and noon run all fail!
+    // 2. Checksum tampering: edit 0001_initial.noon -> verify, migrate up, and noon run all fail!
     std::fs::write(&m1_path, format!("{m1_src}# tampered\n")).unwrap();
     for args in [
         vec![
@@ -2504,7 +2504,7 @@ end
             "expected checksum mismatch for {args:?}, got: {err}"
         );
     }
-    // Restore 0001_initial.12pm.
+    // Restore 0001_initial.noon.
     std::fs::write(&m1_path, m1_src).unwrap();
 
     // 3. Out-of-band structural drift: ALTER TABLE item ADD COLUMN rogue TEXT -> verify & noon run fail!
@@ -2580,7 +2580,7 @@ db.close();
     // Create a `direct`-mode DB using app_v1 (no migrations dir) via `noon run`, then stop it.
     let direct_dir = base.join("direct_only");
     std::fs::create_dir_all(&direct_dir).unwrap();
-    let direct_app = direct_dir.join("app.12pm");
+    let direct_app = direct_dir.join("app.noon");
     std::fs::copy(&app_v1, &direct_app).unwrap();
     let direct_db = base.join("direct.db");
 
@@ -2995,7 +2995,7 @@ end
     // 1. Single-file app
     let single_dir = base.join("single");
     std::fs::create_dir_all(&single_dir).unwrap();
-    let single_app = single_dir.join("app.12pm");
+    let single_app = single_dir.join("app.noon");
     let single_src = format!(
         "{routes_part}\n{views_part}\n{domain_part}\n{policies_part}\n{schema_part}\n{theme_part}\n{seeds_part}\n{consts_part}\n"
     );
@@ -3005,23 +3005,23 @@ end
     let multi_dir = base.join("multi");
     std::fs::create_dir_all(multi_dir.join("domain")).unwrap();
     std::fs::create_dir_all(multi_dir.join("views")).unwrap();
-    std::fs::write(multi_dir.join("domain/consts.12pm"), consts_part).unwrap();
+    std::fs::write(multi_dir.join("domain/consts.noon"), consts_part).unwrap();
     std::fs::write(
-        multi_dir.join("schema.12pm"),
+        multi_dir.join("schema.noon"),
         format!("require \"domain/consts\"\n{schema_part}"),
     )
     .unwrap();
-    std::fs::write(multi_dir.join("policies.12pm"), policies_part).unwrap();
-    std::fs::write(multi_dir.join("domain/logic.12pm"), domain_part).unwrap();
-    std::fs::write(multi_dir.join("views/theme.12pm"), theme_part).unwrap();
+    std::fs::write(multi_dir.join("policies.noon"), policies_part).unwrap();
+    std::fs::write(multi_dir.join("domain/logic.noon"), domain_part).unwrap();
+    std::fs::write(multi_dir.join("views/theme.noon"), theme_part).unwrap();
     std::fs::write(
-        multi_dir.join("views/pages.12pm"),
+        multi_dir.join("views/pages.noon"),
         format!("require \"theme\"\n{views_part}"),
     )
     .unwrap();
-    std::fs::write(multi_dir.join("seeds.12pm"), seeds_part).unwrap();
+    std::fs::write(multi_dir.join("seeds.noon"), seeds_part).unwrap();
 
-    let multi_app = multi_dir.join("app.12pm");
+    let multi_app = multi_dir.join("app.noon");
     std::fs::write(
         &multi_app,
         format!(
@@ -3031,7 +3031,7 @@ end
     .unwrap();
 
     // 3. Reordered require order in a second entry file
-    let multi_reordered = multi_dir.join("app_reordered.12pm");
+    let multi_reordered = multi_dir.join("app_reordered.noon");
     std::fs::write(
         &multi_reordered,
         format!(
@@ -3122,7 +3122,7 @@ end
     );
     assert!(
         plan_multi.contains(
-            "files: app.12pm, domain/consts.12pm, domain/logic.12pm, policies.12pm, schema.12pm, seeds.12pm, views/pages.12pm, views/theme.12pm\n"
+            "files: app.noon, domain/consts.noon, domain/logic.noon, policies.noon, schema.noon, seeds.noon, views/pages.noon, views/theme.noon\n"
         ),
         "expected canonical sorted files: header:\n{plan_multi}"
     );
@@ -3189,15 +3189,15 @@ quit
         "--name",
         "initial",
     ]);
-    assert!(mig_create_out.contains("0001_initial.12pm"));
-    let mig_0001 = std::fs::read_to_string(multi_dir.join("migrations/0001_initial.12pm")).unwrap();
+    assert!(mig_create_out.contains("0001_initial.noon"));
+    let mig_0001 = std::fs::read_to_string(multi_dir.join("migrations/0001_initial.noon")).unwrap();
     assert!(
         mig_0001.contains("status: Status = Status::Open"),
-        "expected default sliced from schema.12pm, got:\n{mig_0001}"
+        "expected default sliced from schema.noon, got:\n{mig_0001}"
     );
     assert!(
         mig_0001.contains("note: String = \"none\""),
-        "expected component default sliced from schema.12pm, got:\n{mig_0001}"
+        "expected component default sliced from schema.noon, got:\n{mig_0001}"
     );
     run_cmd(&["check", multi_app.to_str().unwrap()]);
 
@@ -3227,16 +3227,16 @@ fn v06_slice1_require_diagnostics() {
     // 1. Cycle detection with multi-hop notes
     let cyc = base.join("cycle");
     std::fs::create_dir_all(&cyc).unwrap();
-    std::fs::write(cyc.join("a.12pm"), "require \"b\"\nVAL_A = 1\n").unwrap();
-    std::fs::write(cyc.join("b.12pm"), "require \"a\"\nVAL_B = 2\n").unwrap();
-    let cyc_err = check_err(&cyc.join("a.12pm"));
+    std::fs::write(cyc.join("a.noon"), "require \"b\"\nVAL_A = 1\n").unwrap();
+    std::fs::write(cyc.join("b.noon"), "require \"a\"\nVAL_B = 2\n").unwrap();
+    let cyc_err = check_err(&cyc.join("a.noon"));
     assert!(
         cyc_err.contains("circular `require`") && cyc_err.contains("requires"),
         "expected cycle diagnostic with notes:\n{cyc_err}"
     );
 
     // 2. Self-require
-    let self_f = cyc.join("self.12pm");
+    let self_f = cyc.join("self.noon");
     std::fs::write(&self_f, "require \"self\"\nVAL_X = 1\n").unwrap();
     let self_err = check_err(&self_f);
     assert!(
@@ -3247,29 +3247,29 @@ fn v06_slice1_require_diagnostics() {
     // 3. Duplicate require in same file
     let dup_dir = base.join("dup");
     std::fs::create_dir_all(&dup_dir).unwrap();
-    std::fs::write(dup_dir.join("common.12pm"), "VAL_C = 1\n").unwrap();
+    std::fs::write(dup_dir.join("common.noon"), "VAL_C = 1\n").unwrap();
     std::fs::write(
-        dup_dir.join("app.12pm"),
+        dup_dir.join("app.noon"),
         "require \"common\"\nrequire \"common\"\nVAL_D = 2\n",
     )
     .unwrap();
-    let dup_err = check_err(&dup_dir.join("app.12pm"));
+    let dup_err = check_err(&dup_dir.join("app.noon"));
     assert!(
         dup_err.contains("duplicate `require \"common\"`")
             && dup_err.contains("first required here"),
         "expected duplicate require error:\n{dup_err}"
     );
 
-    // 4. Path validation errors (.12pm suffix, .., ., absolute, backslash, Windows reserved name)
+    // 4. Path validation errors (.noon suffix, .., ., absolute, backslash, Windows reserved name)
     let path_dir = base.join("paths");
     std::fs::create_dir_all(&path_dir).unwrap();
     for (name, req_lit, expected) in [
-        ("ext.12pm", "schema.12pm", "omit `.12pm`"),
-        ("parent.12pm", "../escape", "cannot contain `..`"),
-        ("dot.12pm", "./schema", "cannot contain `.`"),
-        ("abs.12pm", "/etc/passwd", "must be relative"),
-        ("bs.12pm", "a\\\\b", "must use `/`"),
-        ("win.12pm", "CON", "reserved device name"),
+        ("ext.noon", "schema.noon", "omit `.noon`"),
+        ("parent.noon", "../escape", "cannot contain `..`"),
+        ("dot.noon", "./schema", "cannot contain `.`"),
+        ("abs.noon", "/etc/passwd", "must be relative"),
+        ("bs.noon", "a\\\\b", "must use `/`"),
+        ("win.noon", "CON", "reserved device name"),
     ] {
         let f = path_dir.join(name);
         std::fs::write(&f, format!("require \"{req_lit}\"\nVAL_X = 1\n")).unwrap();
@@ -3283,24 +3283,24 @@ fn v06_slice1_require_diagnostics() {
     // 5. Case mismatch on disk
     let case_dir = base.join("case_check");
     std::fs::create_dir_all(&case_dir).unwrap();
-    std::fs::write(case_dir.join("Schema.12pm"), "VAL_X = 1\n").unwrap();
-    std::fs::write(case_dir.join("app.12pm"), "require \"schema\"\nVAL_Y = 2\n").unwrap();
-    let case_err = check_err(&case_dir.join("app.12pm"));
+    std::fs::write(case_dir.join("Schema.noon"), "VAL_X = 1\n").unwrap();
+    std::fs::write(case_dir.join("app.noon"), "require \"schema\"\nVAL_Y = 2\n").unwrap();
+    let case_err = check_err(&case_dir.join("app.noon"));
     assert!(
-        case_err.contains("does not match on-disk casing") && case_err.contains("Schema.12pm"),
+        case_err.contains("does not match on-disk casing") && case_err.contains("Schema.noon"),
         "expected disk-case error:\n{case_err}"
     );
 
     // 6. Symlink escaping program_dir
     #[cfg(unix)]
     {
-        let outer = base.join("outer.12pm");
+        let outer = base.join("outer.noon");
         std::fs::write(&outer, "SECRET = 1\n").unwrap();
         let sym_dir = base.join("sym_app");
         std::fs::create_dir_all(&sym_dir).unwrap();
-        std::os::unix::fs::symlink(&outer, sym_dir.join("link.12pm")).unwrap();
-        std::fs::write(sym_dir.join("app.12pm"), "require \"link\"\nVAL_Y = 2\n").unwrap();
-        let sym_err = check_err(&sym_dir.join("app.12pm"));
+        std::os::unix::fs::symlink(&outer, sym_dir.join("link.noon")).unwrap();
+        std::fs::write(sym_dir.join("app.noon"), "require \"link\"\nVAL_Y = 2\n").unwrap();
+        let sym_err = check_err(&sym_dir.join("app.noon"));
         assert!(
             sym_err.contains("escapes the application directory"),
             "expected symlink escape error:\n{sym_err}"
@@ -3311,16 +3311,16 @@ fn v06_slice1_require_diagnostics() {
     let mig_dir = base.join("mig_req");
     std::fs::create_dir_all(mig_dir.join("migrations")).unwrap();
     std::fs::write(
-        mig_dir.join("migrations/0001_init.12pm"),
+        mig_dir.join("migrations/0001_init.noon"),
         "migration 0001, name: \"init\"\nend\n",
     )
     .unwrap();
     std::fs::write(
-        mig_dir.join("app.12pm"),
+        mig_dir.join("app.noon"),
         "require \"migrations/0001_init\"\nVAL_X = 1\n",
     )
     .unwrap();
-    let mig_err = check_err(&mig_dir.join("app.12pm"));
+    let mig_err = check_err(&mig_dir.join("app.noon"));
     assert!(
         mig_err.contains("migrations are loaded automatically"),
         "expected migration require rejection:\n{mig_err}"
@@ -3330,16 +3330,16 @@ fn v06_slice1_require_diagnostics() {
     let mig_req_in = base.join("mig_req_in");
     std::fs::create_dir_all(mig_req_in.join("migrations")).unwrap();
     std::fs::write(
-        mig_req_in.join("app.12pm"),
+        mig_req_in.join("app.noon"),
         "synced entity Item\n  title: String\nend\npolicy Item\n  allow Action::Read, for: Public\nend\n",
     )
     .unwrap();
     std::fs::write(
-        mig_req_in.join("migrations/0001_init.12pm"),
+        mig_req_in.join("migrations/0001_init.noon"),
         "require \"../app\"\nmigration 0001, name: \"init\"\n  create_entity synced Item\n    title: String\n  end\nend\n",
     )
     .unwrap();
-    let mig_in_err = check_err(&mig_req_in.join("app.12pm"));
+    let mig_in_err = check_err(&mig_req_in.join("app.noon"));
     assert!(
         mig_in_err.contains("`require` is not allowed inside migration files"),
         "expected migration-file require error:\n{mig_in_err}"
@@ -3349,12 +3349,12 @@ fn v06_slice1_require_diagnostics() {
     let bad_mig = base.join("bad_mig");
     std::fs::create_dir_all(&bad_mig).unwrap();
     std::fs::write(
-        bad_mig.join("extra.12pm"),
+        bad_mig.join("extra.noon"),
         "migration 0001, name: \"bad\"\nend\n",
     )
     .unwrap();
-    std::fs::write(bad_mig.join("app.12pm"), "require \"extra\"\nVAL_X = 1\n").unwrap();
-    let bad_mig_err = check_err(&bad_mig.join("app.12pm"));
+    std::fs::write(bad_mig.join("app.noon"), "require \"extra\"\nVAL_X = 1\n").unwrap();
+    let bad_mig_err = check_err(&bad_mig.join("app.noon"));
     assert!(
         bad_mig_err.contains("migrations are loaded automatically"),
         "expected misplaced migration error:\n{bad_mig_err}"
@@ -3363,8 +3363,8 @@ fn v06_slice1_require_diagnostics() {
     // 8. Directory argument hint
     let dir_err = check_err(&dup_dir);
     assert!(
-        dir_err.contains("is a directory") && dir_err.contains("app.12pm"),
-        "expected directory hint suggesting app.12pm:\n{dir_err}"
+        dir_err.contains("is a directory") && dir_err.contains("app.noon"),
+        "expected directory hint suggesting app.noon:\n{dir_err}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -3376,7 +3376,7 @@ fn v06_slice2_pushdown_count_and_offset() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let app_path = base.join("app.12pm");
+    let app_path = base.join("app.noon");
     std::fs::write(
         &app_path,
         r##"
@@ -3777,7 +3777,7 @@ fn v06_slice3_map_group_by_sort_by_and_fk_id() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    let app_path = base.join("app.12pm");
+    let app_path = base.join("app.noon");
     std::fs::write(
         &app_path,
         r##"
@@ -4308,7 +4308,7 @@ view Home
 end
 "##;
 
-    let app_path = base.join("app.12pm");
+    let app_path = base.join("app.noon");
     std::fs::write(&app_path, app_src).unwrap();
     run_cmd(&["check", app_path.to_str().unwrap()]);
 
@@ -4372,25 +4372,25 @@ quit
     std::fs::create_dir_all(&split_a).unwrap();
     std::fs::create_dir_all(&split_b).unwrap();
     std::fs::write(
-        split_a.join("re_z.12pm"),
+        split_a.join("re_z.noon"),
         "RE_Z = Regex.compile(\"z+\", ignore_case: true)\n",
     )
     .unwrap();
-    std::fs::write(split_a.join("re_a.12pm"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
+    std::fs::write(split_a.join("re_a.noon"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
     std::fs::write(
-        split_a.join("app.12pm"),
+        split_a.join("app.noon"),
         "require \"re_z\"\nrequire \"re_a\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
     )
     .unwrap();
 
     std::fs::write(
-        split_b.join("re_z.12pm"),
+        split_b.join("re_z.noon"),
         "RE_Z = Regex.compile(\"z+\", ignore_case: true)\n",
     )
     .unwrap();
-    std::fs::write(split_b.join("re_a.12pm"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
+    std::fs::write(split_b.join("re_a.noon"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
     std::fs::write(
-        split_b.join("app.12pm"),
+        split_b.join("app.noon"),
         "require \"re_a\"\nrequire \"re_z\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
     )
     .unwrap();
@@ -4399,13 +4399,13 @@ quit
     let dist_b = base.join("dist_b");
     run_cmd(&[
         "build",
-        split_a.join("app.12pm").to_str().unwrap(),
+        split_a.join("app.noon").to_str().unwrap(),
         "-o",
         dist_a.to_str().unwrap(),
     ]);
     run_cmd(&[
         "build",
-        split_b.join("app.12pm").to_str().unwrap(),
+        split_b.join("app.noon").to_str().unwrap(),
         "-o",
         dist_b.to_str().unwrap(),
     ]);
@@ -4442,7 +4442,7 @@ fn v07_slice1_derive_order_bundle() {
     let out = Command::new(noon_bin())
         .args([
             "build",
-            "examples/screenplay.12pm",
+            "examples/screenplay.noon",
             "-o",
             base.to_str().unwrap(),
         ])
@@ -4475,8 +4475,8 @@ fn v07_slice1_derive_order_bundle() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Paths of a migration-guard project: `app_v1.12pm` with only `0001` (in `mig_v1/`), and
-/// `app.12pm` with `0002_add_ratio` adding `Item.ratio` via `fill:` (in `migrations/`).
+/// Paths of a migration-guard project: `app_v1.noon` with only `0001` (in `mig_v1/`), and
+/// `app.noon` with `0002_add_ratio` adding `Item.ratio` via `fill:` (in `migrations/`).
 struct GuardProject {
     app_v1: PathBuf,
     app: PathBuf,
@@ -4519,8 +4519,8 @@ end
 "#
         )
     };
-    let app_v1 = dir.join("app_v1.12pm");
-    let app = dir.join("app.12pm");
+    let app_v1 = dir.join("app_v1.noon");
+    let app = dir.join("app.noon");
     std::fs::write(&app_v1, app_src("")).unwrap();
     std::fs::write(&app, app_src(&format!("  ratio: {ratio_ty}\n"))).unwrap();
     let m1 = r#"migration 0001, name: "initial"
@@ -4532,10 +4532,10 @@ end
   end
 end
 "#;
-    std::fs::write(mig_v1.join("0001_initial.12pm"), m1).unwrap();
-    std::fs::write(mig.join("0001_initial.12pm"), m1).unwrap();
+    std::fs::write(mig_v1.join("0001_initial.noon"), m1).unwrap();
+    std::fs::write(mig.join("0001_initial.noon"), m1).unwrap();
     std::fs::write(
-        mig.join("0002_add_ratio.12pm"),
+        mig.join("0002_add_ratio.noon"),
         format!(
             "migration 0002, name: \"add_ratio\"\n  add_column Item.ratio: {ratio_ty}, fill: |row| {fill}\nend\n"
         ),
@@ -4809,14 +4809,14 @@ db.close();
     let _ = std::fs::remove_dir_all(&base);
 }
 
-/// Builds `examples/screenplay.12pm` into a fresh temporary directory.
+/// Builds `examples/screenplay.noon` into a fresh temporary directory.
 fn build_screenplay_bundle(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("noon_{tag}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let out = Command::new(noon_bin())
         .args([
             "build",
-            "examples/screenplay.12pm",
+            "examples/screenplay.noon",
             "-o",
             dir.to_str().unwrap(),
         ])
@@ -5275,12 +5275,12 @@ fn v07_case_table_emission() {
     let read = |dir: &Path, file: &str| std::fs::read_to_string(dir.join(file)).unwrap();
 
     let screenplay = base.join("screenplay");
-    build("examples/screenplay.12pm", &screenplay);
+    build("examples/screenplay.noon", &screenplay);
     assert!(read(&screenplay, "server.mjs").contains("const __NOON_CASE = new NoonCaseTable("));
     assert!(!read(&screenplay, "client.mjs").contains("__NOON_CASE"));
 
     let plain = base.join("plain");
-    build("tests/drive/v06_def_component_reads.12pm", &plain);
+    build("tests/drive/v06_def_component_reads.noon", &plain);
     for file in ["server.mjs", "client.mjs"] {
         assert!(!read(&plain, file).contains("__NOON_CASE"), "{file}");
     }
@@ -5288,7 +5288,7 @@ fn v07_case_table_emission() {
     // `lowered` and `uppered` fold to string literals, so only the server's
     // `Relabel` mutation calls `.to_upper` at run time.
     let both = base.join("both");
-    build("tests/drive/v07_case_and_trim.12pm", &both);
+    build("tests/drive/v07_case_and_trim.noon", &both);
     for (file, tables) in [("server.mjs", 1), ("client.mjs", 0)] {
         let text = read(&both, file);
         assert_eq!(
@@ -5989,7 +5989,7 @@ fn v07_number_text_literals() {
     let out = Command::new(noon_bin())
         .args([
             "build",
-            "tests/drive/v07_number_text.12pm",
+            "tests/drive/v07_number_text.noon",
             "-o",
             dir.to_str().unwrap(),
         ])
@@ -6018,7 +6018,7 @@ fn v07_number_text_literals() {
 #[test]
 fn v07_no_emit_harness_command() {
     let out = Command::new(noon_bin())
-        .args(["emit-harness", "examples/screenplay.12pm"])
+        .args(["emit-harness", "examples/screenplay.noon"])
         .output()
         .expect("run noon");
     assert_eq!(out.status.code(), Some(2));
@@ -6151,9 +6151,9 @@ end
         )
     };
     // No program calls `.to_lower` or `.to_upper`, so any case table comes from the migrations.
-    let app_v1 = base.join("app_v1.12pm");
-    let app = base.join("app.12pm");
-    let app_trim = base.join("app_trim.12pm");
+    let app_v1 = base.join("app_v1.noon");
+    let app = base.join("app.noon");
+    let app_trim = base.join("app_trim.noon");
     std::fs::write(
         &app_v1,
         app_src("  nick: Option<String>\n", "    P(\"ok\")\n"),
@@ -6177,7 +6177,7 @@ end
 end
 "#;
     for d in [&mig_v1, &mig, &mig_trim] {
-        std::fs::write(d.join("0001_initial.12pm"), m1).unwrap();
+        std::fs::write(d.join("0001_initial.noon"), m1).unwrap();
     }
     let m2 = |lo: &str, up: &str, tr: &str, nick: &str| {
         format!(
@@ -6185,7 +6185,7 @@ end
         )
     };
     std::fs::write(
-        mig.join("0002_case.12pm"),
+        mig.join("0002_case.noon"),
         m2(
             "row.name.to_lower",
             "row.name.to_upper",
@@ -6195,7 +6195,7 @@ end
     )
     .unwrap();
     std::fs::write(
-        mig_trim.join("0002_case.12pm"),
+        mig_trim.join("0002_case.noon"),
         m2("row.name", "row.name", "row.name.trim", "v.trim"),
     )
     .unwrap();
@@ -6513,7 +6513,7 @@ fn v07_ownership_copies() {
     let dir = std::env::temp_dir().join(format!("noon_v07_ownership_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("ownership.12pm");
+    let src = dir.join("ownership.noon");
     std::fs::write(&src, OWNERSHIP_PROGRAM).unwrap();
     let bundle = dir.join("dist");
     let out = Command::new(noon_bin())
@@ -6634,7 +6634,7 @@ fn v07_sort_elision() {
     let dir = std::env::temp_dir().join(format!("noon_v07_sort_elision_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("elision.12pm");
+    let src = dir.join("elision.noon");
     std::fs::write(&src, SORT_ELISION_PROGRAM).unwrap();
     let bundle = dir.join("dist");
     let out = Command::new(noon_bin())
@@ -6867,7 +6867,7 @@ fn v07_policy_join_one_statement() {
     let out = Command::new(noon_bin())
         .args([
             "build",
-            "tests/drive/v07_policy_join.12pm",
+            "tests/drive/v07_policy_join.noon",
             "-o",
             bundle.to_str().unwrap(),
         ])
@@ -6957,15 +6957,15 @@ fn v07_prepared_after_intermediate_migration() {
     let _ = std::fs::remove_dir_all(&dir);
     let mig = dir.join("migrations");
     std::fs::create_dir_all(&mig).unwrap();
-    let src = dir.join("app.12pm");
+    let src = dir.join("app.noon");
     std::fs::write(&src, PREPARED_MIGRATIONS_PROGRAM).unwrap();
     std::fs::write(
-        mig.join("0001_initial.12pm"),
+        mig.join("0001_initial.noon"),
         "migration 0001, name: \"initial\"\n  create_entity synced Note\n    title: String\n  end\nend\n",
     )
     .unwrap();
     std::fs::write(
-        mig.join("0002_add_tag.12pm"),
+        mig.join("0002_add_tag.noon"),
         "migration 0002, name: \"add_tag\"\n  add_column Note.tag: String, fill: |row| \"new\"\nend\n",
     )
     .unwrap();
@@ -7029,7 +7029,7 @@ fn v07_no_oracle_in_cli() {
     let out = Command::new(noon_bin())
         .args([
             "drive",
-            "examples/screenplay.12pm",
+            "examples/screenplay.noon",
             "examples/screenplay.drive",
             "--oracle",
         ])
@@ -7059,7 +7059,7 @@ fn v07_no_oracle_in_cli() {
 #[test]
 fn v07_plan_statements() {
     let out = Command::new(noon_bin())
-        .args(["plan", "tests/drive/v07_cascade.12pm"])
+        .args(["plan", "tests/drive/v07_cascade.noon"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -7072,7 +7072,7 @@ fn v07_plan_statements() {
     }
 
     let out = Command::new(noon_bin())
-        .args(["plan", "examples/screenplay.12pm"])
+        .args(["plan", "examples/screenplay.noon"])
         .output()
         .unwrap();
     assert!(out.status.success());
@@ -7102,7 +7102,7 @@ action alice Logout {}\nstats alice\n";
     let out = Command::new(noon_bin())
         .args([
             "drive",
-            "examples/screenplay.12pm",
+            "examples/screenplay.noon",
             script_path.to_str().unwrap(),
         ])
         .output()
@@ -7565,7 +7565,7 @@ assert requests home == 1
 reply home
 "#;
     let mut child = Command::new(noon_bin())
-        .args(["drive", "examples/screenplay.12pm", "-"])
+        .args(["drive", "examples/screenplay.noon", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -7871,7 +7871,7 @@ assert.ok(fixed.doc.domOps > 0);
 #[test]
 fn v07_noon_run_leaves_no_orphan_server() {
     let mut child = Command::new(noon_bin())
-        .args(["run", "examples/screenplay.12pm", "--port", "0"])
+        .args(["run", "examples/screenplay.noon", "--port", "0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7914,4 +7914,123 @@ fn v07_noon_run_leaves_no_orphan_server() {
         );
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// `require "rel/path"` resolves to `rel/path.noon`, a path written with `.noon`
+/// is rejected with the loader's hint, and no other extension is tried.
+#[test]
+fn v08_require_resolves_noon() {
+    let base = std::env::temp_dir().join(format!("noon_v08_require_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("lib")).unwrap();
+    std::fs::write(base.join("lib/auth.noon"), "AUTH_LIMIT = 3\n").unwrap();
+    std::fs::write(base.join("lib/old.txt"), "OLD_LIMIT = 4\n").unwrap();
+
+    let check = |file: &str| {
+        Command::new(noon_bin())
+            .args(["check", file])
+            .current_dir(&base)
+            .output()
+            .expect("run noon check")
+    };
+
+    std::fs::write(
+        base.join("app.noon"),
+        "require \"lib/auth\"\nAPP_LIMIT = AUTH_LIMIT + 1\n",
+    )
+    .unwrap();
+    let ok = check("app.noon");
+    assert!(
+        ok.status.success(),
+        "expected `require \"lib/auth\"` to resolve to lib/auth.noon:\n{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+
+    std::fs::write(
+        base.join("ext.noon"),
+        "require \"lib/auth.noon\"\nAPP_LIMIT = 1\n",
+    )
+    .unwrap();
+    let ext = check("ext.noon");
+    assert!(!ext.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ext.stderr),
+        concat!(
+            "error: omit `.noon` from `require` path\n",
+            " --> ext.noon:1:9\n",
+            "  |\n",
+            "1 | require \"lib/auth.noon\"\n",
+            "  |         ^^^^^^^^^^^^^^^ write `require \"lib/auth\"`\n",
+        )
+    );
+
+    std::fs::write(
+        base.join("old.noon"),
+        "require \"lib/old\"\nAPP_LIMIT = 1\n",
+    )
+    .unwrap();
+    let old = check("old.noon");
+    assert!(!old.status.success());
+    let old_err = String::from_utf8_lossy(&old.stderr);
+    assert!(
+        old_err.starts_with("error: cannot find required file `lib/old.noon`\n"),
+        "expected only `lib/old.noon` to be looked up:\n{old_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// `noon migrate create` writes `migrations/0001_<name>.noon`, and `noon check`
+/// folds it from the migrations directory.
+#[test]
+fn v08_migrate_create_writes_noon() {
+    let base = std::env::temp_dir().join(format!("noon_v08_migrate_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(
+        base.join("app.noon"),
+        "synced entity Item\n  title: String\nend\n\npolicy Item\n  allow Action::Read, for: Public\nend\n",
+    )
+    .unwrap();
+
+    let out = Command::new(noon_bin())
+        .args(["migrate", "create", "app.noon", "--name", "initial"])
+        .current_dir(&base)
+        .output()
+        .expect("run noon migrate create");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "noon migrate create failed:\n{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("migrations/0001_initial.noon"),
+        "expected the new file name in:\n{stdout}"
+    );
+
+    let mut names: Vec<String> = std::fs::read_dir(base.join("migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["0001_initial.noon"]);
+    let migration = std::fs::read_to_string(base.join("migrations/0001_initial.noon")).unwrap();
+    assert!(
+        migration.starts_with("migration 0001, name: \"initial\"\n"),
+        "unexpected migration text:\n{migration}"
+    );
+
+    let check = Command::new(noon_bin())
+        .args(["check", "app.noon"])
+        .current_dir(&base)
+        .output()
+        .expect("run noon check");
+    assert!(
+        check.status.success(),
+        "noon check with the created migration failed:\n{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }

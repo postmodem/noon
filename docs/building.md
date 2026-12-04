@@ -39,23 +39,23 @@ develop`:
 
 ```sh
 # Check types, policies, styles, and HTML5 nesting
-nix run . -- check examples/screenplay.12pm
+nix run . -- check examples/screenplay.noon
 
 # Inspect statement counts, policy SQL, slices, wire columns, and CSS budget
-nix run . -- plan examples/screenplay.12pm
+nix run . -- plan examples/screenplay.noon
 
 # Emit SQLite DDL + route queries or atomic CSS
-nix run . -- emit-sql examples/screenplay.12pm
-nix run . -- emit-css examples/screenplay.12pm
+nix run . -- emit-sql examples/screenplay.noon
+nix run . -- emit-css examples/screenplay.noon
 
 # Build an ESM bundle into ./dist
-nix run . -- build examples/screenplay.12pm -o dist
+nix run . -- build examples/screenplay.noon -o dist
 
 # Run a local HTTP server (pass --port 0 for an ephemeral port)
-nix run . -- run examples/screenplay.12pm --port 3000 --db app.db
+nix run . -- run examples/screenplay.noon --port 3000 --db app.db
 
 # Run deterministic multi-client simulation
-nix run . -- drive examples/screenplay.12pm examples/screenplay.drive
+nix run . -- drive examples/screenplay.noon examples/screenplay.drive
 ```
 
 `noon build` writes:
@@ -87,7 +87,7 @@ nix develop -c node bench/run.mjs
 
 `bench/run.mjs` uses only Node built-ins. It runs `cargo build --release` and
 uses `target/release/noon` (or the binary named by `NOON_BIN`), builds
-`examples/screenplay.12pm` into a temporary directory, initializes a database
+`examples/screenplay.noon` into a temporary directory, initializes a database
 there through the bundle's own startup, and fills it with direct SQL from a
 fixed seed: 1,000 users, 2,000 screenplays with two memberships each, 3,000
 blocks in one screenplay owned by `alice@example.com`, and a session row per

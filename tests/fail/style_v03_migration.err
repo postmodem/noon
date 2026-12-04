@@ -1,113 +1,113 @@
 error: cannot redeclare built-in name `FontSize`
- --> tests/fail/style_v03_migration.12pm:1:6
+ --> tests/fail/style_v03_migration.noon:1:6
   |
 1 | enum FontSize
   |      ^^^^^^^^ choose a different `PascalCase` name
 
 error: `Color.transparent` is not supported
- --> tests/fail/style_v03_migration.12pm:7:8
+ --> tests/fail/style_v03_migration.noon:7:8
   |
 7 |     a: Color.transparent
   |        ^^^^^^^^^^^^^^^^^ `Color::Transparent` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex("#rrggbb")`
 
 error: `Color.inherit` is not supported
- --> tests/fail/style_v03_migration.12pm:8:8
+ --> tests/fail/style_v03_migration.noon:8:8
   |
 8 |     b: Color.inherit
   |        ^^^^^^^^^^^^^ `Color::Inherit` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex("#rrggbb")`
 
 error: `Color::Inherit` is not valid in a `theme` `color` section
- --> tests/fail/style_v03_migration.12pm:9:8
+ --> tests/fail/style_v03_migration.noon:9:8
   |
 9 |     c: Color::Inherit
   |        ^^^^^^^^^^^^^^ use `Color(r, g, b)` or `Color.hex("#rrggbb")` in `theme`
 
 error: `Color.transparent` is not supported
-  --> tests/fail/style_v03_migration.12pm:14:7
+  --> tests/fail/style_v03_migration.noon:14:7
    |
 14 |   bg: Color.transparent
    |       ^^^^^^^^^^^^^^^^^ use `Color::Transparent` instead
 
 error: `Color.inherit` is not supported
-  --> tests/fail/style_v03_migration.12pm:15:8
+  --> tests/fail/style_v03_migration.noon:15:8
    |
 15 |   ink: Color.inherit
    |        ^^^^^^^^^^^^^ use `Color::Inherit` instead
 
 error: unknown `Color` variant `Color::Foo`
-  --> tests/fail/style_v03_migration.12pm:16:34
+  --> tests/fail/style_v03_migration.noon:16:34
    |
 16 |   border_top: (1px, Line::Solid, Color::Foo)
    |                                  ^^^^^^^^^^ use `Color::Transparent` or `Color::Inherit`
 
 error: empty `()` is not allowed on unit variant `Color::Transparent`
-  --> tests/fail/style_v03_migration.12pm:17:55
+  --> tests/fail/style_v03_migration.noon:17:55
    |
 17 |   border_bottom: (1px, Line::Solid, Color::Transparent())
    |                                                       ^^ write `Color::Transparent` without `()`
 
 error: `align_text` is not supported
-  --> tests/fail/style_v03_migration.12pm:18:3
+  --> tests/fail/style_v03_migration.noon:18:3
    |
 18 |   align_text: TextAlign::Center
    |   ^^^^^^^^^^ use `text_align` instead
 
 error: `size` is not supported
-  --> tests/fail/style_v03_migration.12pm:19:3
+  --> tests/fail/style_v03_migration.noon:19:3
    |
 19 |   size: 14px
    |   ^^^^ use `font_size` instead
 
 error: bare `inherit` is not supported
-  --> tests/fail/style_v03_migration.12pm:20:14
+  --> tests/fail/style_v03_migration.noon:20:14
    |
 20 |   font_size: inherit
    |              ^^^^^^^ use `FontSize::Inherit` instead
 
 error: `size` is not supported
-  --> tests/fail/style_v03_migration.12pm:24:3
+  --> tests/fail/style_v03_migration.noon:24:3
    |
 24 |   size: Size::Inherit
    |   ^^^^ use `font_size` instead
 
 error: `Size::Inherit` is not supported
-  --> tests/fail/style_v03_migration.12pm:24:9
+  --> tests/fail/style_v03_migration.noon:24:9
    |
 24 |   size: Size::Inherit
    |         ^^^^^^^^^^^^^ use `FontSize::Inherit` on `font_size:` instead
 
 error: `Size::Inherit` is not supported
-  --> tests/fail/style_v03_migration.12pm:25:14
+  --> tests/fail/style_v03_migration.noon:25:14
    |
 25 |   font_size: Size::Inherit
    |              ^^^^^^^^^^^^^ use `FontSize::Inherit` on `font_size:` instead
 
 error: `Color` values are only valid in `theme`, `style`, and view color props
-  --> tests/fail/style_v03_migration.12pm:29:8
+  --> tests/fail/style_v03_migration.noon:29:8
    |
 29 |   _c = Color::Transparent
    |        ^^^^^^^^^^^^^^^^^^
 
 error: `align_text` is not supported
-  --> tests/fail/style_v03_migration.12pm:34:11
+  --> tests/fail/style_v03_migration.noon:34:11
    |
 34 |   P("hi", align_text: TextAlign::Right, size: 12px)
    |           ^^^^^^^^^^ use `text_align` instead
 
 error: `size` is not supported
-  --> tests/fail/style_v03_migration.12pm:34:41
+  --> tests/fail/style_v03_migration.noon:34:41
    |
 34 |   P("hi", align_text: TextAlign::Right, size: 12px)
    |                                         ^^^^ use `font_size` instead
 
 error: invalid `font_size` value
-  --> tests/fail/style_v03_migration.12pm:35:22
+  --> tests/fail/style_v03_migration.noon:35:22
    |
 35 |   P("lo", font_size: Size::Fill, width: FontSize::Inherit)
    |                      ^^^^^^^^^^ use a dimension literal such as `14px` or `FontSize::Inherit`
 
 error: invalid `width` value
-  --> tests/fail/style_v03_migration.12pm:35:41
+  --> tests/fail/style_v03_migration.noon:35:41
    |
 35 |   P("lo", font_size: Size::Fill, width: FontSize::Inherit)
    |                                         ^^^^^^^^^^^^^^^^^ use `Size::Fill`, `Size::Hug`, or a dimension literal

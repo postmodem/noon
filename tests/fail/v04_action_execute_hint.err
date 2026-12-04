@@ -1,5 +1,5 @@
 error: `Action::Execute` is not supported
- --> tests/fail/v04_action_execute_hint.12pm:6:9
+ --> tests/fail/v04_action_execute_hint.noon:6:9
   |
 6 |   allow Action::Execute, for: Public
   |         ^^^^^^^^^^^^^^^ use `Action::Call` on a `server action` policy instead

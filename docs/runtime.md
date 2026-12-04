@@ -1,6 +1,6 @@
 # Noon Runtime Architecture
 
-Noon compiles a `.12pm` program into a self-contained ESM bundle running on
+Noon compiles a `.noon` program into a self-contained ESM bundle running on
 Node 22.16+ (using built-in `node:sqlite`, `node:http`, and `node:crypto` with
 zero npm packages) and modern browsers.
 

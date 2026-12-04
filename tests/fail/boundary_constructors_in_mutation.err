@@ -1,11 +1,11 @@
 error: `Id.new` is only allowed inside client view event handlers
-  --> tests/fail/boundary_constructors_in_mutation.12pm:11:22
+  --> tests/fail/boundary_constructors_in_mutation.noon:11:22
    |
 11 |   new_id: Id<Note> = Id.new
    |                      ^^^^^^ pass an explicit `Id<T>` argument into the mutation or function
 
 error: `Instant.now` is only allowed inside client view event handlers
-  --> tests/fail/boundary_constructors_in_mutation.12pm:12:50
+  --> tests/fail/boundary_constructors_in_mutation.noon:12:50
    |
 12 |   spawn Note(id: new_id, body: body, created_at: Instant.now)
    |                                                  ^^^^^^^^^^^ pass an explicit `Instant` argument or use a `stamped` column

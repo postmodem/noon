@@ -1,4 +1,4 @@
-//! Hand-written recursive-descent parser for Noon (`.12pm`).
+//! Hand-written recursive-descent parser for Noon (`.noon`).
 
 use crate::ast::*;
 use crate::diag::Diagnostic;
@@ -431,7 +431,7 @@ impl<'a> Parser<'a> {
                         "migrations are loaded automatically from `migrations/`; do not `require` them",
                         span,
                     )
-                    .label("place migration files in `migrations/NNNN_name.12pm`"));
+                    .label("place migration files in `migrations/NNNN_name.noon`"));
                 }
                 _ => {
                     return Err(self.unexpected("expected a top-level declaration"));

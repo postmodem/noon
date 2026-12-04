@@ -1,17 +1,17 @@
 error: `Password.hash` is only allowed inside `server action` or dev/test `seed`
-  --> tests/fail/v04_crypto_rules.12pm:26:3
+  --> tests/fail/v04_crypto_rules.noon:26:3
    |
 26 |   Password.hash(pw)
    |   ^^^^^^^^^^^^^^^^^ move password and session operations into a `server action`
 
 error: `Password` calls cannot appear after database or session writes in a `server action`
- --> tests/fail/v04_crypto_rules.12pm:7:3
+ --> tests/fail/v04_crypto_rules.noon:7:3
   |
 7 |   Password.hash(pw)
   |   ^^^^^^^^^^^^^^^^^ compute `Password.hash` or `Password.verify` before writing to the database or session
 
 error: `Password` calls cannot appear after database or session writes in a `server action`
-  --> tests/fail/v04_crypto_rules.12pm:16:10
+  --> tests/fail/v04_crypto_rules.noon:16:10
    |
 16 |     _h = Password.hash(pw)
    |          ^^^^^^^^^^^^^^^^^ compute `Password.hash` or `Password.verify` before writing to the database or session

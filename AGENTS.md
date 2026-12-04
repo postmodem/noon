@@ -1,6 +1,6 @@
 # Noon
 
-A compiled full-stack web language (`.12pm` source files). The compiler is
+A compiled full-stack web language (`.noon` source files). The compiler is
 written in Rust with no crates and emits Node ESM, SQLite, and atomic CSS.
 `README.md` has the overview and `docs/principles.md` defines the guiding
 principles. `docs/building.md` and `docs/testing.md` cover the build and test

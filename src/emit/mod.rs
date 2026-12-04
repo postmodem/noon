@@ -951,7 +951,7 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_screenplay_statement_counts() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         // A route with guards or slices: the viewer, BEGIN DEFERRED and COMMIT, then its own.
         let route = |p: &str| {
@@ -996,7 +996,7 @@ pub(crate) mod server_plan_tests {
     fn v07_action_counts_follow_paths() {
         use crate::nir::CountPart;
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         // The viewer statement, then the action's own.
         let total = |a: &str| plan.count(OwnerKind::ServerAction, a).plus(1).to_string();
@@ -1040,7 +1040,7 @@ pub(crate) mod server_plan_tests {
             "at most 3"
         );
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, _, nir) = compile(&root.join("tests/plan/v07_statement_bounds.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("tests/plan/v07_statement_bounds.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(
             plan.count(OwnerKind::Mutation, "EditOrDrop").to_string(),
@@ -1054,7 +1054,7 @@ pub(crate) mod server_plan_tests {
     fn v07_unbounded_loop_location() {
         let dir = super::temp_bundle_dir("loop_loc");
         std::fs::create_dir_all(&dir).unwrap();
-        let src = dir.join("app.12pm");
+        let src = dir.join("app.noon");
         std::fs::write(
             &src,
             "synced entity Note\n  text: String\nend\n\npolicy Note\n  allow Action::Read, Action::Insert, Action::Update, for: Public\nend\n\nserver action Fill(n: Int) -> Int\n  i = 0\n  while i < n\n    spawn Note(id: Id.new, text: \"x\")\n    i += 1\n  end\n  i\nend\n\npolicy Fill\n  allow Action::Call, for: Public\nend\n\nserver action Touch -> Int\n  notes = Note.all\n  notes.each do |n|\n    n.update(text: \"y\")\n  end\n  notes.length\nend\n\npolicy Touch\n  allow Action::Call, for: Public\nend\n",
@@ -1079,7 +1079,7 @@ pub(crate) mod server_plan_tests {
             plan.count(OwnerKind::ServerAction, "Touch").to_string(),
             format!("unbounded (loop at {file}:24:3)")
         );
-        assert!(file.ends_with("app.12pm"));
+        assert!(file.ends_with("app.noon"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1089,7 +1089,7 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_residual_counts_and_viewer_columns() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_policy_residual.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_policy_residual.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(plan.count(OwnerKind::Route, "/").plus(3).to_string(), "4");
         assert_eq!(
@@ -1100,7 +1100,7 @@ pub(crate) mod server_plan_tests {
         );
         assert_eq!(plan.viewer_cols, ["id"]);
         assert_eq!(plan.viewer_wire, ["id"]);
-        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("examples/screenplay.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(
             plan.viewer_cols,
@@ -1113,7 +1113,7 @@ pub(crate) mod server_plan_tests {
     #[test]
     fn v07_cascade_statements() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_cascade.12pm"));
+        let (tir, rir, _, nir) = compile(&root.join("tests/drive/v07_cascade.noon"));
         let plan = super::server_plan(&tir, &rir, &nir);
         assert_eq!(
             plan.count(OwnerKind::Mutation, "DeleteBoard")

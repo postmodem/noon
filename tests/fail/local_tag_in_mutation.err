@@ -1,5 +1,5 @@
 error: adding `client tag Selected` is only allowed in event handlers and `client def`
-  --> tests/fail/local_tag_in_mutation.12pm:12:3
+  --> tests/fail/local_tag_in_mutation.noon:12:3
    |
 12 |   note.add(Selected)
    |   ^^^^^^^^^^^^^^^^^^ client tags cannot be touched inside a synced `mutation`

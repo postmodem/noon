@@ -1,5 +1,5 @@
 error: `spawn Note` requires an explicit `id:` argument
-  --> tests/fail/missing_id_on_spawn.12pm:10:3
+  --> tests/fail/missing_id_on_spawn.noon:10:3
    |
 10 |   spawn Note(body: body)
    |   ^^^^^^^^^^^^^^^^^^^^^^ pass an explicit `Id<T>` argument generated in the event handler via `Id.new()`

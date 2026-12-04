@@ -17,25 +17,25 @@ suites run via `cargo test` and `nix flake check`.
   against `runtime/core.mjs` on the 100,000 seeded key pairs of
   `v07_order_key`, comparing `after`, `before`, and `between` in both orders,
   including trap names.
-- **`tests/fail/` (`NAME.12pm` + `NAME.err`):** Exact `noon check` diagnostic
+- **`tests/fail/` (`NAME.noon` + `NAME.err`):** Exact `noon check` diagnostic
   output for trust-boundary leaks, missing policies, mutation purity rules,
   derive cycles, N+1 checks, HTML5 nesting, display modes, styling errors,
   constants that always trap, migration `fill:`/`using:` text that cannot
   lower exactly, a NUL byte in source, and type errors. A `NAME/migrations/`
   directory, when present, is passed as `--migrations`.
-- **`tests/plan/` & `examples/` (`NAME.12pm` + `NAME.plan`):** Exact `noon plan`
+- **`tests/plan/` & `examples/` (`NAME.noon` + `NAME.plan`):** Exact `noon plan`
   output and byte-for-byte determinism checks.
-- **`tests/drive/` & `examples/` (`NAME.12pm` + `NAME.drive` + `NAME.out`):**
+- **`tests/drive/` & `examples/` (`NAME.noon` + `NAME.drive` + `NAME.out`):**
   Deterministic single-process multi-client simulations (also run by
   `checks.sim` inside the Nix build sandbox). A program with a `NAME.err`
   instead of a `NAME.out` is an expected failure: `noon drive` must exit
   nonzero with exactly that stderr.
 - **`v07_screenplay_drives` (`tests/drive/v07/NAME.drive` + `NAME.out`):**
-  Runs every script in `tests/drive/v07/` against `examples/screenplay.12pm`
+  Runs every script in `tests/drive/v07/` against `examples/screenplay.noon`
   and compares stdout to its `NAME.out`. Each script starts with the setup
   lines of `examples/screenplay.drive`.
 - **`v07_wire_snapshots` (`tests/wire/NAME.json`):** Against
-  `examples/screenplay.12pm` with the `DemoScreenplay` seed,
+  `examples/screenplay.noon` with the `DemoScreenplay` seed,
   `screenplay_script.json` is the exact snapshot body of
   `/scripts/$demo.script` for `alice` and `screenplay_not_found.json` the
   exact SSR init payload of `/scripts/00000000-0000-0000-0000-000000000000`.
@@ -72,9 +72,9 @@ suites run via `cargo test` and `nix flake check`.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both
-  `tests/drive/reactivity_and_ssr.12pm` and `examples/screenplay.12pm`.
-- **`live_http_server_smoke`:** Seeds `examples/screenplay.12pm` via
-  `noon seed --json`, launches `noon run examples/screenplay.12pm --port 0
+  `tests/drive/reactivity_and_ssr.noon` and `examples/screenplay.noon`.
+- **`live_http_server_smoke`:** Seeds `examples/screenplay.noon` via
+  `noon seed --json`, launches `noon run examples/screenplay.noon --port 0
   --db <tmp>`, authenticates seeded Alice via `Login`, and verifies XSS-safe
   SSR HTML escaping, JSON snapshot, CSS, `Cache-Control: private, no-store` +
   `Vary: Cookie`, anonymous `302` and JSON redirects, CSRF `403` on
@@ -189,7 +189,7 @@ suites run via `cargo test` and `nix flake check`.
   checks the `noon_lower` / `noon_upper` / `noon_trim` calls in `noon migrate
   plan`, that a migration calling only `.trim` ships no case table, and that
   neither build contains `toLowerCase`, `toUpperCase`, or `.trim()`.
-- **`v07_number_text_literals`:** Builds `tests/drive/v07_number_text.12pm`
+- **`v07_number_text_literals`:** Builds `tests/drive/v07_number_text.noon`
   and checks that the constants `BIG`, `TINY`, `SMALL`, `MICRO`, and `SUM`
   fold to the literals `"n=1e+21"`, `"1e-7"`, `"1.5e-7"`, `"0.000001"`, and
   `0.30000000000000004` in both `server.mjs` and `client.mjs`.
@@ -329,7 +329,7 @@ suites run via `cargo test` and `nix flake check`.
   that a server action's transaction and session statements follow each path
   (`Login` at most 8, `ChangePassword` at most 9 with the viewer statement);
   `v07_unbounded_loop_location` prints a `while` and an `.each` over a query
-  result as `unbounded (loop at app.12pm:11:3)`;
+  result as `unbounded (loop at app.noon:11:3)`;
   `v07_residual_counts_and_viewer_columns` checks the residual program's
   counts (route 4, mutation 9) and the viewer columns.
 - **`tests/drive/v07_policy_residual`:** read and update rules mix a

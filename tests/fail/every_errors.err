@@ -1,47 +1,47 @@
 error: `every` is not allowed in route `loading` or `not_found` blocks
-  --> tests/fail/every_errors.12pm:25:5
+  --> tests/fail/every_errors.noon:25:5
    |
 25 |     every Task, in: project do |t|
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep `loading` and `not_found` static
 
 error: `every` `in:` expression must reference a view parameter, parameter field, or top-level constant
-  --> tests/fail/every_errors.12pm:25:21
+  --> tests/fail/every_errors.noon:25:21
    |
 25 |     every Task, in: project do |t|
    |                     ^^^^^^^ pass the view's `Scope` parameter or a constant so queries stay statically shreddable
 
 error: unknown variable `project`
-  --> tests/fail/every_errors.12pm:25:21
+  --> tests/fail/every_errors.noon:25:21
    |
 25 |     every Task, in: project do |t|
    |                     ^^^^^^^
 
 error: cannot read `server component Secret` in `every`
-  --> tests/fail/every_errors.12pm:36:17
+  --> tests/fail/every_errors.noon:36:17
    |
 36 |     every Task, Secret, in: project do |t, s|
    |                 ^^^^^^ server components cannot cross into client views
 
 error: positional component `Note` cannot also appear in `with:`
-  --> tests/fail/every_errors.12pm:40:43
+  --> tests/fail/every_errors.noon:40:43
    |
 40 |     every Task, Note, in: project, with: [Note, Done], without: Done do |t, n|
    |                                           ^^^^
 
 error: contradictory `with:` and `without:` filter on `Done`
-  --> tests/fail/every_errors.12pm:40:65
+  --> tests/fail/every_errors.noon:40:65
    |
 40 |     every Task, Note, in: project, with: [Note, Done], without: Done do |t, n|
    |                                                                 ^^^^
 
 error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/every_errors.12pm:41:14
+  --> tests/fail/every_errors.noon:41:14
    |
 41 |       _dup = Task.get(t.id)
    |              ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
 
 error: `every` cannot be nested inside `.each` or another `every`
-  --> tests/fail/every_errors.12pm:43:7
+  --> tests/fail/every_errors.noon:43:7
    |
 43 |       every Task, in: project do |inner|
    |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ hoist the query or flatten the iteration to prevent N+1 queries

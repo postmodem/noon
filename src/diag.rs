@@ -210,8 +210,8 @@ mod tests {
     fn renders_single_diagnostic_with_label() {
         let mut sources = SourceMap::new();
         let file = sources.add(
-            "app.12pm".into(),
-            PathBuf::from("app.12pm"),
+            "app.noon".into(),
+            PathBuf::from("app.noon"),
             "scope Demo\n  x = 1;\nend\n".into(),
         );
         let d = Diagnostic::new("unexpected `;`", Span::new(file, 18, 19))
@@ -221,7 +221,7 @@ mod tests {
             rendered,
             "\
 error: unexpected `;`
- --> app.12pm:2:8
+ --> app.noon:2:8
   |
 2 |   x = 1;
   |        ^ newlines terminate statements; remove `;`

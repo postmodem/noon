@@ -1,95 +1,95 @@
 error: cannot call `zero_fn` because parameter `zero_fn` shadows it
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:34:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:34:8
    |
 34 |   _a = zero_fn()
    |        ^^^^^^^^^ rename the parameter to call `zero_fn`
 
 error: missing argument `a` for `add`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:35:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:35:8
    |
 35 |   _b = add()
    |        ^^^^^
 
 error: missing argument `b` for `add`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:35:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:35:8
    |
 35 |   _b = add()
    |        ^^^^^
 
 error: mutation `ClearNotes` must be dispatched with `run`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:36:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:36:8
    |
 36 |   _c = ClearNotes
    |        ^^^^^^^^^^ write `run ClearNotes` inside an event handler
 
 error: cannot call local variable `local_x`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:38:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:38:8
    |
 38 |   _d = local_x()
    |        ^^^^^^^^^ `local_x` is a value, not a function
 
 error: cannot call `has_notes` because loop variable `has_notes` shadows it
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:40:10
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:40:10
    |
 40 |     _e = has_notes()
    |          ^^^^^^^^^^^ rename the loop variable to call `has_notes`
 
 error: cannot call `zero_fn` because local variable `zero_fn` shadows it
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:48:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:48:8
    |
 48 |   _a = zero_fn()
    |        ^^^^^^^^^ rename the local variable to call `zero_fn`
 
 error: route path parameter `:x` is missing from parameter list
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:69:7
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:69:7
    |
 69 | route "/a/:x" -> Page()
    |       ^^^^^^^ add `x: <Type>` after `-> Page`
 
 error: route targets view `Page` with 0 parameters, expected 1
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:69:18
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:69:18
    |
 69 | route "/a/:x" -> Page()
    |                  ^^^^
 
 error: missing argument `needle` for `NotesFor`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:79:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:79:8
    |
 79 |   _q = NotesFor()
    |        ^^^^^^^^^^
 
 error: missing argument `note` for `NoteCard`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:80:3
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:80:3
    |
 80 |   NoteCard()
    |   ^^^^^^^^^^
 
 error: `Link` requires a `to: Routes.<View>(...)` argument
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:81:3
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:81:3
    |
 81 |   Link()
    |   ^^^^
 
 error: `Input` requires a `label:` prop or an enclosing `Label` element
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:82:3
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:82:3
    |
 82 |   Input()
    |   ^^^^^ add `label: "..."` for accessibility
 
 error: missing argument `note` for `Routes.NoteCard`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:84:10
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:84:10
    |
 84 |     _r = Routes.NoteCard()
    |          ^^^^^^^^^^^^^^^^^
 
 error: missing argument `note` for `RenameNote`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:85:5
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:85:5
    |
 85 |     run RenameNote()
    |     ^^^^^^^^^^^^^^^^
 
 error: missing argument `body` for `RenameNote`
-  --> tests/fail/bare_calls_arity_and_shadowing.12pm:85:5
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:85:5
    |
 85 |     run RenameNote()
    |     ^^^^^^^^^^^^^^^^

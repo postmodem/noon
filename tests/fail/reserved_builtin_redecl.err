@@ -1,17 +1,17 @@
 error: cannot redeclare built-in name `Button`
- --> tests/fail/reserved_builtin_redecl.12pm:1:6
+ --> tests/fail/reserved_builtin_redecl.noon:1:6
   |
 1 | enum Button
   |      ^^^^^^ choose a different `PascalCase` name
 
 error: cannot redeclare built-in name `Color`
- --> tests/fail/reserved_builtin_redecl.12pm:5:8
+ --> tests/fail/reserved_builtin_redecl.noon:5:8
   |
 5 | struct Color
   |        ^^^^^ choose a different `PascalCase` name
 
 error: cannot redeclare built-in name `Paper`
- --> tests/fail/reserved_builtin_redecl.12pm:9:7
+ --> tests/fail/reserved_builtin_redecl.noon:9:7
   |
 9 | theme Paper
   |       ^^^^^ choose a different `PascalCase` theme name

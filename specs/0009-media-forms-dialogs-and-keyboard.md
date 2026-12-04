@@ -667,7 +667,7 @@ when it is a literal, and `(when)` marks guarded bindings:
 ```
   keys:
     page: "j", "k", "o" (when)
-    dialog app.12pm:41 "Item details": ArrowRight
+    dialog app.noon:41 "Item details": ArrowRight
 ```
 
 ## 9. Style additions

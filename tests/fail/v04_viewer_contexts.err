@@ -1,29 +1,29 @@
 error: `Viewer.current` is not allowed in `policy` or `predicate`
-  --> tests/fail/v04_viewer_contexts.12pm:13:8
+  --> tests/fail/v04_viewer_contexts.noon:13:8
    |
 13 |   _v = Viewer.current
    |        ^^^^^^^^^^^^^^ use the `for: Viewer` binding parameter instead
 
 error: cannot read `server` column `User.password_hash` on `Viewer`
-  --> tests/fail/v04_viewer_contexts.12pm:14:8
+  --> tests/fail/v04_viewer_contexts.noon:14:8
    |
 14 |   user.password_hash == ""
    |        ^^^^^^^^^^^^^ `server` columns are not exposed on `Viewer` in `policy` or `predicate`
 
 error: `Viewer.current` is not allowed in `def`
-  --> tests/fail/v04_viewer_contexts.12pm:18:3
+  --> tests/fail/v04_viewer_contexts.noon:18:3
    |
 18 |   Viewer.current
    |   ^^^^^^^^^^^^^^ pass `user: User` or `viewer: Option<User>` as a parameter instead
 
 error: `Viewer.current` is not allowed in `mutation`
-  --> tests/fail/v04_viewer_contexts.12pm:22:8
+  --> tests/fail/v04_viewer_contexts.noon:22:8
    |
 22 |   _v = Viewer.current
    |        ^^^^^^^^^^^^^^ synced mutations must be pure functions of their arguments; pass the user explicitly or use a `server action`
 
 error: `Viewer.current` is not allowed in static route views
-  --> tests/fail/v04_viewer_contexts.12pm:27:10
+  --> tests/fail/v04_viewer_contexts.noon:27:10
    |
 27 |     _v = Viewer.current
    |          ^^^^^^^^^^^^^^ read `Viewer.current` inside the route's `view` instead

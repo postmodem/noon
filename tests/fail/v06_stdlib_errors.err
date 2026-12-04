@@ -1,113 +1,113 @@
 error: cannot call `.first` on `[Option<Int>]` because nested `Option<Option<T>>` is not allowed
-  --> tests/fail/v06_stdlib_errors.12pm:14:13
+  --> tests/fail/v06_stdlib_errors.noon:14:13
    |
 14 |   _f = opts.first
    |             ^^^^^ use an explicit `enum` instead of nested `Option<Option<T>>`
 
 error: cannot call `.last` on `[Unit]` because `Option<Unit>` is not allowed
-  --> tests/fail/v06_stdlib_errors.12pm:15:14
+  --> tests/fail/v06_stdlib_errors.noon:15:14
    |
 15 |   _l = units.last
    |              ^^^^ use a `Bool` or `enum` instead of `Option<Unit>`
 
 error: `.join` requires `[String]`, found `[Int]`
-  --> tests/fail/v06_stdlib_errors.12pm:16:11
+  --> tests/fail/v06_stdlib_errors.noon:16:11
    |
 16 |   _j = xs.join(",")
    |           ^^^^ convert elements to `String` with `.map do |x| x.to_s end` before `.join`
 
 error: `.any?` on a list requires a predicate block
-  --> tests/fail/v06_stdlib_errors.12pm:17:11
+  --> tests/fail/v06_stdlib_errors.noon:17:11
    |
 17 |   _a = xs.any?
    |           ^^^^ add `do |x| <Bool> end`, or use `.length > 0`
 
 error: type `Regex` cannot be used as a `Map` key
-  --> tests/fail/v06_stdlib_errors.12pm:18:11
+  --> tests/fail/v06_stdlib_errors.noon:18:11
    |
 18 |   _m: Map<Regex, Int> = Map.empty
    |           ^^^^^ map keys must be `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, or a unit `enum`
 
 error: cannot infer key and value types for `Map.empty`
-  --> tests/fail/v06_stdlib_errors.12pm:18:25
+  --> tests/fail/v06_stdlib_errors.noon:18:25
    |
 18 |   _m: Map<Regex, Int> = Map.empty
    |                         ^^^^^^^^^ add a type annotation such as `m: Map<String, Int> = Map.empty`
 
 error: empty `()` is not allowed on zero-argument call `.to_upper`
-  --> tests/fail/v06_stdlib_errors.12pm:19:18
+  --> tests/fail/v06_stdlib_errors.noon:19:18
    |
 19 |   _u = s.to_upper()
    |                  ^^ write `.to_upper` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.parse_int`
-  --> tests/fail/v06_stdlib_errors.12pm:20:20
+  --> tests/fail/v06_stdlib_errors.noon:20:20
    |
 20 |   _pi = s.parse_int()
    |                    ^^ write `.parse_int` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.parse_float`
-  --> tests/fail/v06_stdlib_errors.12pm:21:22
+  --> tests/fail/v06_stdlib_errors.noon:21:22
    |
 21 |   _pf = s.parse_float()
    |                      ^^ write `.parse_float` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.first`
-  --> tests/fail/v06_stdlib_errors.12pm:22:17
+  --> tests/fail/v06_stdlib_errors.noon:22:17
    |
 22 |   _x1 = xs.first()
    |                 ^^ write `.first` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.last`
-  --> tests/fail/v06_stdlib_errors.12pm:23:16
+  --> tests/fail/v06_stdlib_errors.noon:23:16
    |
 23 |   _x2 = xs.last()
    |                ^^ write `.last` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.abs`
-  --> tests/fail/v06_stdlib_errors.12pm:24:14
+  --> tests/fail/v06_stdlib_errors.noon:24:14
    |
 24 |   _ab = 5.abs()
    |              ^^ write `.abs` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.text`
-  --> tests/fail/v06_stdlib_errors.12pm:27:16
+  --> tests/fail/v06_stdlib_errors.noon:27:16
    |
 27 |     _t = m.text()
    |                ^^ write `.text` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.start`
-  --> tests/fail/v06_stdlib_errors.12pm:28:18
+  --> tests/fail/v06_stdlib_errors.noon:28:18
    |
 28 |     _st = m.start()
    |                  ^^ write `.start` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.end`
-  --> tests/fail/v06_stdlib_errors.12pm:29:16
+  --> tests/fail/v06_stdlib_errors.noon:29:16
    |
 29 |     _en = m.end()
    |                ^^ write `.end` without `()`
 
 error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/v06_stdlib_errors.12pm:36:28
+  --> tests/fail/v06_stdlib_errors.noon:36:28
    |
 36 |   _f = tasks.filter do |t| Task.get(t.id) != None end
    |                            ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
 
 error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/v06_stdlib_errors.12pm:37:25
+  --> tests/fail/v06_stdlib_errors.noon:37:25
    |
 37 |   _m = tasks.map do |t| Task.get(t.id) end
    |                         ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
 
 error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/v06_stdlib_errors.12pm:38:26
+  --> tests/fail/v06_stdlib_errors.noon:38:26
    |
 38 |   _a = tasks.any? do |t| Task.get(t.id) != None end
    |                          ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
 
 error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/v06_stdlib_errors.12pm:39:26
+  --> tests/fail/v06_stdlib_errors.noon:39:26
    |
 39 |   _b = tasks.all? do |t| Task.get(t.id) != None end
    |                          ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries

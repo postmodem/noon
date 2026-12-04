@@ -1,47 +1,47 @@
 error: `.len` is not supported
- --> tests/fail/vocab_and_postfix_errors.12pm:2:10
+ --> tests/fail/vocab_and_postfix_errors.noon:2:10
   |
 2 |   _a = s.len
   |          ^^^ use `.length` instead
 
 error: `.to_float()` is not supported
- --> tests/fail/vocab_and_postfix_errors.12pm:3:10
+ --> tests/fail/vocab_and_postfix_errors.noon:3:10
   |
 3 |   _b = i.to_float()
   |          ^^^^^^^^ use `.to_f` instead
 
 error: `.to_int()` is not supported
- --> tests/fail/vocab_and_postfix_errors.12pm:4:10
+ --> tests/fail/vocab_and_postfix_errors.noon:4:10
   |
 4 |   _c = f.to_int()
   |          ^^^^^^ use `.to_i` instead
 
 error: cannot declare new local variable `x` with postfix `if`/`unless`
- --> tests/fail/vocab_and_postfix_errors.12pm:5:3
+ --> tests/fail/vocab_and_postfix_errors.noon:5:3
   |
 5 |   x = 1 if ok
   |   ^ initialize the variable before conditionally reassigning it
 
 error: unknown variable `x`
- --> tests/fail/vocab_and_postfix_errors.12pm:6:8
+ --> tests/fail/vocab_and_postfix_errors.noon:6:8
   |
 6 |   _d = x
   |        ^ did you mean `f`?
 
 error: postfix `if`/`unless` statement always has type `Unit`
- --> tests/fail/vocab_and_postfix_errors.12pm:8:3
+ --> tests/fail/vocab_and_postfix_errors.noon:8:3
   |
 8 |   i = 2 if ok
   |   ^^^^^^^^^^^ use `cond ? a : b` or `if cond then a else b end` to produce a value
 
 error: cannot reassign read-only binding `i`
- --> tests/fail/vocab_and_postfix_errors.12pm:8:3
+ --> tests/fail/vocab_and_postfix_errors.noon:8:3
   |
 8 |   i = 2 if ok
   |   ^ parameters and `each` loop bindings are read-only
 
 error: `def bad_vocab` returns `Unit`, expected `Int`
- --> tests/fail/vocab_and_postfix_errors.12pm:2:3
+ --> tests/fail/vocab_and_postfix_errors.noon:2:3
   |
 2 |   _a = s.len
   |   ^^^^^^^^^^

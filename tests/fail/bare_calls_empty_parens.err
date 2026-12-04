@@ -1,101 +1,101 @@
 error: empty `()` is not allowed on zero-argument call `.any?`
-  --> tests/fail/bare_calls_empty_parens.12pm:16:12
+  --> tests/fail/bare_calls_empty_parens.noon:16:12
    |
 16 |   Note.any?() do |n| n.body != "" end
    |            ^^ write `.any?` without `()`
 
 error: empty `()` is not allowed on zero-argument call `has_notes`
-  --> tests/fail/bare_calls_empty_parens.12pm:10:52
+  --> tests/fail/bare_calls_empty_parens.noon:10:52
    |
 10 |   allow Action::Read, for: Public do |_n| has_notes() end
    |                                                    ^^ write `has_notes` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.to_f`
-  --> tests/fail/bare_calls_empty_parens.12pm:32:14
+  --> tests/fail/bare_calls_empty_parens.noon:32:14
    |
 32 |   _a = n.to_f()
    |              ^^ write `.to_f` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.round`
-  --> tests/fail/bare_calls_empty_parens.12pm:33:15
+  --> tests/fail/bare_calls_empty_parens.noon:33:15
    |
 33 |   _b = f.round()
    |               ^^ write `.round` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.length`
-  --> tests/fail/bare_calls_empty_parens.12pm:34:16
+  --> tests/fail/bare_calls_empty_parens.noon:34:16
    |
 34 |   _c = s.length()
    |                ^^ write `.length` without `()`
 
 error: empty `()` is not allowed on zero-argument call `OrderKey.first`
-  --> tests/fail/bare_calls_empty_parens.12pm:35:22
+  --> tests/fail/bare_calls_empty_parens.noon:35:22
    |
 35 |   _d = OrderKey.first()
    |                      ^^ write `OrderKey.first` without `()`
 
 error: empty `()` is not allowed on unit variant `Role::Owner`
-  --> tests/fail/bare_calls_empty_parens.12pm:37:19
+  --> tests/fail/bare_calls_empty_parens.noon:37:19
    |
 37 |   when Role::Owner() then Role::Owner()
    |                   ^^ write `Role::Owner` without `()`
 
 error: empty `()` is not allowed on unit variant `Role::Owner`
-  --> tests/fail/bare_calls_empty_parens.12pm:37:38
+  --> tests/fail/bare_calls_empty_parens.noon:37:38
    |
 37 |   when Role::Owner() then Role::Owner()
    |                                      ^^ write `Role::Owner` without `()`
 
 error: empty `()` is not allowed on unit variant `None`
-  --> tests/fail/bare_calls_empty_parens.12pm:40:12
+  --> tests/fail/bare_calls_empty_parens.noon:40:12
    |
 40 |   when None() then 0
    |            ^^ write `None` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.to_s`
-  --> tests/fail/bare_calls_empty_parens.12pm:43:9
+  --> tests/fail/bare_calls_empty_parens.noon:43:9
    |
 43 |   n.to_s()
    |         ^^ write `.to_s` without `()`
 
 error: empty `()` is not allowed on zero-argument call `Selected.clear`
-  --> tests/fail/bare_calls_empty_parens.12pm:47:17
+  --> tests/fail/bare_calls_empty_parens.noon:47:17
    |
 47 |   Selected.clear()
    |                 ^^ write `Selected.clear` without `()`
 
 error: empty `()` is not allowed on zero-argument call `run ClearNotes`
-  --> tests/fail/bare_calls_empty_parens.12pm:48:17
+  --> tests/fail/bare_calls_empty_parens.noon:48:17
    |
 48 |   run ClearNotes()
    |                 ^^ write `run ClearNotes` without `()`
 
 error: empty `()` is not allowed on zero-argument call `Note.all`
-  --> tests/fail/bare_calls_empty_parens.12pm:20:11
+  --> tests/fail/bare_calls_empty_parens.noon:20:11
    |
 20 |   Note.all()
    |           ^^ write `Note.all` without `()`
 
 error: empty `()` is not allowed on zero-argument call `AllNotes`
-  --> tests/fail/bare_calls_empty_parens.12pm:24:11
+  --> tests/fail/bare_calls_empty_parens.noon:24:11
    |
 24 |   AllNotes().where() do |n| n.body != "" end.order(nulls: Nulls::First()) do |n| n.body end.first()
    |           ^^ write `AllNotes` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.where`
-  --> tests/fail/bare_calls_empty_parens.12pm:24:19
+  --> tests/fail/bare_calls_empty_parens.noon:24:19
    |
 24 |   AllNotes().where() do |n| n.body != "" end.order(nulls: Nulls::First()) do |n| n.body end.first()
    |                   ^^ write `.where` without `()`
 
 error: empty `()` is not allowed on unit variant `Nulls::First`
-  --> tests/fail/bare_calls_empty_parens.12pm:24:71
+  --> tests/fail/bare_calls_empty_parens.noon:24:71
    |
 24 |   AllNotes().where() do |n| n.body != "" end.order(nulls: Nulls::First()) do |n| n.body end.first()
    |                                                                       ^^ write `Nulls::First` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.first`
-  --> tests/fail/bare_calls_empty_parens.12pm:24:98
+  --> tests/fail/bare_calls_empty_parens.noon:24:98
    |
 24 |   AllNotes().where() do |n| n.body != "" end.order(nulls: Nulls::First()) do |n| n.body end.first()
    |                                                                                                  ^^ write `.first` without `()`

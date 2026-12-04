@@ -1,5 +1,5 @@
 error: unexpected `|>`
- --> tests/fail/lex_pipe_gt.12pm:2:5
+ --> tests/fail/lex_pipe_gt.noon:2:5
   |
 2 |   x |> y
   |     ^^ use method chaining such as `.where do |x| ... end`

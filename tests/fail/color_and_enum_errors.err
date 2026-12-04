@@ -1,101 +1,101 @@
 error: `Color` is a compile-time-only built-in and cannot be used as a runtime type
-  --> tests/fail/color_and_enum_errors.12pm:30:18
+  --> tests/fail/color_and_enum_errors.noon:30:18
    |
 30 | def bad_types(c: Color, a: Align) -> Role
    |                  ^^^^^ compile-time enums, `Color`, and `Public` are only valid in their designated syntax positions
 
 error: `Align` is a compile-time-only built-in and cannot be used as a runtime type
-  --> tests/fail/color_and_enum_errors.12pm:30:28
+  --> tests/fail/color_and_enum_errors.noon:30:28
    |
 30 | def bad_types(c: Color, a: Align) -> Role
    |                            ^^^^^ compile-time enums, `Color`, and `Public` are only valid in their designated syntax positions
 
 error: invalid hex color `#12345`
- --> tests/fail/color_and_enum_errors.12pm:7:24
+ --> tests/fail/color_and_enum_errors.noon:7:24
   |
 7 |     bad_hex: Color.hex("#12345")
   |                        ^^^^^^^^ use 3, 6, or 8 hex digits such as `"#fff"`, `"#f6f4ef"`, or `"#1c191780"`
 
 error: color channel must be an integer literal in `0..=255`
- --> tests/fail/color_and_enum_errors.12pm:8:19
+ --> tests/fail/color_and_enum_errors.noon:8:19
   |
 8 |     bad_ch: Color(300, 0, 0)
   |                   ^^^ valid channel values are integers `0` through `255`
 
 error: `Color::Transparent` is not valid in a `theme` `color` section
- --> tests/fail/color_and_enum_errors.12pm:9:13
+ --> tests/fail/color_and_enum_errors.noon:9:13
   |
 9 |     bad_kw: Color::Transparent
   |             ^^^^^^^^^^^^^^^^^^ use `Color(r, g, b)` or `Color.hex("#rrggbb")` in `theme`
 
 error: bare generic font `system_sans` is not supported
-  --> tests/fail/color_and_enum_errors.12pm:13:18
+  --> tests/fail/color_and_enum_errors.noon:13:18
    |
 13 |     ui: "Inter", system_sans
    |                  ^^^^^^^^^^^ use `Font::SystemSans` instead of `system_sans`
 
 error: bare `letter` is not supported
-  --> tests/fail/color_and_enum_errors.12pm:18:9
+  --> tests/fail/color_and_enum_errors.noon:18:9
    |
 18 |   size: letter
    |         ^^^^^^ use `Paper::Letter` instead
 
 error: invalid `width` value
-  --> tests/fail/color_and_enum_errors.12pm:22:10
+  --> tests/fail/color_and_enum_errors.noon:22:10
    |
 22 |   width: FontSize::Inherit
    |          ^^^^^^^^^^^^^^^^^ use `Size::Fill`, `Size::Hug`, or a dimension literal
 
 error: invalid `font_size` value
-  --> tests/fail/color_and_enum_errors.12pm:23:14
+  --> tests/fail/color_and_enum_errors.noon:23:14
    |
 23 |   font_size: Size::Fill
    |              ^^^^^^^^^^ use a dimension literal such as `14px` or `FontSize::Inherit`
 
 error: invalid `font` value
-  --> tests/fail/color_and_enum_errors.12pm:24:9
+  --> tests/fail/color_and_enum_errors.noon:24:9
    |
 24 |   font: Font::Monospace
    |         ^^^^^^^^^^^^^^^ use `font.<token>` or `Font::Inherit`
 
 error: invalid `border` line style
-  --> tests/fail/color_and_enum_errors.12pm:25:17
+  --> tests/fail/color_and_enum_errors.noon:25:17
    |
 25 |   border: (1px, Line::None, color.border)
    |                 ^^^^^^^^^^ use `Line::Solid`, `Line::Dashed`, or `Line::Dotted`
 
 error: invalid `weight` value
-  --> tests/fail/color_and_enum_errors.12pm:26:11
+  --> tests/fail/color_and_enum_errors.noon:26:11
    |
 26 |   weight: semibold
    |           ^^^^^^^^ use `Weight::Semibold` instead
 
 error: bare `transparent` is not supported
-  --> tests/fail/color_and_enum_errors.12pm:27:7
+  --> tests/fail/color_and_enum_errors.noon:27:7
    |
 27 |   bg: transparent
    |       ^^^^^^^^^^^ use `Color::Transparent` instead
 
 error: use `::` for enum variant `Role::Owner`
-  --> tests/fail/color_and_enum_errors.12pm:31:3
+  --> tests/fail/color_and_enum_errors.noon:31:3
    |
 31 |   Role.Owner
    |   ^^^^^^^^^^ write `Role::Owner` instead of `Role.Owner`
 
 error: bare layout mode `row` is not supported
-  --> tests/fail/color_and_enum_errors.12pm:35:10
+  --> tests/fail/color_and_enum_errors.noon:35:10
    |
 35 |   Header(row) do
    |          ^^^ use `Layout::Row` instead
 
 error: `submit: true` is only valid on `Button` inside a `Form`
-  --> tests/fail/color_and_enum_errors.12pm:36:25
+  --> tests/fail/color_and_enum_errors.noon:36:25
    |
 36 |     Button("A", submit: true)
    |                         ^^^^
 
 error: `submit:` requires a static `Bool` literal (`true` or `false`)
-  --> tests/fail/color_and_enum_errors.12pm:37:25
+  --> tests/fail/color_and_enum_errors.noon:37:25
    |
 37 |     Button("B", submit: flag)
    |                         ^^^^

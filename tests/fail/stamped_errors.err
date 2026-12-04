@@ -1,119 +1,119 @@
 error: `ServerField` is not supported
-  --> tests/fail/stamped_errors.12pm:10:18
+  --> tests/fail/stamped_errors.noon:10:18
    |
 10 | def old_types(a: ServerField<Instant>, b: ServerField) -> Int
    |                  ^^^^^^^^^^^^^^^^^^^^ use `Stamped<T>` instead
 
 error: `ServerField` is not supported
-  --> tests/fail/stamped_errors.12pm:10:43
+  --> tests/fail/stamped_errors.noon:10:43
    |
 10 | def old_types(a: ServerField<Instant>, b: ServerField) -> Int
    |                                           ^^^^^^^^^^^ use `Stamped<T>` instead
 
 error: cannot infer type of `Stamped::Pending`
-  --> tests/fail/stamped_errors.12pm:15:8
+  --> tests/fail/stamped_errors.noon:15:8
    |
 15 |   _a = Stamped::Pending
    |        ^^^^^^^^^^^^^^^^ add a type annotation such as `x: Stamped<Instant> = Stamped::Pending`
 
 error: empty `()` is not allowed on unit variant `Stamped::Pending`
-  --> tests/fail/stamped_errors.12pm:16:42
+  --> tests/fail/stamped_errors.noon:16:42
    |
 16 |   _b: Stamped<Instant> = Stamped::Pending()
    |                                          ^^ write `Stamped::Pending` without `()`
 
 error: `Stamped::Confirmed` requires a payload argument
-  --> tests/fail/stamped_errors.12pm:17:8
+  --> tests/fail/stamped_errors.noon:17:8
    |
 17 |   _c = Stamped::Confirmed
    |        ^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)`
 
 error: `Stamped::Confirmed(v)` takes 1 positional argument
-  --> tests/fail/stamped_errors.12pm:18:8
+  --> tests/fail/stamped_errors.noon:18:8
    |
 18 |   _d = Stamped::Confirmed()
    |        ^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)`
 
 error: `Stamped::Confirmed(v)` takes 1 positional argument
-  --> tests/fail/stamped_errors.12pm:19:8
+  --> tests/fail/stamped_errors.noon:19:8
    |
 19 |   _e = Stamped::Confirmed(value: t)
    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)`
 
 error: unknown `Stamped` variant `Stamped::Other`
-  --> tests/fail/stamped_errors.12pm:20:17
+  --> tests/fail/stamped_errors.noon:20:17
    |
 20 |   _f = Stamped::Other
    |                 ^^^^^ valid variants are `Stamped::Pending` and `Stamped::Confirmed(value)`
 
 error: use `::` for enum variant `Stamped::Pending`
-  --> tests/fail/stamped_errors.12pm:21:8
+  --> tests/fail/stamped_errors.noon:21:8
    |
 21 |   _g = Stamped.Pending
    |        ^^^^^^^^^^^^^^^ write `Stamped::Pending` instead of `Stamped.Pending`
 
 error: use `::` for enum variant `Stamped::Confirmed`
-  --> tests/fail/stamped_errors.12pm:22:8
+  --> tests/fail/stamped_errors.noon:22:8
    |
 22 |   _h = Stamped.Confirmed(t)
    |        ^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(...)` instead of `Stamped.Confirmed(...)`
 
 error: bare `Pending` is not supported
-  --> tests/fail/stamped_errors.12pm:23:8
+  --> tests/fail/stamped_errors.noon:23:8
    |
 23 |   _i = Pending
    |        ^^^^^^^ use `Stamped::Pending` instead
 
 error: bare `Confirmed` is not supported
-  --> tests/fail/stamped_errors.12pm:24:8
+  --> tests/fail/stamped_errors.noon:24:8
    |
 24 |   _j = Confirmed(t)
    |        ^^^^^^^^^^^^ use `Stamped::Confirmed(value)` instead
 
 error: bare `Pending` pattern is not supported
-  --> tests/fail/stamped_errors.12pm:30:8
+  --> tests/fail/stamped_errors.noon:30:8
    |
 30 |   when Pending then 1
    |        ^^^^^^^ use `Stamped::Pending` instead
 
 error: bare `Confirmed` pattern is not supported
-  --> tests/fail/stamped_errors.12pm:31:8
+  --> tests/fail/stamped_errors.noon:31:8
    |
 31 |   when Confirmed(_) then 2
    |        ^^^^^^^^^^^^ use `Stamped::Confirmed(...)` instead
 
 error: bare `Pending` pattern is not supported
-  --> tests/fail/stamped_errors.12pm:34:8
+  --> tests/fail/stamped_errors.noon:34:8
    |
 34 |   when Pending(_) then 1
    |        ^^^^^^^^^^ use `Stamped::Pending` instead
 
 error: bare `Confirmed` pattern is not supported
-  --> tests/fail/stamped_errors.12pm:35:8
+  --> tests/fail/stamped_errors.noon:35:8
    |
 35 |   when Confirmed then 2
    |        ^^^^^^^^^ use `Stamped::Confirmed(...)` instead
 
 error: empty `()` is not allowed on unit variant `Stamped::Pending`
-  --> tests/fail/stamped_errors.12pm:38:24
+  --> tests/fail/stamped_errors.noon:38:24
    |
 38 |   when Stamped::Pending() then 1
    |                        ^^ write `Stamped::Pending` without `()`
 
 error: `Stamped::Confirmed` requires a payload binding
-  --> tests/fail/stamped_errors.12pm:39:8
+  --> tests/fail/stamped_errors.noon:39:8
    |
 39 |   when Stamped::Confirmed() then 2
    |        ^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)` or `Stamped::Confirmed(_)`
 
 error: `Stamped::Confirmed` takes a positional payload binding
-  --> tests/fail/stamped_errors.12pm:43:8
+  --> tests/fail/stamped_errors.noon:43:8
    |
 43 |   when Stamped::Confirmed(value: v) then v.to_ms
    |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(v)` instead
 
 error: non-exhaustive `case` on `Stamped<Instant>`: missing `Stamped::Confirmed`
-  --> tests/fail/stamped_errors.12pm:45:3
+  --> tests/fail/stamped_errors.noon:45:3
    |
 45 |   case ts
    |   ^^^^^^^ cover all variants or add an `else` arm

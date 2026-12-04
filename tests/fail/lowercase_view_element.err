@@ -1,5 +1,5 @@
 error: view elements must be `PascalCase` (`button`)
- --> tests/fail/lowercase_view_element.12pm:2:3
+ --> tests/fail/lowercase_view_element.noon:2:3
   |
 2 |   button("Save")
   |   ^^^^^^ use `Button` instead of `button`

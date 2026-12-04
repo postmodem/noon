@@ -1132,7 +1132,7 @@ mod tests {
         for dir in ["examples", "tests/drive"] {
             for entry in std::fs::read_dir(root.join(dir)).unwrap() {
                 let path = entry.unwrap().path();
-                if path.extension().is_some_and(|e| e == "12pm") {
+                if path.extension().is_some_and(|e| e == "noon") {
                     programs.push(path);
                 }
             }

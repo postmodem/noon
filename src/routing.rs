@@ -784,7 +784,7 @@ mod tests {
     fn v07_routing_scope_change_delete_and_screenplay_slices() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let (tir, rir, _vir, nir) =
-            crate::emit::server_plan_tests::compile(&root.join("examples/screenplay.12pm"));
+            crate::emit::server_plan_tests::compile(&root.join("examples/screenplay.noon"));
         let rp = rir
             .routes
             .iter()
@@ -849,7 +849,7 @@ mod tests {
     fn v07_routing_pushed_predicate_leave() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let (tir, rir, _vir, nir) =
-            crate::emit::server_plan_tests::compile(&root.join("tests/plan/v07_routing.12pm"));
+            crate::emit::server_plan_tests::compile(&root.join("tests/plan/v07_routing.noon"));
         let rp = &rir.routes[0];
         let pt = TableRef::Entity(tir.entity_by_name["Para"]);
         let r = table_routing(&tir, rp, pt).expect("Para routes");

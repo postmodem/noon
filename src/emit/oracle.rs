@@ -595,7 +595,7 @@ mod tests {
         for dir in ["examples", "tests/drive"] {
             for entry in std::fs::read_dir(root.join(dir)).unwrap() {
                 let p = entry.unwrap().path();
-                if p.extension().is_none_or(|e| e != "12pm") {
+                if p.extension().is_none_or(|e| e != "noon") {
                     continue;
                 }
                 let script = p.with_extension("drive");
@@ -611,7 +611,7 @@ mod tests {
             let s = entry.unwrap().path();
             if s.extension().is_some_and(|e| e == "drive") {
                 runs.push((
-                    root.join("examples/screenplay.12pm"),
+                    root.join("examples/screenplay.noon"),
                     None,
                     s.clone(),
                     s.with_extension("out"),
@@ -723,7 +723,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_incremental_derive_disagreement() {
         let stderr = broken_bundle_run(
-            "examples/screenplay.12pm",
+            "examples/screenplay.noon",
             "examples/screenplay.drive",
             "client.mjs",
             "for (const d of outDeltas) applySorted(node.rows, d, cmp);",
@@ -742,7 +742,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_server_derive_disagreement() {
         let stderr = broken_bundle_run(
-            "tests/drive/v07_policy_join.12pm",
+            "tests/drive/v07_policy_join.noon",
             "tests/drive/v07_policy_join.drive",
             "server.mjs",
             "      const __rows = __store.getRows(\"Project\");\n      return __rows;",
@@ -762,7 +762,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_tag_rule_disagreement() {
         let stderr = broken_oracle_run(
-            "tests/drive/v07_oracle_members.12pm",
+            "tests/drive/v07_oracle_members.noon",
             "tests/drive/v07_oracle_members.drive",
             "function own_Pinned(__host, __viewer, action, __target) {\n",
             "function own_Pinned(__host, __viewer, action, __target) {\n  if (action === \"read\") return true;\n",
@@ -780,7 +780,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_component_rule_disagreement() {
         let stderr = broken_oracle_run(
-            "tests/drive/v07_oracle_members.12pm",
+            "tests/drive/v07_oracle_members.noon",
             "tests/drive/v07_oracle_members.drive",
             "function own_Secret(__host, __viewer, action, __target) {\n",
             "function own_Secret(__host, __viewer, action, __target) {\n  if (action === \"read\") return false;\n",
@@ -797,7 +797,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_tag_write_disagreement() {
         let stderr = broken_oracle_run(
-            "tests/drive/v07_oracle_members.12pm",
+            "tests/drive/v07_oracle_members.noon",
             "tests/drive/v07_oracle_members.drive",
             "function own_Pinned(__host, __viewer, action, __target) {\n",
             "function own_Pinned(__host, __viewer, action, __target) {\n  if (action === \"insert\") return false;\n",
@@ -815,7 +815,7 @@ mod tests {
     #[test]
     fn v07_oracle_reports_residual_disagreement() {
         let stderr = broken_oracle_run(
-            "tests/drive/v07_policy_residual.12pm",
+            "tests/drive/v07_policy_residual.noon",
             "tests/drive/v07_policy_residual.drive",
             "function own_Project(__host, __viewer, action, __target) {\n",
             "function own_Project(__host, __viewer, action, __target) {\n  if (action === \"read\") return true;\n",
@@ -834,7 +834,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let dir = std::env::temp_dir().join(format!("noon_oracle_bad_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (tir, rir, vir, nir, migs) = compile(&root.join("examples/screenplay.12pm"), None);
+        let (tir, rir, vir, nir, migs) = compile(&root.join("examples/screenplay.noon"), None);
         super::super::emit_oracle_bundle(&tir, &rir, &vir, &nir, migs.as_ref(), &dir).unwrap();
         // Break the general definition of `Screenplay.read`.
         let oracle = std::fs::read_to_string(dir.join("oracle.mjs")).unwrap();

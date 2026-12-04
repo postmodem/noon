@@ -1,23 +1,23 @@
 error: `P` cannot be nested inside `P`
- --> tests/fail/html5_nesting.12pm:3:5
+ --> tests/fail/html5_nesting.noon:3:5
   |
 3 |     P("nested")
   |     ^ use `Span` inside `P` or sibling `P` elements
 
 error: block element `Column` cannot appear inside `Span`
- --> tests/fail/html5_nesting.12pm:6:5
+ --> tests/fail/html5_nesting.noon:6:5
   |
 6 |     Column do
   |     ^^^^^^ use a container such as `Column`, `Row`, or `Section` instead
 
 error: block element `P` cannot appear inside `Span`
- --> tests/fail/html5_nesting.12pm:7:7
+ --> tests/fail/html5_nesting.noon:7:7
   |
 7 |       P("block in span")
   |       ^ use a container such as `Column`, `Row`, or `Section` instead
 
 error: interactive element `Button` cannot be nested inside `Button` or `Link`
-  --> tests/fail/html5_nesting.12pm:11:5
+  --> tests/fail/html5_nesting.noon:11:5
    |
 11 |     Button("nested button")
    |     ^^^^^^ move interactive controls outside the enclosing `Button` or `Link`

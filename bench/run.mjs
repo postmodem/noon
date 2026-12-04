@@ -36,7 +36,7 @@ const DRIVE_KEYSTROKES = 300;
 const DRIVE_RUNS = 3;
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const EXAMPLE = path.join(ROOT, "examples", "screenplay.12pm");
+const EXAMPLE = path.join(ROOT, "examples", "screenplay.noon");
 
 const children = new Set();
 let tmpDir = null;

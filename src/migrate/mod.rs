@@ -1,4 +1,4 @@
-//! Dialect-free versioned database migrations (`migrations/NNNN_<name>.12pm`).
+//! Dialect-free versioned database migrations (`migrations/NNNN_<name>.noon`).
 //!
 //! Static schema folding ($S_0 \to S_k \equiv S_{\text{program}}$), risk classification,
 //! SQLite DDL / 12-step rebuild planning, intermediate-schema `backfill` verification,
@@ -300,9 +300,9 @@ pub fn is_valid_migration_slug(s: &str) -> bool {
     chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
 }
 
-/// Parses a filename matching `^([0-9]{4})_([a-z][a-z0-9_]*)\.12pm$` with version in `0001..=9999`.
+/// Parses a filename matching `^([0-9]{4})_([a-z][a-z0-9_]*)\.noon$` with version in `0001..=9999`.
 pub fn parse_migration_filename(fname: &str) -> Option<(String, u16, String)> {
-    let stem = fname.strip_suffix(".12pm")?;
+    let stem = fname.strip_suffix(".noon")?;
     if stem.len() < 6 {
         return None;
     }
@@ -340,7 +340,7 @@ pub fn load_migration_files(
     for entry in read_dir {
         let entry = entry.map_err(|e| vec![format!("cannot read `{}`: {e}", dir.display())])?;
         let path = entry.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("12pm") {
+        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("noon") {
             raw_paths.push(path);
         }
     }
@@ -358,7 +358,7 @@ pub fn load_migration_files(
             .to_string();
         let Some((version, version_num, name)) = parse_migration_filename(&fname) else {
             errors.push(format!(
-                "invalid migration filename `{fname}` (expected `NNNN_<snake_name>.12pm` with version `0001..=9999`)"
+                "invalid migration filename `{fname}` (expected `NNNN_<snake_name>.noon` with version `0001..=9999`)"
             ));
             continue;
         };

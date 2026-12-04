@@ -1,4 +1,4 @@
-//! Abstract syntax tree for Noon (`.12pm`).
+//! Abstract syntax tree for Noon (`.noon`).
 
 #![allow(dead_code)]
 

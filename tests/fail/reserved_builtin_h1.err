@@ -1,5 +1,5 @@
 error: cannot redeclare built-in name `H1`
- --> tests/fail/reserved_builtin_h1.12pm:1:1
+ --> tests/fail/reserved_builtin_h1.noon:1:1
   |
 1 | H1 = 1
   | ^^ `H1`..`H6` are built-in view elements
