@@ -921,6 +921,21 @@ impl<'a> JsEmitter<'a> {
                 }
             }
         }
+        let per_row = slice.row_by_row_policies();
+        if !per_row.is_empty() {
+            let calls = per_row
+                .into_iter()
+                .map(|n| CountNode::Call(OwnerKind::Policy, n))
+                .collect();
+            self.cf_node(CountNode::LoopUnbounded(
+                crate::nir::LoopAt {
+                    span: None,
+                    func: String::new(),
+                    row_by_row_slice: Some(k + 1),
+                },
+                Box::new(CountNode::Seq(calls)),
+            ));
+        }
         out.push_str(&guard_close);
         out.push_str("      }\n");
         out

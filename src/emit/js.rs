@@ -1729,9 +1729,7 @@ impl<'a> JsEmitter<'a> {
         }
 
         // 3. Policy evaluation functions for every scope, synced entity, synced component, synced tag.
-        self.begin_owner(crate::nir::OwnerKind::Policy, "");
         let policies = self.emit_policies();
-        self.end_owner();
         out.push_str(&policies);
 
         // 4. Server-side pure-synced relational derives, queries, auth loader, wire projection/validation, server actions, and seeds.
@@ -1763,12 +1761,14 @@ impl<'a> JsEmitter<'a> {
         for s_idx in scope_idxs {
             let sname = self.tir.scopes[s_idx].name.clone();
             let pol = self.tir.policy_for(PolicyTarget::Scope(s_idx)).cloned();
+            self.begin_owner(crate::nir::OwnerKind::Policy, &sname);
             out.push_str(&self.emit_policy_fn(
                 &format!("policy_{sname}"),
                 Ty::Scope(s_idx),
                 pol.as_ref(),
                 None,
             ));
+            self.end_owner();
         }
 
         // Synced entity policies (sorted canonically by name, with scope inheritance)
@@ -1784,12 +1784,14 @@ impl<'a> JsEmitter<'a> {
                 (sc_name, sc_sql)
             });
             let pol = self.tir.policy_for(PolicyTarget::Entity(e_idx)).cloned();
+            self.begin_owner(crate::nir::OwnerKind::Policy, &ename);
             out.push_str(&self.emit_policy_fn(
                 &format!("policy_{ename}"),
                 Ty::Entity(e_idx),
                 pol.as_ref(),
                 parent,
             ));
+            self.end_owner();
         }
 
         // Synced component policies (sorted canonically by name)
@@ -1807,6 +1809,7 @@ impl<'a> JsEmitter<'a> {
             let target_name = self.tir.table_name(target_ref).to_string();
             let target_sql = sql_table_name(&target_name);
             let pol = self.tir.policy_for(PolicyTarget::Component(c_idx)).cloned();
+            self.begin_owner(crate::nir::OwnerKind::Policy, &cname);
             out.push_str(&self.emit_member_policy_fn(
                 &format!("policy_{cname}"),
                 &target_name,
@@ -1814,6 +1817,7 @@ impl<'a> JsEmitter<'a> {
                 Ty::Component(c_idx),
                 pol.as_ref(),
             ));
+            self.end_owner();
         }
 
         // Synced tag policies (sorted canonically by name)
@@ -1828,6 +1832,7 @@ impl<'a> JsEmitter<'a> {
             let target_sql = sql_table_name(&target_name);
             let target_ty = self.tir.table_ty(target_ref);
             let pol = self.tir.policy_for(PolicyTarget::Tag(t_idx)).cloned();
+            self.begin_owner(crate::nir::OwnerKind::Policy, &tname);
             out.push_str(&self.emit_member_policy_fn(
                 &format!("policy_{tname}"),
                 &target_name,
@@ -1835,6 +1840,7 @@ impl<'a> JsEmitter<'a> {
                 target_ty,
                 pol.as_ref(),
             ));
+            self.end_owner();
         }
 
         out
@@ -1920,6 +1926,7 @@ impl<'a> JsEmitter<'a> {
                 .position(|s| s.name == sc_name)
                 .unwrap();
             let get = self.get_row_js(TableRef::Scope(s_idx), "__target._scope");
+            self.count_call(crate::nir::OwnerKind::Policy, &sc_name);
             out.push_str(&format!("  const __scopeRow = {get};\n"));
             out.push_str("  if (!__scopeRow) return false;\n");
             out.push_str(&format!(
@@ -1968,6 +1975,7 @@ impl<'a> JsEmitter<'a> {
         .next()
         .unwrap();
         let get = self.get_row_js(t_ref, "targetId");
+        self.count_call(crate::nir::OwnerKind::Policy, target_name);
         out.push_str(&format!(
             "  const __targetRow = {get};\n  if (!__targetRow) return false;\n  const __parentAction = action === \"read\" ? \"read\" : \"update\";\n  if (!policy_{target_name}(__host, __viewer, __parentAction, __targetRow)) return false;\n"
         ));

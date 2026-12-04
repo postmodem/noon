@@ -861,6 +861,9 @@ pub enum OwnerKind {
 pub struct LoopAt {
     pub span: Option<Span>,
     pub func: String,
+    /// The route slice (1-based) whose rows each run a row-by-row policy
+    /// question.
+    pub row_by_row_slice: Option<usize>,
 }
 
 /// The statements a piece of server code runs, as a tree over its control
@@ -1096,7 +1099,7 @@ impl CountForm {
 impl std::fmt::Display for CountForm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(l) = &self.unbounded {
-            return write!(f, "unbounded (loop at {l})");
+            return write!(f, "unbounded ({l})");
         }
         let mut terms = Vec::new();
         if self.base > 0 || self.per_param.is_empty() {
@@ -1154,12 +1157,19 @@ impl ServerPlan {
         }
     }
 
-    /// A loop's location: `file:line:col` once located, else its function.
+    /// What makes a loop unbounded: `loop at file:line:col` once located
+    /// (else its function), or the route slice whose rows run a row-by-row
+    /// policy question.
     fn loop_location(&self, l: &LoopAt) -> String {
-        l.span
+        if let Some(n) = l.row_by_row_slice {
+            return format!("row-by-row policy on slice {n}");
+        }
+        let at = l
+            .span
             .and_then(|s| self.locs.iter().find(|(x, _)| *x == s))
             .map(|(_, t)| t.clone())
-            .unwrap_or_else(|| l.func.clone())
+            .unwrap_or_else(|| l.func.clone());
+        format!("loop at {at}")
     }
 
     pub fn tree(&self, kind: OwnerKind, name: &str) -> Option<&CountNode> {
@@ -1334,7 +1344,7 @@ impl ServerPlan {
                             run: Vec::new(),
                         },
                         CountNode::LoopParam(name, _) => CountForm {
-                            unbounded: Some(name.clone()),
+                            unbounded: Some(format!("loop at {name}")),
                             ..CountForm::default()
                         },
                         CountNode::LoopUnbounded(l, _) => CountForm {
@@ -1360,7 +1370,7 @@ impl ServerPlan {
                     return Paths::go(
                         st,
                         CountForm {
-                            unbounded: Some(name.clone()),
+                            unbounded: Some(format!("loop at {name}")),
                             ..CountForm::default()
                         },
                     );

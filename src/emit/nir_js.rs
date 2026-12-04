@@ -296,6 +296,7 @@ impl JsEmitter<'_> {
                         crate::nir::LoopAt {
                             span: *span,
                             func: f.name.clone(),
+                            row_by_row_slice: None,
                         },
                         Box::new(cb),
                     ),
@@ -324,6 +325,7 @@ impl JsEmitter<'_> {
                     crate::nir::LoopAt {
                         span: *span,
                         func: f.name.clone(),
+                        row_by_row_slice: None,
                     },
                     Box::new(cb),
                 ));

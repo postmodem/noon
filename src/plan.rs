@@ -249,6 +249,25 @@ pub fn format_plan(
             out.push_str(&format!("       wire: [{}]\n", s.wire_tuple.join(", ")));
             out.push_str(&format!("       index: {}\n", s.index_used));
             out.push_str(&format!("       maintenance: {}\n", s.maintenance));
+            let per_row = s.row_by_row_policies();
+            if !per_row.is_empty() {
+                let mut ids: Vec<usize> = Vec::new();
+                for name in &per_row {
+                    for id in server.statements(OwnerKind::Policy, name) {
+                        if !ids.contains(&id) {
+                            ids.push(id);
+                        }
+                    }
+                }
+                if ids.is_empty() {
+                    out.push_str("       policy statements (row by row): none\n");
+                } else {
+                    out.push_str("       policy statements (row by row):\n");
+                    for id in ids {
+                        out.push_str(&format!("         sql: {}\n", server.stmts[id]));
+                    }
+                }
+            }
         }
 
         out.push_str(&format!(

@@ -103,6 +103,24 @@ pub struct RouteSlice {
     pub maintenance: Maintenance,
 }
 
+impl RouteSlice {
+    /// The tables, tags, and components whose read policy the slice decides
+    /// row by row with the general definition, which runs policy statements
+    /// for each row the slice considers.
+    pub fn row_by_row_policies(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.policy_fallback {
+            out.push(self.table_name.clone());
+        }
+        for m in &self.member_fallback {
+            if !out.contains(m) {
+                out.push(m.clone());
+            }
+        }
+        out
+    }
+}
+
 /// A route slice's maintenance class.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Maintenance {
