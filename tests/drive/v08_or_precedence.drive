@@ -1,0 +1,20 @@
+seed 8
+clock 1700000000000
+
+sql INSERT INTO user(id, name) VALUES ('u1', 'Alice')
+sql INSERT INTO user(id, name) VALUES ('u2', 'Bob')
+sql INSERT INTO board(id, title) VALUES ('b1', 'Main board')
+sql INSERT INTO board(id, title) VALUES ('b2', 'Other board')
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t1', 'b1', 'u1', 'alice open', 'Open', 0)
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t2', 'b1', 'u2', 'bob open', 'Open', 0)
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t3', 'b1', 'u1', 'alice closed', 'Closed', 0)
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t4', 'b1', 'u1', 'alice archived', 'Closed', 1)
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t5', 'b2', 'u1', 'alice open elsewhere', 'Open', 0)
+sql INSERT INTO task(id, _scope, owner, title, status, archived) VALUES ('t6', 'b2', 'u1', 'alice archived elsewhere', 'Closed', 1)
+
+# Alice sees her open and archived tasks on b1: not Bob's open task (policy), not b2's tasks (scope).
+client alice as u1
+connect alice /boards/b1
+dom alice
+assert ssr_parity alice
+quit

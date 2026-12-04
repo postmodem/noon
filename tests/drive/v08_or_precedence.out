@@ -1,0 +1,8 @@
+connect alice /boards/b1 -> ok
+dom alice:
+  <main class="n0">
+    <h1>Main board</h1>
+    <p>alice open</p>
+    <p>alice archived</p>
+  </main>
+assert ssr_parity alice -> ok

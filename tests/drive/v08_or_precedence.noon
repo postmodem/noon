@@ -1,0 +1,69 @@
+# A `||` in a slice filter stays inside its parentheses: the read policy and the scope apply to both sides.
+enum Status
+  Open
+  Closed
+end
+
+synced entity User
+  name: String
+end
+
+policy User
+  allow Action::Read, for: Viewer do |viewer, u|
+    u.id == viewer.id
+  end
+end
+
+auth User
+
+scope Board
+  title: String
+end
+
+policy Board
+  allow Action::Read, for: Viewer
+end
+
+synced entity Task, in: Board
+  owner: User
+  title: String
+  status: Status
+  archived: Bool = false
+end
+
+policy Task
+  allow Action::Read, for: Viewer do |viewer, t|
+    t.owner == viewer.id
+  end
+end
+
+derive OpenOrArchived(board: Board)
+  Task.in(board).where do |t| t.status == Status::Open || t.archived end
+end
+
+route "/boards/:board" -> BoardView(board: Board)
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view BoardView(board: Board)
+  tasks = OpenOrArchived(board)
+  Main(Layout::Column) do
+    H1(board.title)
+    tasks.each do |t|
+      P(t.title)
+    end
+  end
+end
+
+server action CountOpenOrArchived(board: Board) -> Int
+  Task.in(board).where do |t| t.status == Status::Open || t.archived end.count
+end
+
+policy CountOpenOrArchived
+  allow Action::Call, for: Viewer
+end

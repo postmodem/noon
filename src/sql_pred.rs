@@ -994,9 +994,11 @@ pub fn collect_pred_joins(pred: &SqlPred, tags: &mut BTreeSet<usize>, comps: &mu
 }
 
 /// Renders a `SqlPred` into a parameterized SQLite `WHERE` fragment and its ordered bind values.
+/// Renders `pred` as one SQL boolean that can be joined with `AND`: a
+/// top-level `OR` is parenthesized.
 pub fn render_sql_pred(tir: &TirProgram, pred: &SqlPred, alias: &str) -> (String, Vec<SqlVal>) {
     let mut binds = Vec::new();
-    let sql = render_pred_rec(tir, pred, alias, &mut binds, false);
+    let sql = render_pred_rec(tir, pred, alias, &mut binds, true);
     (sql, binds)
 }
 

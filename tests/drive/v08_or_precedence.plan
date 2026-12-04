@@ -1,0 +1,42 @@
+schema_version: 407bb9d763b53761
+tables: 1 scopes, 2 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 25 statements
+
+server actions (1):
+  - CountOpenOrArchived(board: Board) -> Int (policy: Viewer)
+    statements: 3 (viewer 1, body 2)
+    body:
+      1. SELECT COUNT(*) AS count FROM task AS t WHERE t._scope = ? AND (t.status = ? OR t.archived = 1)
+      2. SELECT t.id, t.title, (? IS NOT NULL) AS read_ok FROM board AS t WHERE t.id = ?
+    args wire: [board: Id<Board>]
+    writes: none
+    routes: none
+
+reveal points: none
+
+route /boards/:board -> BoardView
+  statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
+  hoisted guards (1):
+    - Board.read (board) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM board AS t WHERE t.id = ? AND ? IS NOT NULL) AS ok
+  read-revocation deps: Board
+  write-policy deps: Board
+  slices (2):
+    1. Board
+       sql: SELECT t.id, t.title FROM board AS t WHERE t.id = ?
+       wire: [id, title]
+       index: PRIMARY KEY (board.id)
+       maintenance: keyed (id)
+    2. Task
+       sql: SELECT t.id, t.title, t.status, t.archived FROM task AS t WHERE t._scope = ? AND (t.status = ? OR t.archived = 1) AND ? IS NOT NULL AND t.owner = ? ORDER BY t.id COLLATE BINARY ASC
+       wire: [id, title, status, archived]
+       index: INDEX idx_task__scope (seek only; temp sort on id)
+       maintenance: keyed (_scope), policy point check; requery on write to Board
+  index warnings: 0
+
+derives (1):
+  - OpenOrArchived: incremental (relational filter/sort)
+
+css: 1 atomic rules, 240 bytes
