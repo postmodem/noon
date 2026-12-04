@@ -42,7 +42,6 @@ pub enum B {
 pub enum Alias {
     T,
     U,
-    S,
     P(usize),
     Tag(String),
     Comp(String),
@@ -423,7 +422,6 @@ impl Alias {
         match self {
             Alias::T => "t".into(),
             Alias::U => "u".into(),
-            Alias::S => "s".into(),
             Alias::P(n) => format!("p{n}"),
             Alias::Tag(t) => format!("tag_{t}"),
             Alias::Comp(t) => format!("comp_{t}"),

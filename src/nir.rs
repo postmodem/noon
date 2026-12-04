@@ -1027,6 +1027,12 @@ pub struct ServerPlan {
     /// The auth table whose read policy the viewer load decides with the
     /// general definition (its policy statements run once per load).
     pub viewer_policy: Option<String>,
+    /// The term of each statement, in id order.
+    pub entries: Vec<crate::sqlterm::Entry>,
+    /// The JavaScript policy decisions.
+    pub decisions: Vec<crate::sqlterm::Decision>,
+    /// The `(table, action)` questions decided with the general definition.
+    pub general: Vec<(String, crate::ast::PolicyAction)>,
     /// Loop spans printed as `file:line:col` (filled by `locate`).
     pub locs: Vec<(Span, String)>,
 }

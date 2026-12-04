@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod harness;
 mod js;
+pub mod lean;
 mod link;
 mod nir_js;
 #[cfg(test)]

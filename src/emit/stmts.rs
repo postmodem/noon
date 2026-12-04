@@ -25,6 +25,8 @@ pub struct StmtRegistry {
     entries: Vec<Entry>,
     /// The JavaScript policy decisions, in order of first printing.
     pub decisions: Vec<crate::sqlterm::Decision>,
+    /// The `(table, action)` questions decided with the general definition.
+    pub general: Vec<(String, crate::ast::PolicyAction)>,
     index: HashMap<String, usize>,
     /// The first owner and position of each interned text.
     first: Vec<(OwnerKey, usize)>,
@@ -172,12 +174,6 @@ impl StmtRegistry {
         (out, texts)
     }
 
-    /// The statement terms in id order.
-    pub fn entries(&self) -> Vec<Entry> {
-        let (order, _) = self.canonical();
-        order.iter().map(|&k| self.entries[k].clone()).collect()
-    }
-
     /// The server plan: the statement table and the count tree of every owner,
     /// with statements named by canonical id.
     pub fn plan(&self) -> ServerPlan {
@@ -191,6 +187,9 @@ impl StmtRegistry {
         ServerPlan {
             stmts: order.iter().map(|&k| self.texts[k].clone()).collect(),
             trees,
+            entries: order.iter().map(|&k| self.entries[k].clone()).collect(),
+            decisions: self.decisions.clone(),
+            general: self.general.clone(),
             ..ServerPlan::default()
         }
     }

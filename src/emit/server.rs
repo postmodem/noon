@@ -275,12 +275,27 @@ impl<'a> JsEmitter<'a> {
     }
 
     /// Records that the code being printed may run the general definition
-    /// of `table`'s policy (its policy statements) once.
-    pub fn count_policy_call(&mut self, table: &str) {
+    /// of `table`'s policy (its policy statements) once, deciding `actions`
+    /// row by row.
+    pub fn count_policy_call(&mut self, table: &str, actions: &[PolicyAction]) {
+        self.record_general(table, actions);
         self.cf_node(CountNode::Alt(vec![
             CountNode::Seq(Vec::new()),
             CountNode::Call(OwnerKind::Policy, table.to_string()),
         ]));
+    }
+
+    /// Records the questions the server decides with the general definition
+    /// of `table`'s policy.
+    pub fn record_general(&mut self, table: &str, actions: &[PolicyAction]) {
+        if let Some(r) = self.stmts.as_mut() {
+            for a in actions {
+                let k = (table.to_string(), *a);
+                if !r.general.contains(&k) {
+                    r.general.push(k);
+                }
+            }
+        }
     }
 
     /// Whether `e` is the viewer's row (`Viewer.current`'s payload).
@@ -614,7 +629,10 @@ impl<'a> JsEmitter<'a> {
                     (cols, js)
                 }
                 None => (
-                    Vec::new(),
+                    {
+                        self.record_general(&uname, &[PolicyAction::Read]);
+                        Vec::new()
+                    },
                     format!("policy_{uname}(__host, __viewer, \"read\", user)"),
                 ),
             },
@@ -718,7 +736,7 @@ impl<'a> JsEmitter<'a> {
                     );
                 }
                 let get = self.get_row_js(t, &format!("matched.params[{p:?}]"));
-                self.count_policy_call(&name);
+                self.count_policy_call(&name, &[PolicyAction::Read]);
                 format!(
                     "{ind}const __param_{p} = {get};\n{ind}if (__param_{p} === null || !policy_{name}(__host, __viewer, \"read\", __param_{p})) {fail}\n"
                 )
@@ -808,7 +826,7 @@ impl<'a> JsEmitter<'a> {
                     );
                 }
                 let get = self.get_row_js(t, id_js);
-                self.count_policy_call(&name);
+                self.count_policy_call(&name, &[PolicyAction::Read]);
                 format!(
                     "{ind}const __scId = idOf({id_js});\n{ind}const __scRow = {get};\n{ind}const __scOk = __scRow !== null && policy_{name}(__host, __viewer, \"read\", __scRow);\n"
                 )
@@ -1008,6 +1026,9 @@ impl<'a> JsEmitter<'a> {
             }
         }
         let per_row = slice.row_by_row_policies();
+        for n in &per_row {
+            self.record_general(n, &[PolicyAction::Read]);
+        }
         if !per_row.is_empty() {
             let calls = per_row
                 .into_iter()
@@ -1731,7 +1752,7 @@ impl<'a> JsEmitter<'a> {
             nm
         };
         for k in keys {
-            let (kq, by_id) = self.key_question(k);
+            let (kq, by_id) = self.key_question(t, k);
             match self.key_q(k) {
                 Some(KeyQ::Sql(q)) => {
                     let nm = unique(format!("{}_ok", action_name(k.action)));
@@ -1775,8 +1796,13 @@ impl<'a> JsEmitter<'a> {
     /// The question a key asks, and the subject column holding the id of the
     /// row it is asked of when that is not the subject (a scope's question
     /// asked of an entity's `_scope`).
-    fn key_question(&self, k: &QKey) -> (sqlterm::Question, Option<String>) {
+    /// A scoped entity without its own policy asks exactly its scope's
+    /// question, so that key is labeled with the entity's question.
+    fn key_question(&self, t: TableRef, k: &QKey) -> (sqlterm::Question, Option<String>) {
         match (k.q, k.subj) {
+            (QTable::Scope(_), SubjSym::ScopeOf(_)) if matches!(t, TableRef::Entity(e) if !self.tir.entities[e].has_policy) => {
+                (self.qn(t, k.action, false), None)
+            }
             (QTable::Scope(s), SubjSym::Row(_)) => {
                 (self.qn(TableRef::Scope(s), k.action, false), None)
             }
@@ -1791,7 +1817,7 @@ impl<'a> JsEmitter<'a> {
     /// The general row-at-a-time decision of `action` on row `row_js` of `t`.
     fn general_js(&mut self, t: TableRef, action: PolicyAction, row_js: &str) -> String {
         let name = self.tir.table_name(t).to_string();
-        self.count_policy_call(&name);
+        self.count_policy_call(&name, &[action]);
         let a = action_name(action);
         match t {
             TableRef::Tag(_) | TableRef::Component(_) => {
@@ -1977,7 +2003,7 @@ impl<'a> JsEmitter<'a> {
         for k in keys {
             match self.key_q(k) {
                 Some(KeyQ::Sql(q)) => {
-                    let (kq, by_id) = self.key_question(k);
+                    let (kq, by_id) = self.key_question(t, k);
                     let label = match by_id {
                         Some(c) => Label::ById(kq, c),
                         None => Label::Question(kq),
@@ -1997,7 +2023,7 @@ impl<'a> JsEmitter<'a> {
         }
         let mut atom_cols: Vec<Vec<usize>> = Vec::new();
         for (k, m) in &mixed {
-            let (kq, _) = self.key_question(k);
+            let (kq, _) = self.key_question(t, k);
             let mut at = Vec::new();
             for (i, a) in m.atoms().iter().enumerate() {
                 let name = format!("ok_{}", sel.projs.len() + 1);
@@ -2007,8 +2033,10 @@ impl<'a> JsEmitter<'a> {
             }
             atom_cols.push(at);
         }
-        let mixed_q: Vec<sqlterm::Question> =
-            mixed.iter().map(|(k, _)| self.key_question(k).0).collect();
+        let mixed_q: Vec<sqlterm::Question> = mixed
+            .iter()
+            .map(|(k, _)| self.key_question(t, k).0)
+            .collect();
         let mixed: Vec<policy_sql::MixedQ> = mixed.into_iter().map(|(_, m)| m).collect();
         let mut out = String::new();
         let stmt = !sel.projs.is_empty();
@@ -2750,7 +2778,7 @@ impl<'a> JsEmitter<'a> {
                         None => match self.own_q(table, action) {
                             Some(q) => self.image_check_js(table, action, Some(q), &cur),
                             None => {
-                                self.count_policy_call(&tname);
+                                self.count_policy_call(&tname, &[action]);
                                 format!(
                                     "policy_{tname}(__host, __viewer, {:?}, {cur}.id, {cur})",
                                     action_name(action)
@@ -2825,9 +2853,14 @@ impl<'a> JsEmitter<'a> {
                         }
                     }
                     if mutation {
-                        self.count_policy_call(&tname);
+                        let qi = self.full_question(table, PolicyAction::Insert);
+                        let qu = self.full_question(table, PolicyAction::Update);
+                        let ci =
+                            self.image_check_js_full(table, PolicyAction::Insert, qi, "__cimg");
+                        let cu =
+                            self.image_check_js_full(table, PolicyAction::Update, qu, "__cimg");
                         out.push_str(&format!(
-                            "{p}const __existing = {existing};\n{p}if (!policy_{tname}(__host, __viewer, __existing ? \"update\" : \"insert\", {cur}.id, {{ {} }})) throw new __NoonDenied();\n",
+                            "{p}const __existing = {existing};\n{p}const __cimg = {{ {} }};\n{p}if (!(__existing ? {cu} : {ci})) throw new __NoonDenied();\n",
                             obj.join(", ")
                         ));
                     }
@@ -2843,9 +2876,11 @@ impl<'a> JsEmitter<'a> {
                     let stmt = sqlterm::Stmt::Delete(tsql.clone(), "entity_id".into());
                     let run = self.sql_run_js(stmt, &[format!("{cur}.id")]);
                     if mutation {
-                        self.count_policy_call(&tname);
+                        let qd = self.full_question(table, PolicyAction::Delete);
+                        let cd =
+                            self.image_check_js_full(table, PolicyAction::Delete, qd, "__existing");
                         out.push_str(&format!(
-                            "{p}const __existing = {existing};\n{p}if (__existing !== null) {{\n{p}  if (!policy_{tname}(__host, __viewer, \"delete\", {cur}.id, __existing)) throw new __NoonDenied();\n{p}  {run};\n{p}}}\n"
+                            "{p}const __existing = {existing};\n{p}if (__existing !== null) {{\n{p}  if (!({cd})) throw new __NoonDenied();\n{p}  {run};\n{p}}}\n"
                         ));
                     } else {
                         out.push_str(&format!("{p}{run};\n"));

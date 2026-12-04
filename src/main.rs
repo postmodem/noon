@@ -52,6 +52,7 @@ Usage:
   noon drive FILE [SCRIPT | -] [--migrations DIR]            run deterministic multi-client simulation
   noon emit-sql FILE                                         print generated SQLite DDL and query SQL
   noon emit-css FILE                                         print generated @layer atomic CSS
+  noon emit-lean FILE [--migrations DIR]                     print the program's Lean certificate
   noon --version | --help
 
 Environment:
@@ -109,7 +110,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let command = iter.next().ok_or("no command given")?.clone();
     if !matches!(
         command.as_str(),
-        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-sql" | "emit-css"
+        "check"
+            | "plan"
+            | "build"
+            | "run"
+            | "seed"
+            | "migrate"
+            | "drive"
+            | "emit-sql"
+            | "emit-css"
+            | "emit-lean"
     ) {
         return Err(format!("unknown command `{command}`"));
     }
@@ -172,7 +182,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             "--migrations"
                 if matches!(
                     command.as_str(),
-                    "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive"
+                    "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-lean"
                 ) =>
             {
                 let p = iter.next().ok_or("`--migrations` needs a directory path")?;
@@ -436,7 +446,7 @@ fn dispatch(args: &Args) -> u8 {
 
     let migrations = if matches!(
         args.command.as_str(),
-        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive"
+        "check" | "plan" | "build" | "run" | "seed" | "migrate" | "drive" | "emit-lean"
     ) {
         match migrate::load_and_verify_migrations(
             &mut sources,
@@ -495,6 +505,17 @@ fn dispatch(args: &Args) -> u8 {
                     println!("{};", slice.sql);
                 }
             }
+            0
+        }
+        "emit-lean" => {
+            let rir = rir::build(&tir);
+            let server = emit::server_plan(&tir, &rir, &nir);
+            let base = args
+                .file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            print!("{}", emit::lean::emit_lean(&tir, &rir, &server, &base));
             0
         }
         "emit-css" => {

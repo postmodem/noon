@@ -502,7 +502,7 @@ fn flatten_seq(n: &CountNode, out: &mut Vec<CountNode>) {
 
 /// The statement-table ids a count-tree node runs, in order of first
 /// appearance, including the code it calls.
-fn node_statements(server: &ServerPlan, n: &CountNode) -> Vec<usize> {
+pub(crate) fn node_statements(server: &ServerPlan, n: &CountNode) -> Vec<usize> {
     fn walk(
         server: &ServerPlan,
         n: &CountNode,
