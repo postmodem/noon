@@ -1,0 +1,112 @@
+scope Board
+  title: String
+end
+
+synced entity User
+  handle: String
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+policy Board
+  allow Action::Read, for: Public
+end
+
+synced tag Pinned, on: Board
+
+synced entity Notice, in: Board
+  text: String
+  author: User
+  reviewer: Option<User>
+end
+
+policy Notice
+  allow Action::Read, for: Public
+end
+
+server action AuthorHandle(notice: Notice) -> String
+  notice.author.handle
+end
+
+server action AliasHandle(notice: Notice) -> String
+  author = notice.author
+  author.handle
+end
+
+server action ReviewerHandle(notice: Notice) -> String
+  case notice.reviewer
+  when Some(r) then r.handle
+  when None then ""
+  end
+end
+
+server action BoardTitle(notice: Notice) -> String
+  notice.scope.title
+end
+
+server action BoardPinned(notice: Notice) -> Bool
+  notice.scope.has?(Pinned)
+end
+
+server action FetchedHandle(notice: Notice) -> String
+  User.get!(notice.author.id).handle
+end
+
+policy AuthorHandle
+  allow Action::Call, for: Public
+end
+
+policy AliasHandle
+  allow Action::Call, for: Public
+end
+
+policy ReviewerHandle
+  allow Action::Call, for: Public
+end
+
+policy BoardTitle
+  allow Action::Call, for: Public
+end
+
+policy BoardPinned
+  allow Action::Call, for: Public
+end
+
+policy FetchedHandle
+  allow Action::Call, for: Public
+end
+
+synced entity Memo
+  text: String
+  author: User
+end
+
+policy Memo
+  allow Action::Read, for: Public
+end
+
+derive Memos
+  Memo.all.order do |m| m.text end
+end
+
+route "/" -> Home
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view Home
+  memos = Memos
+  Main(Layout::Column) do
+    memos.each do |m|
+      P(m.author.handle)
+    end
+  end
+end

@@ -127,6 +127,10 @@ zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
     midpoint and never end in `0`.
 - Entity and scope handles compare by identity (`a.id == b.id`, symmetrically
   with `Id<T>`); all value types compare structurally.
+- A reference column (`author: User`, `Option<User>`) and `row.scope` hold a
+  handle whose only readable member is `id`: reading another column, `scope`,
+  `has?`, or `get` through it (directly, through a local, or through a `Some`
+  binding) is a compile error; fetch the row with `User.get!(row.author.id)`.
 - Local variables are declared by bare assignment `x = expr` (or `x: [Int] = []`
   when uninferrable). No shadowing within a declaration; unused locals not
   starting with `_` are compile errors. Parameters and loop bindings are

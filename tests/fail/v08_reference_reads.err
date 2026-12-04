@@ -1,0 +1,35 @@
+error: `notice.author` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_reference_reads.noon:32:3
+   |
+32 |   notice.author.handle
+   |   ^^^^^^^^^^^^^^^^^^^^ fetch the row first with `User.get!(notice.author.id)`
+
+error: `author` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_reference_reads.noon:37:3
+   |
+37 |   author.handle
+   |   ^^^^^^^^^^^^^ fetch the row first with `User.get!(author.id)`
+
+error: `r` is a reference to a `User` row: only its `id` can be read
+  --> tests/fail/v08_reference_reads.noon:42:21
+   |
+42 |   when Some(r) then r.handle
+   |                     ^^^^^^^^ fetch the row first with `User.get!(r.id)`
+
+error: `notice.scope` is a reference to a `Board` row: only its `id` can be read
+  --> tests/fail/v08_reference_reads.noon:48:3
+   |
+48 |   notice.scope.title
+   |   ^^^^^^^^^^^^^^^^^^ fetch the row first with `Board.get!(notice.scope.id)`
+
+error: `notice.scope` is a reference to a `Board` row: only its `id` can be read
+  --> tests/fail/v08_reference_reads.noon:52:3
+   |
+52 |   notice.scope.has?(Pinned)
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^ fetch the row first with `Board.get!(notice.scope.id)`
+
+error: `m.author` is a reference to a `User` row: only its `id` can be read
+   --> tests/fail/v08_reference_reads.noon:109:9
+    |
+109 |       P(m.author.handle)
+    |         ^^^^^^^^^^^^^^^ fetch the row in a `derive` with `User.get!(m.author.id)`

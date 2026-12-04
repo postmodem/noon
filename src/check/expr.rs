@@ -171,6 +171,8 @@ struct LocalBinding {
     check_unused: bool,
     used: bool,
     mutated: bool,
+    /// Holds a reference column value: a row handle with only its `id`.
+    handle: bool,
 }
 
 pub(crate) struct ExprChecker<'a, 'e> {
@@ -198,6 +200,11 @@ pub(crate) struct ExprChecker<'a, 'e> {
     pub uses_session: bool,
     pub uses_despawn: bool,
     pub forbidden_schema_deps: HashSet<String>,
+    /// Spans of expressions that read a reference column: row handles with
+    /// only their `id`.
+    handle_spans: HashSet<Span>,
+    /// The table name each handle expression refers to.
+    handle_types: HashMap<Span, String>,
 }
 
 impl<'a, 'e> ExprChecker<'a, 'e> {
@@ -231,7 +238,99 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             uses_session: false,
             uses_despawn: false,
             forbidden_schema_deps: HashSet::new(),
+            handle_spans: HashSet::new(),
+            handle_types: HashMap::new(),
         }
+    }
+
+    /// Whether an already checked expression is a reference column value (or
+    /// `Some` of one, or a local bound to one): a row handle whose only
+    /// readable member is `id`.
+    fn is_handle(&self, e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Field { .. } => self.handle_spans.contains(&e.span),
+            ExprKind::Var(name) => self.lookup_any(name).is_some_and(|(_, b)| b.handle),
+            ExprKind::Call { callee, args, .. } => {
+                matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Some")
+                    && args.len() == 1
+                    && self.is_handle(&args[0].value)
+            }
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => self.is_handle(then_expr) || self.is_handle(else_expr),
+            _ => false,
+        }
+    }
+
+    /// Rejects reading a member other than `id` of a row handle `target`.
+    fn check_handle_member(&mut self, target: &Expr, member: &str, span: Span) {
+        if member == "id" || !self.is_handle(target) {
+            return;
+        }
+        let path = expr_path(target).unwrap_or_else(|| "the reference".to_string());
+        let table = match self.handle_table(target) {
+            Some(t) => t,
+            None => "Table".to_string(),
+        };
+        let hint = if self.kind.allows_relational_chains() {
+            format!("fetch the row first with `{table}.get!({path}.id)`")
+        } else {
+            format!("fetch the row in a `derive` with `{table}.get!({path}.id)`")
+        };
+        self.error(
+            format!("`{path}` is a reference to a `{table}` row: only its `id` can be read"),
+            span,
+            Some(&hint),
+        );
+    }
+
+    /// Records `target.field` as a row handle when it reads a reference column
+    /// (or `scope`) of a row.
+    fn record_handle(&mut self, target: &Expr, field: &ast::Ident, span: Span, ty: &Ty) {
+        if field.name == "id" {
+            return;
+        }
+        let base = match ty {
+            Ty::Option(inner) => inner.as_ref(),
+            t => t,
+        };
+        let table = match base {
+            Ty::Entity(i) => self.tir.entities[*i].name.clone(),
+            Ty::Scope(i) => self.tir.scopes[*i].name.clone(),
+            _ => return,
+        };
+        let row_target = match &target.kind {
+            ExprKind::TypeRef(_) => false,
+            ExprKind::Var(name) => self.lookup_any(name).is_some_and(|(_, b)| {
+                matches!(b.ty, Ty::Entity(_) | Ty::Scope(_) | Ty::Component(_))
+            }),
+            _ => true,
+        };
+        if row_target {
+            self.handle_spans.insert(span);
+            self.handle_types.insert(span, table);
+        }
+    }
+
+    /// The table name a row handle refers to, from the recorded type of its
+    /// expression.
+    fn handle_table(&self, e: &Expr) -> Option<String> {
+        let name = match &e.kind {
+            ExprKind::Var(name) => match &self.lookup_any(name)?.1.ty {
+                Ty::Entity(i) => self.tir.entities[*i].name.clone(),
+                Ty::Scope(i) => self.tir.scopes[*i].name.clone(),
+                Ty::Option(inner) => match inner.as_ref() {
+                    Ty::Entity(i) => self.tir.entities[*i].name.clone(),
+                    Ty::Scope(i) => self.tir.scopes[*i].name.clone(),
+                    _ => return None,
+                },
+                _ => return None,
+            },
+            _ => return self.handle_types.get(&e.span).cloned(),
+        };
+        Some(name)
     }
 
     pub fn record_direct_table_read(&mut self, tref: TableRef) {
@@ -296,6 +395,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 check_unused: false,
                 used: true,
                 mutated: false,
+                handle: false,
             },
         );
     }
@@ -311,6 +411,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 check_unused: true,
                 used: false,
                 mutated: false,
+                handle: false,
             },
         );
     }
@@ -338,6 +439,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 check_unused: false,
                 used: true,
                 mutated: false,
+                handle: false,
             },
         );
     }
@@ -361,6 +463,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 check_unused: true,
                 used: false,
                 mutated: false,
+                handle: false,
             },
         );
     }
@@ -736,6 +839,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         // Reassigning an outer mutable local is allowed; mark mutated.
                     }
                     let val_ty = self.check_expr(value, Some(&existing_ty));
+                    let value_handle = self.is_handle(value);
                     if op != AssignOp::Assign {
                         self.check_compound_op(op, &existing_ty, &val_ty, span);
                     } else if !val_ty.is_error() && !existing_ty.is_error() && val_ty != existing_ty
@@ -754,6 +858,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     if let Some(b) = self.lookup_mut(&ident.name) {
                         b.mutated = true;
                         b.used = true;
+                        b.handle |= value_handle;
                     }
                 } else {
                     if op != AssignOp::Assign {
@@ -770,6 +875,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                     let expected = ann.map(|t| super::resolve_type(self.tir, t, self.errors));
                     let val_ty = self.check_expr(value, expected.as_ref());
+                    let value_handle = self.is_handle(value);
                     let final_ty = if let Some(exp) = expected {
                         if !exp.is_error() && !val_ty.is_error() && exp != val_ty {
                             self.error(
@@ -797,6 +903,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             check_unused: true,
                             used: false,
                             mutated: false,
+                            handle: value_handle,
                         },
                     );
                 }
@@ -3076,7 +3183,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             ExprKind::Binary { op, left, right } => self.check_binary(*op, left, right, expr.span),
             ExprKind::Field { target, field } => {
-                self.check_field(target, field, expr.span, expected)
+                let ty = self.check_field(target, field, expr.span, expected);
+                self.record_handle(target, field, expr.span, &ty);
+                ty
             }
             ExprKind::MethodCall {
                 target,
@@ -3686,6 +3795,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let t_ty = self.check_expr(target, None);
         if t_ty.is_error() {
             return Ty::Error;
+        }
+        if matches!(t_ty, Ty::Entity(_) | Ty::Scope(_)) {
+            self.check_handle_member(target, &field.name, span);
         }
         match (&t_ty, field.name.as_str()) {
             (Ty::String | Ty::List(_) | Ty::Map(_, _), "length") => Ty::Int,
@@ -4307,6 +4419,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let t_ty = self.check_expr(target, None);
         if t_ty.is_error() {
             return Ty::Error;
+        }
+        if matches!(t_ty, Ty::Entity(_) | Ty::Scope(_))
+            && matches!(method.name.as_str(), "has?" | "get")
+        {
+            self.check_handle_member(target, &method.name, span);
         }
 
         match (&t_ty, method.name.as_str()) {
@@ -7154,6 +7271,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     ) -> Ty {
         let subj_ty = self.check_expr(subject, None);
         let mut tracker = Exhaustiveness::new(&subj_ty, self.tir);
+        let subj_handle = self.is_handle(subject);
         let mut arm_ty: Option<Ty> = expected.cloned();
         let mut all_never = !arms.is_empty();
 
@@ -7163,7 +7281,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 let bindings = self.check_pattern(pat, &subj_ty, &mut tracker);
                 if arm.patterns.len() == 1 {
                     for (bname, bty, bspan) in bindings {
-                        self.bind_pattern_var(bname, bty, bspan);
+                        let handle = subj_handle && matches!(bty, Ty::Entity(_) | Ty::Scope(_));
+                        self.bind_pattern_var(bname.clone(), bty, bspan);
+                        if handle && let Some(b) = self.lookup_mut(&bname) {
+                            b.handle = true;
+                        }
                     }
                 } else if !bindings.is_empty() {
                     self.error(
@@ -7355,6 +7477,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     ) {
         let subj_ty = self.check_expr(subject, None);
         let mut tracker = Exhaustiveness::new(&subj_ty, self.tir);
+        let subj_handle = self.is_handle(subject);
 
         for arm in arms {
             self.push_scope();
@@ -7362,7 +7485,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 let bindings = self.check_pattern(pat, &subj_ty, &mut tracker);
                 if arm.patterns.len() == 1 {
                     for (bname, bty, bspan) in bindings {
-                        self.bind_pattern_var(bname, bty, bspan);
+                        let handle = subj_handle && matches!(bty, Ty::Entity(_) | Ty::Scope(_));
+                        self.bind_pattern_var(bname.clone(), bty, bspan);
+                        if handle && let Some(b) = self.lookup_mut(&bname) {
+                            b.handle = true;
+                        }
                     }
                 }
             }
@@ -8004,5 +8131,14 @@ impl Exhaustiveness {
                 .label("add `else ...` to handle remaining values"),
             );
         }
+    }
+}
+
+/// The source form of a variable or field chain (`n.author`), for diagnostics.
+fn expr_path(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Var(name) => Some(name.clone()),
+        ExprKind::Field { target, field } => Some(format!("{}.{}", expr_path(target)?, field.name)),
+        _ => None,
     }
 }

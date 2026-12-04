@@ -61,7 +61,7 @@ policy PostUnlessBanned
 end
 
 server action Moderate(post: Post)
-  author = post.author
+  author = User.get!(post.author.id)
   post.despawn if author.banned
 end
 
@@ -70,7 +70,7 @@ policy Moderate
 end
 
 server action FlagIfBanned(post: Post)
-  author = post.author
+  author = User.get!(post.author.id)
   if author.banned
     post.add(Flagged)
   end
@@ -81,7 +81,7 @@ policy FlagIfBanned
 end
 
 server action Unpin(post: Post)
-  author = post.author
+  author = User.get!(post.author.id)
   post.remove(Pin) if author.note == ""
 end
 
