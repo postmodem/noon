@@ -112,9 +112,10 @@
         };
       });
 
-      devShells = forAllSystems (pkgs: {
-        default = pkgs.mkShell {
-          packages = [
+      devShells = forAllSystems (
+        pkgs:
+        let
+          devPackages = [
             pkgs.cargo
             pkgs.rustc
             pkgs.clippy
@@ -124,9 +125,20 @@
             pkgs.sqlite
             pkgs.nixfmt
           ];
-          NOON_NODE = lib.getExe pkgs.nodejs_22;
-        };
-      });
+        in
+        {
+          default = pkgs.mkShell {
+            packages = devPackages;
+            NOON_NODE = lib.getExe pkgs.nodejs_22;
+          };
+
+          proofs = pkgs.mkShell {
+            packages = devPackages ++ [ pkgs.lean4 ];
+            NOON_NODE = lib.getExe pkgs.nodejs_22;
+            NOON_LEAN = "${lib.getBin pkgs.lean4}/bin";
+          };
+        }
+      );
 
       checks = forAllSystems (
         pkgs:

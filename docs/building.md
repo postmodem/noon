@@ -1,7 +1,7 @@
 # Building & Developing Noon
 
 Noon is a zero-crate Rust compiler targeting Node 22.16+ ESM and SQLite (`STRICT`,
-WAL mode), packaged with a pinned Nix flake.
+WAL mode), packaged with a Nix flake pinned to `nixos-26.11` in `flake.lock`.
 
 ## Prerequisites
 
@@ -14,6 +14,16 @@ nix develop
 The dev shell provides `cargo`, `rustc`, `clippy`, `rustfmt`, `rust-analyzer`,
 `nodejs_22`, `sqlite`, and `nixfmt`, and sets `NOON_NODE` to the pinned Node 22
 binary.
+
+The `proofs` shell adds the pinned Lean 4 toolchain (`lean`, `lake`,
+`leanchecker`) to the same tools and sets `NOON_LEAN` to the directory that
+holds them:
+
+```sh
+nix develop .#proofs
+```
+
+The default shell does not contain Lean.
 
 ## Verification & checks
 
@@ -29,6 +39,7 @@ To verify dev shell isolation (every tool resolves inside `/nix/store/`):
 
 ```sh
 nix develop -i -k HOME -k TERM -c bash --norc --noprofile -c 'command -v cargo rustc node sqlite3 nixfmt'
+nix develop .#proofs -i -k HOME -k TERM -c bash --norc --noprofile -c 'command -v lean lake leanchecker'
 ```
 
 ## Using the `noon` CLI
