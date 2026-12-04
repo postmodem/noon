@@ -8038,3 +8038,107 @@ fn v08_migrate_create_writes_noon() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Every program with a certificate golden: `examples/NAME.noon` (golden
+/// `examples/NAME.lean`), and every program under `tests/drive/` and
+/// `tests/plan/` (golden `tests/lean/NAME.lean`).
+fn certificate_programs() -> Vec<(PathBuf, PathBuf)> {
+    let mut out = Vec::new();
+    for dir in ["examples", "tests/drive", "tests/plan"] {
+        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+            .expect("read program dir")
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("noon"))
+            .collect();
+        entries.sort();
+        for p in entries {
+            let golden = if dir == "examples" {
+                p.with_extension("lean")
+            } else {
+                PathBuf::from("tests/lean")
+                    .join(p.file_stem().unwrap())
+                    .with_extension("lean")
+            };
+            out.push((p, golden));
+        }
+    }
+    out
+}
+
+#[test]
+fn v08_certificate_goldens() {
+    let programs = certificate_programs();
+    assert!(programs.len() > 30, "expected every golden program");
+    for (path, golden) in programs {
+        let out = Command::new(noon_bin())
+            .args(["emit-lean", path.to_str().unwrap()])
+            .output()
+            .expect("run noon emit-lean");
+        assert!(
+            out.status.success(),
+            "noon emit-lean `{}` failed: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with(&format!(
+                "-- noon {} certificate for {}\n",
+                env!("CARGO_PKG_VERSION"),
+                path.file_name().unwrap().to_string_lossy()
+            )),
+            "header of `{}`",
+            path.display()
+        );
+        assert!(stdout.ends_with(
+            "theorem certified : certify cert = true := by decide +kernel\ntheorem guarantees : Guarantees cert := certify_sound certified\n"
+        ));
+        assert_golden(&golden, &stdout);
+    }
+}
+
+#[test]
+fn v08_certificate_is_source_only() {
+    let src = std::fs::read_to_string("examples/screenplay.noon").expect("read screenplay");
+    let base = std::env::temp_dir().join(format!("noon_v08_source_only_{}", std::process::id()));
+    let mut outs = Vec::new();
+    let mut paths = Vec::new();
+    for (i, user) in ["noon-user-a7f3", "noon-user-b9c1"].iter().enumerate() {
+        let dir = base.join(format!("work{i}")).join("nested");
+        let home = base.join(format!("home{i}"));
+        let tmp = base.join(format!("tmp{i}"));
+        for d in [&dir, &home, &tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(dir.join("screenplay.noon"), &src).unwrap();
+        let out = Command::new(noon_bin())
+            .args(["emit-lean", "screenplay.noon"])
+            .current_dir(&dir)
+            .env("HOME", &home)
+            .env("USER", user)
+            .env("TMPDIR", &tmp)
+            .output()
+            .expect("run noon emit-lean");
+        assert!(out.status.success());
+        outs.push(String::from_utf8(out.stdout).unwrap());
+        paths.push(dir.canonicalize().unwrap());
+        paths.push(home.canonicalize().unwrap());
+    }
+    assert_eq!(outs[0], outs[1], "certificates differ across environments");
+    for out in &outs {
+        for p in &paths {
+            assert!(
+                !out.contains(&p.display().to_string()),
+                "the certificate names `{}`",
+                p.display()
+            );
+        }
+        assert!(!out.contains("noon-user-a7f3") && !out.contains("noon-user-b9c1"));
+        assert!(!out.contains(&base.display().to_string()));
+    }
+    let golden = std::fs::read_to_string("examples/screenplay.lean").unwrap_or_default();
+    if !update_expect() {
+        assert_eq!(outs[0], golden, "the certificate differs from its golden");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}

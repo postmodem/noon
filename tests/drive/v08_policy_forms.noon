@@ -1,0 +1,242 @@
+# Every lowering form and policy position kind a certificate checks:
+# ordered comparisons, `IS`/`IS NOT` and `IS NULL` atoms, viewer columns,
+# a count slice with a policy, image checks decided in SQL and in
+# JavaScript, presence columns with and without a policy, a mixed question,
+# and a route slice decided row by row by a rule that reads `server` data.
+
+enum Kind
+  A
+  B
+  C
+end
+
+synced entity User
+  handle: String
+  level: Int = 0
+  server banned: Bool = false
+end
+
+auth User
+
+policy User
+  allow Action::Read, for: Public
+end
+
+scope Board
+  title: String
+end
+
+policy Board
+  allow Action::Read, Action::Update, for: Public
+end
+
+synced tag Pinned, on: Board
+
+policy Pinned
+  allow Action::Read, for: Viewer do |user, _b|
+    user.level >= 1
+  end
+  allow Action::Insert, Action::Delete, for: Public
+end
+
+synced entity Card, in: Board
+  title: String
+  rank: Int = 0
+  note: Option<String>
+  owner: Option<User>
+  by: Option<String>
+  kind: Kind = Kind::A
+end
+
+policy Card
+  allow Action::Read, for: Public do |c|
+    c.rank < 100 && c.note != None
+  end
+  allow Action::Read, for: Viewer do |user, c|
+    c.by == Some(user.handle)
+  end
+  forbid Action::Read do |c|
+    c.rank > 1000
+  end
+  allow Action::Insert, for: Public do |c|
+    (c.kind == Kind::A || c.kind == Kind::B) && c.note == None && c.by != None
+  end
+  allow Action::Update, for: Viewer do |user, c|
+    c.by != Some(user.handle) && c.rank <= 5 && c.rank >= 0
+  end
+  allow Action::Delete, for: Public do |_c|
+    false
+  end
+end
+
+synced component Detail, on: Card
+  body: String
+end
+
+policy Detail
+  allow Action::Read, for: Viewer do |user, _d|
+    user.level > 0
+  end
+  allow Action::Insert, Action::Update, for: Public
+end
+
+synced entity Note
+  title: String
+  done: Bool = false
+end
+
+def shown(title: String) -> Bool
+  title.length > 2
+end
+
+policy Note
+  allow Action::Read, for: Public do |n|
+    shown(n.title) && !n.done
+  end
+end
+
+synced entity Memo
+  text: String
+  server hidden: Bool = false
+end
+
+server entity Flag
+  memo: Memo
+  reason: String
+end
+
+predicate flagged(m: Memo) -> Bool
+  Flag.all.any? do |f| f.memo == m.id && f.reason.starts_with("x") end
+end
+
+policy Memo
+  allow Action::Read, for: Public do |m|
+    !m.hidden && !flagged(m)
+  end
+end
+
+derive Cards(board: Board)
+  Card.in(board)
+    .order do |c| c.rank end
+end
+
+derive CardCount(board: Board)
+  Card.in(board).count
+end
+
+derive Notes
+  Note.all.order do |n| n.title end
+end
+
+derive Memos
+  Memo.all.order do |m| m.text end
+end
+
+mutation AddCard(board: Board, id: Id<Card>, title: String, kind: Kind)
+  spawn Card(id: id, title: title, kind: kind, by: Some(title), scope: board)
+end
+
+mutation AddNote(id: Id<Note>, title: String)
+  spawn Note(id: id, title: title)
+end
+
+mutation Rerank(card: Card, rank: Int)
+  card.update(rank: rank)
+end
+
+mutation RemoveCard(card: Card)
+  card.despawn
+end
+
+mutation Pin(board: Board)
+  board.add(Pinned)
+end
+
+mutation SetDetail(card: Card, body: String)
+  card.add(Detail(body: body))
+end
+
+policy Untitled
+  allow Action::Call, for: Public
+end
+
+server action Untitled(board: Board, skip: Int) -> [String]
+  Card.in(board)
+    .where do |c| c.note == None || c.rank != 7 end
+    .order do |c| c.note end
+    .offset(skip)
+    .limit(5)
+    .select do |c| (title: c.title) end
+    .map do |r| r.title end
+end
+
+policy NoCards
+  allow Action::Call, for: Public
+end
+
+server action NoCards(board: Board) -> Int
+  Card.in(board).where do |_c| false end.count
+end
+
+policy OwnerHandle
+  allow Action::Call, for: Public
+end
+
+server action OwnerHandle(card: Card) -> String
+  case card.owner
+  when Some(o) then User.get!(o.id).handle
+  when None then ""
+  end
+end
+
+route "/" -> Home
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view Home
+  notes = Notes
+  memos = Memos
+  Main do
+    notes.each do |n|
+      P(n.title)
+    end
+    memos.each do |m|
+      P(m.text)
+    end
+  end
+end
+
+route "/boards/:board" -> BoardView(board: Board)
+  loading
+    P("Loading")
+  end
+  not_found
+    P("Missing")
+  end
+end
+
+view BoardView(board: Board)
+  cards = Cards(board)
+  n = CardCount(board)
+  Main do
+    H1(board.title)
+    P(board.has?(Pinned) ? "pinned" : "not pinned")
+    P("#{n} cards")
+    every Card, Detail, in: board do |c, d|
+      Row do
+        Span(c.title)
+        Span(d.body)
+      end
+    end
+    cards.each do |c|
+      Row do
+        Span(c.title)
+      end
+    end
+  end
+end

@@ -1,0 +1,149 @@
+schema_version: 06d1954f71bfd840
+tables: 1 scopes, 5 entities, 1 components, 1 tags
+auth: User (noon_sessions)
+viewer wire: [id, handle, level]
+statement table: 53 statements
+
+server actions (3):
+  - NoCards(board: Board) -> Int (policy: Public)
+    statements: 3 (viewer 1, body 2)
+    body:
+      1. SELECT COUNT(*) AS count FROM card AS t WHERE t._scope = ? AND 0 = 1
+      2. SELECT t.id, t.title, 1 AS read_ok FROM board AS t WHERE t.id = ?
+    args wire: [board: Id<Board>]
+    writes: none
+    routes: none
+  - OwnerHandle(card: Card) -> String (policy: Public)
+    statements: at most 3 (viewer 1, body at most 2)
+    body:
+      1. SELECT t.id, t.handle, t.level, t.banned FROM user AS t WHERE t.id = ?
+      2. SELECT t.id, t._scope, t.title, t.rank, t.note, t.owner, t.by, t.kind, 1 AS read_ok, ((t.rank < 100 AND t.note IS NOT NULL OR ? IS NOT NULL AND t.by IS ?) AND NOT (t.rank > 1000)) AS read_ok_2 FROM card AS t WHERE t.id = ?
+    args wire: [card: Id<Card>]
+    writes: none
+    routes: none
+  - Untitled(board: Board, skip: Int) -> [String] (policy: Public)
+    statements: 3 (viewer 1, body 2)
+    body:
+      1. SELECT t.id, t._scope, t.title, t.rank, t.note, t.owner, t.by, t.kind FROM card AS t WHERE t._scope = ? AND (t.note IS NULL OR t.rank != ?) ORDER BY t.note COLLATE BINARY ASC NULLS LAST, t.id COLLATE BINARY ASC LIMIT ? OFFSET ?
+      2. SELECT t.id, t.title, 1 AS read_ok FROM board AS t WHERE t.id = ?
+    args wire: [board: Id<Board>, skip: Int]
+    writes: none
+    routes: none
+
+reveal points (1):
+  - policy Memo.read: reads Memo.hidden, Flag
+
+mutations (6):
+  mutation AddCard(board: Board, id: Id<Card>, title: String, kind: Kind)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t.id, t.title, 1 AS read_ok, 1 AS update_ok FROM board AS t WHERE t.id = ?
+      2. INSERT INTO card(id, _scope, title, rank, note, owner, by, kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    args wire: [board: Id<Board>, id: Id<Card>, title: String, kind: Kind]
+    writes: Card (insert: title, rank, note, owner, by, kind)
+    routes:
+      /boards/:board slice 2 Card + Detail: keyed (_scope), policy point check; requery on write to Board
+        frame wire: [id, title, rank, has_Detail, Detail.body]
+  mutation AddNote(id: Id<Note>, title: String)
+    statements: 8 (viewer 1, envelope 6, body 1)
+    body:
+      1. INSERT INTO note(id, title, done) VALUES (?, ?, ?)
+    args wire: [id: Id<Note>, title: String]
+    writes: Note (insert: title, done)
+    routes:
+      / slice 2 Note: keyed, policy point check
+        frame wire: [id, title]
+  mutation Pin(board: Board)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t.id, t.title, 1 AS read_ok, 1 AS update_ok, 1 AS insert_ok FROM board AS t WHERE t.id = ?
+      2. INSERT OR IGNORE INTO pinned(entity_id) VALUES (?)
+    args wire: [board: Id<Board>]
+    writes: Pinned (insert)
+    routes:
+      /boards/:board slice 1 Board + Pinned: keyed (id)
+        frame wire: [id, title, has_Pinned]
+  mutation RemoveCard(card: Card)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t.id, t._scope, t.title, t.rank, t.note, t.owner, t.by, t.kind, 1 AS read_ok, ((t.rank < 100 AND t.note IS NOT NULL OR ? IS NOT NULL AND t.by IS ?) AND NOT (t.rank > 1000)) AS read_ok_2, 1 AS update_ok, 0 AS delete_ok FROM card AS t WHERE t.id = ?
+      2. DELETE FROM card WHERE id = ?
+    args wire: [card: Id<Card>]
+    writes: Card (delete)
+    routes:
+      /boards/:board slice 2 Card + Detail: keyed (_scope), policy point check; requery on write to Board
+        frame wire: [id, title, rank, has_Detail, Detail.body]
+  mutation Rerank(card: Card, rank: Int)
+    statements: 10 (viewer 1, envelope 6, body 3)
+    body:
+      1. SELECT t.id, t._scope, t.title, t.rank, t.note, t.owner, t.by, t.kind, 1 AS read_ok, ((t.rank < 100 AND t.note IS NOT NULL OR ? IS NOT NULL AND t.by IS ?) AND NOT (t.rank > 1000)) AS read_ok_2, 1 AS update_ok, (? IS NOT NULL AND t.by IS NOT ? AND t.rank <= 5 AND t.rank >= 0) AS update_ok_2 FROM card AS t WHERE t.id = ?
+      2. SELECT (? IS NOT NULL AND ? IS NOT ? AND ? <= 5 AND ? >= 0) AS ok
+      3. UPDATE card SET rank = ? WHERE id = ?
+    args wire: [card: Id<Card>, rank: Int]
+    writes: Card (update: rank)
+    routes:
+      /boards/:board slice 2 Card + Detail: keyed (_scope), policy point check; requery on write to Board
+        frame wire: [id, title, rank, has_Detail, Detail.body]
+  mutation SetDetail(card: Card, body: String)
+    statements: 13 (viewer 1, envelope 6, body 6)
+    body:
+      1. SELECT t.id, t._scope, t.title, t.rank, t.note, t.owner, t.by, t.kind, 1 AS read_ok, ((t.rank < 100 AND t.note IS NOT NULL OR ? IS NOT NULL AND t.by IS ?) AND NOT (t.rank > 1000)) AS read_ok_2 FROM card AS t WHERE t.id = ?
+      2. SELECT 1 AS ok, (? IS NOT NULL AND t.by IS NOT ? AND t.rank <= 5 AND t.rank >= 0) AS ok_2 FROM card AS t WHERE t.id = ?
+      3. SELECT t.entity_id, t.body FROM detail AS t WHERE t.entity_id = ?
+      4. SELECT EXISTS (SELECT 1 FROM card AS p1 WHERE p1.id = ? AND ? IS NOT NULL AND p1.by IS NOT ? AND p1.rank <= 5 AND p1.rank >= 0 LIMIT 1) AS ok
+      5. INSERT INTO detail(entity_id, body) VALUES (?, ?) ON CONFLICT(entity_id) DO UPDATE SET body = excluded.body
+    args wire: [card: Id<Card>, body: String]
+    writes: Detail (upsert: body)
+    routes:
+      /boards/:board slice 2 Card + Detail: keyed (_scope), policy point check; requery on write to Board
+        frame wire: [id, title, rank, has_Detail, Detail.body]
+
+route / -> Home
+  statements: unbounded (row-by-row policy on slice 1)
+  hoisted guards (0):
+  read-revocation deps: Flag
+  write-policy deps: none
+  slices (2):
+    1. Memo
+       sql: SELECT t.id, t.text FROM memo AS t ORDER BY t.text COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, text]
+       index: FULL SCAN
+       maintenance: keyed, policy point check; requery on write to Flag
+       policy statements (row by row):
+         sql: SELECT t.id, t.memo, t.reason FROM flag AS t ORDER BY t.id COLLATE BINARY ASC
+    2. Note
+       sql: SELECT t.id, t.title, (NOT (t.done = 1)) AS ok_1 FROM note AS t ORDER BY t.title COLLATE BINARY ASC, t.id COLLATE BINARY ASC
+       wire: [id, title]
+       index: FULL SCAN
+       maintenance: keyed, policy point check
+  index warnings: 2
+    - table `Memo` lacks an index covering its filter/sort order (consider `index by_text(text)`)
+    - table `Note` lacks an index covering its filter/sort order (consider `index by_title(title)`)
+
+route /boards/:board -> BoardView
+  statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
+  hoisted guards (1):
+    - Board.read (board) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM board AS t WHERE t.id = ?) AS ok
+  read-revocation deps: Board
+  write-policy deps: Board
+  slices (2):
+    1. Board + Pinned
+       sql: SELECT t.id, t.title, (tag_pinned.entity_id IS NOT NULL AND ? IS NOT NULL AND ? >= 1) AS has_Pinned FROM board AS t LEFT JOIN pinned AS tag_pinned ON tag_pinned.entity_id = t.id WHERE t.id = ?
+       wire: [id, title, has_Pinned]
+       index: PRIMARY KEY (board.id)
+       maintenance: keyed (id)
+    2. Card + Detail
+       sql: SELECT t.id, t.title, t.rank, (comp_detail.entity_id IS NOT NULL AND ? IS NOT NULL AND ? > 0) AS __has_Detail, comp_detail.body AS detail_body FROM card AS t LEFT JOIN detail AS comp_detail ON comp_detail.entity_id = t.id WHERE t._scope = ? AND (t.rank < 100 AND t.note IS NOT NULL OR ? IS NOT NULL AND t.by IS ?) AND NOT (t.rank > 1000) ORDER BY t.rank ASC, t.id COLLATE BINARY ASC
+       wire: [id, title, rank, has_Detail, Detail.body]
+       index: INDEX idx_card__scope (seek only; temp sort on rank, id)
+       maintenance: keyed (_scope), policy point check; requery on write to Board
+  index warnings: 0
+
+derives (4):
+  - CardCount: incremental (relational count)
+  - Cards: incremental (relational filter/sort)
+  - Memos: incremental (relational filter/sort)
+  - Notes: incremental (relational filter/sort)
+
+css: 1 atomic rules, 237 bytes

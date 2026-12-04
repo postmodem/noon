@@ -1,0 +1,60 @@
+seed 8
+clock 1700000000000
+
+sql INSERT INTO user(id, handle, level, banned) VALUES ('u1', 'alice', 2, 0)
+sql INSERT INTO user(id, handle, level, banned) VALUES ('u2', 'bob', 0, 1)
+sql INSERT INTO board(id, title) VALUES ('k', 'Kanban')
+sql INSERT INTO pinned(entity_id) VALUES ('k')
+sql INSERT INTO card(id, _scope, title, rank, note, owner, by, kind) VALUES ('a', 'k', 'Alpha', 1, 'n', 'u1', 'alice', 'A')
+sql INSERT INTO card(id, _scope, title, rank, note, owner, by, kind) VALUES ('b', 'k', 'Beta', 2, NULL, NULL, 'alice', 'B')
+sql INSERT INTO card(id, _scope, title, rank, note, owner, by, kind) VALUES ('c', 'k', 'Gamma', 2000, 'n', NULL, NULL, 'C')
+sql INSERT INTO card(id, _scope, title, rank, note, owner, by, kind) VALUES ('d', 'k', 'Delta', 3, NULL, NULL, 'bob', 'A')
+sql INSERT INTO detail(entity_id, body) VALUES ('a', 'first')
+sql INSERT INTO note(id, title, done) VALUES ('n1', 'Shown', 0)
+sql INSERT INTO note(id, title, done) VALUES ('n2', 'No', 0)
+sql INSERT INTO note(id, title, done) VALUES ('n3', 'Done', 1)
+sql INSERT INTO memo(id, text, hidden) VALUES ('m1', 'visible', 0)
+sql INSERT INTO memo(id, text, hidden) VALUES ('m2', 'hidden', 1)
+sql INSERT INTO memo(id, text, hidden) VALUES ('m3', 'flagged', 0)
+sql INSERT INTO memo(id, text, hidden) VALUES ('m4', 'kept', 0)
+sql INSERT INTO flag(id, memo, reason) VALUES ('f1', 'm3', 'xspam')
+sql INSERT INTO flag(id, memo, reason) VALUES ('f2', 'm4', 'ok')
+
+client anon as public
+client alice as u1
+client bob as u2
+
+# Row-by-row read of memos (a rule reading a `server` column and table) and
+# a mixed question on notes.
+connect anon /
+dom anon
+
+# Ordered comparisons, `IS`, `IS NULL`, viewer columns in presence columns.
+connect anon /boards/k
+dom anon
+connect alice /boards/k
+dom alice
+connect bob /boards/k
+dom bob
+
+# Image checks in JavaScript: an insert that passes and one that fails.
+mutate alice AddCard {"board":"k","id":"e","title":"Epsilon","kind":"A"}
+mutate alice AddCard {"board":"k","id":"f","title":"Phi","kind":"C"}
+mutate anon AddNote {"id":"n4","title":"Never"}
+
+# Image check in SQL on the updated row, and a delete always denied.
+mutate bob Rerank {"card":"a","rank":4}
+mutate alice Rerank {"card":"d","rank":5}
+mutate alice RemoveCard {"card":"b"}
+mutate alice Pin {"board":"k"}
+mutate alice SetDetail {"card":"d","body":"later"}
+dom alice
+
+# Server actions: pushdown with `IS NULL`, `OFFSET`, `NULLS LAST`, a false
+# filter, and a referenced row fetched by id.
+action anon Untitled {"board":"k","skip":1}
+reply anon
+action anon NoCards {"board":"k"}
+reply anon
+action anon OwnerHandle {"card":"a"}
+reply anon

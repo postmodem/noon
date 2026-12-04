@@ -1,0 +1,77 @@
+connect anon / -> ok
+dom anon:
+  <main>
+    <p>Shown</p>
+    <p>kept</p>
+    <p>visible</p>
+  </main>
+connect anon /boards/k -> ok
+dom anon:
+  <main>
+    <h1>Kanban</h1>
+    <p>not pinned</p>
+    <p>1 cards</p>
+    <div class="n0">
+      <span>Alpha</span>
+    </div>
+  </main>
+connect alice /boards/k -> ok
+dom alice:
+  <main>
+    <h1>Kanban</h1>
+    <p>pinned</p>
+    <p>2 cards</p>
+    <div class="n0">
+      <span>Alpha</span>
+      <span>first</span>
+    </div>
+    <div class="n0">
+      <span>Alpha</span>
+    </div>
+    <div class="n0">
+      <span>Beta</span>
+    </div>
+  </main>
+connect bob /boards/k -> ok
+dom bob:
+  <main>
+    <h1>Kanban</h1>
+    <p>not pinned</p>
+    <p>2 cards</p>
+    <div class="n0">
+      <span>Alpha</span>
+    </div>
+    <div class="n0">
+      <span>Delta</span>
+    </div>
+  </main>
+mutate alice AddCard -> ok
+mutate alice AddCard -> denied
+mutate anon AddNote -> denied
+mutate bob Rerank -> ok
+mutate alice Rerank -> not_found
+mutate alice RemoveCard -> denied
+mutate alice Pin -> ok
+mutate alice SetDetail -> not_found
+dom alice:
+  <main>
+    <h1>Kanban</h1>
+    <p>pinned</p>
+    <p>2 cards</p>
+    <div class="n0">
+      <span>Alpha</span>
+      <span>first</span>
+    </div>
+    <div class="n0">
+      <span>Beta</span>
+    </div>
+    <div class="n0">
+      <span>Alpha</span>
+    </div>
+  </main>
+action anon Untitled -> ok
+reply anon: {"status":"ok","value":["Gamma","Beta","Delta","Epsilon"]}
+action anon NoCards -> ok
+reply anon: {"status":"ok","value":0}
+action anon OwnerHandle -> ok
+reply anon: {"status":"ok","value":"alice"}

@@ -2456,7 +2456,7 @@ fn build_table_slice(
         if !where_pred.is_true() {
             let mut next = params.len();
             let mut vals = Vec::new();
-            let p = sqlterm::pred_term(tir, &where_pred, t_src, &member_src, &mut next, &mut vals);
+            let p = sqlterm::pred_term(&where_pred, t_src, &member_src, &mut next, &mut vals);
             plain.push(WherePart::Pred(p));
             params.extend(vals.into_iter().map(SliceBind::Where));
         }
@@ -2477,21 +2477,21 @@ fn build_table_slice(
         c.wheres = plain.iter().map(shift).collect();
         (c.stmt().sql(), params.clone())
     });
-    if let Some(f) = &filter {
-        if join.is_none() {
-            let label = if mixed_parent {
-                Label::Atom(
-                    crate::sqlterm::Question {
-                        own: false,
-                        ..q_read.clone()
-                    },
-                    residual.as_ref().map_or(0, |r| r.q.atoms().len()),
-                )
-            } else {
-                Label::Question(q_read.clone())
-            };
-            sel.wheres.push(WherePart::Policy(B::of(f, &outer), label));
-        }
+    if let Some(f) = &filter
+        && join.is_none()
+    {
+        let label = if mixed_parent {
+            Label::Atom(
+                crate::sqlterm::Question {
+                    own: false,
+                    ..q_read.clone()
+                },
+                residual.as_ref().map_or(0, |r| r.q.atoms().len()),
+            )
+        } else {
+            Label::Question(q_read.clone())
+        };
+        sel.wheres.push(WherePart::Policy(B::of(f, &outer), label));
     }
     // A slice bound by primary key already selects one row.
     let point = if pk_param.is_none() {
@@ -2707,7 +2707,7 @@ fn build_count_slice(
         };
         let mut next = params.len();
         let mut vals = Vec::new();
-        let p = sqlterm::pred_term(tir, &cand.pred, 0, &member_src, &mut next, &mut vals);
+        let p = sqlterm::pred_term(&cand.pred, 0, &member_src, &mut next, &mut vals);
         sel.wheres.push(WherePart::Pred(p));
         params.extend(vals.into_iter().map(SliceBind::Where));
     }

@@ -821,10 +821,8 @@ fn policy_calls(n: &CountNode, out: &mut Vec<String>) {
         CountNode::LoopParam(_, b) | CountNode::LoopUnbounded(_, b) | CountNode::Body(b) => {
             policy_calls(b, out)
         }
-        CountNode::Call(OwnerKind::Policy, name) => {
-            if !out.contains(name) {
-                out.push(name.clone());
-            }
+        CountNode::Call(OwnerKind::Policy, name) if !out.contains(name) => {
+            out.push(name.clone());
         }
         _ => {}
     }

@@ -1522,3 +1522,690 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
     out.push_str("theorem guarantees : Guarantees cert := certify_sound certified\n");
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use crate::nir::NirProgram;
+
+    /// Every program with a certificate golden.
+    fn programs() -> Vec<PathBuf> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut out = Vec::new();
+        for dir in ["examples", "tests/drive", "tests/plan"] {
+            let mut ps: Vec<PathBuf> = std::fs::read_dir(root.join(dir))
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|e| e == "noon"))
+                .collect();
+            ps.sort();
+            out.extend(ps);
+        }
+        out
+    }
+
+    struct Built {
+        name: String,
+        tir: TirProgram,
+        rir: RirProgram,
+        server_js: String,
+        plan: ServerPlan,
+    }
+
+    fn build(path: &Path) -> Built {
+        let mut sources = crate::source::SourceMap::new();
+        let (program, _) = crate::loader::load_program(&mut sources, path, None)
+            .unwrap_or_else(|_| panic!("load `{}`", path.display()));
+        let tir =
+            crate::check::check(program).unwrap_or_else(|_| panic!("check `{}`", path.display()));
+        let vir = crate::vir::build(&tir);
+        let nir: NirProgram = crate::nir_lower::lower(&tir, &vir)
+            .unwrap_or_else(|_| panic!("lower `{}`", path.display()));
+        let rir = crate::rir::build(&tir);
+        let (server_js, plan) = super::super::build_server(&tir, &rir, &nir, None, "", &|_| {});
+        Built {
+            name: path.file_stem().unwrap().to_string_lossy().into_owned(),
+            tir,
+            rir,
+            server_js,
+            plan,
+        }
+    }
+
+    fn all() -> Vec<Built> {
+        programs().iter().map(|p| build(p)).collect()
+    }
+
+    /// The `__STMTS` lines of a server module, as printed.
+    fn bundle_stmts(js: &str) -> Vec<String> {
+        let start = js.find("export const __STMTS = [\n").expect("__STMTS") + 25;
+        let end = start + js[start..].find("\n];").expect("end of __STMTS");
+        js[start..end]
+            .lines()
+            .map(|l| l.trim().trim_end_matches(',').to_string())
+            .collect()
+    }
+
+    #[test]
+    fn v08_certificate_matches_bundle() {
+        for b in all() {
+            let printed = bundle_stmts(&b.server_js);
+            assert_eq!(printed.len(), b.plan.entries.len(), "{}", b.name);
+            for (i, e) in b.plan.entries.iter().enumerate() {
+                let text = e.stmt.sql();
+                assert_eq!(text, b.plan.stmts[i], "{}: statement {i}", b.name);
+                assert_eq!(
+                    crate::nir_interp::json_string(&text),
+                    printed[i],
+                    "{}: statement {i} is not the bundle's",
+                    b.name
+                );
+            }
+            let cert = emit_lean(&b.tir, &b.rir, &b.plan, "x.noon");
+            assert!(cert.contains(&format!("def ddl : Bytes := {}\n", bytes(&b.rir.ddl))));
+            for d in &b.plan.decisions {
+                assert!(
+                    b.server_js.contains(&d.text),
+                    "{}: decision `{}` is not in the server module",
+                    b.name,
+                    d.text
+                );
+                let tir = &b.tir;
+                assert_eq!(
+                    d.term
+                        .js(&d.img, &|i| tir.consts[i].name.clone())
+                        .as_deref(),
+                    Some(d.text.as_str())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v08_statement_shapes() {
+        for b in all() {
+            let cert = emit_lean(&b.tir, &b.rir, &b.plan, "x.noon");
+            assert!(cert.contains(&format!(", statements {}, ", b.plan.stmts.len())));
+            for i in 0..b.plan.stmts.len() {
+                assert!(
+                    cert.contains(&format!("\ndef s{i} : StmtEntry := {{\n  stmt := ")),
+                    "{}: statement {i} has no term",
+                    b.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v08_runtime_tables_fixed() {
+        let runtime = [
+            "noon_sessions",
+            "noon_clients",
+            "noon_meta",
+            "noon_migrations",
+        ];
+        for b in all() {
+            for (i, e) in b.plan.entries.iter().enumerate() {
+                let tables: Vec<String> = match &e.stmt {
+                    Stmt::Select(s) => select_tables(s),
+                    Stmt::Guard(t, ..) | Stmt::Image(t, _) => vec![t.clone()],
+                    Stmt::Insert(_, t, _) | Stmt::Update(t, ..) | Stmt::Delete(t, _) => {
+                        vec![t.clone()]
+                    }
+                    Stmt::Viewer(v) => vec![v.user.clone()],
+                    Stmt::Tx(_) | Stmt::Runtime(_) => Vec::new(),
+                };
+                for t in &tables {
+                    assert!(
+                        !runtime.contains(&t.as_str()) && !t.starts_with("noon_"),
+                        "{}: statement {i} reads runtime table `{t}`",
+                        b.name
+                    );
+                }
+                let text = e.stmt.sql();
+                if runtime.iter().any(|t| text.contains(t)) {
+                    assert!(
+                        matches!(e.stmt, Stmt::Runtime(_) | Stmt::Viewer(_)),
+                        "{}: statement {i} names a runtime table: {text}",
+                        b.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v08_question_coverage() {
+        // Every general-definition call the server module prints with a
+        // fixed action is a question listed as decided row by row.
+        for b in all() {
+            let rbr = row_by_row(&b.tir, &b.plan);
+            let js = &b.server_js;
+            let mut rest = js.as_str();
+            while let Some(i) = rest.find("policy_") {
+                let tail = &rest[i + 7..];
+                rest = tail;
+                let Some(p) = tail.find("(__host, __viewer, \"") else {
+                    continue;
+                };
+                let name = &tail[..p];
+                if !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let act = &tail[p + 20..];
+                let act = &act[..act.find('"').unwrap()];
+                let action = match act {
+                    "read" => PolicyAction::Read,
+                    "insert" => PolicyAction::Insert,
+                    "update" => PolicyAction::Update,
+                    _ => PolicyAction::Delete,
+                };
+                let q = Question {
+                    table: sql_table_name(name),
+                    action,
+                    own: false,
+                };
+                assert!(
+                    rbr.questions.contains(&q),
+                    "{}: `policy_{name}` decides `{act}` but the question is not listed",
+                    b.name
+                );
+            }
+            // Every policy boolean of every statement carries a label.
+            for (i, e) in b.plan.entries.iter().enumerate() {
+                let n = match &e.stmt {
+                    Stmt::Select(s) => {
+                        s.projs
+                            .iter()
+                            .filter(|p| matches!(p, Proj::Present(..) | Proj::Named(..)))
+                            .count()
+                            + s.wheres
+                                .iter()
+                                .filter(|w| matches!(w, WherePart::Policy(..)))
+                                .count()
+                    }
+                    Stmt::Guard(..) => 1,
+                    Stmt::Image(_, c) => c.len(),
+                    Stmt::Viewer(v) => v.extra.len(),
+                    _ => 0,
+                };
+                assert_eq!(e.stmt.labels().len(), n, "{}: statement {i}", b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn v08_route_statements_match_plan() {
+        for b in all() {
+            let viewer_wire = &b.plan.viewer_wire;
+            for r in &b.rir.routes {
+                let stmts = route_statements(&b.plan, &r.path);
+                let texts: Vec<&String> = stmts.iter().map(|&i| &b.plan.stmts[i]).collect();
+                // Every slice statement the plan prints is in the load.
+                for s in &r.slices {
+                    assert!(
+                        texts.contains(&&s.sql),
+                        "{} {}: slice `{}` is not in the load",
+                        b.name,
+                        r.path,
+                        s.sql
+                    );
+                    // The snapshot holds only wire-projected columns.
+                    if let Stmt::Select(sel) = &s.term.stmt {
+                        if matches!(s.kind, crate::rir::RouteSliceKind::Rows) {
+                            assert_eq!(sel.wire.len(), s.wire_tuple.len(), "{}", b.name);
+                        }
+                        for &w in &sel.wire {
+                            assert!(
+                                matches!(
+                                    sel.projs[w],
+                                    Proj::Col(..)
+                                        | Proj::ColAs(..)
+                                        | Proj::Present(..)
+                                        | Proj::Count(_)
+                                ),
+                                "{}: wire column {w} of `{}`",
+                                b.name,
+                                s.sql
+                            );
+                        }
+                    }
+                }
+                // Binds come from route parameters, the viewer id, constants,
+                // or observed viewer columns; never from a row image or a
+                // viewer column the load does not observe.
+                for &i in &stmts {
+                    for bind in b.plan.entries[i].stmt.binds() {
+                        match bind {
+                            crate::sqlterm::Bind::Img(c) => {
+                                panic!(
+                                    "{} {}: statement {i} binds image column `{c}`",
+                                    b.name, r.path
+                                )
+                            }
+                            crate::sqlterm::Bind::ViewerCol(c, _) => assert!(
+                                viewer_wire.contains(&c),
+                                "{} {}: statement {i} binds unobserved viewer column `{c}`",
+                                b.name,
+                                r.path
+                            ),
+                            _ => {}
+                        }
+                    }
+                    assert!(
+                        !matches!(
+                            b.plan.entries[i].stmt,
+                            Stmt::Insert(..) | Stmt::Update(..) | Stmt::Delete(..)
+                        ),
+                        "{} {}: statement {i} writes",
+                        b.name,
+                        r.path
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn v08_reveal_points_match_certificate() {
+        for b in all() {
+            let plan_reads: BTreeSet<String> = crate::check::confine::policy_reveal_points(&b.tir)
+                .into_iter()
+                .flat_map(|(_, reads)| reads)
+                .collect();
+            let rbr = row_by_row(&b.tir, &b.plan);
+            let entries: Vec<Entry> = b
+                .plan
+                .entries
+                .iter()
+                .zip(&rbr.policy_of)
+                .map(|(e, p)| Entry {
+                    policy_of: p.clone(),
+                    ..e.clone()
+                })
+                .collect();
+            let names: BTreeMap<String, String> = all_tables(&b.tir);
+            for r in &b.rir.routes {
+                let stmts = route_statements(&b.plan, &r.path);
+                let (cols, tables) = route_reveals(&b.tir, &entries, &stmts);
+                for (t, c) in cols {
+                    let shown = format!("{}.{c}", names[&t]);
+                    assert!(
+                        plan_reads.contains(&shown),
+                        "{} {}: the certificate reveals `{shown}`, which noon plan does not list",
+                        b.name,
+                        r.path
+                    );
+                }
+                for t in tables {
+                    let n = &names[&t];
+                    assert!(
+                        plan_reads.contains(n)
+                            || plan_reads.iter().any(|s| s.starts_with(&format!("{n}."))),
+                        "{} {}: the certificate reveals `{n}`, which noon plan does not list",
+                        b.name,
+                        r.path
+                    );
+                }
+            }
+        }
+    }
+
+    fn all_tables(tir: &TirProgram) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for n in tir
+            .scopes
+            .iter()
+            .map(|s| &s.name)
+            .chain(tir.entities.iter().map(|s| &s.name))
+            .chain(tir.components.iter().map(|s| &s.name))
+            .chain(tir.tags.iter().map(|s| &s.name))
+        {
+            out.insert(sql_table_name(n), n.clone());
+        }
+        out
+    }
+
+    /// The forms a statement term, label, or decision uses.
+    fn forms(b: &Built, out: &mut BTreeMap<String, Vec<String>>) {
+        let mut add = |k: &str| {
+            let v = out.entry(k.to_string()).or_default();
+            if !v.contains(&b.name) {
+                v.push(b.name.clone());
+            }
+        };
+        fn sqlb(b: &B, add: &mut dyn FnMut(&str)) {
+            match b {
+                B::Tt => add("SqlB.tt"),
+                B::Ff => add("SqlB.ff"),
+                B::Cmp(_, op, _) => {
+                    add("SqlB.cmp");
+                    add(&format!("CmpOp{}", cmp_op(*op)));
+                }
+                B::InList(..) => add("SqlB.inList"),
+                B::Truthy(_) => add("SqlB.truthy"),
+                B::IsNull(..) => add("SqlB.isNull"),
+                B::Exist(_, c) => {
+                    add("SqlB.exist");
+                    sqlb(c, add);
+                }
+                B::ViewerPresent => add("SqlB.viewerPresent"),
+                B::And(a, c) => {
+                    add("SqlB.and");
+                    sqlb(a, add);
+                    sqlb(c, add);
+                }
+                B::Or(a, c) => {
+                    add("SqlB.or");
+                    sqlb(a, add);
+                    sqlb(c, add);
+                }
+                B::Not(a) => {
+                    add("SqlB.not");
+                    sqlb(a, add);
+                }
+            }
+        }
+        fn pred(p: &Pred, add: &mut dyn FnMut(&str)) {
+            match p {
+                Pred::Tt => add("SqlPred.tt"),
+                Pred::Ff => add("SqlPred.ff"),
+                Pred::Cmp(_, _, op, _) => {
+                    add("SqlPred.cmp");
+                    add(&format!("CmpOp{}", cmp_op(*op)));
+                }
+                Pred::InList(..) => add("SqlPred.inList"),
+                Pred::IsNull(..) => add("SqlPred.isNull"),
+                Pred::And(a, c) => {
+                    add("SqlPred.and");
+                    pred(a, add);
+                    pred(c, add);
+                }
+                Pred::Or(a, c) => {
+                    add("SqlPred.or");
+                    pred(a, add);
+                    pred(c, add);
+                }
+                Pred::InSelect(..) => {}
+            }
+        }
+        fn js(b: &B, add: &mut dyn FnMut(&str)) {
+            match b {
+                B::Tt => add("js true"),
+                B::Ff => add("js false"),
+                B::Cmp(_, CmpOp::Ne | CmpOp::IsNot, _) => add("js !=="),
+                B::Cmp(..) => add("js ==="),
+                B::InList(..) => add("js includes"),
+                B::Truthy(_) => add("js === true"),
+                B::IsNull(_, false) => add("js === null"),
+                B::IsNull(_, true) => add("js !== null"),
+                B::ViewerPresent => add("js __viewer !== null"),
+                B::And(a, c) => {
+                    add("js &&");
+                    js(a, add);
+                    js(c, add);
+                }
+                B::Or(a, c) => {
+                    add("js ||");
+                    js(a, add);
+                    js(c, add);
+                }
+                B::Not(a) => {
+                    add("js !");
+                    js(a, add);
+                }
+                B::Exist(..) => {}
+            }
+        }
+        let rbr = row_by_row(&b.tir, &b.plan);
+        for (i, e) in b.plan.entries.iter().enumerate() {
+            if !rbr.policy_of[i].is_empty() {
+                add("position policy statement");
+            }
+            if e.join.is_some() {
+                add("position join slice");
+            }
+            for l in e.stmt.labels() {
+                if let Label::Atom(..) = l {
+                    add("position atom");
+                }
+            }
+            match &e.stmt {
+                Stmt::Tx(c) => add(match c {
+                    TxCmd::BeginImmediate => "stmt BEGIN IMMEDIATE",
+                    TxCmd::BeginDeferred => "stmt BEGIN DEFERRED",
+                    TxCmd::Commit => "stmt COMMIT",
+                    TxCmd::Rollback => "stmt ROLLBACK",
+                    TxCmd::Savepoint(_) => "stmt SAVEPOINT",
+                    TxCmd::Release(_) => "stmt RELEASE",
+                    TxCmd::RollbackTo(_) => "stmt ROLLBACK TO",
+                }),
+                Stmt::Select(s) => {
+                    add("stmt SELECT");
+                    if s.joins.iter().any(|j| !j.left) {
+                        add("stmt SELECT JOIN");
+                    }
+                    if s.joins.iter().any(|j| j.left) {
+                        add("stmt SELECT LEFT JOIN");
+                    }
+                    if s.source.as_ref().is_some_and(|x| x.alias.is_none()) {
+                        add("stmt SELECT without alias");
+                    }
+                    for k in &s.order {
+                        add(if k.desc {
+                            "stmt ORDER BY DESC"
+                        } else {
+                            "stmt ORDER BY ASC"
+                        });
+                        if k.collate {
+                            add("stmt ORDER BY COLLATE BINARY");
+                        }
+                        match k.nulls {
+                            Some(true) => add("stmt NULLS FIRST"),
+                            Some(false) => add("stmt NULLS LAST"),
+                            None => {}
+                        }
+                    }
+                    for l in [&s.limit, &s.offset].into_iter().flatten() {
+                        add(match l {
+                            Lim::Lit(_) => "stmt LIMIT/OFFSET literal",
+                            Lim::Bind(_) => "stmt LIMIT/OFFSET bind",
+                        });
+                    }
+                    if s.offset.is_some() {
+                        add("stmt OFFSET");
+                    }
+                    let count = s.projs.iter().any(|p| matches!(p, Proj::Count(_)));
+                    for p in &s.projs {
+                        match p {
+                            Proj::Col(..) => add("proj col"),
+                            Proj::ColAs(..) => add("proj colAs"),
+                            Proj::Present(_, _, _, b, _, l) => {
+                                add("proj present");
+                                sqlb(b, &mut add);
+                                if matches!(l, Label::Question(_)) {
+                                    add("position presence column");
+                                }
+                            }
+                            Proj::Named(b, name, l) => {
+                                add("proj named");
+                                sqlb(b, &mut add);
+                                if matches!(l, Label::Question(_)) {
+                                    if name == "ok" || name.starts_with("ok_") {
+                                        add("position standalone point check");
+                                    } else {
+                                        add("position fused point check");
+                                    }
+                                }
+                            }
+                            Proj::One(_) => add("proj one"),
+                            Proj::Count(_) => add("proj count"),
+                        }
+                    }
+                    for w in &s.wheres {
+                        match w {
+                            WherePart::Pred(p) => pred(p, &mut add),
+                            WherePart::Policy(b, l) => {
+                                sqlb(b, &mut add);
+                                if matches!(l, Label::Question(_)) {
+                                    add(if count {
+                                        "position count slice"
+                                    } else {
+                                        "position filter slice"
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+                Stmt::Guard(_, _, b, _, _) => {
+                    add("stmt guard");
+                    add("position guard");
+                    sqlb(b, &mut add);
+                }
+                Stmt::Image(_, cols) => {
+                    add("stmt image");
+                    for (b, _, l) in cols {
+                        sqlb(b, &mut add);
+                        if matches!(l, Label::Question(_) | Label::ById(..)) {
+                            add("position image point check");
+                        }
+                    }
+                }
+                Stmt::Viewer(v) => {
+                    add("stmt viewer");
+                    for (b, _, l) in &v.extra {
+                        sqlb(b, &mut add);
+                        if matches!(l, Label::Question(_)) {
+                            add("position viewer read_ok");
+                        }
+                    }
+                }
+                Stmt::Insert(m, ..) => add(match m {
+                    InsertMode::Plain => "stmt INSERT",
+                    InsertMode::OrIgnore => "stmt INSERT OR IGNORE",
+                    InsertMode::Upsert(..) => "stmt INSERT ON CONFLICT",
+                }),
+                Stmt::Update(..) => add("stmt UPDATE"),
+                Stmt::Delete(..) => add("stmt DELETE"),
+                Stmt::Runtime(_) => add("stmt runtime"),
+            }
+        }
+        for d in &b.plan.decisions {
+            sqlb(&d.term, &mut add);
+            js(&d.term, &mut add);
+            if matches!(d.label, Label::Question(_)) {
+                add("position JavaScript decision site");
+            }
+        }
+    }
+
+    #[test]
+    fn v08_form_coverage() {
+        let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for b in all() {
+            forms(&b, &mut out);
+        }
+        let mut required: Vec<String> = Vec::new();
+        for c in [
+            "tt",
+            "ff",
+            "cmp",
+            "inList",
+            "truthy",
+            "isNull",
+            "exist",
+            "viewerPresent",
+            "and",
+            "or",
+            "not",
+        ] {
+            required.push(format!("SqlB.{c}"));
+        }
+        // `SqlPred.tt` (`1 = 1`) is never printed: the compiler drops true filters.
+        for c in ["ff", "cmp", "inList", "isNull", "and", "or"] {
+            required.push(format!("SqlPred.{c}"));
+        }
+        for op in [".eq", ".ne", ".is", ".isNot", ".lt", ".le", ".gt", ".ge"] {
+            required.push(format!("CmpOp{op}"));
+        }
+        for s in [
+            "stmt BEGIN IMMEDIATE",
+            "stmt BEGIN DEFERRED",
+            "stmt COMMIT",
+            "stmt ROLLBACK",
+            "stmt SAVEPOINT",
+            "stmt RELEASE",
+            "stmt ROLLBACK TO",
+            "stmt SELECT",
+            "stmt SELECT JOIN",
+            "stmt SELECT LEFT JOIN",
+            "stmt SELECT without alias",
+            "stmt ORDER BY ASC",
+            "stmt ORDER BY DESC",
+            "stmt ORDER BY COLLATE BINARY",
+            "stmt NULLS FIRST",
+            "stmt NULLS LAST",
+            "stmt LIMIT/OFFSET literal",
+            "stmt LIMIT/OFFSET bind",
+            "stmt OFFSET",
+            "proj col",
+            "proj colAs",
+            "proj present",
+            "proj named",
+            "proj one",
+            "proj count",
+            "stmt guard",
+            "stmt image",
+            "stmt viewer",
+            "stmt INSERT",
+            "stmt INSERT OR IGNORE",
+            "stmt INSERT ON CONFLICT",
+            "stmt UPDATE",
+            "stmt DELETE",
+            "stmt runtime",
+            "position guard",
+            "position fused point check",
+            "position standalone point check",
+            "position image point check",
+            "position filter slice",
+            "position join slice",
+            "position count slice",
+            "position presence column",
+            "position viewer read_ok",
+            "position JavaScript decision site",
+            "position atom",
+            "position policy statement",
+            "js true",
+            "js false",
+            "js ===",
+            "js !==",
+            "js includes",
+            "js === true",
+            "js === null",
+            "js !== null",
+            "js __viewer !== null",
+            "js &&",
+            "js ||",
+            "js !",
+        ] {
+            required.push(s.to_string());
+        }
+        let mut listing = String::new();
+        let mut missing = Vec::new();
+        for r in &required {
+            match out.get(r) {
+                Some(ps) => listing.push_str(&format!("{r}: {}\n", ps.join(", "))),
+                None => missing.push(r.clone()),
+            }
+        }
+        eprint!("{listing}");
+        assert!(
+            missing.is_empty(),
+            "forms no golden program uses: {missing:?}"
+        );
+    }
+}

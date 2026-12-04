@@ -1450,8 +1450,7 @@ impl<'a> JsEmitter<'a> {
         if !pushed_pred.is_true() {
             let mut next = bind_exprs.len();
             let mut vals = Vec::new();
-            let p =
-                sqlterm::pred_term(self.tir, &pushed_pred, 0, &member_src, &mut next, &mut vals);
+            let p = sqlterm::pred_term(&pushed_pred, 0, &member_src, &mut next, &mut vals);
             base.wheres.push(sqlterm::WherePart::Pred(p));
             for b in vals {
                 bind_exprs.push(self.emit_sql_val_bind_js(&b));
@@ -1560,7 +1559,6 @@ impl<'a> JsEmitter<'a> {
                             let mut next = bind_exprs.len();
                             let mut vals = Vec::new();
                             extra = Some(sqlterm::pred_term(
-                                self.tir,
                                 &ap,
                                 0,
                                 &member_src,
@@ -1593,7 +1591,7 @@ impl<'a> JsEmitter<'a> {
 
             // `ORDER BY ... , t.id COLLATE BINARY ASC`
             let mut order_parts = sql_order_parts;
-            if !order_parts.last().is_some_and(|k| k.col == "id") {
+            if order_parts.last().is_none_or(|k| k.col != "id") {
                 order_parts.push(id_order_key());
             }
 
@@ -1684,7 +1682,7 @@ impl<'a> JsEmitter<'a> {
         let mut q = base;
         if presorted {
             let mut parts = sql_order_parts.clone();
-            if !parts.last().is_some_and(|k| k.col == "id") {
+            if parts.last().is_none_or(|k| k.col != "id") {
                 parts.push(id_order_key());
             }
             q.order = parts;

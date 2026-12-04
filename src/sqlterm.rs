@@ -1211,7 +1211,6 @@ impl Stmt {
 /// Each bound value is appended to `vals` as the next statement parameter,
 /// counted by `next`.
 pub fn pred_term(
-    tir: &crate::tir::TirProgram,
     p: &crate::sql_pred::SqlPred,
     src: usize,
     member_src: &dyn Fn(bool, usize) -> usize,
@@ -1270,14 +1269,14 @@ pub fn pred_term(
         P::And(ps) => {
             let parts = ps
                 .iter()
-                .map(|x| pred_term(tir, x, src, member_src, next, vals))
+                .map(|x| pred_term(x, src, member_src, next, vals))
                 .collect();
             pred_and(parts)
         }
         P::Or(ps) => {
             let parts = ps
                 .iter()
-                .map(|x| pred_term(tir, x, src, member_src, next, vals))
+                .map(|x| pred_term(x, src, member_src, next, vals))
                 .collect();
             pred_or(parts)
         }
