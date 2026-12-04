@@ -1,0 +1,10 @@
+seed 12
+clock 1700000000000
+
+run_seed Dup as demo
+
+client alice as $demo.alice
+connect alice /
+dom alice
+assert ssr_parity alice
+quit

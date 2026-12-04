@@ -1616,8 +1616,8 @@ pub fn render_js(tir: &TirProgram, b: &SqlB, img: &str) -> Option<String> {
 }
 
 /// The join form of a slice read filter: the policy is one `EXISTS` on a
-/// table with a unique index containing both the column correlated with the
-/// slice row and the column compared with the viewer id.
+/// table with a unique index whose columns are all among the column
+/// correlated with the slice row and the column compared with the viewer id.
 pub struct JoinForm {
     pub table: String,
     pub local: u32,
@@ -1666,9 +1666,11 @@ pub fn join_form(tir: &TirProgram, b: &SqlB) -> Option<JoinForm> {
     }
     let (join_col, subject_col) = join?;
     let viewer_col = viewer_col?;
-    let unique = table_indexes(tir, table)
-        .iter()
-        .any(|(u, cols)| *u && cols.contains(&join_col) && cols.contains(&viewer_col));
+    // At most one policy row per (slice row, viewer): a unique index whose
+    // columns are all fixed by the join and the viewer comparison.
+    let unique = table_indexes(tir, table).iter().any(|(u, cols)| {
+        *u && !cols.is_empty() && cols.iter().all(|c| *c == join_col || *c == viewer_col)
+    });
     if !unique {
         return None;
     }

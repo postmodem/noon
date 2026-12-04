@@ -1,0 +1,7 @@
+run_seed Dup ok as demo
+connect alice / -> ok
+dom alice:
+  <main class="n0">
+    <p>High Noon</p>
+  </main>
+assert ssr_parity alice -> ok

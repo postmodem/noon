@@ -1,0 +1,103 @@
+# A unique index that contains extra columns does not prove the policy join duplicate-free.
+enum Role
+  Owner
+  Writer
+  Reader
+end
+
+synced entity User
+  email: String
+  display_name: String
+  server password_hash: String
+
+  unique index by_email(email)
+end
+
+policy User
+  allow Action::Read, for: Viewer do |user, u|
+    u.id == user.id
+  end
+end
+
+auth User
+
+scope Screenplay
+  title: String
+end
+
+policy Screenplay
+  allow Action::Read, for: Viewer do |user, s|
+    is_member(user, s)
+  end
+end
+
+synced entity Membership
+  screenplay: Screenplay
+  user: User
+  role: Role
+
+  unique index by_script_user_role(screenplay, user, role)
+  index by_user(user)
+end
+
+policy Membership
+  allow Action::Read, for: Viewer do |user, m|
+    m.user == user.id
+  end
+end
+
+predicate is_member(user: Viewer, script: Screenplay) -> Bool
+  Membership.all
+    .where do |m| m.screenplay == script && m.user == user.id end
+    .any?
+end
+
+derive AllScreenplays
+  Screenplay.all
+end
+
+route "/" -> Home
+  loading
+    P("Loading...")
+  end
+  not_found
+    P("Not found.")
+  end
+end
+
+view Home
+  scripts = AllScreenplays
+  Main(Layout::Column) do
+    scripts.each do |s|
+      P(s.title)
+    end
+  end
+end
+
+seed Dup -> (alice: User, script: Screenplay)
+  h = Password.hash("alice-dev-pass")
+  alice = ensure User(
+    by: by_email,
+    email: "alice@example.com",
+    display_name: "Alice",
+    password_hash: h,
+  )
+  script = ensure Screenplay(
+    by: id,
+    id: Id.named("high-noon"),
+    title: "High Noon",
+  )
+  ensure Membership(
+    by: by_script_user_role,
+    screenplay: script,
+    user: alice,
+    role: Role::Owner,
+  )
+  ensure Membership(
+    by: by_script_user_role,
+    screenplay: script,
+    user: alice,
+    role: Role::Writer,
+  )
+  (alice: alice, script: script)
+end
