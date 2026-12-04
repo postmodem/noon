@@ -12,7 +12,9 @@ workflow.
   principles, and any change that works against one says so and why.
 - `specs/NNNN-name.md` holds one spec per change, with a status line,
   acceptance criteria, and—once implemented—an Outcome. Work starts from an
-  approved spec; a draft spec is not to be implemented.
+  approved spec; a draft spec is not to be implemented. Implement approved specs
+  on a feature branch (for example, `spec-0010-syntax-unification`) and merge
+  into `main` via a pull request.
 - Every spec has a **Guarantees** section: a table of each claim the spec
   makes and its status. The statuses are **proved** (machine-checked
   certificate), **tested** (named tests or drive assertions), **assumed**
