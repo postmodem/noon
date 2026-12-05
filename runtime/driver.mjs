@@ -172,6 +172,13 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     });
   }
 
+  async function focusAndTrack(client, el) {
+    if (el.isFocusable()) {
+      const focusRes = await el.focus();
+      trackDispatch(client, focusRes);
+    }
+  }
+
   function stepCounters(client) {
     return {
       ...client.step,
@@ -571,10 +578,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       }
       client.store.resetStepStats();
       client.doc._userActivated = true;
-      if (el.isFocusable()) {
-        const focusRes = await el.focus();
-        trackDispatch(client, focusRes);
-      }
+      await focusAndTrack(client, el);
       const clickRes = await el.dispatchEvent("click", {
         button: 0,
         ctrlKey: mods.ctrlKey,
@@ -669,14 +673,123 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       }
       client.store.resetStepStats();
       client.doc._userActivated = true;
-      if (el.isFocusable()) {
-        const focusRes = await el.focus();
-        trackDispatch(client, focusRes);
-      }
+      await focusAndTrack(client, el);
       el.setValueAsUser(text);
       const inputRes = await el.dispatchEvent("input");
       trackDispatch(client, inputRes);
       await drain(client);
+    } else if (cmd === "select") {
+      // select <name> <selector> "<value>"
+      const m = /^(\S+)\s+(.+?)\s+"((?:[^"\\]|\\.)*)"$/.exec(rest);
+      if (!m) {
+        throw new DriveError(
+          `line ${lineNo + 1}: expected \`select <name> <selector> "<value>"\``
+        );
+      }
+      const [, cname, rawSel, rawVal] = m;
+      const sel = expandBindings(rawSel, false, lineNo);
+      const expandedVal = expandBindings(rawVal, true, lineNo);
+      const value = JSON.parse(`"${expandedVal}"`);
+      const client = getClient(cname);
+      const el = querySelector(client.doc.body, sel);
+      if (!el) {
+        throw new DriveError(`line ${lineNo + 1}: select ${cname}: no element matches \`${sel}\``);
+      }
+      if (client.doc._isInert(el)) {
+        throw new DriveError(
+          `line ${lineNo + 1}: element \`${sel}\` is inert behind an open dialog`
+        );
+      }
+      if (el._tag !== "select") {
+        throw new DriveError(
+          `line ${lineNo + 1}: select ${cname}: element \`${sel}\` is not a <select>`
+        );
+      }
+      if (el.disabled) {
+        throw new DriveError(
+          `line ${lineNo + 1}: select ${cname}: <select> \`${sel}\` is disabled`
+        );
+      }
+      const opt = el
+        .querySelectorAll("option")
+        .find((o) => (o.getAttribute("value") ?? "") === value);
+      if (!opt) {
+        throw new DriveError(
+          `line ${lineNo + 1}: select ${cname}: no <option> with value ${JSON.stringify(value)}`
+        );
+      }
+      if (opt.disabled) {
+        throw new DriveError(
+          `line ${lineNo + 1}: select ${cname}: <option> ${JSON.stringify(value)} is disabled`
+        );
+      }
+      client.store.resetStepStats();
+      client.doc._userActivated = true;
+      await focusAndTrack(client, el);
+      el._selectionSet = true;
+      el._selectedOption = opt;
+      const inputRes = await el.dispatchEvent("input");
+      trackDispatch(client, inputRes);
+      const changeRes = await el.dispatchEvent("change");
+      trackDispatch(client, changeRes);
+      await drain(client);
+    } else if (cmd === "key") {
+      // key <name> [composing] <spec>
+      const expanded = expandBindings(rest, false, lineNo);
+      const parts = expanded.split(/\s+/).filter(Boolean);
+      let cname;
+      let composing = false;
+      let spec;
+      if (parts.length === 2) {
+        [cname, spec] = parts;
+      } else if (parts.length === 3 && parts[1] === "composing") {
+        cname = parts[0];
+        composing = true;
+        spec = parts[2];
+      } else {
+        throw new DriveError(`line ${lineNo + 1}: expected \`key <name> [composing] <spec>\``);
+      }
+      const parsed = parseKeySpec(spec, lineNo);
+      const client = getClient(cname);
+      client.store.resetStepStats();
+      if (parsed.key !== "Escape") {
+        client.doc._userActivated = true;
+      }
+      const target = client.doc.activeElement;
+      const keyRes = await target.dispatchEvent("keydown", {
+        key: parsed.key,
+        ctrlKey: parsed.ctrlKey,
+        altKey: parsed.altKey,
+        shiftKey: parsed.shiftKey,
+        metaKey: parsed.metaKey,
+        isComposing: composing,
+      });
+      trackDispatch(client, keyRes);
+      const prefix = composing ? "composing " : "";
+      const hasMod = parsed.ctrlKey || parsed.altKey || parsed.shiftKey || parsed.metaKey;
+      if (
+        !keyRes.defaultPrevented &&
+        !composing &&
+        !hasMod &&
+        parsed.key === "Escape" &&
+        client.doc._modalDialogs.length > 0
+      ) {
+        const dlgRes = await client.doc.requestCloseTopmostDialog();
+        if (dlgRes) {
+          trackDispatch(client, dlgRes.cancelRes);
+          trackDispatch(client, dlgRes.closeRes);
+          await drain(client);
+          const outcome = dlgRes.outcome === "canceled" ? "canceled dialog" : "closed dialog";
+          process.stdout.write(`key ${cname} ${prefix}${spec} -> ${outcome}\n`);
+        } else {
+          await drain(client);
+          process.stdout.write(`key ${cname} ${prefix}${spec} -> unhandled\n`);
+        }
+      } else {
+        await drain(client);
+        const outcome = keyRes.defaultPrevented ? "handled" : "unhandled";
+        process.stdout.write(`key ${cname} ${prefix}${spec} -> ${outcome}\n`);
+      }
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]
       const m = /^(\S+)\s+(\S+)\s+(\{[\s\S]*?\})(.*)$/.exec(rest);
@@ -824,6 +937,51 @@ const CLICK_MOD_MAP = {
   Shift: "shiftKey",
   Meta: "metaKey",
 };
+
+const KEY_UNIT_MAP = {
+  Enter: "Enter",
+  Escape: "Escape",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Space: " ",
+  ArrowUp: "ArrowUp",
+  ArrowDown: "ArrowDown",
+  ArrowLeft: "ArrowLeft",
+  ArrowRight: "ArrowRight",
+  Home: "Home",
+  End: "End",
+  PageUp: "PageUp",
+  PageDown: "PageDown",
+};
+
+// Parses `[Ctrl+][Alt+][Shift+][Meta+]<Key>` into `{ key, ctrlKey, altKey, shiftKey, metaKey }`.
+function parseKeySpec(spec, lineNo) {
+  const mods = { ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
+  let rem = spec;
+  for (;;) {
+    const plusIdx = rem.indexOf("+");
+    if (plusIdx <= 0 || plusIdx >= rem.length - 1) break;
+    const tok = rem.slice(0, plusIdx);
+    const prop = CLICK_MOD_MAP[tok];
+    if (!prop) {
+      throw new DriveError(`line ${lineNo + 1}: unknown modifier \`${tok}\``);
+    }
+    mods[prop] = true;
+    rem = rem.slice(plusIdx + 1);
+  }
+  if (Object.prototype.hasOwnProperty.call(KEY_UNIT_MAP, rem)) {
+    return { key: KEY_UNIT_MAP[rem], ...mods };
+  }
+  const chars = [...rem];
+  if (chars.length === 1) {
+    const cp = chars[0].codePointAt(0);
+    if (cp > 0x20 && cp !== 0x7f) {
+      return { key: rem, ...mods };
+    }
+  }
+  throw new DriveError(`line ${lineNo + 1}: unknown key \`${rem}\``);
+}
 
 // Splits `<selector> [with <Mods>]`, recognizing `with` only outside `[...]`
 // brackets and quoted strings so selectors like `a[aria-label="Open with Ctrl"]`

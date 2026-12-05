@@ -31,6 +31,67 @@ const EVENT_DEFAULTS = {
 
 const FORM_CONTROL_TAGS = new Set(["button", "input", "textarea", "select"]);
 
+const BOOL_ATTRS = new Set(["disabled", "selected", "open"]);
+
+// Collects all descendant `<option>` elements under `root` in document order.
+function collectOptions(root, out = []) {
+  for (const c of root.childNodes) {
+    if (c.nodeType === 1) {
+      if (c._tag === "option") out.push(c);
+      else collectOptions(c, out);
+    }
+  }
+  return out;
+}
+
+// Returns the nearest ancestor `<select>` of `node`, or null.
+function findEnclosingSelect(node) {
+  let cur = node.parentNode;
+  while (cur) {
+    if (cur.nodeType === 1 && cur._tag === "select") return cur;
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+// Initializes `<select>`'s selected option from the first descendant `<option selected>`
+// while no selection has been established yet.
+function _syncInitialSelect(selectEl) {
+  if (!selectEl || selectEl.nodeType !== 1 || selectEl._tag !== "select") return;
+  if (selectEl._selectedOption && selectEl.contains(selectEl._selectedOption)) return;
+  selectEl._selectedOption = null;
+  for (const opt of collectOptions(selectEl)) {
+    if (opt.hasAttribute("selected")) {
+      selectEl._selectedOption = opt;
+      return;
+    }
+  }
+}
+
+// Returns the first focusable descendant of `root` in document order, or null.
+function findFirstFocusableDescendant(root, doc) {
+  for (const c of root.childNodes) {
+    if (c.nodeType !== 1) continue;
+    if (doc._isFocusable(c)) return c;
+    const nested = findFirstFocusableDescendant(c, doc);
+    if (nested) return nested;
+  }
+  return null;
+}
+
+// Removes any modal `<dialog>` elements contained in `subtree` from `doc._modalDialogs`
+// without dispatching `close`.
+function removeModalDialogsUnder(doc, subtree) {
+  if (!doc || doc._modalDialogs.length === 0) return;
+  for (let i = doc._modalDialogs.length - 1; i >= 0; i--) {
+    const dlg = doc._modalDialogs[i];
+    if (subtree.contains(dlg)) {
+      dlg._isModal = false;
+      doc._modalDialogs.splice(i, 1);
+    }
+  }
+}
+
 const RESERVED_EVENT_KEYS = new Set([
   "type",
   "target",
@@ -233,6 +294,10 @@ export class SimNode {
     } else {
       this.childNodes.splice(this.childNodes.indexOf(ref), 0, child);
     }
+    const sel = this.nodeType === 1 && this._tag === "select" ? this : findEnclosingSelect(this);
+    if (sel && !sel._selectionSet) {
+      _syncInitialSelect(sel);
+    }
     return child;
   }
 
@@ -259,8 +324,11 @@ export class SimNode {
   removeChild(child) {
     countOp(this);
     const doc = this.ownerDocument;
-    if (doc && doc._focusedElement && child.contains(doc._focusedElement)) {
-      doc._focusedElement = null;
+    if (doc) {
+      if (doc._focusedElement && child.contains(doc._focusedElement)) {
+        doc._focusedElement = null;
+      }
+      removeModalDialogsUnder(doc, child);
     }
     return this.detachChild(child);
   }
@@ -296,6 +364,9 @@ export class SimElement extends SimNode {
     this.listeners = new Map();
     this._value = "";
     this._disabled = false;
+    this._selectedOption = null;
+    this._selectionSet = false;
+    this._isModal = false;
     if (this._tag === "input" || this._tag === "textarea") {
       this._selectionStart = 0;
       this._selectionEnd = 0;
@@ -321,6 +392,14 @@ export class SimElement extends SimNode {
       if (this.ownerDocument?._focusedElement === this) {
         this.ownerDocument._focusedElement = null;
       }
+    } else if (name === "selected") {
+      this.attributes.set("selected", "");
+      if (this._tag === "option") {
+        const sel = findEnclosingSelect(this);
+        if (sel && !sel._selectionSet) _syncInitialSelect(sel);
+      }
+    } else if (name === "open") {
+      this.attributes.set("open", "");
     } else {
       this.attributes.set(name, val);
     }
@@ -333,6 +412,17 @@ export class SimElement extends SimNode {
     if (name === "href" && this._tag === "a" && this.ownerDocument?._focusedElement === this) {
       this.ownerDocument._focusedElement = null;
     }
+    if (name === "open" && this._tag === "dialog") {
+      this._isModal = false;
+      const doc = this.ownerDocument;
+      if (doc) {
+        const idx = doc._modalDialogs.indexOf(this);
+        if (idx >= 0) doc._modalDialogs.splice(idx, 1);
+        if (doc._focusedElement && this.contains(doc._focusedElement)) {
+          doc._focusedElement = null;
+        }
+      }
+    }
   }
 
   getAttribute(name) {
@@ -344,6 +434,15 @@ export class SimElement extends SimNode {
   }
 
   get value() {
+    if (this._tag === "select") {
+      if (this._selectedOption && this.contains(this._selectedOption)) {
+        return this._selectedOption.getAttribute("value") ?? "";
+      }
+      for (const opt of collectOptions(this)) {
+        if (!opt._disabled) return opt.getAttribute("value") ?? "";
+      }
+      return "";
+    }
     return this._value;
   }
 
@@ -352,8 +451,21 @@ export class SimElement extends SimNode {
     this.setValueAsUser(v);
   }
 
-  // Sets `.value` the way typing does, without counting a mutation or mutating the HTML attribute.
+  // Sets `.value` the way user interaction does, without counting a mutation or mutating the HTML attribute.
   setValueAsUser(v) {
+    if (this._tag === "select") {
+      const str = String(v);
+      this._selectionSet = true;
+      let match = null;
+      for (const opt of collectOptions(this)) {
+        if ((opt.getAttribute("value") ?? "") === str) {
+          match = opt;
+          break;
+        }
+      }
+      this._selectedOption = match;
+      return;
+    }
     this._value = String(v);
     if (this._tag === "input" || this._tag === "textarea") {
       const len = this._value.length;
@@ -361,6 +473,83 @@ export class SimElement extends SimNode {
       this._selectionEnd = len;
       this._selectionDirection = "none";
     }
+  }
+
+  get selected() {
+    if (this._tag !== "option") return undefined;
+    const sel = findEnclosingSelect(this);
+    if (sel) {
+      if (sel._selectedOption && sel.contains(sel._selectedOption)) {
+        return sel._selectedOption === this;
+      }
+      for (const opt of collectOptions(sel)) {
+        if (!opt._disabled) return opt === this;
+      }
+      return false;
+    }
+    return this.hasAttribute("selected");
+  }
+
+  set selected(v) {
+    if (this._tag !== "option") return;
+    const sel = findEnclosingSelect(this);
+    if (sel) {
+      sel._selectionSet = true;
+      if (v) sel._selectedOption = this;
+      else if (sel._selectedOption === this) sel._selectedOption = null;
+    }
+  }
+
+  get open() {
+    return this.hasAttribute("open");
+  }
+
+  set open(v) {
+    if (v) this.setAttribute("open", "");
+    else this.removeAttribute("open");
+  }
+
+  showModal() {
+    if (this._tag !== "dialog") return;
+    if (this.open && this._isModal) return;
+    if (!this.isConnected || (this.open && !this._isModal)) {
+      throw Object.assign(
+        new Error(
+          !this.isConnected
+            ? "InvalidStateError: dialog is not connected"
+            : "InvalidStateError: dialog already has an open attribute"
+        ),
+        { name: "InvalidStateError" }
+      );
+    }
+    this.setAttribute("open", "");
+    this._isModal = true;
+    const doc = this.ownerDocument;
+    if (!doc._modalDialogs.includes(this)) {
+      doc._modalDialogs.push(this);
+    }
+    const focusable = findFirstFocusableDescendant(this, doc);
+    if (focusable) {
+      const res = focusable.focus();
+      res.then((r) => r?.handlersSettled?.catch(() => {}));
+    } else {
+      doc._focusedElement = this;
+    }
+  }
+
+  close() {
+    if (this._tag !== "dialog" || !this.open) return;
+    this.removeAttribute("open");
+    this._isModal = false;
+    const doc = this.ownerDocument;
+    if (doc) {
+      const idx = doc._modalDialogs.indexOf(this);
+      if (idx >= 0) doc._modalDialogs.splice(idx, 1);
+      if (doc._focusedElement && this.contains(doc._focusedElement)) {
+        doc._focusedElement = null;
+      }
+    }
+    return this.dispatchEvent("close");
   }
 
   get selectionStart() {
@@ -449,7 +638,16 @@ export class SimElement extends SimNode {
   set textContent(v) {
     countOp(this);
     const s = String(v);
-    for (const c of this.childNodes) c.parentNode = null;
+    const doc = this.ownerDocument;
+    for (const c of this.childNodes) {
+      if (doc) {
+        if (doc._focusedElement && c.contains(doc._focusedElement)) {
+          doc._focusedElement = null;
+        }
+        removeModalDialogsUnder(doc, c);
+      }
+      c.parentNode = null;
+    }
     this.childNodes = [];
     if (this._tag === "textarea") {
       this._value = s;
@@ -548,6 +746,9 @@ export class SimElement extends SimNode {
         const cc = c.cloneNode(true);
         cc.parentNode = copy;
         copy.childNodes.push(cc);
+      }
+      if (this._tag === "select") {
+        _syncInitialSelect(copy);
       }
     }
     return copy;
@@ -727,6 +928,21 @@ export class SimDocument {
   querySelectorAll(selector) {
     return querySelectorAll(this, selector);
   }
+
+  // Requests close of the topmost open modal dialog: dispatches `cancel`
+  // (cancelable only while user activation is held), consuming activation if
+  // canceled, otherwise closing the dialog and dispatching `close`.
+  async requestCloseTopmostDialog() {
+    if (this._modalDialogs.length === 0) return null;
+    const top = this._modalDialogs[this._modalDialogs.length - 1];
+    const cancelRes = await top.dispatchEvent("cancel", { cancelable: this._userActivated });
+    if (cancelRes.defaultPrevented) {
+      this._userActivated = false;
+      return { outcome: "canceled", cancelRes, closeRes: null };
+    }
+    const closeRes = (await top.close()) ?? null;
+    return { outcome: "closed", cancelRes, closeRes };
+  }
 }
 
 // Creates a client document; `domOps` counts every mutation made to the nodes it owns.
@@ -754,6 +970,8 @@ export function loadSsrBody(doc, html) {
   for (const c of doc.body.childNodes) c.parentNode = doc.body;
   frag.childNodes = [];
   if (doc._focusedElement !== undefined) doc._focusedElement = null;
+  if (doc._modalDialogs !== undefined) doc._modalDialogs = [];
+  if (doc._userActivated !== undefined) doc._userActivated = false;
 }
 
 const NAMED_ENTITIES = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
@@ -911,7 +1129,7 @@ export function serializeSimDOM(root, indent = 0) {
       }
       const attrs = Array.from(attrMap.entries())
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([k, v]) => (k === "disabled" ? "disabled" : `${k}=${JSON.stringify(v)}`));
+        .map(([k, v]) => (BOOL_ATTRS.has(k) ? k : `${k}=${JSON.stringify(v)}`));
       const attrPart = attrs.length > 0 ? " " + attrs.join(" ") : "";
       if (node._tag === "textarea" || node._tag === "input") {
         lines.push(`${pad}<${node._tag}${attrPart} />`);

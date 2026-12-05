@@ -779,6 +779,10 @@ pub struct TElement {
     pub handlers: Vec<THandler>,
     /// Link classification for `<a>` elements, used by client navigation and `noon drive`.
     pub link_kind: Option<LinkKind>,
+    /// Controlled value slot for `<select>` elements (not emitted as an HTML attribute).
+    pub select_value: Option<(SlotId, Function)>,
+    /// Direct close-request handler (`on_close:`) for `<dialog>` elements (not delegated).
+    pub dialog_close: Option<THandler>,
     pub content: TContent,
 }
 

@@ -1761,7 +1761,7 @@ fn v09_doc_surface_parity() {
         );
     }
 
-    // 3. All 41 built-in HTML view elements extracted from `src/check/view.rs` (`elem_kind`) appear in `docs/language.md`.
+    // 3. All 44 built-in HTML view elements extracted from `src/check/view.rs` (`elem_kind`) appear in `docs/language.md`.
     let elem_start = view_src
         .find("fn elem_kind(")
         .expect("elem_kind in src/check/view.rs");
@@ -1780,8 +1780,8 @@ fn v09_doc_surface_parity() {
     }
     assert_eq!(
         elements.len(),
-        41,
-        "expected exactly 41 built-in view elements in src/check/view.rs, found {elements:?}"
+        44,
+        "expected exactly 44 built-in view elements in src/check/view.rs, found {elements:?}"
     );
     for elem in &elements {
         let token = format!("`{elem}`");

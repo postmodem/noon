@@ -4359,6 +4359,9 @@ pub fn is_view_element_name(name: &str) -> bool {
             | "Kbd"
             | "Strong"
             | "Code"
+            | "Select"
+            | "SelectOption"
+            | "Dialog"
     )
 }
 

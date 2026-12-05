@@ -1,0 +1,60 @@
+theme T {
+  space {
+    xs: 4px
+  }
+}
+
+client resource Ui {
+  val: String = "a"
+}
+
+style OptStyle {
+  pad: Theme.space.xs
+}
+
+view OptionChild {
+  SelectOption("Via child", value: "c")
+}
+
+view SpanChild {
+  Span("child")
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # SelectOption outside Select (Box and Ul)
+    Box {
+      SelectOption("In box", value: "b")
+    }
+    Ul {
+      SelectOption("In ul", value: "u")
+    }
+
+    # Invalid children inside Select: bare text, child view, Span, Option(...)
+    Select(aria_label: "Children", value: Ui.val, on_change: { v => Ui.val <- v }) {
+      "bare text"
+      SpanChild
+      OptionChild
+      Span("bad")
+      Option("Wrong", value: "w")
+    }
+
+    # Invalid SelectOption forms: body, missing text, missing value:, forbidden props
+    Select(aria_label: "Opts", value: Ui.val, on_change: { v => Ui.val <- v }) {
+      SelectOption("With body", value: "body") {
+        "nope"
+      }
+      SelectOption(value: "notext")
+      SelectOption("No value")
+      SelectOption(
+        "Bad props",
+        value: "p",
+        style: OptStyle,
+        pad: Theme.space.xs,
+        on_click: { Ui.val <- "x" },
+      )
+    }
+  }
+}

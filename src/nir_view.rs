@@ -502,6 +502,11 @@ impl ViewLower<'_> {
         if let Some(p) = find_named_arg(args, "placeholder") {
             attrs.push(self.attr("placeholder", SlotKind::Attr("placeholder"), p));
         }
+        if el == "SelectOption"
+            && let Some(v) = find_named_arg(args, "value")
+        {
+            attrs.push(self.attr("value", SlotKind::Attr("value"), v));
+        }
         if let Some(d) = find_named_arg(args, "disabled") {
             let cond = self.frag(d);
             let slot = self.slot(SlotKind::Disabled, &[&cond]);
@@ -512,6 +517,15 @@ impl ViewLower<'_> {
         {
             attrs.push(self.attr("value", SlotKind::Value, v));
         }
+        let select_value = if el == "Select" {
+            find_named_arg(args, "value").map(|v| {
+                let f = self.frag(v);
+                let slot = self.slot(SlotKind::Value, &[&f]);
+                (slot, f)
+            })
+        } else {
+            None
+        };
 
         let mut events = Vec::new();
         let mut handlers = Vec::new();
@@ -520,6 +534,7 @@ impl ViewLower<'_> {
             ("on_focus", "focus"),
             ("on_submit", "submit"),
             ("on_input", "input"),
+            ("on_change", "change"),
         ] {
             if let Some(h) = find_named_arg(args, prop) {
                 if el == "Link"
@@ -546,6 +561,19 @@ impl ViewLower<'_> {
         if link_kind == Some(LinkKind::Internal) && !events.contains(&"click") {
             events.push("click");
         }
+        let dialog_close = if el == "Dialog" {
+            find_named_arg(args, "on_close").map(|h| THandler {
+                event: "close",
+                expr: h.clone(),
+                env: self
+                    .visible()
+                    .into_iter()
+                    .map(|(n, (t, _))| (n, t))
+                    .collect(),
+            })
+        } else {
+            None
+        };
 
         let content = if is_void_tag(tag) {
             TContent::Void
@@ -570,6 +598,8 @@ impl ViewLower<'_> {
             events,
             handlers,
             link_kind,
+            select_value,
+            dialog_close,
             content,
         }))
     }
@@ -1228,6 +1258,9 @@ pub fn html_tag_for(el: &str) -> &'static str {
         "Button" => "button",
         "Input" => "input",
         "TextArea" => "textarea",
+        "Select" => "select",
+        "SelectOption" => "option",
+        "Dialog" => "dialog",
         "Form" => "form",
         "Label" => "label",
         "Img" => "img",
@@ -1266,6 +1299,7 @@ pub fn find_positional_text_arg<'a>(el: &str, args: &'a [CallArg]) -> Option<&'a
             | "Span"
             | "Button"
             | "Link"
+            | "SelectOption"
             | "Th"
             | "Td"
             | "Li"

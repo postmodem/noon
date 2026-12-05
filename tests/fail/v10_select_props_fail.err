@@ -1,0 +1,53 @@
+error: `Select` requires an `aria_label:` prop or an enclosing `Label` element
+  --> tests/fail/v10_select_props_fail.noon:10:5
+   |
+10 |     Select(value: Ui.val, on_change: { v => Ui.val <- v }) {
+   |     ^^^^^^ add `aria_label: "..."` for screen-reader accessibility or wrap in `Label { ... }`
+
+error: `Select` requires `value:`
+  --> tests/fail/v10_select_props_fail.noon:13:5
+   |
+13 |     Select(aria_label: "No value", on_change: { v => Ui.val <- v }) {
+   |     ^^^^^^
+
+error: `Select` requires `on_change:`
+  --> tests/fail/v10_select_props_fail.noon:16:5
+   |
+16 |     Select(aria_label: "No change", value: Ui.val) {
+   |     ^^^^^^
+
+error: `on_input` is only valid on `Input` and `TextArea`
+  --> tests/fail/v10_select_props_fail.noon:24:7
+   |
+24 |       on_input: { v => Ui.val <- v },
+   |       ^^^^^^^^ use `on_change:` on `Select`
+
+error: `on_change` is only valid on `Select`
+  --> tests/fail/v10_select_props_fail.noon:29:44
+   |
+29 |     Input(aria_label: "In", value: Ui.val, on_change: { v => Ui.val <- v })
+   |                                            ^^^^^^^^^ use `on_input:` on `Input`
+
+error: `on_change` is only valid on `Select`
+  --> tests/fail/v10_select_props_fail.noon:30:47
+   |
+30 |     TextArea(aria_label: "Ta", value: Ui.val, on_change: { v => Ui.val <- v })
+   |                                               ^^^^^^^^^ use `on_input:` on `TextArea`
+
+error: `on_change` is only valid on `Select`
+  --> tests/fail/v10_select_props_fail.noon:31:9
+   |
+31 |     Box(on_change: { v => Ui.val <- v }) {
+   |         ^^^^^^^^^
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_select_props_fail.noon:38:7
+   |
+38 |       on_click: { Ui.val <- "x" },
+   |       ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: interactive element `Select` cannot be nested inside `Button` or `Link`
+  --> tests/fail/v10_select_props_fail.noon:45:7
+   |
+45 |       Select(aria_label: "Nested", value: Ui.val, on_change: { v => Ui.val <- v }) {
+   |       ^^^^^^ move interactive controls outside the enclosing `Button` or `Link`

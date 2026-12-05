@@ -187,6 +187,14 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     }
     out.push_str("};\n\n");
 
+    let uses_dialog = views.iter().any(|v| has_dialog(&v.nodes))
+        || cv.js.nir.not_found.values().any(|t| has_dialog(&t.nodes));
+    let mount_call = if uses_dialog {
+        "return mountView(__V, __ROUTES, root, store, host, init, adopt, { dialog: createDialogHooks() });"
+    } else {
+        "return mountView(__V, __ROUTES, root, store, host, init, adopt);"
+    };
+
     out.push_str("export const __NOON_CANCEL = Symbol(\"noon_cancel\");\n\n");
     out.push_str(
         r#"async function __runHandler(__ctx, fn) {
@@ -209,9 +217,11 @@ export function createSession(store, transport, opts) {
 // Mounts the route of `init` on `root`, adopting its server-rendered DOM
 // unless `adopt` is false.
 export function mountRoute(root, store, host, init, adopt = true) {
-  return mountView(__V, __ROUTES, root, store, host, init, adopt);
-}
-
+"#,
+    );
+    out.push_str(&format!("  {mount_call}\n}}\n"));
+    out.push_str(
+        r#"
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   const initEl = document.getElementById("__noon_init");
   if (initEl) {
@@ -497,6 +507,9 @@ impl ClientViews<'_, '_> {
                             s.entries(&self.slot_entries(t, *slot, &[cond]))
                         }
                     }
+                }
+                if let Some((slot, value)) = &el.select_value {
+                    s.entries(&self.slot_entries(t, *slot, &[value]));
                 }
                 match &el.content {
                     TContent::Void => {}
@@ -797,6 +810,16 @@ impl ClientViews<'_, '_> {
         parts.push(format!("ln: {link}"));
         if let Some(lk) = el.link_kind {
             parts.push(format!("lk: {}", json_string(lk.as_str())));
+        }
+        if let Some((slot, value)) = &el.select_value {
+            parts.push(format!("sv: {{ {} }}", self.slot_js(t, *slot, value)));
+        }
+        if el.tag == "dialog" {
+            let dc = match &el.dialog_close {
+                Some(h) => self.handler_js(h, ind + 2),
+                None => "null".into(),
+            };
+            parts.push(format!("dlg: {dc}"));
         }
         match &el.content {
             TContent::Children(c) => {
@@ -1126,7 +1149,12 @@ fn static_markup(n: &TNode) -> Option<(String, Vec<String>)> {
 /// Appends a static element's markup to `out`; false when it has slots or
 /// handlers.
 fn static_element(el: &TElement, out: &mut String) -> bool {
-    if el.tag == "a" || !el.events.is_empty() || !el.handlers.is_empty() {
+    if matches!(el.tag, "a" | "select" | "option" | "dialog")
+        || !el.events.is_empty()
+        || !el.handlers.is_empty()
+        || el.select_value.is_some()
+        || el.dialog_close.is_some()
+    {
         return false;
     }
     out.push_str(&format!("<{}", el.tag));
@@ -1199,6 +1227,17 @@ fn strs(set: &BTreeSet<String>) -> String {
         .map(|s| json_string(s))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn has_dialog(nodes: &[TNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TNode::Element(el) => {
+            el.tag == "dialog" || matches!(&el.content, TContent::Children(c) if has_dialog(c))
+        }
+        TNode::Region { region, .. } => region_branches(region).into_iter().any(|b| has_dialog(b)),
+        TNode::List { list, .. } => has_dialog(list_body(list)),
+        _ => false,
+    })
 }
 
 fn region_branches(r: &Region) -> Vec<&Vec<TNode>> {
@@ -1274,6 +1313,8 @@ mod tests {
             events: Vec::new(),
             handlers: Vec::new(),
             link_kind: None,
+            select_value: None,
+            dialog_close: None,
             content: TContent::Void,
         };
         let mut out = String::new();
@@ -1296,6 +1337,8 @@ mod tests {
             events: Vec::new(),
             handlers: Vec::new(),
             link_kind: None,
+            select_value: None,
+            dialog_close: None,
             content: TContent::Void,
         };
         let mut dyn_out = String::new();
@@ -1308,6 +1351,8 @@ mod tests {
             events: Vec::new(),
             handlers: Vec::new(),
             link_kind: None,
+            select_value: None,
+            dialog_close: None,
             content: TContent::Children(vec![TNode::Static("\nhello".into())]),
         };
         let mut pre_out = String::new();
@@ -1321,10 +1366,28 @@ mod tests {
             events: Vec::new(),
             handlers: Vec::new(),
             link_kind: None,
+            select_value: None,
+            dialog_close: None,
             content: TContent::Children(Vec::new()),
         };
         let mut empty_out = String::new();
         assert!(static_element(&pre_empty, &mut empty_out));
         assert_eq!(empty_out, "<pre>\n</pre>");
+
+        for tag in ["select", "option", "dialog"] {
+            let el = TElement {
+                tag,
+                class: TClass::None,
+                attrs: Vec::new(),
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: None,
+                dialog_close: None,
+                content: TContent::Children(Vec::new()),
+            };
+            let mut buf = String::new();
+            assert!(!static_element(&el, &mut buf), "{tag} must not be static");
+        }
     }
 }

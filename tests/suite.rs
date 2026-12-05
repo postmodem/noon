@@ -9583,3 +9583,178 @@ host.sql.close();
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn v10_select_and_dialog_errors() {
+    let dir = IsolatedTmpDir::new("v10_select_dialog_err");
+    let app_path = dir.path().join("app.noon");
+    std::fs::write(
+        &app_path,
+        r#"client resource Ui {
+  choice: String = "a"
+  text: String = ""
+  open_earlier: Bool = false
+  open_later: Bool = false
+  earlier_clicks: Int = 0
+  later_clicks: Int = 0
+  submits: Int = 0
+}
+
+route "/" to Home {
+  when Route::Loading { P("loading") }
+  when Route::NotFound { P("not found") }
+}
+
+view Home {
+  Main {
+    P("choice=#{Ui.choice} earlier=#{Ui.earlier_clicks} later=#{Ui.later_clicks} submits=#{Ui.submits}")
+    Select(
+      aria_label: "Choice",
+      value: Ui.choice,
+      on_change: { v => Ui.choice <- v }
+    ) {
+      SelectOption("A", value: "a")
+      SelectOption("B", value: "b")
+      SelectOption("Disabled Opt", value: "disabled_opt", disabled: true)
+    }
+    Select(
+      aria_label: "Disabled",
+      value: "a",
+      disabled: true,
+      on_change: { _ => }
+    ) {
+      SelectOption("A", value: "a")
+    }
+    Form(on_submit: { Ui.submits <- Ui.submits + 1 }) {
+      Input(
+        aria_label: "Note",
+        value: Ui.text,
+        on_input: { v => Ui.text <- v }
+      )
+      Button("Submit", submit: true)
+    }
+    Button("Open Later", on_click: { Ui.open_later <- true })
+    if Ui.open_earlier {
+      Dialog(aria_label: "DialogEarlier", on_close: { Ui.open_earlier <- false }) {
+        P("earlier dialog")
+        Button("Earlier Action", on_click: { Ui.earlier_clicks <- Ui.earlier_clicks + 1 })
+      }
+    }
+    if Ui.open_later {
+      Dialog(aria_label: "DialogLater", on_close: { Ui.open_later <- false }) {
+        P("later dialog")
+        Button("Open Earlier", on_click: { Ui.open_earlier <- true })
+        Button("Later Action", on_click: { Ui.later_clicks <- Ui.later_clicks + 1 })
+      }
+    }
+  }
+}
+"#,
+    )
+    .expect("write app.noon");
+
+    let run_drive_err = |name: &str, script: &str, expected_err: &str| {
+        let drive_path = dir.path().join(format!("{name}.drive"));
+        std::fs::write(&drive_path, script).expect("write drive script");
+        let out = run_noon_bundle([
+            "drive",
+            app_path.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "case `{name}` must fail:\nstdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "case `{name}`: expected stderr containing `{expected_err}`, got:\n{stderr}"
+        );
+    };
+
+    // 1. Missing option value.
+    run_drive_err(
+        "select_missing_option",
+        "client a1 as public\nconnect a1 /\nselect a1 select \"missing\"\n",
+        "no <option> with value \"missing\"",
+    );
+
+    // 2. Disabled option.
+    run_drive_err(
+        "select_disabled_option",
+        "client a1 as public\nconnect a1 /\nselect a1 select \"disabled_opt\"\n",
+        "<option> \"disabled_opt\" is disabled",
+    );
+
+    // 3. Disabled `<select>`.
+    run_drive_err(
+        "select_disabled_element",
+        "client a1 as public\nconnect a1 /\nselect a1 select[aria-label=\"Disabled\"] \"a\"\n",
+        "<select> `select[aria-label=\"Disabled\"]` is disabled",
+    );
+
+    // 4. Non-`<select>` target.
+    run_drive_err(
+        "select_non_select_target",
+        "client a1 as public\nconnect a1 /\nselect a1 p \"a\"\n",
+        "element `p` is not a <select>",
+    );
+
+    // 5. While a `Dialog` is open, `select`, `click`, `input`, `focus`, and
+    // `submit` targeting elements outside the topmost open dialog each fail
+    // with `is inert behind an open dialog`.
+    let open_one = "client a1 as public\nconnect a1 /\nclick a1 main > button\n";
+    for (case, cmd) in [
+        ("inert_select", "select a1 select \"b\"\n"),
+        ("inert_click", "click a1 main > button\n"),
+        ("inert_input", "input a1 input \"hi\"\n"),
+        ("inert_focus", "focus a1 input\n"),
+        ("inert_submit", "submit a1 form\n"),
+    ] {
+        run_drive_err(
+            case,
+            &format!("{open_one}{cmd}"),
+            "is inert behind an open dialog",
+        );
+    }
+
+    // 6. Two open dialogs (`DialogLater` opened first, `DialogEarlier` opened
+    // second — appearing earlier in DOM order): clicking inside the older
+    // `DialogLater` fails as inert, while clicking inside the newly opened
+    // `DialogEarlier` succeeds.
+    let open_both = concat!(
+        "client a1 as public\n",
+        "connect a1 /\n",
+        "click a1 main > button\n",
+        "click a1 dialog[aria-label=\"DialogLater\"] button:nth-of-type(1)\n",
+    );
+    run_drive_err(
+        "older_dialog_inert",
+        &format!("{open_both}click a1 dialog[aria-label=\"DialogLater\"] button:nth-of-type(2)\n"),
+        "is inert behind an open dialog",
+    );
+
+    let ok_path = dir.path().join("newer_dialog_ok.drive");
+    std::fs::write(
+        &ok_path,
+        format!("{open_both}click a1 dialog[aria-label=\"DialogEarlier\"] button\ndom a1\n"),
+    )
+    .expect("write newer_dialog_ok.drive");
+    let out_ok = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        ok_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out_ok.status.success(),
+        "clicking inside newly opened DialogEarlier must succeed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout.contains("earlier=1 later=0"),
+        "expected DialogEarlier click to increment earlier_clicks:\n{stdout}"
+    );
+}

@@ -1,0 +1,83 @@
+error: `SelectOption` must be directly inside `Select`
+  --> tests/fail/v10_select_fail.noon:16:3
+   |
+16 |   SelectOption("Via child", value: "c")
+   |   ^^^^^^^^^^^^
+
+error: `SelectOption` must be directly inside `Select`
+  --> tests/fail/v10_select_fail.noon:29:7
+   |
+29 |       SelectOption("In box", value: "b")
+   |       ^^^^^^^^^^^^
+
+error: `SelectOption` must be directly inside `Select`
+  --> tests/fail/v10_select_fail.noon:32:7
+   |
+32 |       SelectOption("In ul", value: "u")
+   |       ^^^^^^^^^^^^
+
+error: `Select` can only contain `SelectOption`
+  --> tests/fail/v10_select_fail.noon:37:7
+   |
+37 |       "bare text"
+   |       ^^^^^^^^^^^
+
+error: `Select` can only contain `SelectOption`
+  --> tests/fail/v10_select_fail.noon:38:7
+   |
+38 |       SpanChild
+   |       ^^^^^^^^^
+
+error: `Select` can only contain `SelectOption`
+  --> tests/fail/v10_select_fail.noon:39:7
+   |
+39 |       OptionChild
+   |       ^^^^^^^^^^^
+
+error: `Select` can only contain `SelectOption`
+  --> tests/fail/v10_select_fail.noon:40:7
+   |
+40 |       Span("bad")
+   |       ^^^^
+
+error: unknown view element `Option`
+  --> tests/fail/v10_select_fail.noon:41:7
+   |
+41 |       Option("Wrong", value: "w")
+   |       ^^^^^^ use `SelectOption` inside `Select`
+
+error: `SelectOption` cannot have a `{ ... }` body
+  --> tests/fail/v10_select_fail.noon:46:7
+   |
+46 |       SelectOption("With body", value: "body") {
+   |       ^^^^^^^^^^^^ pass the option label as a direct `String` argument
+
+error: `SelectOption` requires a text argument
+  --> tests/fail/v10_select_fail.noon:49:7
+   |
+49 |       SelectOption(value: "notext")
+   |       ^^^^^^^^^^^^ write `SelectOption("Label", value: "...")`
+
+error: `SelectOption` requires `value:`
+  --> tests/fail/v10_select_fail.noon:50:7
+   |
+50 |       SelectOption("No value")
+   |       ^^^^^^^^^^^^
+
+error: `style` is not valid on `SelectOption`
+  --> tests/fail/v10_select_fail.noon:54:9
+   |
+54 |         style: OptStyle,
+   |         ^^^^^
+
+error: `pad` is not valid on `SelectOption`
+  --> tests/fail/v10_select_fail.noon:55:9
+   |
+55 |         pad: Theme.space.xs,
+   |         ^^^
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_select_fail.noon:56:9
+   |
+56 |         on_click: { Ui.val <- "x" },
+   |         ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`

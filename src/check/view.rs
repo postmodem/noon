@@ -13,6 +13,8 @@ use super::expr::{ContextKind, ExprChecker, is_entity_mutation_expr};
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ElemKind {
     Container,
+    Control,
+    SelectOption,
     Text,
     Table,
     TableWrapper,
@@ -27,6 +29,9 @@ pub(crate) struct ViewAncestors {
     pub in_form: bool,
     pub in_label: bool,
     pub in_interactive: bool,
+    pub in_dialog: bool,
+    pub in_loop: bool,
+    pub in_route_fallback: bool,
     pub each_depth: usize,
 }
 
@@ -36,7 +41,10 @@ pub(crate) fn check_static_route_block(
     errors: &mut Vec<Diagnostic>,
 ) {
     let mut checker = ExprChecker::new(tir, ContextKind::StaticRouteView, errors);
-    let ancestors = ViewAncestors::default();
+    let ancestors = ViewAncestors {
+        in_route_fallback: true,
+        ..ViewAncestors::default()
+    };
     check_view_block(&mut checker, block, &ancestors);
     checker.finish_scope_checks();
 }
@@ -184,6 +192,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             }
 
             let mut next_anc = ancestors.clone();
+            next_anc.in_loop = true;
             next_anc.each_depth += 1;
             checker.push_scope();
             checker.in_view_each_depth += 1;
@@ -199,7 +208,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 checker.error(
                     "state mutations are not allowed directly in a `view` body",
                     stmt.span,
-                    Some("move writes into an event handler (`on_click`, `on_input`, `on_submit`)"),
+                    Some("move writes into an event handler (`on_click`, `on_input`, `on_change`, `on_close`, `on_submit`)"),
                 );
                 return;
             }
@@ -323,6 +332,17 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         );
                         return;
                     }
+                    if let ExprKind::TypeRef(name) = &callee.kind
+                        && name == "Option"
+                        && ancestors.parent_elem == Some("Select")
+                    {
+                        checker.error(
+                            "unknown view element `Option`",
+                            callee.span,
+                            Some("use `SelectOption` inside `Select`"),
+                        );
+                        return;
+                    }
                     check_bare_view_expr(checker, expr, ancestors);
                 }
                 _ => {
@@ -347,7 +367,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             checker.error(
                 "state mutations are not allowed directly in a `view` body",
                 stmt.span,
-                Some("move writes into an event handler (`on_click`, `on_input`, `on_submit`)"),
+                Some("move writes into an event handler (`on_click`, `on_input`, `on_change`, `on_close`, `on_submit`)"),
             );
         }
         _ => {
@@ -414,6 +434,10 @@ fn check_structural_parent_child(
                 span,
                 Some("wrap the content in `Li`"),
             );
+            true
+        }
+        Some("Select") if child_elem != Some("SelectOption") => {
+            checker.error("`Select` can only contain `SelectOption`", span, None);
             true
         }
         _ => false,
@@ -597,6 +621,9 @@ fn check_element(
                 "TBody" => "use `Tbody` instead of `TBody`",
                 "Image" => "use `Img` instead of `Image`",
                 "Textarea" => "use `TextArea` instead of `Textarea`",
+                "Option" if ancestors.parent_elem == Some("Select") => {
+                    "use `SelectOption` inside `Select`"
+                }
                 _ => "use a built-in semantic HTML5 or layout element",
             };
             checker.error(
@@ -612,6 +639,14 @@ fn check_element(
     let el = name.name.as_str();
     let mut child_placement_failed = false;
     match el {
+        "SelectOption" if ancestors.parent_elem != Some("Select") => {
+            child_placement_failed = true;
+            checker.error(
+                "`SelectOption` must be directly inside `Select`",
+                name.span,
+                None,
+            );
+        }
         "Th" | "Td" if ancestors.parent_elem != Some("Tr") => {
             child_placement_failed = true;
             checker.error(
@@ -649,8 +684,47 @@ fn check_element(
         false
     };
 
+    if el == "Dialog" {
+        if ancestors.in_route_fallback {
+            checker.error(
+                "`Dialog` cannot appear in a route fallback block",
+                name.span,
+                None,
+            );
+        }
+        if ancestors.in_loop {
+            checker.error(
+                "`Dialog` cannot appear inside a loop",
+                name.span,
+                Some(
+                    "move the `Dialog` out of the loop and select the item with a client resource",
+                ),
+            );
+        }
+    }
+
     if !child_placement_failed && !parent_structure_failed {
-        if el == "P" && ancestors.in_p {
+        if el == "Dialog" && ancestors.in_dialog {
+            checker.error(
+                "`Dialog` cannot appear inside `Dialog`",
+                name.span,
+                Some("place the `Dialog` in a view body or block container"),
+            );
+        } else if el == "Dialog"
+            && let Some(parent) = ancestors.phrasing_parent
+        {
+            checker.error(
+                format!("`Dialog` cannot appear inside `{parent}`"),
+                name.span,
+                Some("place the `Dialog` in a view body or block container"),
+            );
+        } else if el == "Dialog" && ancestors.in_label {
+            checker.error(
+                "`Dialog` cannot appear inside `Label`",
+                name.span,
+                Some("place the `Dialog` in a view body or block container"),
+            );
+        } else if el == "P" && ancestors.in_p {
             checker.error(
                 "`P` cannot be nested inside `P`",
                 name.span,
@@ -688,12 +762,18 @@ fn check_element(
         );
     }
 
-    // 2. Void element body check.
+    // 2. Void and SelectOption body checks.
     if kind == ElemKind::Void && body.is_some() {
         checker.error(
             format!("void element `{el}` cannot have a `{{ ... }}` body"),
             name.span,
             Some("pass props in `(...)` instead"),
+        );
+    } else if kind == ElemKind::SelectOption && body.is_some() {
+        checker.error(
+            "`SelectOption` cannot have a `{ ... }` body",
+            name.span,
+            Some("pass the option label as a direct `String` argument"),
         );
     }
 
@@ -702,7 +782,10 @@ fn check_element(
     let mut seen_named_prop = false;
     let mut has_grid = el == "Grid";
     let mut has_columns_prop = None;
+    let mut has_value_prop = false;
     let mut has_aria_label_prop = false;
+    let mut has_on_change_prop = false;
+    let mut has_on_close_prop = false;
     let mut has_src_prop = false;
     let mut has_alt_prop = false;
     let mut has_to_prop = false;
@@ -739,6 +822,8 @@ fn check_element(
                             key.span,
                             None,
                         );
+                    } else if kind == ElemKind::SelectOption {
+                        checker.error("`layout` is not valid on `SelectOption`", key.span, None);
                     } else if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
                         checker.error(
                             format!("layout props are not valid on `{el}`"),
@@ -815,7 +900,9 @@ fn check_element(
                     }
                 }
                 "columns" => {
-                    if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`columns` is not valid on `SelectOption`", key.span, None);
+                    } else if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
                         checker.error(
                             format!("layout props are not valid on `{el}`"),
                             key.span,
@@ -841,7 +928,9 @@ fn check_element(
                     }
                 }
                 "gap" => {
-                    if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`gap` is not valid on `SelectOption`", key.span, None);
+                    } else if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
                         checker.error(
                             format!("layout props are not valid on `{el}`"),
                             key.span,
@@ -858,7 +947,9 @@ fn check_element(
                     }
                 }
                 "align" => {
-                    if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`align` is not valid on `SelectOption`", key.span, None);
+                    } else if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
                         checker.error(
                             format!("layout props are not valid on `{el}`"),
                             key.span,
@@ -875,7 +966,9 @@ fn check_element(
                     }
                 }
                 "justify" => {
-                    if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`justify` is not valid on `SelectOption`", key.span, None);
+                    } else if matches!(kind, ElemKind::Table | ElemKind::TableWrapper) {
                         checker.error(
                             format!("layout props are not valid on `{el}`"),
                             key.span,
@@ -892,7 +985,13 @@ fn check_element(
                     }
                 }
                 "align_self" => {
-                    if kind == ElemKind::TableWrapper {
+                    if kind == ElemKind::SelectOption {
+                        checker.error(
+                            "`align_self` is not valid on `SelectOption`",
+                            key.span,
+                            None,
+                        );
+                    } else if kind == ElemKind::TableWrapper {
                         checker.error(
                             format!("`align_self` is not valid on `{el}`"),
                             key.span,
@@ -905,7 +1004,9 @@ fn check_element(
                     }
                 }
                 "grow" => {
-                    if kind == ElemKind::TableWrapper {
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`grow` is not valid on `SelectOption`", key.span, None);
+                    } else if kind == ElemKind::TableWrapper {
                         checker.error(
                             format!("`grow` is not valid on `{el}`"),
                             key.span,
@@ -925,7 +1026,13 @@ fn check_element(
                     }
                 }
                 "width" | "height" | "min_height" | "max_width" | "pad" => {
-                    if kind == ElemKind::TableWrapper {
+                    if kind == ElemKind::SelectOption {
+                        checker.error(
+                            format!("`{}` is not valid on `SelectOption`", key.name),
+                            key.span,
+                            None,
+                        );
+                    } else if kind == ElemKind::TableWrapper {
                         checker.error(
                             format!("`{}` is not valid on `{el}`", key.name),
                             key.span,
@@ -974,7 +1081,11 @@ fn check_element(
                     );
                 }
                 "style" => {
-                    attached_style = check_style_arg(checker, &arg.value);
+                    if kind == ElemKind::SelectOption {
+                        checker.error("`style` is not valid on `SelectOption`", key.span, None);
+                    } else {
+                        attached_style = check_style_arg(checker, &arg.value);
+                    }
                 }
                 "when" => {
                     checker.error(
@@ -1052,10 +1163,11 @@ fn check_element(
                         }
                     }
                 }
-                "value" | "placeholder" => {
-                    if !matches!(el, "Input" | "TextArea") {
+                "value" => {
+                    has_value_prop = true;
+                    if !matches!(el, "Input" | "TextArea" | "Select" | "SelectOption") {
                         checker.error(
-                            format!("`{}` is only valid on `Input` and `TextArea`", key.name),
+                            "`value` is only valid on `Input`, `TextArea`, `Select`, and `SelectOption`",
                             key.span,
                             None,
                         );
@@ -1064,8 +1176,27 @@ fn check_element(
                     if !ty.is_error() && ty != Ty::String {
                         checker.error(
                             format!(
-                                "`{}` expects `String`, found `{}`",
-                                key.name,
+                                "`value` expects `String`, found `{}`",
+                                ty.display(checker.tir)
+                            ),
+                            arg.value.span,
+                            None,
+                        );
+                    }
+                }
+                "placeholder" => {
+                    if !matches!(el, "Input" | "TextArea") {
+                        checker.error(
+                            "`placeholder` is only valid on `Input` and `TextArea`",
+                            key.span,
+                            None,
+                        );
+                    }
+                    let ty = checker.check_expr(&arg.value, Some(&Ty::String));
+                    if !ty.is_error() && ty != Ty::String {
+                        checker.error(
+                            format!(
+                                "`placeholder` expects `String`, found `{}`",
                                 ty.display(checker.tir)
                             ),
                             arg.value.span,
@@ -1074,10 +1205,10 @@ fn check_element(
                     }
                 }
                 "aria_label" => {
-                    if !matches!(el, "Input" | "TextArea") {
+                    if !matches!(el, "Input" | "TextArea" | "Select" | "Dialog") {
                         checker.error(
                             format!(
-                                "`aria_label:` is only valid on `Input` and `TextArea`, not `{el}`"
+                                "`aria_label:` is only valid on `Input`, `TextArea`, `Select`, and `Dialog`, not `{el}`"
                             ),
                             key.span,
                             None,
@@ -1108,10 +1239,13 @@ fn check_element(
                     let _ = checker.check_expr(&arg.value, Some(&Ty::String));
                 }
                 "disabled" => {
-                    if !matches!(el, "Button" | "Input" | "TextArea") {
+                    if !matches!(
+                        el,
+                        "Button" | "Input" | "TextArea" | "Select" | "SelectOption"
+                    ) {
                         checker.error(
                             format!(
-                                "`disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `{el}`"
+                                "`disabled:` is only valid on `Button`, `Input`, `TextArea`, `Select`, and `SelectOption`, not `{el}`"
                             ),
                             key.span,
                             None,
@@ -1128,6 +1262,14 @@ fn check_element(
                             None,
                         );
                     }
+                }
+                "open" if el == "Dialog" => {
+                    checker.error(
+                        "`Dialog` does not accept `open:`",
+                        key.span,
+                        Some("wrap `Dialog` in `if cond { ... }` instead of `open:`"),
+                    );
+                    let _ = checker.check_expr(&arg.value, None);
                 }
                 "src" => {
                     has_src_prop = true;
@@ -1288,7 +1430,7 @@ fn check_element(
                         }
                     }
                 }
-                "on_click" | "on_focus" | "on_submit" | "on_input" => {
+                "on_click" | "on_focus" | "on_submit" | "on_input" | "on_change" | "on_close" => {
                     if key.name == "on_click" {
                         on_click_span = Some(key.span);
                         if !matches!(el, "Button" | "Link") {
@@ -1314,11 +1456,34 @@ fn check_element(
                         checker.error("`on_submit` is only valid on `Form`", key.span, None);
                     }
                     if key.name == "on_input" && !matches!(el, "Input" | "TextArea") {
+                        let label = if el == "Select" {
+                            has_on_change_prop = true;
+                            Some("use `on_change:` on `Select`")
+                        } else {
+                            None
+                        };
                         checker.error(
                             "`on_input` is only valid on `Input` and `TextArea`",
                             key.span,
-                            None,
+                            label,
                         );
+                    }
+                    if key.name == "on_change" {
+                        has_on_change_prop = true;
+                        if el != "Select" {
+                            let label = match el {
+                                "Input" => Some("use `on_input:` on `Input`"),
+                                "TextArea" => Some("use `on_input:` on `TextArea`"),
+                                _ => None,
+                            };
+                            checker.error("`on_change` is only valid on `Select`", key.span, label);
+                        }
+                    }
+                    if key.name == "on_close" {
+                        has_on_close_prop = true;
+                        if el != "Dialog" {
+                            checker.error("`on_close` is only valid on `Dialog`", key.span, None);
+                        }
                     }
                     checker.check_handler_expr(&key.name, &arg.value);
                 }
@@ -1460,15 +1625,22 @@ fn check_element(
             Some("add `layout: Layout::Grid` or use `Grid(columns: ...)`"),
         );
     }
-    if has_positional_text && body.is_some() {
+    if has_positional_text && body.is_some() && kind != ElemKind::SelectOption {
         checker.error(
             format!("`{el}` cannot have both a direct text argument and a `{{ ... }}` body"),
             span,
             Some("keep either the direct text argument or the `{ ... }` body"),
         );
     }
-    let missing_label =
-        matches!(el, "Input" | "TextArea") && !has_aria_label_prop && !ancestors.in_label;
+    let missing_label = matches!(el, "Input" | "TextArea" | "Select")
+        && !has_aria_label_prop
+        && !ancestors.in_label;
+    let missing_select_value = el == "Select" && !has_value_prop;
+    let missing_select_on_change = el == "Select" && !has_on_change_prop;
+    let missing_select_option_text = el == "SelectOption" && !has_positional_text;
+    let missing_select_option_value = el == "SelectOption" && !has_value_prop;
+    let missing_dialog_aria_label = el == "Dialog" && !has_aria_label_prop;
+    let missing_dialog_on_close = el == "Dialog" && !has_on_close_prop;
     let missing_img_src = el == "Img" && !has_src_prop;
     let missing_img_alt = el == "Img" && !has_alt_prop;
     let missing_link_target = el == "Link" && !has_to_prop && !has_href_prop;
@@ -1478,6 +1650,28 @@ fn check_element(
             name.span,
             Some("add `aria_label: \"...\"` for screen-reader accessibility or wrap in `Label { ... }`"),
         );
+    }
+    if missing_select_value {
+        checker.error("`Select` requires `value:`", name.span, None);
+    }
+    if missing_select_on_change {
+        checker.error("`Select` requires `on_change:`", name.span, None);
+    }
+    if missing_select_option_text {
+        checker.error(
+            "`SelectOption` requires a text argument",
+            name.span,
+            Some("write `SelectOption(\"Label\", value: \"...\")`"),
+        );
+    }
+    if missing_select_option_value {
+        checker.error("`SelectOption` requires `value:`", name.span, None);
+    }
+    if missing_dialog_aria_label {
+        checker.error("`Dialog` requires `aria_label:`", name.span, None);
+    }
+    if missing_dialog_on_close {
+        checker.error("`Dialog` requires `on_close:`", name.span, None);
     }
     if missing_img_src {
         checker.error("`Img` requires `src:`", name.span, None);
@@ -1523,6 +1717,12 @@ fn check_element(
     }
     if let Some(ep) = empty_parens
         && !missing_label
+        && !missing_select_value
+        && !missing_select_on_change
+        && !missing_select_option_text
+        && !missing_select_option_value
+        && !missing_dialog_aria_label
+        && !missing_dialog_on_close
         && !missing_img_src
         && !missing_img_alt
         && !missing_link_target
@@ -1740,6 +1940,9 @@ fn child_ancestors(ancestors: &ViewAncestors, el: &str) -> ViewAncestors {
     if matches!(el, "Button" | "Link") {
         next.in_interactive = true;
     }
+    if el == "Dialog" {
+        next.in_dialog = true;
+    }
     next
 }
 
@@ -1786,6 +1989,9 @@ fn canonical_elem_name(name: &str) -> Option<&'static str> {
         "Kbd" => "Kbd",
         "Strong" => "Strong",
         "Code" => "Code",
+        "Select" => "Select",
+        "SelectOption" => "SelectOption",
+        "Dialog" => "Dialog",
         _ => return None,
     })
 }
@@ -1814,7 +2020,9 @@ fn elem_kind(name: &str) -> Option<ElemKind> {
     match name {
         "Main" | "Header" | "Nav" | "Section" | "Article" | "Aside" | "Footer" | "Form"
         | "Label" | "Button" | "Link" | "Column" | "Row" | "Wrap" | "Grid" | "Box" | "Ul"
-        | "Ol" | "Li" => Some(ElemKind::Container),
+        | "Ol" | "Li" | "Dialog" => Some(ElemKind::Container),
+        "Select" => Some(ElemKind::Control),
+        "SelectOption" => Some(ElemKind::SelectOption),
         "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" | "Pre" | "Kbd" | "Strong"
         | "Code" => Some(ElemKind::Text),
         "Table" | "Th" | "Td" => Some(ElemKind::Table),
@@ -1843,11 +2051,12 @@ fn accepts_direct_text(name: &str) -> bool {
             | "Kbd"
             | "Strong"
             | "Code"
+            | "SelectOption"
     )
 }
 
 fn is_interactive(name: &str) -> bool {
-    matches!(name, "Button" | "Link" | "Input" | "TextArea")
+    matches!(name, "Button" | "Link" | "Input" | "TextArea" | "Select")
 }
 
 fn is_block_or_layout(name: &str) -> bool {
@@ -1878,6 +2087,7 @@ fn is_block_or_layout(name: &str) -> bool {
             | "Ul"
             | "Ol"
             | "Pre"
+            | "Dialog"
     )
 }
 
@@ -1888,6 +2098,8 @@ struct ViewSummary {
     has_form: bool,
     has_label: bool,
     has_interactive: bool,
+    has_dialog: bool,
+    dialog_span: Option<Span>,
     has_n_plus_one: bool,
 }
 
@@ -1899,6 +2111,10 @@ impl ViewSummary {
         self.has_form |= other.has_form;
         self.has_label |= other.has_label;
         self.has_interactive |= other.has_interactive;
+        if other.has_dialog && !self.has_dialog {
+            self.has_dialog = true;
+            self.dialog_span = other.dialog_span;
+        }
         self.has_n_plus_one |= other.has_n_plus_one;
         *self != before
     }
@@ -1912,7 +2128,9 @@ struct ChildCallSite {
     in_form: bool,
     in_label: bool,
     in_interactive: bool,
+    in_dialog: bool,
     in_each: bool,
+    in_route_fallback: bool,
 }
 
 fn scan_view_block(
@@ -1941,6 +2159,12 @@ fn scan_view_block(
                 if is_interactive(el) {
                     summary.has_interactive = true;
                 }
+                if el == "Dialog" {
+                    summary.has_dialog = true;
+                    if summary.dialog_span.is_none() {
+                        summary.dialog_span = Some(name.span);
+                    }
+                }
                 if let Some(b) = body {
                     let next = child_ancestors(anc, el);
                     scan_view_block(tir, b, &next, summary, calls);
@@ -1948,6 +2172,7 @@ fn scan_view_block(
             }
             StmtKind::Each { body, .. } => {
                 let mut next = anc.clone();
+                next.in_loop = true;
                 next.each_depth += 1;
                 scan_view_block(tir, body, &next, summary, calls);
             }
@@ -1985,7 +2210,9 @@ fn scan_view_block(
                             in_form: anc.in_form,
                             in_label: anc.in_label,
                             in_interactive: anc.in_interactive,
-                            in_each: anc.each_depth > 0,
+                            in_dialog: anc.in_dialog,
+                            in_each: anc.in_loop || anc.each_depth > 0,
+                            in_route_fallback: anc.in_route_fallback,
                         });
                     }
                 }
@@ -2001,7 +2228,9 @@ fn scan_view_block(
                             in_form: anc.in_form,
                             in_label: anc.in_label,
                             in_interactive: anc.in_interactive,
-                            in_each: anc.each_depth > 0,
+                            in_dialog: anc.in_dialog,
+                            in_each: anc.in_loop || anc.each_depth > 0,
+                            in_route_fallback: anc.in_route_fallback,
                         });
                     }
                 }
@@ -2025,20 +2254,35 @@ pub(crate) fn check_child_view_nesting(
     let mut summaries = vec![ViewSummary::default(); n];
     let mut all_calls: Vec<ChildCallSite> = Vec::new();
     for item in items {
-        if let ast::ItemKind::View(v) = &item.kind
-            && let Some(&idx) = tir.view_by_name.get(&v.name.name)
-        {
-            let mut sum = ViewSummary {
-                has_n_plus_one: !tir.views[idx].called_queries.is_empty()
-                    || tir.views[idx]
-                        .called_derives
-                        .iter()
-                        .any(|&d| tir.derives[d].kind == crate::tir::DeriveKind::Relational),
-                ..ViewSummary::default()
-            };
-            let anc = ViewAncestors::default();
-            scan_view_block(tir, &v.body, &anc, &mut sum, &mut all_calls);
-            summaries[idx] = sum;
+        match &item.kind {
+            ast::ItemKind::View(v) => {
+                if let Some(&idx) = tir.view_by_name.get(&v.name.name) {
+                    let mut sum = ViewSummary {
+                        has_n_plus_one: !tir.views[idx].called_queries.is_empty()
+                            || tir.views[idx].called_derives.iter().any(|&d| {
+                                tir.derives[d].kind == crate::tir::DeriveKind::Relational
+                            }),
+                        ..ViewSummary::default()
+                    };
+                    let anc = ViewAncestors::default();
+                    scan_view_block(tir, &v.body, &anc, &mut sum, &mut all_calls);
+                    summaries[idx] = sum;
+                }
+            }
+            ast::ItemKind::Route(r) => {
+                let anc = ViewAncestors {
+                    in_route_fallback: true,
+                    ..ViewAncestors::default()
+                };
+                let mut discard = ViewSummary::default();
+                if let Some(b) = &r.loading {
+                    scan_view_block(tir, b, &anc, &mut discard, &mut all_calls);
+                }
+                if let Some(b) = &r.not_found {
+                    scan_view_block(tir, b, &anc, &mut discard, &mut all_calls);
+                }
+            }
+            _ => {}
         }
     }
     // Fixed-point propagation across `called_views`.
@@ -2059,26 +2303,66 @@ pub(crate) fn check_child_view_nesting(
     for call in all_calls {
         let s = summaries[call.target_idx];
         let vname = &tir.views[call.target_idx].name;
-        if call.in_p && s.has_p {
-            errors.push(
-                Diagnostic::new(
-                    format!("child view `{vname}` renders `P` inside `P`"),
+        let mut reported_dialog_parent = false;
+        if s.has_dialog {
+            if call.in_route_fallback {
+                errors.push(Diagnostic::new(
+                    "`Dialog` cannot appear in a route fallback block",
                     call.span,
-                )
-                .label("use `Span` inside `P` or move the child view outside `P`"),
-            );
-        } else if let Some(parent) = call.phrasing_parent
-            && s.has_block
-        {
-            errors.push(
-                Diagnostic::new(
-                    format!("child view `{vname}` renders a block element inside `{parent}`"),
-                    call.span,
-                )
-                .label(
-                    "move the child view into a container such as `Column`, `Row`, or `Section`",
-                ),
-            );
+                ));
+            }
+            if call.in_each {
+                errors.push(
+                    Diagnostic::new("`Dialog` cannot appear inside a loop", call.span).label(
+                        "move the `Dialog` out of the loop and select the item with a client resource",
+                    ),
+                );
+            }
+            if call.in_dialog {
+                reported_dialog_parent = true;
+                errors.push(
+                    Diagnostic::new("`Dialog` cannot appear inside `Dialog`", call.span)
+                        .label("place the `Dialog` in a view body or block container"),
+                );
+            } else if let Some(parent) = call.phrasing_parent {
+                reported_dialog_parent = true;
+                errors.push(
+                    Diagnostic::new(
+                        format!("`Dialog` cannot appear inside `{parent}`"),
+                        call.span,
+                    )
+                    .label("place the `Dialog` in a view body or block container"),
+                );
+            } else if call.in_label {
+                reported_dialog_parent = true;
+                errors.push(
+                    Diagnostic::new("`Dialog` cannot appear inside `Label`", call.span)
+                        .label("place the `Dialog` in a view body or block container"),
+                );
+            }
+        }
+        if !reported_dialog_parent {
+            if call.in_p && s.has_p {
+                errors.push(
+                    Diagnostic::new(
+                        format!("child view `{vname}` renders `P` inside `P`"),
+                        call.span,
+                    )
+                    .label("use `Span` inside `P` or move the child view outside `P`"),
+                );
+            } else if let Some(parent) = call.phrasing_parent
+                && s.has_block
+            {
+                errors.push(
+                    Diagnostic::new(
+                        format!("child view `{vname}` renders a block element inside `{parent}`"),
+                        call.span,
+                    )
+                    .label(
+                        "move the child view into a container such as `Column`, `Row`, or `Section`",
+                    ),
+                );
+            }
         }
         if call.in_form && s.has_form {
             errors.push(
@@ -2459,5 +2743,343 @@ view Home(flag: Bool, maybe: Option<String>, kind: CellKind, items: [Table]) {
                 None,
             );
         }
+    }
+
+    #[test]
+    fn slice3_select_and_dialog_checks() {
+        let valid_src = r#"
+theme T {
+  space { sm: 8px }
+}
+
+style ControlStyle {
+  overflow: Overflow::Hidden
+}
+
+client resource Ui {
+  sort: String = "newest"
+  open: Bool = false
+}
+
+synced entity Select {
+  name: String
+}
+
+policy Select {
+  allow [Action::Read] for Public
+}
+
+struct Dialog {
+  title: String
+}
+
+enum Kind {
+  A
+  B
+}
+
+view Home(flag: Bool, maybe: Option<String>, kind: Kind, items: [Select]) {
+  _ = Dialog(title: "ok")
+  Main {
+    Label {
+      "Sort"
+      Select(
+        value: Ui.sort,
+        on_change: { v => Ui.sort <- v },
+        on_focus: { Ui.open <- false },
+        disabled: false,
+        width: Size::Fill,
+        pad: Theme.space.sm,
+        style: ControlStyle,
+      ) {
+        SelectOption("Newest", value: "newest")
+        if flag {
+          SelectOption("Oldest", value: "oldest", disabled: true)
+        }
+        if Some(label) = maybe {
+          SelectOption(label, value: label)
+        }
+        match kind {
+          Kind::A { SelectOption("A", value: "a") }
+          Kind::B { SelectOption("B", value: "b") }
+        }
+        items.each { row =>
+          SelectOption(row.name, value: row.name)
+        }
+      }
+    }
+    P {
+      "Inline: "
+      Select(value: Ui.sort, aria_label: "Inline sort", on_change: { v => Ui.sort <- v }) {
+        SelectOption("One", value: "1")
+      }
+    }
+    if Ui.open {
+      Box {
+        Dialog(
+          aria_label: "Details",
+          on_close: { Ui.open <- false },
+          layout: Layout::Column,
+          gap: Theme.space.sm,
+          pad: Theme.space.sm,
+          style: ControlStyle,
+        ) {
+          P("Modal body")
+          Button("Close", on_click: { Ui.open <- false })
+        }
+      }
+    }
+  }
+}
+"#;
+        check_src(valid_src).unwrap_or_else(|errs| panic!("unexpected check errors: {errs:#?}"));
+
+        // Select required props and handler rules.
+        assert_err(
+            r#"client resource Ui { s: String = "" } view V { Select(aria_label: "S", on_change: { v => Ui.s <- v }) { SelectOption("A", value: "a") } }"#,
+            "`Select` requires `value:`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S") { SelectOption("A", value: "a") } }"#,
+            "`Select` requires `on_change:`",
+            None,
+        );
+        assert_err(
+            r#"client resource Ui { s: String = "" } view V { Select(value: Ui.s, on_change: { v => Ui.s <- v }) { SelectOption("A", value: "a") } }"#,
+            "`Select` requires an `aria_label:` prop or an enclosing `Label` element",
+            Some("add `aria_label: \"...\"`"),
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: {}) { SelectOption("A", value: "a") } }"#,
+            "`on_change` requires a value parameter",
+            Some("write `on_change: { val => ... }`"),
+        );
+        assert_err(
+            r#"client resource Ui { s: String = "" } view V { Select(value: Ui.s, aria_label: "S", on_input: { v => Ui.s <- v }) { SelectOption("A", value: "a") } }"#,
+            "`on_input` is only valid on `Input` and `TextArea`",
+            Some("use `on_change:` on `Select`"),
+        );
+        assert_err(
+            r#"client resource Ui { s: String = "" } view V { Input(value: Ui.s, aria_label: "I", on_change: { v => Ui.s <- v }) }"#,
+            "`on_change` is only valid on `Select`",
+            Some("use `on_input:` on `Input`"),
+        );
+        assert_err(
+            r#"client resource Ui { s: String = "" } view V { TextArea(value: Ui.s, aria_label: "T", on_change: { v => Ui.s <- v }) }"#,
+            "`on_change` is only valid on `Select`",
+            Some("use `on_input:` on `TextArea`"),
+        );
+        assert_err(
+            r#"view V { Box(on_change: { _ => }) { P("x") } }"#,
+            "`on_change` is only valid on `Select`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }, on_click: {}) { SelectOption("A", value: "a") } }"#,
+            "`on_click` is only valid on `Button` and `Link`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }, layout: Layout::Row) { SelectOption("A", value: "a") } }"#,
+            "layout prop `layout` is not valid on `Select`",
+            None,
+        );
+
+        // Select interactive nesting and content model.
+        assert_err(
+            r#"view V { Button(on_click: {}) { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a") } } }"#,
+            "interactive element `Select` cannot be nested inside `Button` or `Link`",
+            None,
+        );
+        assert_err(
+            r#"view S { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a") } } view V { Button(on_click: {}) { S } }"#,
+            "child view `S` renders an interactive element inside `Button` or `Link`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { "bare" } }"#,
+            "`Select` can only contain `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { P("bad") } }"#,
+            "`Select` can only contain `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view Child { P("x") } view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { Child } }"#,
+            "`Select` can only contain `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { Option("A", value: "a") } }"#,
+            "unknown view element `Option`",
+            Some("use `SelectOption` inside `Select`"),
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { Option(value: "a") { "A" } } }"#,
+            "unknown view element `Option`",
+            Some("use `SelectOption` inside `Select`"),
+        );
+
+        // SelectOption placement (including tie-breaking over Ul) and prop restrictions.
+        let ul_opt_errs =
+            check_src(r#"view V { Ul { SelectOption("A", value: "a") } }"#).unwrap_err();
+        assert_eq!(
+            ul_opt_errs.len(),
+            1,
+            "expected 1 error, got {ul_opt_errs:#?}"
+        );
+        assert_eq!(
+            ul_opt_errs[0].message,
+            "`SelectOption` must be directly inside `Select`"
+        );
+        assert_err(
+            r#"view Opt { SelectOption("A", value: "a") }"#,
+            "`SelectOption` must be directly inside `Select`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption(value: "a") } }"#,
+            "`SelectOption` requires a text argument",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A") } }"#,
+            "`SelectOption` requires `value:`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a") { "B" } } }"#,
+            "`SelectOption` cannot have a `{ ... }` body",
+            None,
+        );
+        assert_err(
+            r#"style S { opacity: 0.5 } view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a", style: S) } }"#,
+            "`style` is not valid on `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a", width: 100px) } }"#,
+            "`width` is not valid on `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a", layout: Layout::Row) } }"#,
+            "`layout` is not valid on `SelectOption`",
+            None,
+        );
+        assert_err(
+            r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { SelectOption("A", value: "a", on_click: {}) } }"#,
+            "`on_click` is only valid on `Button` and `Link`",
+            None,
+        );
+
+        // Dialog required props, open: hint, and handler restrictions.
+        assert_err(
+            r#"view V { Dialog(on_close: {}) { P("x") } }"#,
+            "`Dialog` requires `aria_label:`",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D") { P("x") } }"#,
+            "`Dialog` requires `on_close:`",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D", on_close: { _ => }) { P("x") } }"#,
+            "`on_close` does not take a block parameter",
+            None,
+        );
+        assert_err(
+            r#"view V { Box(on_close: {}) { P("x") } }"#,
+            "`on_close` is only valid on `Dialog`",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D", on_close: {}, on_click: {}) { P("x") } }"#,
+            "`on_click` is only valid on `Button` and `Link`",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D", on_close: {}, on_focus: {}) { P("x") } }"#,
+            "`on_focus` is only valid on focusable elements",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(open: true, aria_label: "D", on_close: {}) { P("x") } }"#,
+            "`Dialog` does not accept `open:`",
+            Some("wrap `Dialog` in `if cond { ... }` instead of `open:`"),
+        );
+
+        // Dialog direct placement checks.
+        assert_err(
+            r#"view V { Dialog(aria_label: "Outer", on_close: {}) { Dialog(aria_label: "Inner", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside `Dialog`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view V { P { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside `P`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view V { Button(on_click: {}) { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside `Button`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view V { Link(href: "https://a.example") { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside `Link`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view V { H1 { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside `H1`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view V(xs: [String]) { xs.each(key: { x => x }) { _ => Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear inside a loop",
+            Some("move the `Dialog` out of the loop and select the item with a client resource"),
+        );
+        assert_err(
+            r#"view Home { P("hi") } route "/" to Home { when Route::Loading { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear in a route fallback block",
+            None,
+        );
+        assert_err(
+            r#"synced entity Item { name: String } policy Item { allow [Action::Read] for Public } view Detail(item: Item) { P(item.name) } route "/i/:item" to Detail(item: Item) { when Route::NotFound { Dialog(aria_label: "D", on_close: {}) { P("x") } } }"#,
+            "`Dialog` cannot appear in a route fallback block",
+            None,
+        );
+
+        // Dialog transitive placement checks through ViewSummary.
+        assert_err(
+            r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view V { Dialog(aria_label: "Outer", on_close: {}) { Mid } }"#,
+            "`Dialog` cannot appear inside `Dialog`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view V { P { Mid } }"#,
+            "`Dialog` cannot appear inside `P`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view V { Button(on_click: {}) { Mid } }"#,
+            "`Dialog` cannot appear inside `Button`",
+            Some("place the `Dialog` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view V(xs: [String]) { xs.each(key: { x => x }) { _ => Mid } }"#,
+            "`Dialog` cannot appear inside a loop",
+            Some("move the `Dialog` out of the loop and select the item with a client resource"),
+        );
+        assert_err(
+            r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view Home { P("hi") } route "/" to Home { when Route::Loading { Mid } }"#,
+            "`Dialog` cannot appear in a route fallback block",
+            None,
+        );
     }
 }

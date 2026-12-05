@@ -1,0 +1,1260 @@
+connect alice / -> ok
+assert dom_ops alice == 0 -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option selected value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn1">Dynamic 1</option>
+      </select>
+    </label>
+    <p>sort=newest select_focus=0</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option selected value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option value="gamma">Gamma</option>
+      </select>
+      <p>synced=alpha</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+assert ssr_parity alice -> ok
+assert ssr_parity alice -> ok
+mutate alice SetModalOpen -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option selected value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn1">Dynamic 1</option>
+      </select>
+    </label>
+    <p>sort=newest select_focus=0</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <dialog aria-label="Synced dialog" open>
+      <p>Synced modal open</p>
+      <button type="button">Close synced</button>
+    </dialog>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+connect bob / -> ok
+assert ssr_parity bob -> ok
+key bob Escape -> closed dialog
+assert ssr_parity bob -> ok
+refresh alice -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option selected value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn1">Dynamic 1</option>
+      </select>
+    </label>
+    <p>sort=oldest select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option selected value="dyn1">Dynamic 1</option>
+      </select>
+    </label>
+    <p>sort=dyn1 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+mutate alice AddOpt -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn1">Dynamic 1</option>
+        <option selected value="dyn2">Dynamic 2</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+mutate alice UpdateOptCode -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn1">Dynamic 1</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+mutate alice UpdateOptCode -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option selected value="dyn2">Dynamic 1</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+mutate alice DeleteOpt -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+mutate alice AddOpt -> ok
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=0</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=1</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+    <div>
+      <dialog aria-label="Nested dialog" open>
+        <p>Nested content</p>
+        <button type="button">Close nested</button>
+      </dialog>
+    </div>
+  </main>
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=0 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Keep open dialog" open>
+      <p>Keep open close_count=0</p>
+      <button type="button">Allow close</button>
+    </dialog>
+  </main>
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=1 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Keep open dialog" open>
+      <p>Keep open close_count=1</p>
+      <button type="button">Allow close</button>
+    </dialog>
+  </main>
+key alice Escape -> closed dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=2 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Keep open dialog" open>
+      <p>Keep open close_count=2</p>
+      <button type="button">Allow close</button>
+    </dialog>
+  </main>
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=0</p>
+    <p>edit_focus=in:0,btn:0</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Edit dialog" open>
+      <input aria-label="Edit input" type="text" value="hello" />
+      <button type="button">Edit inc</button>
+      <button type="button">Close edit</button>
+      <p>edit_text=hello edit_clicks=2</p>
+    </dialog>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Notice dialog" open>
+      <p>Notice</p>
+    </dialog>
+  </main>
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Confirm dialog" open>
+      <button type="button">Confirm ok</button>
+    </dialog>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Modal A" open>
+      <button type="button">Switch to B</button>
+    </dialog>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn|modal_opener|modal_b_btn</p>
+    <p>stack_log=</p>
+    <dialog aria-label="Modal B" open>
+      <button type="button">Done B</button>
+    </dialog>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn|modal_opener|modal_b_btn|modal_opener</p>
+    <p>stack_log=</p>
+  </main>
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn|modal_opener|modal_b_btn|modal_opener</p>
+    <p>stack_log=</p>
+    <dialog aria-label="DialogEarlier" open>
+      <p>Earlier in DOM</p>
+    </dialog>
+    <dialog aria-label="DialogLater" open>
+      <p>Later in DOM</p>
+      <button type="button">Open earlier</button>
+    </dialog>
+  </main>
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn|modal_opener|modal_b_btn|modal_opener</p>
+    <p>stack_log=|closed_earlier</p>
+    <dialog aria-label="DialogLater" open>
+      <p>Later in DOM</p>
+      <button type="button">Open earlier</button>
+    </dialog>
+  </main>
+key alice Escape -> closed dialog
+dom alice:
+  <main>
+    <h1>Select and Dialog</h1>
+    <label>
+      "Sort"
+      <select>
+        <option value="newest">Newest</option>
+        <option value="oldest">Oldest</option>
+        <option disabled value="archived">Archived</option>
+        <option value="dyn2_renamed">Dynamic 2</option>
+        <option selected value="dyn2">Dynamic 2 Back</option>
+      </select>
+    </label>
+    <p>sort=dyn2 select_focus=1</p>
+    <div>
+      <select aria-label="Synced choice">
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option selected value="gamma">Gamma</option>
+      </select>
+      <p>synced=gamma</p>
+    </div>
+    <select aria-label="Locked choice">
+      <option selected value="stay">Stay</option>
+      <option value="try">Try</option>
+    </select>
+    <p>locked=stay attempts=2</p>
+    <section>
+      <button type="button">Open nested</button>
+      <button type="button">Open keep</button>
+      <button type="button">Open edit</button>
+      <button type="button">Open notice</button>
+      <button type="button">Open confirm</button>
+      <button type="button">Open modal A</button>
+      <button type="button">Open later</button>
+    </section>
+    <p>keep_closes=3 edit_closes=0 edit_clicks=2</p>
+    <p>edit_focus=in:1,btn:1</p>
+    <p>focus_log=|notice_opener|notice_opener|confirm_opener|confirm_ok|confirm_opener|modal_opener|modal_a_btn|modal_opener|modal_b_btn|modal_opener</p>
+    <p>stack_log=|closed_earlier|closed_later</p>
+  </main>
