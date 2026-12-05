@@ -1,0 +1,27 @@
+schema_version: 14522fa44b7678a4
+tables: 0 scopes, 0 entities, 0 components, 0 tags
+statement table: 14 statements
+
+reveal points: none
+
+route /feed -> Feed
+  statements: 0
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+  keys:
+    page: "j", "k", Ctrl+"f", "o" (conditional)
+    dialog tests/plan/v10_on_key_plan.noon:21 "Item details": ArrowRight
+    dialog tests/plan/v10_on_key_plan.noon:25: Space
+
+route /plain -> Plain
+  statements: 0
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+css: 0 atomic rules, 415 bytes

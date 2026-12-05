@@ -128,6 +128,22 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 ancestors,
             );
         }
+        StmtKind::OnKey {
+            key,
+            mods,
+            with_span,
+            body,
+        } => {
+            check_on_key(
+                checker,
+                key,
+                mods.as_deref(),
+                *with_span,
+                body,
+                stmt.span,
+                ancestors,
+            );
+        }
         StmtKind::Each {
             collection,
             key,
@@ -1753,6 +1769,344 @@ fn uninterpolated_str_lit(expr: &Expr) -> Option<String> {
     Some(out)
 }
 
+fn key_unit_variant_ev_key(variant: &str) -> Option<&'static str> {
+    Some(match variant {
+        "Enter" => "Enter",
+        "Escape" => "Escape",
+        "Tab" => "Tab",
+        "Backspace" => "Backspace",
+        "Delete" => "Delete",
+        "Space" => " ",
+        "ArrowUp" => "ArrowUp",
+        "ArrowDown" => "ArrowDown",
+        "ArrowLeft" => "ArrowLeft",
+        "ArrowRight" => "ArrowRight",
+        "Home" => "Home",
+        "End" => "End",
+        "PageUp" => "PageUp",
+        "PageDown" => "PageDown",
+        _ => return None,
+    })
+}
+
+fn is_key_unit_variant_ev_key(s: &str) -> bool {
+    matches!(
+        s,
+        "Enter"
+            | "Escape"
+            | "Tab"
+            | "Backspace"
+            | "Delete"
+            | "ArrowUp"
+            | "ArrowDown"
+            | "ArrowLeft"
+            | "ArrowRight"
+            | "Home"
+            | "End"
+            | "PageUp"
+            | "PageDown"
+    )
+}
+
+fn is_escape_key_expr(key: &Expr) -> bool {
+    matches!(
+        &key.kind,
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            empty_parens: None,
+        } if enum_name.name == "Key" && variant.name == "Escape" && args.is_empty()
+    )
+}
+
+fn invalid_on_key_parent(ancestors: &ViewAncestors) -> Option<&'static str> {
+    if let Some(p) = ancestors.parent_elem
+        && matches!(
+            p,
+            "Table"
+                | "Thead"
+                | "Tbody"
+                | "Tr"
+                | "Ul"
+                | "Ol"
+                | "Select"
+                | "SelectOption"
+                | "Input"
+                | "TextArea"
+                | "Spacer"
+                | "Img"
+        )
+    {
+        return Some(p);
+    }
+    if let Some(p) = ancestors.phrasing_parent {
+        return Some(p);
+    }
+    if ancestors.in_label {
+        return Some("Label");
+    }
+    None
+}
+
+fn validate_on_key_key(checker: &mut ExprChecker<'_, '_>, key: &Expr) -> Option<(String, bool)> {
+    let ExprKind::EnumVariant {
+        enum_name,
+        variant,
+        args,
+        empty_parens,
+    } = &key.kind
+    else {
+        checker.error("`on_key` requires a `Key::*` value", key.span, None);
+        return None;
+    };
+    if enum_name.name != "Key" {
+        checker.error("`on_key` requires a `Key::*` value", key.span, None);
+        return None;
+    }
+    if variant.name == "Char" {
+        if args.len() != 1 || args[0].name.is_some() {
+            checker.error(
+                "`Key::Char` needs one printable character",
+                key.span,
+                Some("write one character, e.g. `Key::Char(\"j\")`"),
+            );
+            return None;
+        }
+        let arg_span = args[0].value.span;
+        let Some(s) = uninterpolated_str_lit(&args[0].value) else {
+            checker.error(
+                "`Key::Char` needs one printable character",
+                arg_span,
+                Some("write one character, e.g. `Key::Char(\"j\")`"),
+            );
+            return None;
+        };
+        if s == " " {
+            checker.error(
+                "`Key::Char` needs one printable character",
+                arg_span,
+                Some("use `Key::Space`"),
+            );
+            return None;
+        }
+        if s == "\t" {
+            checker.error(
+                "`Key::Char` cannot be a control character",
+                arg_span,
+                Some("use `Key::Tab`"),
+            );
+            return None;
+        }
+        if s == "\n" || s == "\r" {
+            checker.error(
+                "`Key::Char` cannot be a control character",
+                arg_span,
+                Some("use `Key::Enter`"),
+            );
+            return None;
+        }
+        let mut chars = s.chars();
+        if let Some(c) = chars.next()
+            && chars.next().is_none()
+        {
+            let code = c as u32;
+            if code <= 0x1f || code == 0x7f {
+                checker.error("`Key::Char` cannot be a control character", arg_span, None);
+                return None;
+            }
+            return Some((s, true));
+        }
+        if is_key_unit_variant_ev_key(&s) {
+            checker.error(
+                "`Key::Char` needs one printable character",
+                arg_span,
+                Some(&format!("use `Key::{s}`")),
+            );
+            return None;
+        }
+        checker.error(
+            "`Key::Char` needs one printable character",
+            arg_span,
+            Some("write one character, e.g. `Key::Char(\"j\")`"),
+        );
+        return None;
+    }
+    if let Some(ev_key) = key_unit_variant_ev_key(&variant.name) {
+        if let Some(ep) = empty_parens {
+            checker.errors.push(empty_parens_variant_diag(
+                &format!("Key::{}", variant.name),
+                *ep,
+            ));
+            return None;
+        }
+        if !args.is_empty() {
+            checker.error(
+                format!("`Key::{}` takes no arguments", variant.name),
+                key.span,
+                None,
+            );
+            return None;
+        }
+        return Some((ev_key.to_string(), false));
+    }
+    checker.error("`on_key` requires a `Key::*` value", key.span, None);
+    None
+}
+
+fn check_on_key(
+    checker: &mut ExprChecker<'_, '_>,
+    key: &Expr,
+    mods: Option<&[Expr]>,
+    with_span: Option<Span>,
+    body: &Expr,
+    span: Span,
+    ancestors: &ViewAncestors,
+) {
+    if ancestors.in_route_fallback {
+        checker.error(
+            "`on_key` cannot appear in a route fallback block",
+            span,
+            None,
+        );
+    }
+    if ancestors.in_loop {
+        checker.error("`on_key` cannot appear inside a loop", span, None);
+    }
+    if let Some(parent) = invalid_on_key_parent(ancestors) {
+        checker.error(
+            format!("`on_key` cannot appear inside `{parent}`"),
+            span,
+            Some("place `on_key` in a view body or block container"),
+        );
+    }
+
+    let parsed_key = validate_on_key_key(checker, key);
+
+    let (mut ctrl, mut alt, mut shift, mut meta) = (false, false, false, false);
+    let (mut alt_span, mut shift_span) = (None, None);
+    if let Some(list) = mods {
+        if list.is_empty() {
+            checker.error(
+                "`with` modifier list cannot be empty",
+                with_span.unwrap_or(span),
+                Some("omit `with [...]` for an unmodified key"),
+            );
+        }
+        for m in list {
+            match &m.kind {
+                ExprKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    empty_parens,
+                } if enum_name.name == "KeyMod"
+                    && matches!(variant.name.as_str(), "Ctrl" | "Alt" | "Shift" | "Meta") =>
+                {
+                    if let Some(ep) = empty_parens {
+                        checker.errors.push(empty_parens_variant_diag(
+                            &format!("KeyMod::{}", variant.name),
+                            *ep,
+                        ));
+                    } else if !args.is_empty() {
+                        checker.error(
+                            format!("`KeyMod::{}` takes no arguments", variant.name),
+                            m.span,
+                            None,
+                        );
+                    } else {
+                        match variant.name.as_str() {
+                            "Ctrl" => {
+                                if ctrl {
+                                    checker.error(
+                                        "duplicate modifier `KeyMod::Ctrl`",
+                                        m.span,
+                                        None,
+                                    );
+                                } else {
+                                    ctrl = true;
+                                }
+                            }
+                            "Alt" => {
+                                if alt {
+                                    checker.error("duplicate modifier `KeyMod::Alt`", m.span, None);
+                                } else {
+                                    alt = true;
+                                    alt_span = Some(m.span);
+                                }
+                            }
+                            "Shift" => {
+                                if shift {
+                                    checker.error(
+                                        "duplicate modifier `KeyMod::Shift`",
+                                        m.span,
+                                        None,
+                                    );
+                                } else {
+                                    shift = true;
+                                    shift_span = Some(m.span);
+                                }
+                            }
+                            "Meta" => {
+                                if meta {
+                                    checker.error(
+                                        "duplicate modifier `KeyMod::Meta`",
+                                        m.span,
+                                        None,
+                                    );
+                                } else {
+                                    meta = true;
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    }
+                }
+                _ => {
+                    checker.error(
+                        "`with` expects `KeyMod::Ctrl`, `KeyMod::Alt`, `KeyMod::Shift`, or `KeyMod::Meta`",
+                        m.span,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some((ev_key, is_char)) = parsed_key {
+        if is_char && alt {
+            checker.error(
+                "`KeyMod::Alt` cannot be combined with `Key::Char`",
+                alt_span.unwrap_or(key.span),
+                Some("`Alt` changes the typed character on some keyboards"),
+            );
+        }
+        if is_char && shift {
+            checker.error(
+                "`KeyMod::Shift` cannot be combined with `Key::Char`",
+                shift_span.unwrap_or(key.span),
+                Some("write the shifted character, e.g. `Key::Char(\"J\")`"),
+            );
+        }
+        if !is_char && ev_key == "Tab" && !(ctrl || alt || meta) {
+            checker.error(
+                "`Key::Tab` requires `KeyMod::Ctrl`, `KeyMod::Alt`, or `KeyMod::Meta`",
+                key.span,
+                Some("`Tab` moves keyboard focus; add a modifier"),
+            );
+        }
+        if !is_char && ev_key == "Escape" && ancestors.in_dialog {
+            checker.error(
+                "`on_key` for `Key::Escape` is not allowed inside `Dialog`",
+                key.span,
+                Some("the dialog's `on_close` handles Escape"),
+            );
+        }
+    }
+
+    checker.check_handler_expr("on_key", body);
+}
+
 fn validate_align_value(checker: &mut ExprChecker<'_, '_>, prop: &str, value: &Expr) {
     match &value.kind {
         ExprKind::EnumVariant {
@@ -2100,6 +2454,8 @@ struct ViewSummary {
     has_interactive: bool,
     has_dialog: bool,
     dialog_span: Option<Span>,
+    has_on_key: bool,
+    has_on_key_escape: bool,
     has_n_plus_one: bool,
 }
 
@@ -2116,6 +2472,13 @@ impl ViewSummary {
             self.dialog_span = other.dialog_span;
         }
         self.has_n_plus_one |= other.has_n_plus_one;
+        *self != before
+    }
+
+    fn merge_on_key(&mut self, other: ViewSummary) -> bool {
+        let before = *self;
+        self.has_on_key |= other.has_on_key;
+        self.has_on_key_escape |= other.has_on_key_escape;
         *self != before
     }
 }
@@ -2139,6 +2502,7 @@ fn scan_view_block(
     anc: &ViewAncestors,
     summary: &mut ViewSummary,
     calls: &mut Vec<ChildCallSite>,
+    non_dialog_callees: &mut Vec<usize>,
 ) {
     for stmt in &block.stmts {
         match &stmt.kind {
@@ -2167,14 +2531,22 @@ fn scan_view_block(
                 }
                 if let Some(b) = body {
                     let next = child_ancestors(anc, el);
-                    scan_view_block(tir, b, &next, summary, calls);
+                    scan_view_block(tir, b, &next, summary, calls, non_dialog_callees);
+                }
+            }
+            StmtKind::OnKey { key, .. } => {
+                if !anc.in_dialog {
+                    summary.has_on_key = true;
+                    if is_escape_key_expr(key) {
+                        summary.has_on_key_escape = true;
+                    }
                 }
             }
             StmtKind::Each { body, .. } => {
                 let mut next = anc.clone();
                 next.in_loop = true;
                 next.each_depth += 1;
-                scan_view_block(tir, body, &next, summary, calls);
+                scan_view_block(tir, body, &next, summary, calls, non_dialog_callees);
             }
             StmtKind::Expr(expr) => match &expr.kind {
                 ExprKind::If {
@@ -2182,26 +2554,29 @@ fn scan_view_block(
                     else_block,
                     ..
                 } => {
-                    scan_view_block(tir, then_block, anc, summary, calls);
+                    scan_view_block(tir, then_block, anc, summary, calls, non_dialog_callees);
                     if let Some(eb) = else_block {
-                        scan_view_block(tir, eb, anc, summary, calls);
+                        scan_view_block(tir, eb, anc, summary, calls, non_dialog_callees);
                     }
                 }
                 ExprKind::IfLet { body, .. } => {
-                    scan_view_block(tir, body, anc, summary, calls);
+                    scan_view_block(tir, body, anc, summary, calls, non_dialog_callees);
                 }
                 ExprKind::Case {
                     arms, else_block, ..
                 } => {
                     for arm in arms {
-                        scan_view_block(tir, &arm.body, anc, summary, calls);
+                        scan_view_block(tir, &arm.body, anc, summary, calls, non_dialog_callees);
                     }
                     if let Some(eb) = else_block {
-                        scan_view_block(tir, eb, anc, summary, calls);
+                        scan_view_block(tir, eb, anc, summary, calls, non_dialog_callees);
                     }
                 }
                 ExprKind::TypeRef(vname) => {
                     if let Some(&target_idx) = tir.view_by_name.get(vname) {
+                        if !anc.in_dialog {
+                            non_dialog_callees.push(target_idx);
+                        }
                         calls.push(ChildCallSite {
                             target_idx,
                             span: expr.span,
@@ -2220,6 +2595,9 @@ fn scan_view_block(
                     if let ExprKind::TypeRef(vname) = &callee.kind
                         && let Some(&target_idx) = tir.view_by_name.get(vname)
                     {
+                        if !anc.in_dialog {
+                            non_dialog_callees.push(target_idx);
+                        }
                         calls.push(ChildCallSite {
                             target_idx,
                             span: expr.span,
@@ -2241,7 +2619,170 @@ fn scan_view_block(
     }
 }
 
-/// Propagates HTML5 nesting and N+1 checks across child view calls.
+fn collect_uncond_view_keys(
+    tir: &TirProgram,
+    block: &ast::Block,
+    keys: &mut Vec<ast::KeySpec>,
+    calls: &mut Vec<usize>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::OnKey { key, mods, .. } => {
+                if let Some(spec) = ast::parse_key_spec(key, mods.as_deref())
+                    && !keys.contains(&spec)
+                {
+                    keys.push(spec);
+                }
+            }
+            StmtKind::Element {
+                name,
+                body: Some(b),
+                ..
+            } if name.name != "Dialog" => {
+                collect_uncond_view_keys(tir, b, keys, calls);
+            }
+            StmtKind::Expr(expr) => match &expr.kind {
+                ExprKind::TypeRef(vname) => {
+                    if let Some(&target_idx) = tir.view_by_name.get(vname)
+                        && !calls.contains(&target_idx)
+                    {
+                        calls.push(target_idx);
+                    }
+                }
+                ExprKind::Call { callee, .. } => {
+                    if let ExprKind::TypeRef(vname) = &callee.kind
+                        && let Some(&target_idx) = tir.view_by_name.get(vname)
+                        && !calls.contains(&target_idx)
+                    {
+                        calls.push(target_idx);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+fn check_on_key_duplicates_block(
+    tir: &TirProgram,
+    block: &ast::Block,
+    uncond_keys: &[Vec<ast::KeySpec>],
+    seen: &mut HashSet<ast::KeySpec>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::OnKey { key, mods, .. } => {
+                if let Some(spec) = ast::parse_key_spec(key, mods.as_deref())
+                    && !seen.insert(spec.clone())
+                {
+                    errors.push(Diagnostic::new(
+                        format!(
+                            "duplicate `on_key` for `{}` in this scope",
+                            spec.diag_label()
+                        ),
+                        stmt.span,
+                    ));
+                }
+            }
+            StmtKind::Element {
+                name,
+                body: Some(b),
+                ..
+            } => {
+                if name.name == "Dialog" {
+                    let mut dialog_seen = HashSet::new();
+                    check_on_key_duplicates_block(tir, b, uncond_keys, &mut dialog_seen, errors);
+                } else {
+                    check_on_key_duplicates_block(tir, b, uncond_keys, seen, errors);
+                }
+            }
+            StmtKind::Each { body, .. } => {
+                let mut loop_seen = HashSet::new();
+                check_on_key_duplicates_block(tir, body, uncond_keys, &mut loop_seen, errors);
+            }
+            StmtKind::Expr(expr) => match &expr.kind {
+                ExprKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let mut then_seen = HashSet::new();
+                    check_on_key_duplicates_block(
+                        tir,
+                        then_block,
+                        uncond_keys,
+                        &mut then_seen,
+                        errors,
+                    );
+                    if let Some(eb) = else_block {
+                        let mut else_seen = HashSet::new();
+                        check_on_key_duplicates_block(tir, eb, uncond_keys, &mut else_seen, errors);
+                    }
+                }
+                ExprKind::IfLet { body, .. } => {
+                    let mut body_seen = HashSet::new();
+                    check_on_key_duplicates_block(tir, body, uncond_keys, &mut body_seen, errors);
+                }
+                ExprKind::Case {
+                    arms, else_block, ..
+                } => {
+                    for arm in arms {
+                        let mut arm_seen = HashSet::new();
+                        check_on_key_duplicates_block(
+                            tir,
+                            &arm.body,
+                            uncond_keys,
+                            &mut arm_seen,
+                            errors,
+                        );
+                    }
+                    if let Some(eb) = else_block {
+                        let mut else_seen = HashSet::new();
+                        check_on_key_duplicates_block(tir, eb, uncond_keys, &mut else_seen, errors);
+                    }
+                }
+                ExprKind::TypeRef(vname) => {
+                    if let Some(&target_idx) = tir.view_by_name.get(vname) {
+                        for spec in &uncond_keys[target_idx] {
+                            if !seen.insert(spec.clone()) {
+                                errors.push(Diagnostic::new(
+                                    format!(
+                                        "duplicate `on_key` for `{}` in this scope",
+                                        spec.diag_label()
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                ExprKind::Call { callee, .. } => {
+                    if let ExprKind::TypeRef(vname) = &callee.kind
+                        && let Some(&target_idx) = tir.view_by_name.get(vname)
+                    {
+                        for spec in &uncond_keys[target_idx] {
+                            if !seen.insert(spec.clone()) {
+                                errors.push(Diagnostic::new(
+                                    format!(
+                                        "duplicate `on_key` for `{}` in this scope",
+                                        spec.diag_label()
+                                    ),
+                                    expr.span,
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+}
+
+/// Propagates HTML5 nesting, `on_key` placement/duplicates, and N+1 checks across child view calls.
 pub(crate) fn check_child_view_nesting(
     tir: &TirProgram,
     items: &[ast::Item],
@@ -2252,6 +2793,9 @@ pub(crate) fn check_child_view_nesting(
         return;
     }
     let mut summaries = vec![ViewSummary::default(); n];
+    let mut non_dialog_callees: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut uncond_keys: Vec<Vec<ast::KeySpec>> = vec![Vec::new(); n];
+    let mut uncond_calls: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut all_calls: Vec<ChildCallSite> = Vec::new();
     for item in items {
         match &item.kind {
@@ -2265,8 +2809,21 @@ pub(crate) fn check_child_view_nesting(
                         ..ViewSummary::default()
                     };
                     let anc = ViewAncestors::default();
-                    scan_view_block(tir, &v.body, &anc, &mut sum, &mut all_calls);
+                    scan_view_block(
+                        tir,
+                        &v.body,
+                        &anc,
+                        &mut sum,
+                        &mut all_calls,
+                        &mut non_dialog_callees[idx],
+                    );
                     summaries[idx] = sum;
+                    collect_uncond_view_keys(
+                        tir,
+                        &v.body,
+                        &mut uncond_keys[idx],
+                        &mut uncond_calls[idx],
+                    );
                 }
             }
             ast::ItemKind::Route(r) => {
@@ -2275,17 +2832,32 @@ pub(crate) fn check_child_view_nesting(
                     ..ViewAncestors::default()
                 };
                 let mut discard = ViewSummary::default();
+                let mut discard_callees = Vec::new();
                 if let Some(b) = &r.loading {
-                    scan_view_block(tir, b, &anc, &mut discard, &mut all_calls);
+                    scan_view_block(
+                        tir,
+                        b,
+                        &anc,
+                        &mut discard,
+                        &mut all_calls,
+                        &mut discard_callees,
+                    );
                 }
                 if let Some(b) = &r.not_found {
-                    scan_view_block(tir, b, &anc, &mut discard, &mut all_calls);
+                    scan_view_block(
+                        tir,
+                        b,
+                        &anc,
+                        &mut discard,
+                        &mut all_calls,
+                        &mut discard_callees,
+                    );
                 }
             }
             _ => {}
         }
     }
-    // Fixed-point propagation across `called_views`.
+    // Fixed-point propagation across `called_views` (and `non_dialog_callees` for `on_key`).
     loop {
         let mut changed = false;
         for i in 0..n {
@@ -2293,6 +2865,21 @@ pub(crate) fn check_child_view_nesting(
                 let sub = summaries[callee];
                 if summaries[i].merge(sub) {
                     changed = true;
+                }
+            }
+            for &callee in &non_dialog_callees[i] {
+                let sub = summaries[callee];
+                if summaries[i].merge_on_key(sub) {
+                    changed = true;
+                }
+            }
+            for &callee in &uncond_calls[i] {
+                let callee_keys = uncond_keys[callee].clone();
+                for k in callee_keys {
+                    if !uncond_keys[i].contains(&k) {
+                        uncond_keys[i].push(k);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -2340,6 +2927,43 @@ pub(crate) fn check_child_view_nesting(
                         .label("place the `Dialog` in a view body or block container"),
                 );
             }
+        }
+        if s.has_on_key {
+            if call.in_route_fallback {
+                errors.push(Diagnostic::new(
+                    "`on_key` cannot appear in a route fallback block",
+                    call.span,
+                ));
+            }
+            if call.in_each {
+                errors.push(Diagnostic::new(
+                    "`on_key` cannot appear inside a loop",
+                    call.span,
+                ));
+            }
+            if let Some(parent) = call.phrasing_parent {
+                errors.push(
+                    Diagnostic::new(
+                        format!("`on_key` cannot appear inside `{parent}`"),
+                        call.span,
+                    )
+                    .label("place `on_key` in a view body or block container"),
+                );
+            } else if call.in_label {
+                errors.push(
+                    Diagnostic::new("`on_key` cannot appear inside `Label`", call.span)
+                        .label("place `on_key` in a view body or block container"),
+                );
+            }
+        }
+        if s.has_on_key_escape && call.in_dialog {
+            errors.push(
+                Diagnostic::new(
+                    "`on_key` for `Key::Escape` is not allowed inside `Dialog`",
+                    call.span,
+                )
+                .label("the dialog's `on_close` handles Escape"),
+            );
         }
         if !reported_dialog_parent {
             if call.in_p && s.has_p {
@@ -2399,6 +3023,13 @@ pub(crate) fn check_child_view_nesting(
                 )
                 .label("hoist queries outside `.each` to prevent N+1 queries"),
             );
+        }
+    }
+
+    for item in items {
+        if let ast::ItemKind::View(v) = &item.kind {
+            let mut seen = HashSet::new();
+            check_on_key_duplicates_block(tir, &v.body, &uncond_keys, &mut seen, errors);
         }
     }
 }
@@ -3079,6 +3710,476 @@ view Home(flag: Bool, maybe: Option<String>, kind: Kind, items: [Select]) {
         assert_err(
             r#"view Inner { Dialog(aria_label: "D", on_close: {}) { P("x") } } view Mid { Inner } view Home { P("hi") } route "/" to Home { when Route::Loading { Mid } }"#,
             "`Dialog` cannot appear in a route fallback block",
+            None,
+        );
+    }
+
+    #[test]
+    fn slice4_on_key_checks() {
+        use crate::ast::KeySpec;
+
+        // KeySpec label formatting.
+        let ctrl_f = KeySpec {
+            key: "f".into(),
+            is_char: true,
+            ctrl: true,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        assert_eq!(ctrl_f.diag_label(), "Ctrl+f");
+        assert_eq!(ctrl_f.plan_label(), "Ctrl+\"f\"");
+
+        let shift_down = KeySpec {
+            key: "ArrowDown".into(),
+            is_char: false,
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: false,
+        };
+        assert_eq!(shift_down.diag_label(), "Shift+ArrowDown");
+        assert_eq!(shift_down.plan_label(), "Shift+ArrowDown");
+
+        let space = KeySpec {
+            key: " ".into(),
+            is_char: false,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        assert_eq!(space.diag_label(), "Space");
+        assert_eq!(space.plan_label(), "Space");
+
+        let quote = KeySpec {
+            key: "\"".into(),
+            is_char: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: true,
+        };
+        assert_eq!(quote.diag_label(), "Meta+\"");
+        assert_eq!(quote.plan_label(), "Meta+\"\\\"\"");
+
+        let slash = KeySpec {
+            key: "\\".into(),
+            is_char: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+        };
+        assert_eq!(slash.plan_label(), "\"\\\\\"");
+
+        // Valid on_key forms, scopes, branches, child views, and `on_key` identifier preservation.
+        let valid_src = r##"
+client resource Ui {
+  count: Int = 0
+  open: Bool = false
+}
+
+enum Mode {
+  Edit
+  Browse
+}
+
+function on_key() -> Int {
+  42
+}
+
+view SharedDialogKeys {
+  on_key Key::Char("j") { Ui.count <- Ui.count + 1 }
+}
+
+view ModalHelper {
+  Dialog(aria_label: "Helper", on_close: { Ui.open <- false }) {
+    on_key Key::Char("j") { Ui.count <- 99 }
+  }
+}
+
+view CondKeys(flag: Bool) {
+  if flag {
+    on_key Key::Char("j") { Ui.count <- 1 }
+  }
+}
+
+view Home(on_key: Int, flag: Bool, alt_flag: Bool, maybe: Option<String>, mode: Mode) {
+  local_val = on_key
+  on_key Key::Char("j") { Ui.count <- Ui.count + 1 }
+  on_key Key::Char("J") { Ui.count <- Ui.count + 10 }
+  on_key Key::Char("é") { Ui.count <- 2 }
+  on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.open <- true }
+  on_key Key::Char("k") with [
+    KeyMod::Ctrl,
+    KeyMod::Meta,
+  ] { Ui.count <- 0 }
+  on_key Key::Enter { Ui.count <- 1 }
+  on_key Key::Escape { Ui.open <- false }
+  on_key Key::Tab with [KeyMod::Ctrl] { Ui.count <- 1 }
+  on_key Key::Tab with [KeyMod::Alt] { Ui.count <- 1 }
+  on_key Key::Tab with [KeyMod::Meta] { Ui.count <- 1 }
+  on_key Key::Backspace { Ui.count <- 1 }
+  on_key Key::Delete { Ui.count <- 1 }
+  on_key Key::Space { Ui.count <- 1 }
+  on_key Key::ArrowUp { Ui.count <- 1 }
+  on_key Key::ArrowDown with [KeyMod::Shift] { Ui.count <- 1 }
+  on_key Key::ArrowLeft { Ui.count <- 1 }
+  on_key Key::ArrowRight { Ui.count <- 1 }
+  on_key Key::Home { Ui.count <- 1 }
+  on_key Key::End { Ui.count <- 1 }
+  on_key Key::PageUp { Ui.count <- 1 }
+  on_key Key::PageDown { Ui.count <- 1 }
+
+  # Conditional duplicates across branches, separate ifs, and unconditional + conditional are allowed.
+  if flag {
+    on_key Key::Char("j") { Ui.count <- 5 }
+    on_key Key::Char("x") { Ui.count <- 6 }
+  } else {
+    on_key Key::Char("x") { Ui.count <- 7 }
+  }
+  if alt_flag {
+    on_key Key::Char("x") { Ui.count <- 8 }
+  }
+  if Some(_) = maybe {
+    on_key Key::Char("x") { Ui.count <- 9 }
+  }
+  match mode {
+    Mode::Edit { on_key Key::Char("m") { Ui.count <- 1 } }
+    Mode::Browse { on_key Key::Char("m") { Ui.count <- 2 } }
+  }
+
+  Main {
+    P("#{local_val}")
+    Ul {
+      Li {
+        on_key Key::Char("l") { Ui.count <- 1 }
+        P("item")
+      }
+    }
+    Table {
+      Tbody {
+        Tr {
+          Th {
+            on_key Key::Char("h") { Ui.count <- 1 }
+            P("hdr")
+          }
+          Td {
+            on_key Key::Char("d") { Ui.count <- 1 }
+            P("cell")
+          }
+        }
+      }
+    }
+    CondKeys(flag: flag)
+    ModalHelper
+    if Ui.open {
+      Dialog(aria_label: "Details", on_close: { Ui.open <- false }) {
+        SharedDialogKeys
+        on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.count <- 3 }
+        P("inside")
+      }
+    }
+    if flag {
+      Dialog(aria_label: "Other", on_close: { Ui.open <- false }) {
+        on_key Key::Char("j") { Ui.count <- 4 }
+        P("other")
+      }
+    }
+  }
+}
+
+view LocalNamedOnKey {
+  on_key = 1
+  x = on_key()
+  P("#{on_key} #{x}")
+}
+"##;
+        check_src(valid_src).unwrap_or_else(|errs| panic!("unexpected check errors: {errs:#?}"));
+
+        // Compile-time built-in reservations and runtime misuse.
+        for name in ["Key", "KeyMod"] {
+            assert_err(
+                &format!("enum {name} {{\n  A\n}}\n"),
+                &format!("cannot redeclare built-in name `{name}`"),
+                None,
+            );
+        }
+        assert_err(
+            r#"view V { _ = Key::Enter }"#,
+            "`Key` values are only valid in `on_key`",
+            None,
+        );
+        assert_err(
+            r#"view V { _ = KeyMod::Ctrl }"#,
+            "`KeyMod` values are only valid in `on_key` `with [...]`",
+            None,
+        );
+
+        // Key / Key::Char validation diagnostics.
+        assert_err(
+            r#"view V { on_key Key::Char(" ") {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("use `Key::Space`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("\t") {} }"#,
+            "`Key::Char` cannot be a control character",
+            Some("use `Key::Tab`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("\n") {} }"#,
+            "`Key::Char` cannot be a control character",
+            Some("use `Key::Enter`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("\r") {} }"#,
+            "`Key::Char` cannot be a control character",
+            Some("use `Key::Enter`"),
+        );
+        assert_err(
+            &format!("view V {{ on_key Key::Char(\"{}\") {{}} }}", '\x07'),
+            "`Key::Char` cannot be a control character",
+            None,
+        );
+        assert_err(
+            &format!("view V {{ on_key Key::Char(\"{}\") {{}} }}", '\x7f'),
+            "`Key::Char` cannot be a control character",
+            None,
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("Escape") {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("use `Key::Escape`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("ArrowDown") {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("use `Key::ArrowDown`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("") {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("write one character, e.g. `Key::Char(\"j\")`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("ab") {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("write one character, e.g. `Key::Char(\"j\")`"),
+        );
+        assert_err(
+            r#"view V(s: String) { on_key Key::Char(s) {} }"#,
+            "`Key::Char` needs one printable character",
+            Some("write one character, e.g. `Key::Char(\"j\")`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Unknown {} }"#,
+            "`on_key` requires a `Key::*` value",
+            None,
+        );
+        assert_err(
+            r#"enum E { A } view V { on_key E::A {} }"#,
+            "`on_key` requires a `Key::*` value",
+            None,
+        );
+        assert_err(
+            r#"view V { on_key Key {} }"#,
+            "`on_key` requires a `Key::*` value",
+            None,
+        );
+
+        // Modifier validation and combination diagnostics.
+        assert_err(
+            r#"view V { on_key Key::Char("j") with [] {} }"#,
+            "`with` modifier list cannot be empty",
+            Some("omit `with [...]` for an unmodified key"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("j") with [Key::Enter] {} }"#,
+            "`with` expects `KeyMod::Ctrl`, `KeyMod::Alt`, `KeyMod::Shift`, or `KeyMod::Meta`",
+            None,
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("j") with [KeyMod::Ctrl, KeyMod::Ctrl] {} }"#,
+            "duplicate modifier `KeyMod::Ctrl`",
+            None,
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("j") with [KeyMod::Alt] {} }"#,
+            "`KeyMod::Alt` cannot be combined with `Key::Char`",
+            Some("`Alt` changes the typed character on some keyboards"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("j") with [KeyMod::Shift] {} }"#,
+            "`KeyMod::Shift` cannot be combined with `Key::Char`",
+            Some("write the shifted character, e.g. `Key::Char(\"J\")`"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Tab {} }"#,
+            "`Key::Tab` requires `KeyMod::Ctrl`, `KeyMod::Alt`, or `KeyMod::Meta`",
+            Some("`Tab` moves keyboard focus; add a modifier"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Tab with [KeyMod::Shift] {} }"#,
+            "`Key::Tab` requires `KeyMod::Ctrl`, `KeyMod::Alt`, or `KeyMod::Meta`",
+            Some("`Tab` moves keyboard focus; add a modifier"),
+        );
+        assert_err(
+            r#"view V { on_key Key::Char("j") { _ => } }"#,
+            "`on_key` does not take a block parameter",
+            None,
+        );
+
+        // Direct placement checks.
+        for (src, parent) in [
+            (r#"view V { P { on_key Key::Char("j") {} } }"#, "P"),
+            (r#"view V { Span { on_key Key::Char("j") {} } }"#, "Span"),
+            (r#"view V { H1 { on_key Key::Char("j") {} } }"#, "H1"),
+            (r#"view V { Pre { on_key Key::Char("j") {} } }"#, "Pre"),
+            (r#"view V { Kbd { on_key Key::Char("j") {} } }"#, "Kbd"),
+            (
+                r#"view V { Strong { on_key Key::Char("j") {} } }"#,
+                "Strong",
+            ),
+            (r#"view V { Code { on_key Key::Char("j") {} } }"#, "Code"),
+            (
+                r#"view V { Button(on_click: {}) { on_key Key::Char("j") {} } }"#,
+                "Button",
+            ),
+            (
+                r#"view V { Link(href: "https://a.example") { on_key Key::Char("j") {} } }"#,
+                "Link",
+            ),
+            (r#"view V { Label { on_key Key::Char("j") {} } }"#, "Label"),
+            (
+                r#"view V { Select(value: "a", aria_label: "S", on_change: { _ => }) { on_key Key::Char("j") {} } }"#,
+                "Select",
+            ),
+            (r#"view V { Table { on_key Key::Char("j") {} } }"#, "Table"),
+            (
+                r#"view V { Table { Thead { on_key Key::Char("j") {} } } }"#,
+                "Thead",
+            ),
+            (
+                r#"view V { Table { Tbody { on_key Key::Char("j") {} } } }"#,
+                "Tbody",
+            ),
+            (
+                r#"view V { Table { Tbody { Tr { on_key Key::Char("j") {} } } } }"#,
+                "Tr",
+            ),
+            (r#"view V { Ul { on_key Key::Char("j") {} } }"#, "Ul"),
+            (r#"view V { Ol { on_key Key::Char("j") {} } }"#, "Ol"),
+        ] {
+            assert_err(
+                src,
+                &format!("`on_key` cannot appear inside `{parent}`"),
+                Some("place `on_key` in a view body or block container"),
+            );
+        }
+        assert_err(
+            r#"view V(xs: [String]) { xs.each(key: { x => x }) { _ => on_key Key::Char("j") {} } }"#,
+            "`on_key` cannot appear inside a loop",
+            None,
+        );
+        assert_err(
+            r#"view Home { P("hi") } route "/" to Home { when Route::Loading { on_key Key::Char("j") {} } }"#,
+            "`on_key` cannot appear in a route fallback block",
+            None,
+        );
+        assert_err(
+            r#"synced entity Item { name: String } policy Item { allow [Action::Read] for Public } view Detail(item: Item) { P(item.name) } route "/i/:item" to Detail(item: Item) { when Route::NotFound { on_key Key::Char("j") {} } }"#,
+            "`on_key` cannot appear in a route fallback block",
+            None,
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D", on_close: {}) { on_key Key::Escape {} } }"#,
+            "`on_key` for `Key::Escape` is not allowed inside `Dialog`",
+            Some("the dialog's `on_close` handles Escape"),
+        );
+        assert_err(
+            r#"view V { Dialog(aria_label: "D", on_close: {}) { on_key Key::Escape with [KeyMod::Ctrl] {} } }"#,
+            "`on_key` for `Key::Escape` is not allowed inside `Dialog`",
+            Some("the dialog's `on_close` handles Escape"),
+        );
+
+        // Transitive placement checks via ViewSummary.
+        assert_err(
+            r#"view Inner { on_key Key::Char("j") {} } view Mid { Inner } view V { P { Mid } }"#,
+            "`on_key` cannot appear inside `P`",
+            Some("place `on_key` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { on_key Key::Char("j") {} } view Mid { Inner } view V { Button(on_click: {}) { Mid } }"#,
+            "`on_key` cannot appear inside `Button`",
+            Some("place `on_key` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { on_key Key::Char("j") {} } view Mid { Inner } view V { Label { Mid } }"#,
+            "`on_key` cannot appear inside `Label`",
+            Some("place `on_key` in a view body or block container"),
+        );
+        assert_err(
+            r#"view Inner { on_key Key::Char("j") {} } view Mid { Inner } view V(xs: [String]) { xs.each(key: { x => x }) { _ => Mid } }"#,
+            "`on_key` cannot appear inside a loop",
+            None,
+        );
+        assert_err(
+            r#"view Inner { on_key Key::Char("j") {} } view Mid { Inner } view Home { P("hi") } route "/" to Home { when Route::Loading { Mid } }"#,
+            "`on_key` cannot appear in a route fallback block",
+            None,
+        );
+        assert_err(
+            r#"view Inner { on_key Key::Escape {} } view Mid { Inner } view V { Dialog(aria_label: "D", on_close: {}) { Mid } }"#,
+            "`on_key` for `Key::Escape` is not allowed inside `Dialog`",
+            Some("the dialog's `on_close` handles Escape"),
+        );
+
+        // Scope & duplicate detection.
+        assert_err(
+            "view V {\n  on_key Key::Char(\"f\") with [KeyMod::Ctrl] {}\n  on_key Key::Char(\"f\") with [KeyMod::Ctrl] {}\n}",
+            "duplicate `on_key` for `Ctrl+f` in this scope",
+            None,
+        );
+        assert_err(
+            "view V {\n  on_key Key::ArrowDown with [KeyMod::Shift, KeyMod::Ctrl] {}\n  Box {\n    on_key Key::ArrowDown with [KeyMod::Ctrl, KeyMod::Shift] {}\n  }\n}",
+            "duplicate `on_key` for `Ctrl+Shift+ArrowDown` in this scope",
+            None,
+        );
+        assert_err(
+            "view V {\n  Dialog(aria_label: \"D\", on_close: {}) {\n    on_key Key::Char(\"j\") {}\n    Box {\n      on_key Key::Char(\"j\") {}\n    }\n  }\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "view V(flag: Bool) {\n  if flag {\n    on_key Key::Char(\"j\") {}\n    on_key Key::Char(\"j\") {}\n  }\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "view V(opt: Option<Int>) {\n  if Some(_) = opt {\n    on_key Key::Char(\"j\") {}\n    on_key Key::Char(\"j\") {}\n  }\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "enum K {\n  A\n  B\n}\nview V(k: K) {\n  match k {\n    K::A {\n      on_key Key::Char(\"j\") {}\n      on_key Key::Char(\"j\") {}\n    }\n    K::B {\n      P(\"b\")\n    }\n  }\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "view K {\n  on_key Key::Char(\"j\") {}\n}\nview V {\n  K\n  K\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "view Inner {\n  on_key Key::Char(\"j\") {}\n}\nview Mid {\n  Box {\n    Inner\n  }\n}\nview V {\n  on_key Key::Char(\"j\") {}\n  Mid\n}",
+            "duplicate `on_key` for `j` in this scope",
+            None,
+        );
+        assert_err(
+            "view K {\n  on_key Key::Char(\"j\") {}\n}\nview V {\n  Dialog(aria_label: \"D\", on_close: {}) {\n    on_key Key::Char(\"j\") {}\n    K\n  }\n}",
+            "duplicate `on_key` for `j` in this scope",
             None,
         );
     }

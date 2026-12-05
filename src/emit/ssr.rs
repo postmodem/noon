@@ -323,6 +323,7 @@ impl<'e, 'a> Ssr<'e, 'a> {
                     string: true,
                 });
             }
+            TNode::KeyBind(_) => {}
         }
     }
 

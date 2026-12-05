@@ -215,6 +215,30 @@ impl ViewLower<'_> {
             StmtKind::Element {
                 name, args, body, ..
             } => self.element(&name.name, args, body.as_ref(), out),
+            StmtKind::OnKey {
+                key, mods, body, ..
+            } => {
+                if let Some(spec) = ast::parse_key_spec(key, mods.as_deref()) {
+                    let handler = THandler {
+                        event: "keydown",
+                        expr: body.clone(),
+                        env: self
+                            .visible()
+                            .into_iter()
+                            .map(|(n, (t, _))| (n, t))
+                            .collect(),
+                    };
+                    out.push(TNode::KeyBind(TKeyBind {
+                        key: spec.key,
+                        is_char: spec.is_char,
+                        ctrl: spec.ctrl,
+                        alt: spec.alt,
+                        shift: spec.shift,
+                        meta: spec.meta,
+                        handler,
+                    }));
+                }
+            }
             StmtKind::Each {
                 collection,
                 key,
@@ -1047,7 +1071,9 @@ fn is_text_static(s: &str) -> bool {
 }
 
 fn rendering(nodes: &[TNode]) -> impl DoubleEndedIterator<Item = &TNode> {
-    nodes.iter().filter(|n| !matches!(n, TNode::Local { .. }))
+    nodes
+        .iter()
+        .filter(|n| !matches!(n, TNode::Local { .. } | TNode::KeyBind(_)))
 }
 
 fn list_start(nodes: &[TNode], sums: &HashMap<String, Summary>) -> bool {
@@ -1072,7 +1098,7 @@ fn node_start(n: &TNode, sums: &HashMap<String, Summary>) -> bool {
     match n {
         TNode::Static(s) => is_text_static(s),
         TNode::Text { .. } => true,
-        TNode::Local { .. } | TNode::Element(_) => false,
+        TNode::Local { .. } | TNode::KeyBind(_) | TNode::Element(_) => false,
         TNode::Region { region, .. } => region_lists(region).iter().any(|l| list_start(l, sums)),
         TNode::List { list, .. } => list_start(list_body(list), sums),
         TNode::Child { view, .. } => sums.get(view).is_some_and(|s| s.start),
@@ -1210,7 +1236,7 @@ fn finish_nodes(nodes: &mut Vec<TNode>, sums: &HashMap<String, Summary>) {
     let old = std::mem::take(nodes);
     let mut prev_end = false;
     for n in old {
-        if matches!(n, TNode::Local { .. }) {
+        if matches!(n, TNode::Local { .. } | TNode::KeyBind(_)) {
             nodes.push(n);
             continue;
         }
@@ -1741,5 +1767,72 @@ view Home {
                 "{el} should not accept positional text"
             );
         }
+    }
+
+    #[test]
+    fn lowers_on_key_non_rendering_and_region_marker() {
+        const KEY_SRC: &str = r##"client resource Ui {
+  open: Bool = true
+  n: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    "Left"
+    on_key Key::Char("j") { Ui.n <- Ui.n + 1 }
+    "Right"
+    if Ui.open {
+      on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.n <- Ui.n + 1 }
+    } else {
+      on_key Key::ArrowDown with [KeyMod::Shift] { Ui.n <- Ui.n - 1 }
+    }
+  }
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), KEY_SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+        let home = nir
+            .views
+            .into_iter()
+            .find(|v| v.name == "Home")
+            .expect("Home");
+        let main = children(&home.nodes[0]);
+        assert!(matches!(&main[0], TNode::Static(s) if s == "Left"));
+        let TNode::KeyBind(kb) = &main[1] else {
+            panic!("expected KeyBind at main[1], got {:?}", main[1]);
+        };
+        assert_eq!(kb.key, "j");
+        assert!(kb.is_char);
+        assert!(!kb.ctrl && !kb.alt && !kb.shift && !kb.meta);
+        assert_eq!(kb.handler.event, "keydown");
+        assert!(matches!(&main[2], TNode::Static(s) if s == MARKER));
+        assert!(matches!(&main[3], TNode::Static(s) if s == "Right"));
+        let TNode::Region { marker, region, .. } = &main[4] else {
+            panic!("expected Region at main[4], got {:?}", main[4]);
+        };
+        assert!(
+            *marker,
+            "region whose branches contain only KeyBind must have marker = true"
+        );
+        let Region::If {
+            then_nodes,
+            else_nodes,
+            ..
+        } = region
+        else {
+            panic!("expected Region::If");
+        };
+        assert!(matches!(
+            &then_nodes[0],
+            TNode::KeyBind(k) if k.key == "f" && k.is_char && k.ctrl && !k.shift
+        ));
+        assert!(matches!(
+            &else_nodes[0],
+            TNode::KeyBind(k) if k.key == "ArrowDown" && !k.is_char && !k.ctrl && k.shift
+        ));
     }
 }

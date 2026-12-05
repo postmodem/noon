@@ -1,0 +1,166 @@
+enum Phase {
+  First
+  Second
+}
+
+client resource Ui {
+  j_count: Int = 0
+  down_count: Int = 0
+  ctrl_f_count: Int = 0
+  upper_j_count: Int = 0
+  enter_count: Int = 0
+  space_count: Int = 0
+  esc_count: Int = 0
+  t_count: Int = 0
+  btn_clicks: Int = 0
+  form_submits: Int = 0
+  search: String = ""
+  form_val: String = ""
+  dlg_open: Bool = false
+  dlg_right: Int = 0
+  dlg_closes: Int = 0
+  earlier_open: Bool = false
+  later_open: Bool = false
+  earlier_key: Int = 0
+  later_key: Int = 0
+  stack_log: String = ""
+  cond_on: Bool = false
+  cond_count: Int = 0
+  branch_b: Bool = false
+  branch_log: String = ""
+  phase: Phase = Phase::First
+  phase_log: String = ""
+}
+
+function on_key(x: Int) -> Int {
+  x + 1
+}
+
+route "/" to Home {}
+route "/other" to Other {}
+
+view Home {
+  on_key = on_key(41)
+
+  Main {
+    H1("Keyboard")
+    P("fn_local=#{on_key}")
+
+    # Adjacent text nodes separated by an on_key
+    Box {
+      "alpha "
+      on_key Key::Char("t") { Ui.t_count <- Ui.t_count + 1 }
+      "omega"
+    }
+
+    # Page-level bindings
+    on_key Key::Char("j") { Ui.j_count <- Ui.j_count + 1 }
+    on_key Key::ArrowDown { Ui.down_count <- Ui.down_count + 1 }
+    on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.ctrl_f_count <- Ui.ctrl_f_count + 1 }
+    on_key Key::Char("J") { Ui.upper_j_count <- Ui.upper_j_count + 1 }
+    on_key Key::Enter { Ui.enter_count <- Ui.enter_count + 1 }
+    on_key Key::Space { Ui.space_count <- Ui.space_count + 1 }
+    on_key Key::Escape { Ui.esc_count <- Ui.esc_count + 1 }
+
+    # Conditional if-guarded binding
+    if Ui.cond_on {
+      on_key Key::Char("c") { Ui.cond_count <- Ui.cond_count + 1 }
+    }
+
+    # Same key across two branches of one if
+    if Ui.branch_b {
+      on_key Key::Char("m") { Ui.branch_log <- "#{Ui.branch_log}|if_b" }
+    } else {
+      on_key Key::Char("m") { Ui.branch_log <- "#{Ui.branch_log}|if_a" }
+    }
+
+    # Same key across two arms of one match
+    match Ui.phase {
+      Phase::First {
+        on_key Key::Char("p") { Ui.phase_log <- "#{Ui.phase_log}|first" }
+      }
+      Phase::Second {
+        on_key Key::Char("p") { Ui.phase_log <- "#{Ui.phase_log}|second" }
+      }
+    }
+
+    # Interactive controls
+    Input(
+      aria_label: "Search",
+      value: Ui.search,
+      on_input: { v => Ui.search <- v },
+    )
+    Form(on_submit: { Ui.form_submits <- Ui.form_submits + 1 }) {
+      Input(
+        aria_label: "Form input",
+        value: Ui.form_val,
+        on_input: { v => Ui.form_val <- v },
+      )
+    }
+
+    Section {
+      Button("Action", on_click: { Ui.btn_clicks <- Ui.btn_clicks + 1 })
+      Button("Open dialog", on_click: { Ui.dlg_open <- true })
+      Button("Open later", on_click: { Ui.later_open <- true })
+      Button("Toggle cond", on_click: { Ui.cond_on <- !Ui.cond_on })
+      Button("Toggle branch", on_click: { Ui.branch_b <- !Ui.branch_b })
+      Button("Switch phase", on_click: { Ui.phase <- Phase::Second })
+      Link("Other", to: Routes::Other)
+    }
+
+    P("keys=j:#{Ui.j_count},down:#{Ui.down_count},cf:#{Ui.ctrl_f_count},J:#{Ui.upper_j_count},t:#{Ui.t_count}")
+    P("defaults=enter:#{Ui.enter_count},space:#{Ui.space_count},esc:#{Ui.esc_count},btn:#{Ui.btn_clicks},sub:#{Ui.form_submits}")
+    P("dialog=right:#{Ui.dlg_right},closes:#{Ui.dlg_closes},e:#{Ui.earlier_key},l:#{Ui.later_key},stack:#{Ui.stack_log}")
+    P("cond=c:#{Ui.cond_count},branch:#{Ui.branch_log},phase:#{Ui.phase_log}")
+
+    # Main dialog
+    if Ui.dlg_open {
+      Dialog(
+        aria_label: "Main dialog",
+        on_close: {
+          Ui.dlg_closes <- Ui.dlg_closes + 1
+          Ui.dlg_open <- false
+        },
+      ) {
+        on_key Key::ArrowRight { Ui.dlg_right <- Ui.dlg_right + 1 }
+        P("Dialog open")
+        Button("Close main", on_click: { Ui.dlg_open <- false })
+      }
+    }
+
+    # Earlier-in-DOM dialog vs Later-in-DOM dialog
+    if Ui.earlier_open {
+      Dialog(
+        aria_label: "DialogEarlier",
+        on_close: {
+          Ui.earlier_open <- false
+          Ui.stack_log <- "#{Ui.stack_log}|close_earlier"
+        },
+      ) {
+        on_key Key::Char("e") { Ui.earlier_key <- Ui.earlier_key + 1 }
+        on_key Key::Char("x") { Ui.stack_log <- "#{Ui.stack_log}|x_earlier" }
+        P("Earlier")
+      }
+    }
+    if Ui.later_open {
+      Dialog(
+        aria_label: "DialogLater",
+        on_close: {
+          Ui.later_open <- false
+          Ui.stack_log <- "#{Ui.stack_log}|close_later"
+        },
+      ) {
+        on_key Key::Char("l") { Ui.later_key <- Ui.later_key + 1 }
+        on_key Key::Char("x") { Ui.stack_log <- "#{Ui.stack_log}|x_later" }
+        P("Later")
+        Button("Open earlier", on_click: { Ui.earlier_open <- true })
+      }
+    }
+  }
+}
+
+view Other {
+  Main {
+    H1("Other page")
+  }
+}

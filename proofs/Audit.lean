@@ -98,3 +98,12 @@ open Noon
 #print axioms SafeUrl.safeUrl_rejects_dangerous_schemes
 #print axioms SafeUrl.safeUrl_rejects_userinfo
 #print axioms SafeUrl.safeUrl_kind_separation
+
+#print axioms KeyBind.dispatch_default_prevented_none
+#print axioms KeyBind.dispatch_composing_none
+#print axioms KeyBind.dispatch_dialog_escape_none
+#print axioms KeyBind.dispatch_dialog_scope_isolation
+#print axioms KeyBind.dispatch_page_scope_when_no_dialog
+#print axioms KeyBind.dispatch_text_field_requires_modifier
+#print axioms KeyBind.dispatch_interactive_skips_bare_enter_space
+#print axioms KeyBind.dispatch_first_eligible

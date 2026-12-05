@@ -1,0 +1,40 @@
+client resource Ui {
+  open: Bool = false
+  has_selection: Bool = false
+  detail_title: String = "Dynamic details"
+  count: Int = 0
+}
+
+route "/feed" to Feed {}
+route "/plain" to Plain {}
+
+view Feed {
+  Main {
+    H1("Feed")
+    on_key Key::Char("j") { Ui.count <- Ui.count + 1 }
+    on_key Key::Char("k") { Ui.count <- Ui.count - 1 }
+    on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.open <- true }
+    if Ui.has_selection {
+      on_key Key::Char("o") { Ui.open <- true }
+    }
+    if Ui.open {
+      Dialog(aria_label: "Item details", on_close: { Ui.open <- false }) {
+        on_key Key::ArrowRight { Ui.count <- Ui.count + 1 }
+        P("Details")
+      }
+      Dialog(aria_label: Ui.detail_title, on_close: { Ui.open <- false }) {
+        on_key Key::Space { Ui.count <- Ui.count + 1 }
+        P("Dynamic")
+      }
+      Dialog(aria_label: "Empty dialog", on_close: { Ui.open <- false }) {
+        P("No keys")
+      }
+    }
+  }
+}
+
+view Plain {
+  Main {
+    H1("Plain")
+  }
+}

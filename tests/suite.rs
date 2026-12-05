@@ -142,7 +142,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout, "noon 0.9.0\n");
+    assert_eq!(stdout, format!("noon {}\n", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -9757,4 +9757,316 @@ view Home {
         stdout.contains("earlier=1 later=0"),
         "expected DialogEarlier click to increment earlier_clicks:\n{stdout}"
     );
+}
+
+#[test]
+fn v10_on_key_listener_lifecycle() {
+    let base =
+        std::env::temp_dir().join(format!("noon_v10_on_key_lifecycle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("app.noon");
+    let bundle = base.join("dist");
+    std::fs::write(
+        &app,
+        r#"client resource Ui {
+  count: Int = 0
+}
+
+route "/" to Home {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+view Home {
+  Main {
+    on_key Key::Char("j") {
+      Ui.count <- Ui.count + 1
+    }
+    if Ui.count % 2 == 0 {
+      on_key Key::Char("k") {
+        Ui.count <- Ui.count + 10
+      }
+    }
+    P("count=#{Ui.count}")
+    Button("Bump", on_click: { Ui.count <- Ui.count + 1 })
+  }
+}
+"#,
+    )
+    .unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const client = await load("client.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { createSimDocument, loadSsrBody, querySelector } = await load("sim_dom.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", {
+  stmts: app.__STMTS,
+  initialTime: 1700000000000,
+  seed: 1n,
+  deterministicCrypto: true,
+});
+await prepareRuntimeDb(host, app, { env: "dev" });
+const server = createServerHandler(app, host, { css: "", client: "" });
+const res = await server.handleRequest({ method: "GET", url: "/", headers: {} });
+assert.equal(res.status, 200);
+
+const doc = createSimDocument();
+loadSsrBody(doc, res.body);
+const store = client.createStore();
+const initJson = res.body.match(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/)[1];
+const init = JSON.parse(initJson);
+store.applyWireSnapshot(init);
+
+const keydownCount = () => (doc.listeners.get("keydown") ?? []).length;
+assert.equal(keydownCount(), 0, "no keydown listener before mount");
+
+const mounted = client.mountRoute(
+  doc.body,
+  store,
+  { clock: { now: () => 1700000000000 }, doc, strictAdopt: true },
+  init,
+  true,
+);
+assert.equal(keydownCount(), 1, "exactly one keydown listener while mounted");
+
+const p = querySelector(doc.body, "p");
+assert.equal(p.textContent, "count=0");
+
+// Trigger 100 surgical reactive updates (toggling the conditional `on_key` branch too).
+for (let i = 1; i <= 100; i++) {
+  store.setResourceField("Ui", "count", i);
+  store.flush();
+  assert.equal(keydownCount(), 1, `keydown listener count drifted on update ${i}`);
+}
+assert.equal(p.textContent, "count=100");
+
+// Keydown dispatch works while mounted.
+const resMounted = await doc.body.dispatchEvent("keydown", { key: "j" });
+await resMounted.handlersSettled;
+store.flush();
+assert.equal(resMounted.defaultPrevented, true);
+assert.equal(p.textContent, "count=101");
+assert.equal(keydownCount(), 1);
+
+// Unmount removes the listener cleanly.
+mounted.unmount();
+assert.equal(keydownCount(), 0, "keydown listener count must be 0 after unmount");
+
+// Subsequent keydown does not fire the detached listener.
+const resUnmounted = await doc.body.dispatchEvent("keydown", { key: "j" });
+await resUnmounted.handlersSettled;
+assert.equal(resUnmounted.defaultPrevented, false);
+
+host.sql.close();
+"#;
+    run_bundle_script("v10_on_key_listener_lifecycle", &bundle, script);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v10_build_determinism_all_elements() {
+    let base =
+        std::env::temp_dir().join(format!("noon_v10_det_all_elements_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("all_elements.noon");
+    std::fs::write(
+        &app,
+        r##"theme T {
+  color {
+    accent: Color.hex("#2266cc")
+    border: Color.hex("#cccccc")
+    ink: Color.hex("#111111")
+  }
+  space {
+    xs: 4px
+    sm: 8px
+    md: 16px
+  }
+}
+
+synced entity Item {
+  title: String
+  photo: String
+}
+
+policy Item {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
+
+client resource Ui {
+  active: Bool = false
+  choice: String = "a"
+  modal_open: Bool = false
+  hits: Int = 0
+}
+
+query AllItems() {
+  Item.all()
+}
+
+style PhotoCover {
+  width: Size::Fill
+  aspect_ratio: (width: 16, height: 9)
+  object_fit: ObjectFit::Cover
+  overflow: Overflow::Hidden
+}
+
+style NoWrapCell {
+  white_space: WhiteSpace::NoWrap
+  overflow: Overflow::Auto
+}
+
+style ToggleCard(active: Bool) {
+  border: (width: active ? 2px : 1px, line: Line::Solid, color: active ? Theme.color.accent : Theme.color.border)
+  pad: (x: active ? Theme.space.xs : Theme.space.md, y: Theme.space.sm)
+}
+
+route "/" to Home {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+route "/about" to About {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+view About {
+  Main {
+    H1("About")
+    Link("Back", to: Routes::Home)
+  }
+}
+
+view Home {
+  items = AllItems()
+  Main(style: ToggleCard(active: Ui.active)) {
+    on_key Key::Char("f") with [KeyMod::Ctrl] {
+      Ui.hits <- Ui.hits + 1
+    }
+    on_key Key::ArrowDown {
+      Ui.active <- !Ui.active
+    }
+    H1("All Elements")
+    Nav {
+      Link("About", to: Routes::About)
+      Link("Docs", href: "https://example.com/docs", new_tab: true)
+    }
+    P {
+      "Press "
+      Kbd("Ctrl+F")
+      " for "
+      Strong("search")
+      " or inspect "
+      Code("on_key")
+    }
+    Pre("line 1\nline 2")
+    Img(
+      src: "https://cdn.example/banner.png",
+      alt: "Banner",
+      loading: ImgLoading::Lazy,
+      style: PhotoCover,
+    )
+    Select(
+      aria_label: "Filter",
+      value: Ui.choice,
+      on_change: { v => Ui.choice <- v },
+    ) {
+      SelectOption("Alpha", value: "a")
+      SelectOption("Beta", value: "b")
+    }
+    Table {
+      Thead {
+        Tr {
+          Th("Title")
+          Th("Photo")
+        }
+      }
+      Tbody {
+        items.each { item =>
+          Tr {
+            Td(style: NoWrapCell) {
+              Span(item.title)
+            }
+            Td {
+              Img(src: item.photo, alt: item.title)
+            }
+          }
+        }
+      }
+    }
+    Ul {
+      Li("Unordered one")
+      Li("Unordered two")
+    }
+    Ol {
+      Li("Ordered one")
+      Li("Ordered two")
+    }
+    Button("Open Dialog", on_click: { Ui.modal_open <- true })
+    if Ui.modal_open {
+      Dialog(aria_label: "Details", on_close: { Ui.modal_open <- false }) {
+        on_key Key::Enter with [KeyMod::Ctrl] {
+          Ui.modal_open <- false
+        }
+        P("Dialog content (#{Ui.hits})")
+        Button("Close", on_click: { Ui.modal_open <- false })
+      }
+    }
+  }
+}
+"##,
+    )
+    .unwrap();
+
+    let d1 = base.join("dist_a");
+    let d2 = base.join("dist_b");
+    for d in [&d1, &d2] {
+        let out = Command::new(noon_bin())
+            .args(["build", app.to_str().unwrap(), "-o", d.to_str().unwrap()])
+            .output()
+            .expect("run noon build");
+        assert!(
+            out.status.success(),
+            "noon build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let files1 = bundle_files(&d1);
+    let files2 = bundle_files(&d2);
+    assert_eq!(files1, files2, "builds wrote different file sets");
+    for file in ["server.mjs", "client.mjs", "schema.sql", "app.css"] {
+        assert!(files1.iter().any(|f| f == file), "build missing `{file}`");
+    }
+    for file in &files1 {
+        let a = std::fs::read(d1.join(file)).unwrap();
+        let b = std::fs::read(d2.join(file)).unwrap();
+        assert_eq!(a, b, "non-deterministic build output in `{file}`");
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

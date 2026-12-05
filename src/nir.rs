@@ -698,6 +698,20 @@ pub enum TNode {
         view: String,
         args: Vec<Option<Function>>,
     },
+    /// A declarative keyboard shortcut (`on_key`); emits no DOM nodes.
+    KeyBind(TKeyBind),
+}
+
+/// A declarative keyboard shortcut lowered into a view template.
+#[derive(Clone, Debug)]
+pub struct TKeyBind {
+    pub key: String,
+    pub is_char: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+    pub handler: THandler,
 }
 
 #[derive(Clone, Debug)]

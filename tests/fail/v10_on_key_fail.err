@@ -1,0 +1,107 @@
+error: `Key` values are only valid in `on_key`
+ --> tests/fail/v10_on_key_fail.noon:8:14
+  |
+8 |   _bad_key = Key::Enter
+  |              ^^^^^^^^^^
+
+error: `KeyMod` values are only valid in `on_key` `with [...]`
+ --> tests/fail/v10_on_key_fail.noon:9:14
+  |
+9 |   _bad_mod = KeyMod::Ctrl
+  |              ^^^^^^^^^^^^
+
+error: `Key::Char` needs one printable character
+  --> tests/fail/v10_on_key_fail.noon:15:22
+   |
+15 |     on_key Key::Char("") { Ui.n <- Ui.n + 1 }
+   |                      ^^ write one character, e.g. `Key::Char("j")`
+
+error: `Key::Char` needs one printable character
+  --> tests/fail/v10_on_key_fail.noon:16:22
+   |
+16 |     on_key Key::Char(" ") { Ui.n <- Ui.n + 1 }
+   |                      ^^^ use `Key::Space`
+
+error: `Key::Char` cannot be a control character
+  --> tests/fail/v10_on_key_fail.noon:17:22
+   |
+17 |     on_key Key::Char("\t") { Ui.n <- Ui.n + 1 }
+   |                      ^^^^ use `Key::Tab`
+
+error: `Key::Char` cannot be a control character
+  --> tests/fail/v10_on_key_fail.noon:18:22
+   |
+18 |     on_key Key::Char("\n") { Ui.n <- Ui.n + 1 }
+   |                      ^^^^ use `Key::Enter`
+
+error: `Key::Char` cannot be a control character
+  --> tests/fail/v10_on_key_fail.noon:19:22
+   |
+19 |     on_key Key::Char("\r") { Ui.n <- Ui.n + 1 }
+   |                      ^^^^ use `Key::Enter`
+
+error: `Key::Char` needs one printable character
+  --> tests/fail/v10_on_key_fail.noon:20:22
+   |
+20 |     on_key Key::Char("Escape") { Ui.n <- Ui.n + 1 }
+   |                      ^^^^^^^^ use `Key::Escape`
+
+error: `Key::Char` needs one printable character
+  --> tests/fail/v10_on_key_fail.noon:21:22
+   |
+21 |     on_key Key::Char("ab") { Ui.n <- Ui.n + 1 }
+   |                      ^^^^ write one character, e.g. `Key::Char("j")`
+
+error: `with` modifier list cannot be empty
+  --> tests/fail/v10_on_key_fail.noon:24:27
+   |
+24 |     on_key Key::Char("a") with [] { Ui.n <- Ui.n + 1 }
+   |                           ^^^^^^^ omit `with [...]` for an unmodified key
+
+error: duplicate modifier `KeyMod::Ctrl`
+  --> tests/fail/v10_on_key_fail.noon:25:47
+   |
+25 |     on_key Key::Char("b") with [KeyMod::Ctrl, KeyMod::Ctrl] { Ui.n <- Ui.n + 1 }
+   |                                               ^^^^^^^^^^^^
+
+error: `with` expects `KeyMod::Ctrl`, `KeyMod::Alt`, `KeyMod::Shift`, or `KeyMod::Meta`
+  --> tests/fail/v10_on_key_fail.noon:26:33
+   |
+26 |     on_key Key::Char("c") with ["ctrl"] { Ui.n <- Ui.n + 1 }
+   |                                 ^^^^^^
+
+error: `KeyMod::Shift` cannot be combined with `Key::Char`
+  --> tests/fail/v10_on_key_fail.noon:27:33
+   |
+27 |     on_key Key::Char("d") with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+   |                                 ^^^^^^^^^^^^^ write the shifted character, e.g. `Key::Char("J")`
+
+error: `KeyMod::Alt` cannot be combined with `Key::Char`
+  --> tests/fail/v10_on_key_fail.noon:28:33
+   |
+28 |     on_key Key::Char("e") with [KeyMod::Alt] { Ui.n <- Ui.n + 1 }
+   |                                 ^^^^^^^^^^^ `Alt` changes the typed character on some keyboards
+
+error: `Key::Tab` requires `KeyMod::Ctrl`, `KeyMod::Alt`, or `KeyMod::Meta`
+  --> tests/fail/v10_on_key_fail.noon:31:12
+   |
+31 |     on_key Key::Tab { Ui.n <- Ui.n + 1 }
+   |            ^^^^^^^^ `Tab` moves keyboard focus; add a modifier
+
+error: `Key::Tab` requires `KeyMod::Ctrl`, `KeyMod::Alt`, or `KeyMod::Meta`
+  --> tests/fail/v10_on_key_fail.noon:32:12
+   |
+32 |     on_key Key::Tab with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+   |            ^^^^^^^^ `Tab` moves keyboard focus; add a modifier
+
+error: `on_key` requires a `Key::*` value
+  --> tests/fail/v10_on_key_fail.noon:35:12
+   |
+35 |     on_key KeyMod::Ctrl { Ui.n <- Ui.n + 1 }
+   |            ^^^^^^^^^^^^
+
+error: `on_key` does not take a block parameter
+  --> tests/fail/v10_on_key_fail.noon:38:27
+   |
+38 |     on_key Key::Char("z") { x => Ui.n <- Ui.n + 1 }
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^

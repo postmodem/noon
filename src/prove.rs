@@ -520,6 +520,14 @@ pub fn report(
             "OrderKey model: results are valid and ordered; traps exactly as documented".into(),
         );
     }
+    proved.push(
+        "SafeUrl model: accepted URLs match the exact grammar; no control chars, spaces, userinfo, or dangerous schemes"
+            .into(),
+    );
+    proved.push(
+        "KeyBind model: dispatch isolates dialog/page scopes, IME composition, Escape, text fields, and focused controls"
+            .into(),
+    );
     let mut tested = vec![format!(
         "server actions send server data only through reveal points: {} actions (tests/fail/v08_*, v08_confinement_*)",
         tir.server_actions.len()
@@ -530,6 +538,14 @@ pub fn report(
             thousands(1_485_300)
         ));
     }
+    tested.push(format!(
+        "the Rust and JavaScript SafeUrl agree with the model: {} URLs (SafeUrl differential)",
+        thousands(50_247)
+    ));
+    tested.push(format!(
+        "the JavaScript KeyBind matcher agrees with the model: {} cases (KeyBind differential)",
+        thousands(5_780)
+    ));
     let named: Vec<String> = rbr
         .questions
         .iter()
@@ -911,5 +927,36 @@ view Home(s: S) {
             "unasked E.delete policy must not appear in route reveal points: {:?}",
             rep.reveal_points
         );
+    }
+
+    #[test]
+    fn v10_screenplay_report_matches_golden() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let entry = root.join("examples/screenplay.noon");
+        let golden = std::fs::read_to_string(root.join("examples/screenplay.prove"))
+            .expect("read examples/screenplay.prove");
+        let sqlite = golden
+            .lines()
+            .nth(1)
+            .and_then(|l| l.rsplit_once("SQLite "))
+            .map(|(_, v)| v.trim())
+            .expect("parse SQLite version from screenplay.prove");
+        let mut sources = crate::source::SourceMap::new();
+        let (program, _) =
+            crate::loader::load_program(&mut sources, &entry, None).unwrap_or_else(|e| match e {
+                crate::loader::LoadError::Diagnostics(ds) => {
+                    panic!("load screenplay.noon: {ds:?}")
+                }
+                _ => panic!("load screenplay.noon io error"),
+            });
+        let tir =
+            crate::check::check(program).unwrap_or_else(|e| panic!("check screenplay.noon: {e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir =
+            crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|_| panic!("lower screenplay.noon"));
+        let rir = crate::rir::build(&tir);
+        let plan = crate::emit::server_plan(&tir, &rir, &nir);
+        let actual = report(&tir, &rir, &plan, "screenplay.noon", sqlite).text();
+        assert_eq!(actual, golden);
     }
 }

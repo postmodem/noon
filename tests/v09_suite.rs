@@ -1791,7 +1791,7 @@ fn v09_doc_surface_parity() {
         );
     }
 
-    // 3b. All 23 compile-time built-in names extracted from `src/tir.rs` (`is_compile_time_builtin`) appear in `docs/language.md`.
+    // 3b. All 25 compile-time built-in names extracted from `src/tir.rs` (`is_compile_time_builtin`) appear in `docs/language.md`.
     let builtin_start = tir_src
         .find("pub fn is_compile_time_builtin(")
         .expect("is_compile_time_builtin in src/tir.rs");
@@ -1812,8 +1812,8 @@ fn v09_doc_surface_parity() {
     }
     assert_eq!(
         builtins.len(),
-        23,
-        "expected exactly 23 compile-time built-in names in src/tir.rs, found {builtins:?}"
+        25,
+        "expected exactly 25 compile-time built-in names in src/tir.rs, found {builtins:?}"
     );
     for name in &builtins {
         let token = format!("`{name}`");

@@ -2727,8 +2727,47 @@ impl<'a> Parser<'a> {
             return Ok(stmt);
         }
 
-        // View elements inside `view`, `when Route::Loading`, and `when Route::NotFound`.
+        // View elements and `on_key` directives inside `view`, `when Route::Loading`, and `when Route::NotFound`.
         if self.in_view {
+            if self.at_contextual("on_key")
+                && matches!(self.peek_raw_at(1).kind, TokenKind::TypeIdent(_))
+            {
+                self.advance(); // 'on_key'
+                let key = self.with_header_expr(|p| p.parse_expr())?;
+                let (mods, with_span) = if self.at_contextual("with") {
+                    let w_start = self.advance().span;
+                    let (_, list, rb) = self.with_group(
+                        TokenKind::LBracket,
+                        TokenKind::RBracket,
+                        "expected `[` after `with`",
+                        "expected `]` after `with` modifiers",
+                        |p| {
+                            let mut list = Vec::new();
+                            while !p.at(&TokenKind::RBracket) && !p.at(&TokenKind::Eof) {
+                                list.push(p.parse_expr()?);
+                                if !p.eat(&TokenKind::Comma) {
+                                    break;
+                                }
+                            }
+                            Ok(list)
+                        },
+                    )?;
+                    (Some(list), Some(w_start.to(rb)))
+                } else {
+                    (None, None)
+                };
+                let body = self.parse_handler_arg()?;
+                self.expect_stmt_end()?;
+                return Ok(Stmt {
+                    kind: StmtKind::OnKey {
+                        key,
+                        mods,
+                        with_span,
+                        body,
+                    },
+                    span: self.span_from(start),
+                });
+            }
             if let TokenKind::TypeIdent(s) = &self.peek().kind
                 && s == "Textarea"
                 && matches!(

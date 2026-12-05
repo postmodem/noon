@@ -11,6 +11,7 @@
 //   { k: 4, it, kk, vars, r, kt, d }         list and its row template
 //   { k: 5, w, a, d }              child view instance
 //   { k: 6, n, v, d }              view-body binding
+//   { k: 7, key, ch, ctrl, alt, shift, meta, h } keyboard shortcut
 // `v` functions evaluate a slot as `(scope, store)`; `d` lists what a slot
 // reads: global keys (`T:Table`, `D:Derive`, `G:Tag`, `R:Res`, `R:Res.field`,
 // `V`, `P:Action`, `Q`), scope names (`["n", name, cols]`), and client tags
@@ -123,9 +124,11 @@ function mountView(views, routes, root, store, host, init, adopt, hooks = null) 
   } else if (!adopt) {
     clearRoot(root);
   }
+  cx.hooks?.key?.onMount?.(cx);
   store.onFlush = (ch) => viewFlush(cx, ch);
   return {
     unmount() {
+      cx.hooks?.key?.onUnmount?.(cx);
       if (cx.top && cx.hooks?.dialog) cx.hooks.dialog.unmountAll(cx, cx.top);
       if (store.onFlush && root.__noonView === cx) store.onFlush = null;
       if (root.__noonView === cx) root.__noonView = null;
@@ -386,6 +389,10 @@ function adoptNode(cx, range, parts, nd, parent, cur) {
       parts.push({ k: 6, d: nd });
       return cur;
     }
+    case 7: {
+      parts.push({ k: 7, d: nd, run: (ev) => nd.h(cx, ev, s) });
+      return cur;
+    }
   }
   return cur;
 }
@@ -507,6 +514,10 @@ function createNode(cx, range, parts, nd, parent, before) {
     case 6: {
       s[nd.n] = nd.v(s, store);
       parts.push({ k: 6, d: nd });
+      return;
+    }
+    case 7: {
+      parts.push({ k: 7, d: nd, run: (ev) => nd.h(cx, ev, s) });
       return;
     }
   }
@@ -1191,4 +1202,119 @@ export function createDialogHooks() {
     },
   };
   return hooks;
+}
+
+// Pure keyboard shortcut dispatch decision, matching `Noon.KeyBind.dispatchKey`.
+export function matchKeyBind(openDialogs, active, ev, bindings) {
+  if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return null;
+  if (openDialogs.length > 0 && ev.key === "Escape") return null;
+  const targetScope = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : null;
+  for (const b of bindings) {
+    if (b.scope !== targetScope) continue;
+    if (active === "text" && !(b.ctrl || b.alt || b.meta)) continue;
+    if (
+      active === "interactive" &&
+      !b.isChar &&
+      (b.key === "Enter" || b.key === " ") &&
+      !(b.ctrl || b.alt || b.meta || b.shift)
+    ) {
+      continue;
+    }
+    if (b.key !== ev.key) continue;
+    if (
+      b.ctrl !== Boolean(ev.ctrlKey) ||
+      b.alt !== Boolean(ev.altKey) ||
+      b.meta !== Boolean(ev.metaKey)
+    ) {
+      continue;
+    }
+    if (!b.isChar && b.shift !== Boolean(ev.shiftKey)) continue;
+    return b;
+  }
+  return null;
+}
+
+// Document-level keyboard shortcut hooks, injected by `mountRoute` only when
+// the compiled program contains at least one `on_key` (tree-shaken otherwise).
+export function createKeyHooks() {
+  let doc = null;
+  let listener = null;
+
+  function classifyActive(el) {
+    if (!el || el.nodeType !== 1) return "other";
+    const tag = asciiLower(el.tagName);
+    if (tag === "input" || tag === "textarea" || tag === "select") return "text";
+    if (el.isContentEditable) return "text";
+    const ce = el.getAttribute?.("contenteditable");
+    if (ce !== null && ce !== undefined) {
+      const low = asciiLower(ce);
+      if (low === "" || low === "true" || low === "plaintext-only") return "text";
+    }
+    if (tag === "button" || (tag === "a" && el.hasAttribute?.("href"))) return "interactive";
+    return "other";
+  }
+
+  function collectRange(r, scope, out) {
+    if (!r) return;
+    for (const p of r.parts) collectPart(p, scope, out);
+  }
+
+  function collectPart(p, scope, out) {
+    switch (p.k) {
+      case 2: {
+        const nextScope = p.d.t === "dialog" ? p.el : scope;
+        for (const k of p.kids) collectPart(k, nextScope, out);
+        break;
+      }
+      case 3:
+        if (p.branch) collectRange(p.branch, scope, out);
+        break;
+      case 4:
+        for (const row of p.rows) collectRange(row, scope, out);
+        break;
+      case 5:
+        if (p.child) collectRange(p.child, scope, out);
+        break;
+      case 7: {
+        const nd = p.d;
+        out.push({
+          scope,
+          key: nd.key,
+          isChar: nd.ch,
+          ctrl: nd.ctrl,
+          alt: nd.alt,
+          shift: nd.shift,
+          meta: nd.meta,
+          run: p.run,
+        });
+        break;
+      }
+    }
+  }
+
+  return {
+    onMount(cx) {
+      doc = cx.doc ?? globalThis.document ?? null;
+      if (!doc || typeof doc.addEventListener !== "function") return;
+      listener = (ev) => {
+        if (!cx.top || cx.root.__noonView !== cx) return undefined;
+        const bindings = [];
+        collectRange(cx.top, null, bindings);
+        const openDialogs = cx.hooks?.dialog?.getStack?.() ?? doc._modalDialogs ?? [];
+        const active = classifyActive(doc.activeElement);
+        const matched = matchKeyBind(openDialogs, active, ev, bindings);
+        if (!matched) return undefined;
+        ev.preventDefault();
+        return matched.run(ev);
+      };
+      doc.addEventListener("keydown", listener);
+    },
+    onUnmount() {
+      if (doc && listener && typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("keydown", listener);
+      }
+      listener = null;
+      doc = null;
+    },
+  };
 }

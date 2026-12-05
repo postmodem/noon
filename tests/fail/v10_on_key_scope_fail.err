@@ -1,0 +1,107 @@
+error: `on_key` cannot appear in a route fallback block
+  --> tests/fail/v10_on_key_scope_fail.noon:34:5
+   |
+34 |     on_key Key::Char("6") { Ui.n <- Ui.n + 1 }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: child view calls are not allowed in `Route::Loading` or `Route::NotFound` blocks
+  --> tests/fail/v10_on_key_scope_fail.noon:35:5
+   |
+35 |     KeyChild
+   |     ^^^^^^^^ use inline HTML5/layout elements in route boundary blocks
+
+error: `on_key` cannot appear in a route fallback block
+  --> tests/fail/v10_on_key_scope_fail.noon:39:5
+   |
+39 |     on_key Key::Char("7") { Ui.n <- Ui.n + 1 }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: child view calls are not allowed in `Route::Loading` or `Route::NotFound` blocks
+  --> tests/fail/v10_on_key_scope_fail.noon:40:5
+   |
+40 |     KeyChild
+   |     ^^^^^^^^ use inline HTML5/layout elements in route boundary blocks
+
+error: `on_key` for `Key::Escape` is not allowed inside `Dialog`
+  --> tests/fail/v10_on_key_scope_fail.noon:50:14
+   |
+50 |       on_key Key::Escape { Ui.n <- Ui.n + 1 }
+   |              ^^^^^^^^^^^ the dialog's `on_close` handles Escape
+
+error: `on_key` for `Key::Escape` is not allowed inside `Dialog`
+  --> tests/fail/v10_on_key_scope_fail.noon:51:14
+   |
+51 |       on_key Key::Escape with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+   |              ^^^^^^^^^^^ the dialog's `on_close` handles Escape
+
+error: `on_key` cannot appear inside `Button`
+  --> tests/fail/v10_on_key_scope_fail.noon:62:7
+   |
+62 |       on_key Key::Char("1") { Ui.n <- Ui.n + 1 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ place `on_key` in a view body or block container
+
+error: `on_key` cannot appear inside `P`
+  --> tests/fail/v10_on_key_scope_fail.noon:66:7
+   |
+66 |       on_key Key::Char("2") { Ui.n <- Ui.n + 1 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ place `on_key` in a view body or block container
+
+error: `on_key` cannot appear inside `Select`
+  --> tests/fail/v10_on_key_scope_fail.noon:70:7
+   |
+70 |       on_key Key::Char("3") { Ui.n <- Ui.n + 1 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ place `on_key` in a view body or block container
+
+error: `on_key` cannot appear inside `Ul`
+  --> tests/fail/v10_on_key_scope_fail.noon:76:7
+   |
+76 |       on_key Key::Char("4") { Ui.n <- Ui.n + 1 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ place `on_key` in a view body or block container
+
+error: `on_key` cannot appear inside a loop
+  --> tests/fail/v10_on_key_scope_fail.noon:80:9
+   |
+80 |         on_key Key::Char("5") { Ui.n <- Ui.n + 1 }
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `on_key` cannot appear in a route fallback block
+  --> tests/fail/v10_on_key_scope_fail.noon:35:5
+   |
+35 |     KeyChild
+   |     ^^^^^^^^
+
+error: `on_key` cannot appear in a route fallback block
+  --> tests/fail/v10_on_key_scope_fail.noon:40:5
+   |
+40 |     KeyChild
+   |     ^^^^^^^^
+
+error: `on_key` for `Key::Escape` is not allowed inside `Dialog`
+  --> tests/fail/v10_on_key_scope_fail.noon:55:7
+   |
+55 |       EscapeChild
+   |       ^^^^^^^^^^^ the dialog's `on_close` handles Escape
+
+error: duplicate `on_key` for `a` in this scope
+  --> tests/fail/v10_on_key_scope_fail.noon:88:7
+   |
+88 |       on_key Key::Char("a") { Ui.n <- Ui.n + 2 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate `on_key` for `b` in this scope
+  --> tests/fail/v10_on_key_scope_fail.noon:94:7
+   |
+94 |       on_key Key::Char("b") { Ui.n <- Ui.n + 2 }
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate `on_key` for `c` in this scope
+  --> tests/fail/v10_on_key_scope_fail.noon:99:5
+   |
+99 |     DupChild
+   |     ^^^^^^^^
+
+error: duplicate `on_key` for `d` in this scope
+   --> tests/fail/v10_on_key_scope_fail.noon:105:9
+    |
+105 |         on_key Key::Char("d") { Ui.n <- Ui.n + 2 }
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

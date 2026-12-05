@@ -2,13 +2,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{ColumnModifier, PolicyAudience, PolicyEffect, RouteAuthGateKind};
+use crate::ast::{self, ColumnModifier, PolicyAudience, PolicyEffect, RouteAuthGateKind};
 use crate::migrate::CompiledMigrationSet;
 use crate::nir::{
     CountForm, CountNode, CountPart, Effect, Expr, ExprKind, Function, NirProgram, OwnerKind,
     ServerPlan, Stmt, WriteKind,
 };
+use crate::nir_interp::json_string;
 use crate::rir::{RirProgram, sql_table_name};
+use crate::source::SourceMap;
 use crate::tir::{PolicyTarget, TableRef, TirProgram, Ty};
 use crate::vir::VirProgram;
 
@@ -20,8 +22,9 @@ pub fn format_plan(
     nir: &NirProgram,
     server: &ServerPlan,
     migrations: Option<&CompiledMigrationSet>,
-    loaded_files: &[String],
+    sources: &SourceMap,
 ) -> String {
+    let loaded_files = sources.loaded_rel_paths();
     let has_auth = tir.auth_user.is_some();
     let mut out = String::new();
     out.push_str(&format!("schema_version: {}\n", rir.schema_version));
@@ -168,6 +171,15 @@ pub fn format_plan(
         }
     }
 
+    let mut view_decls: Vec<Option<&ast::ViewDecl>> = vec![None; tir.views.len()];
+    for item in &tir.ast.items {
+        if let ast::ItemKind::View(v) = &item.kind
+            && let Some(&idx) = tir.view_by_name.get(&v.name.name)
+        {
+            view_decls[idx] = Some(v);
+        }
+    }
+
     for (r_idx, route) in rir.routes.iter().enumerate() {
         out.push('\n');
         out.push_str(&format!("route {} -> {}\n", route.path, route.view_name));
@@ -290,6 +302,11 @@ pub fn format_plan(
         ));
         for w in &route.index_warnings {
             out.push_str(&format!("    - {w}\n"));
+        }
+
+        if let Some(&root_view_idx) = tir.view_by_name.get(&route.view_name) {
+            let keys = collect_route_keys(tir, &view_decls, sources, root_view_idx);
+            write_route_keys(&mut out, &keys);
         }
     }
 
@@ -903,5 +920,192 @@ fn policy_calls(n: &CountNode, out: &mut Vec<String>) {
             out.push(name.clone());
         }
         _ => {}
+    }
+}
+
+#[derive(Default)]
+struct RouteKeys {
+    page: Vec<String>,
+    dialogs: Vec<DialogKeys>,
+}
+
+struct DialogKeys {
+    loc: String,
+    label: Option<String>,
+    keys: Vec<String>,
+}
+
+impl RouteKeys {
+    fn is_empty(&self) -> bool {
+        self.page.is_empty() && self.dialogs.iter().all(|d| d.keys.is_empty())
+    }
+}
+
+struct KeyWalker<'a> {
+    tir: &'a TirProgram,
+    view_decls: &'a [Option<&'a ast::ViewDecl>],
+    sources: &'a SourceMap,
+    visiting: Vec<usize>,
+    keys: RouteKeys,
+}
+
+impl KeyWalker<'_> {
+    fn walk_view(&mut self, view_idx: usize, in_conditional: bool, current_dialog: Option<usize>) {
+        if self.visiting.contains(&view_idx) {
+            return;
+        }
+        let Some(v) = self.view_decls.get(view_idx).copied().flatten() else {
+            return;
+        };
+        self.visiting.push(view_idx);
+        self.walk_block(&v.body, in_conditional, current_dialog);
+        self.visiting.pop();
+    }
+
+    fn walk_block(
+        &mut self,
+        block: &ast::Block,
+        in_conditional: bool,
+        current_dialog: Option<usize>,
+    ) {
+        for stmt in &block.stmts {
+            match &stmt.kind {
+                ast::StmtKind::OnKey { key, mods, .. } => {
+                    if let Some(spec) = ast::parse_key_spec(key, mods.as_deref()) {
+                        let mut entry = spec.plan_label();
+                        if in_conditional {
+                            entry.push_str(" (conditional)");
+                        }
+                        if let Some(d_idx) = current_dialog {
+                            self.keys.dialogs[d_idx].keys.push(entry);
+                        } else {
+                            self.keys.page.push(entry);
+                        }
+                    }
+                }
+                ast::StmtKind::Element {
+                    name, args, body, ..
+                } => {
+                    if name.name == "Dialog" {
+                        let file = self.sources.file(stmt.span.file);
+                        let line = file.line_of(stmt.span.start);
+                        let loc = format!("{}:{line}", file.name);
+                        let label = args
+                            .iter()
+                            .find(|a| a.name.as_ref().is_some_and(|n| n.name == "aria_label"))
+                            .and_then(|a| uninterpolated_str_lit(&a.value));
+                        let d_idx = self.keys.dialogs.len();
+                        self.keys.dialogs.push(DialogKeys {
+                            loc,
+                            label,
+                            keys: Vec::new(),
+                        });
+                        if let Some(blk) = body {
+                            self.walk_block(blk, false, Some(d_idx));
+                        }
+                    } else if let Some(blk) = body {
+                        self.walk_block(blk, in_conditional, current_dialog);
+                    }
+                }
+                ast::StmtKind::Expr(expr) => match &expr.kind {
+                    ast::ExprKind::If {
+                        then_block,
+                        else_block,
+                        ..
+                    } => {
+                        self.walk_block(then_block, true, current_dialog);
+                        if let Some(eb) = else_block {
+                            self.walk_block(eb, true, current_dialog);
+                        }
+                    }
+                    ast::ExprKind::IfLet { body, .. } => {
+                        self.walk_block(body, true, current_dialog);
+                    }
+                    ast::ExprKind::Case {
+                        arms, else_block, ..
+                    } => {
+                        for arm in arms {
+                            self.walk_block(&arm.body, true, current_dialog);
+                        }
+                        if let Some(eb) = else_block {
+                            self.walk_block(eb, true, current_dialog);
+                        }
+                    }
+                    ast::ExprKind::TypeRef(_) => {
+                        if let Some(&v_idx) = self.tir.zero_arg_view_calls.get(&expr.span) {
+                            self.walk_view(v_idx, in_conditional, current_dialog);
+                        }
+                    }
+                    ast::ExprKind::Call { callee, .. } => {
+                        if let ast::ExprKind::TypeRef(vname) = &callee.kind
+                            && let Some(&v_idx) = self.tir.view_by_name.get(vname)
+                        {
+                            self.walk_view(v_idx, in_conditional, current_dialog);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+fn collect_route_keys(
+    tir: &TirProgram,
+    view_decls: &[Option<&ast::ViewDecl>],
+    sources: &SourceMap,
+    root_view_idx: usize,
+) -> RouteKeys {
+    let mut walker = KeyWalker {
+        tir,
+        view_decls,
+        sources,
+        visiting: Vec::new(),
+        keys: RouteKeys::default(),
+    };
+    walker.walk_view(root_view_idx, false, None);
+    walker.keys
+}
+
+fn uninterpolated_str_lit(expr: &ast::Expr) -> Option<String> {
+    let ast::ExprKind::Str(parts) = &expr.kind else {
+        return None;
+    };
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            ast::StrPart::Lit(s) => out.push_str(s),
+            ast::StrPart::Expr(_, _) => return None,
+        }
+    }
+    Some(out)
+}
+
+fn write_route_keys(out: &mut String, keys: &RouteKeys) {
+    if keys.is_empty() {
+        return;
+    }
+    out.push_str("  keys:\n");
+    if !keys.page.is_empty() {
+        out.push_str(&format!("    page: {}\n", keys.page.join(", ")));
+    }
+    for dialog in &keys.dialogs {
+        if dialog.keys.is_empty() {
+            continue;
+        }
+        match &dialog.label {
+            Some(label) => out.push_str(&format!(
+                "    dialog {} {}: {}\n",
+                dialog.loc,
+                json_string(label),
+                dialog.keys.join(", ")
+            )),
+            None => out.push_str(&format!(
+                "    dialog {}: {}\n",
+                dialog.loc,
+                dialog.keys.join(", ")
+            )),
+        }
     }
 }

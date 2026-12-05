@@ -1,6 +1,6 @@
 # 0009 — Media, forms, dialogs, tables, keyboard shortcuts, and DOM event parity
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0007-nir-deltas-and-surgical-dom.md`, `0008-proofs-and-confinement.md`, `0010-syntax-unification.md`
 
 ## Goal
@@ -1420,3 +1420,17 @@ proved theorems and their differentials.
     `docs/guarantees.md` match `noon prove`; `cargo fmt --check`,
     `cargo clippy --all-targets -- -D warnings`, `nixfmt --check flake.nix`,
     and `nix flake check -L` (including `checks.proofs`) pass.
+
+---
+
+## Outcome
+
+Implemented in Noon `0.10.0`.
+
+- **Guarantees:** Zero downgrades from Section 12. All proved claims pass
+  (`Noon.SafeUrl` 6 theorems in `proofs/Noon/SafeUrlProps.lean` and
+  `Noon.KeyBind` 8 theorems in `proofs/Noon/KeyBindProps.lean`, audited in
+  `proofs/Audit.lean` and re-checked by `leanchecker`), both differentials pass
+  with 100% agreement (`safeurl-diff` 3-way across 50,247 URLs / 100,494 checks;
+  `keybind-diff` 2-way across 5,780 cases), and all compiler, runtime, `SimDOM`,
+  `noon plan`, and process-lifetime acceptance criteria pass.

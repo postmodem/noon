@@ -685,6 +685,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Unit
             }
+            StmtKind::OnKey { .. } => {
+                self.error("`on_key` is only valid inside a `view`", stmt.span, None);
+                Ty::Unit
+            }
             StmtKind::Expr(e) => {
                 if self.try_check_entity_op_stmt(e) {
                     Ty::Unit
@@ -3334,6 +3338,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         if enum_name.name == "Color" {
             self.error(
                 "`Color` values are only valid in `theme` and `style`",
+                span,
+                None,
+            );
+            return Ty::Error;
+        }
+        if enum_name.name == "Key" {
+            self.error("`Key` values are only valid in `on_key`", span, None);
+            return Ty::Error;
+        }
+        if enum_name.name == "KeyMod" {
+            self.error(
+                "`KeyMod` values are only valid in `on_key` `with [...]`",
                 span,
                 None,
             );

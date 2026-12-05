@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.9`)
+# Noon Language Reference (`0.10`)
 
 Noon (`.noon`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, SQL queries,
@@ -78,7 +78,7 @@ first-party authentication, compiler-owned styling, and compiled reactive views.
 | **Hard reserved keywords (24)** | `auth`, `break`, `derive`, `else`, `enum`, `false`, `function`, `if`, `match`, `mutation`, `next`, `policy`, `predicate`, `require`, `return`, `route`, `scope`, `struct`, `style`, `theme`, `true`, `view`, `when`, `while` |
 | **Hard-keyword member/arg carve-outs (2)** | `scope` (`row.scope`, `scope:` in `spawn`/`ensure`, `index [scope, ...]`), `style` (`style:` on view elements) |
 | **Contextual tier words** | `synced`, `server`, `client` |
-| **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill` |
+| **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill`, `on_key` |
 | **Contextual prepositions & theme sections** | `in`, `on`, `for`, `by`, `reveals`, `to`, `map_to`, `fill`, `using`, `color`, `space`, `radius`, `font`, plus migration operator names (§8) |
 | **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder`, `src`, `alt`, `loading`, `href`, `new_tab`, `on_change`, `on_close` |
 
@@ -152,7 +152,7 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
      (`OrderedBlocks(script: script)`, `Badge(tone: BadgeTone::Warning)`).
 3. **Positional `PascalCase` exceptions (built-in only):**
    - Single-payload built-in wrappers/variants: `Some(v)`, `Ok(v)`, `Error(e)`,
-     `Stamped::Confirmed(v)`.
+     `Stamped::Confirmed(v)`, `Key::Char("<c>")`.
    - Text-bearing built-in HTML elements (`H1`..`H6`, `P`, `Span`, `Button`,
      `Link`, `Th`, `Td`, `Li`, `Pre`, `Kbd`, `Strong`, `Code`, `SelectOption`),
      which take a single positional `String` before named props (optional and
@@ -250,10 +250,11 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
 
 ### Reserved `PascalCase` names
 
-- **Compile-time built-in names (23):** `Color`, `Public`, `Any`, `Route`,
+- **Compile-time built-in names (25):** `Color`, `Public`, `Any`, `Route`,
   `Action`, `State`, `Media`, `Nulls`, `Layout`, `Align`, `Justify`,
   `TextAlign`, `Weight`, `Size`, `FontSize`, `Line`, `Paper`, `Font`,
-  `InputKind`, `ImgLoading`, `ObjectFit`, `Overflow`, `WhiteSpace`.
+  `InputKind`, `ImgLoading`, `ObjectFit`, `Overflow`, `WhiteSpace`, `Key`,
+  `KeyMod`.
 - **Built-in types, constructors & namespaces (23):** `Int`, `Float`, `Bool`,
   `String`, `Instant`, `OrderKey`, `Unit`, `Viewer`, `Id`, `Map`, `Regex`,
   `RegexMatch`, `Option`, `Result`, `Stamped`, `Routes`, `Theme`, `Password`,
@@ -643,6 +644,8 @@ style OutlineItem(selected: Bool) {
 | `ImgLoading` | `Lazy`, `Eager` |
 | `Action` | `Read`, `Insert`, `Update`, `Delete`, `Call` |
 | `Nulls` | `First`, `Last` |
+| `Key` | `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Space`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Char("<c>")` (`on_key` only) |
+| `KeyMod` | `Ctrl`, `Alt`, `Shift`, `Meta` (`on_key` `with [...]` only) |
 
 ### `route` & `Routes::*`
 
@@ -735,6 +738,54 @@ route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
   - Calling `Table.get`, `Table.must_get`, a `query`, or a child view that runs
     a `query` inside `.each` or `[T]` block combinators in a `view` is a compile
     error.
+
+#### Keyboard shortcuts (`on_key`)
+
+```
+on_key Key::Char("j") { focus_next!() }
+on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.search_open <- true }
+on_key Key::ArrowDown with [KeyMod::Shift] { extend_selection!() }
+```
+
+- **Syntax:** `on_key <KeyExpr> [with [<KeyMod>, ...]] { <handler_stmts> }`.
+  `on_key` is a contextual view statement starter recognized in view-statement
+  position only before a `PascalCase` name (so `snake_case` locals, parameters,
+  and functions named `on_key` remain legal). It emits no DOM nodes and takes a
+  zero-parameter handler block checked under the same rules as `on_click:`.
+  Conditional bindings are wrapped in `if`, `if Pat =`, or `match`.
+- **`Key` and `KeyMod`:**
+  - `Key` unit variants (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`,
+    `Space`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`,
+    `PageUp`, `PageDown`) match W3C UI Events `KeyboardEvent.key`
+    (`Key::Space` matches `" "`). `Key::Char("<c>")` takes one positional string
+    literal of a single printable Unicode scalar value (excluding space `" "`
+    and ASCII controls `U+0000`–`U+001F` and `U+007F`). `Key` values are valid
+    only in `on_key`.
+  - `with [...]` takes a non-empty list of distinct `KeyMod::Ctrl`,
+    `KeyMod::Alt`, `KeyMod::Shift`, or `KeyMod::Meta` values (`KeyMod` is valid
+    only inside `on_key`'s `with [...]`). `KeyMod::Alt` and `KeyMod::Shift`
+    cannot be combined with `Key::Char`; `Key::Tab` requires `KeyMod::Ctrl`,
+    `KeyMod::Alt`, or `KeyMod::Meta`; `Key::Escape` (with or without modifiers)
+    is forbidden inside `Dialog`, where `on_close:` handles Escape.
+- **Placement & scopes:** `on_key` is valid in block positions (view bodies,
+  block containers, `Dialog`, `Li`, `Td`, `Th`) and rejected in phrasing
+  positions, interactive elements, `Select`, table/list structure elements,
+  `.each`, and `when Route::Loading` / `when Route::NotFound` (checked
+  transitively across child views). An `on_key` inside a `Dialog` belongs to
+  that dialog's scope; every other `on_key` belongs to the page scope.
+- **Duplicates & dispatch:** Within a scope (page or one `Dialog`), two
+  bindings with the same key and modifier set that are unconditionally active
+  together (or unconditionally in the same `if` / `if Pat =` / `match` branch)
+  are a compile error. Bindings in distinct branches of one `if`/`match` or
+  under separate conditions are allowed, and the first active binding in
+  document order wins at run time. On a match, the runtime calls
+  `ev.preventDefault()` synchronously before running the handler. Dispatch is
+  suppressed when `ev.defaultPrevented` is true, during IME composition
+  (`ev.isComposing` or `ev.keyCode == 229`), on `Escape` while a modal dialog is
+  open, for bindings outside the topmost open dialog (or any dialog binding
+  when none is open), for unmodified bindings in text fields (`input`,
+  `textarea`, `select`, `contenteditable`), and for bare `Enter`/`Space` on a
+  focused `button` or `a[href]`.
 
 ---
 
@@ -834,6 +885,12 @@ evaluation order; a failing row aborts and rolls back the migration
     signature; `reveal points (<n>):` lists every action's `reveals [...]` and
     `Password.verify?` call sites (`server action Login: Password.verify? hash
     (User.password_hash)`) followed by policy questions reading `server` data.
+  - For routes with at least one reachable `on_key`, `noon plan` prints a
+    `keys:` block after `index warnings:`, grouped by scope (`page:` and
+    `dialog <file>:<line> ["<aria_label>"]`), with modifiers in canonical
+    `Ctrl+Alt+Shift+Meta+` order, JSON-quoted character keys, and
+    `(conditional)` on branch-guarded bindings (omitted for routes with no
+    reachable `on_key`).
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
 - `noon emit-lean FILE [--migrations DIR]` — print the byte-deterministic Lean

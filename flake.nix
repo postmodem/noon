@@ -43,6 +43,7 @@
           ./src/order_key.rs
           ./src/safe_url.rs
           ./runtime/core.mjs
+          ./runtime/client_view.mjs
           ./examples/screenplay.lean
           ./tests/lean
           ./tools/cert-mutants.sh
@@ -343,6 +344,10 @@
                 rustc --edition 2024 -O -o $TMPDIR/safeurl-harness Diff/safeurl/harness.rs
                 bash Diff/safeurl/run.sh .lake/build/bin/safeurl-diff $TMPDIR/safeurl-harness \
                   ../runtime/core.mjs $TMPDIR/safeurl
+
+                lake build keybind-diff
+                bash Diff/keybind/run.sh .lake/build/bin/keybind-diff \
+                  ../runtime/client_view.mjs $TMPDIR/keybind
 
                 lake build sql-diff js-diff
                 bash Diff/sql/run.sh .lake/build/bin/sql-diff $TMPDIR/sql

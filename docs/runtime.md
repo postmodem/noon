@@ -318,6 +318,18 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 - `OrderKey.first()` / `.after` / `.before` / `.between` implement the
   logarithmic-growth key arithmetic of `docs/language.md`; every non-empty
   base-62 string stays a valid input.
+- `safeUrl(raw, kind)` (`"image"` for `Img(src:)`, `"link"` for `Link(href:)`)
+  implements the same safe-URL recognizer as `src/safe_url.rs` and
+  `proofs/Noon/SafeUrl.lean` without calling `new URL`: a non-empty string
+  containing no ASCII C0 control (`U+0000`–`U+001F`), space (`U+0020`), or
+  `U+007F` that matches ASCII case-insensitive `https://` or `http://` with a
+  non-empty authority free of `/`, `\`, `?`, `#`, and `@`; `mailto:` followed by
+  one or more characters (`"link"` only); or `/` alone or `/` followed by a
+  character other than `/` or `\` (`"image"` only). Static literals are checked
+  at compile time and emitted directly; dynamic strings call `safeUrl` during
+  SSR and surgical client updates, omitting or removing `src` on `Img` or
+  `href`, `target`, and `rel` on `Link` (rendering an inert placeholder `<a>`
+  and suppressing `on_click:`) when a value fails.
 
 ## Migrations, 12-step rebuilds, backups & fail-closed startup (`runtime/migrator.mjs`)
 
@@ -350,10 +362,21 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   (applying all migrations in `migrated` mode or `app.ddl` in `direct` mode),
   and refuses to start on populated databases with pending migrations, checksum
   mismatches, mode mismatches, or live structural drift.
-- **Server lifetime (`noon run`):** The Node server that `noon run` starts
-  exits within half a second of the `noon` process ending, however it ends
-  (including `SIGKILL`), and removes its temporary bundle. A bundle started
-  directly with `node dist/run.mjs` runs until it is stopped.
+- **Process lifetime & bundle cleanup (`noon run`, `noon drive`, `noon seed`,
+  `noon migrate`):** On Unix, `noon` sets `NOON_CLEANUP_BUNDLE=1` in the child
+  environment and replaces its own process with `node` via
+  `std::os::unix::process::CommandExt::exec`, so signals (`SIGTERM`, `SIGKILL`)
+  reach `node` directly with no polling loop and no orphan process (non-Unix
+  platforms run `Command::status()` and remove the bundle on exit). Each entry
+  module (`run.mjs`, `drive_entry.mjs`, `seed_entry.mjs`, `migrate_entry.mjs`)
+  deletes its temporary bundle directory **only when**
+  `process.env.NOON_CLEANUP_BUNDLE === "1"`—immediately after its dynamic
+  `await import(...)` calls and startup asset reads (`app.css` and `client.mjs`
+  are read into memory first) finish, and also inside the `NODE_CHECK_JS`
+  version-check failure branch before `process.exit(1)` so old-Node invocations
+  do not leak temp directories. A bundle emitted by `noon build -o dist` and
+  started directly with `node dist/run.mjs` does not set `NOON_CLEANUP_BUNDLE`
+  and is never deleted.
 
 ## Deterministic seeding (`seed_entry.mjs`)
 
@@ -402,9 +425,10 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 - HTML and JSON responses carry `Cache-Control: private, no-store`,
   `Vary: Cookie`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
   and `Referrer-Policy: same-origin`; HTML SSR responses also set a baseline
-  `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src
-  'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'`), and
-  static assets carry `X-Content-Type-Options: nosniff`.
+  `Content-Security-Policy` (`default-src 'self'; img-src 'self' https: http:;
+  script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self';
+  frame-ancestors 'none'`), and static assets carry
+  `X-Content-Type-Options: nosniff`.
 - The HTTP server caps request bodies at 1 MiB (`413` `payload_too_large`),
   sets `headersTimeout`, `requestTimeout`, and `keepAliveTimeout`, returns
   `400` on malformed request URLs, and uses first-match prototype-safe cookie
@@ -575,7 +599,12 @@ applies to it:
   separated by an empty comment, so each text slot parses to its own node.
 - A `TextArea` value is written with one extra line feed first when it
   starts with a line feed, and every CR as `&#13;` (`escapeTextarea`), so the
-  HTML parser yields exactly the value.
+  HTML parser yields exactly the value. `Pre` emits one line feed immediately
+  after `<pre>` in SSR and static HTML, matching HTML parsing and `SimDOM`'s
+  leading-LF strip so a `Pre` starting with `\n` renders identically in SSR and
+  client. `Select` emits the bare `selected` attribute on the first `<option>`
+  whose `value` equals the bound `value:`, and an active `Dialog` emits
+  `<dialog class="..." open aria-label="...">...</dialog>`.
 
 ## Client views
 
@@ -616,17 +645,67 @@ applies to it:
   whose item changed updates only its slots. A client tag change visits only
   the rows whose id it names when the row body reads that tag only on the
   row.
-- `mountRoute` adds one listener per event type (`click`, `input`, `submit`,
-  `focusin`) to the route root and records each element's handlers in a map.
-  The listener runs the handlers recorded on the path from the event target
-  to the root, innermost first; `on_focus:` runs on `focusin` only at the
-  focused element itself. A handler reads its instance's parameters, loop
-  row, and bindings as they are when it runs. `Form` `on_submit:` prevents
-  the default submission. An internal `Link` click is followed as a page
-  load when the request queue is empty, and becomes a queued navigation (`goto`)
-  otherwise.
-- No update calls `focus()`, reads `activeElement`, or rebuilds a node that
-  still exists, so focus, selection, and composition stay on their node.
+- `mountRoute` adds one listener per delegated event type (`click`, `input`,
+  `change`, `submit`, `focusin`) to the route root and records each element's
+  handlers in a map. The listener runs the handlers recorded on the path from
+  the event target to the root, innermost first; `on_focus:` runs on `focusin`
+  only at the focused element itself. A handler reads its instance's parameters,
+  loop row, and bindings as they are when it runs. `Form` `on_submit:` prevents
+  the default submission. `<a>` elements are excluded from static-markup folding
+  and have their link kind (`"internal"`, `"internal_new_tab"`, or `"external"`)
+  tracked in a `WeakMap` without adding DOM attributes. An internal `Link(to:)`
+  without `new_tab:` ignores non-primary or modifier clicks (`ctrlKey`,
+  `metaKey`, `shiftKey`, `altKey`), otherwise lets the browser navigate natively
+  when no `on_click:` is present and `host.followLink?.(href)` returns `true`,
+  or calls `ev.preventDefault()` synchronously, awaits any `on_click:`, and
+  queues navigation (`goto`) unless `on_click:` already called `goto` or threw.
+- **`<select>` selection sync and controlled snap-back:** On creation,
+  adoption, `value:` updates, dynamic `.each` / `if` / `match` option updates,
+  and after an `on_change:` handler finishes, the client synchronizes `<option>`
+  `selected` attributes and `select.value` after child options are mounted or
+  updated. Only the first matching `<option>` receives `selected` (adoption
+  writes only when `hasAttribute("selected")` differs, preserving zero `domOps`
+  on matching SSR markup), and if `on_change:` leaves bound state unchanged,
+  `select.value` snaps back to the bound value.
+- **Tree-shakable `<dialog>` hook:** `mountView` does not lexically reference
+  dialog helpers; `src/emit/view.rs` passes a dialog runtime hook object into
+  `mountView(..., hooks)` only when the program contains a `Dialog`, so
+  programs without `Dialog` emit no dialog helpers, `.focus(` calls, or
+  `activeElement` reads. On client creation, a `Dialog` saves
+  `document.activeElement` (when focusable), attaches direct non-bubbling
+  `cancel` and `close` listeners, inserts `<dialog>` without `open`, and runs
+  `el.showModal()` in a post-mount pass after the subtree connects to
+  `document`. On SSR adoption of `<dialog open>`, the hook removes `open`
+  without firing `on_close` and promotes the dialog via `el.showModal()` in
+  document order. Open modal dialogs form a top-layer stack in `showModal()`
+  order: `cancel` calls `ev.preventDefault()` synchronously and runs `on_close`
+  once on the topmost dialog when cancelable; non-cancelable closes run
+  `on_close` once in the `close` listener and re-call `el.showModal()` if the
+  dialog stays mounted. Surgical updates patch children and attributes in place
+  without disturbing focus. On unmount (including `removeRange` running
+  outgoing unmount cleanup before mounting an incoming region branch), the
+  dialog removes its listeners, pops the modal stack, never fires `on_close`,
+  and restores focus to the saved element if it is still connected, not inert,
+  and focusable (otherwise `body`).
+- **Tree-shakable `on_key` / `matchKeyBind` dispatch:** `src/emit/view.rs`
+  passes a keybind hook into `mountView(..., hooks)` only when the program uses
+  `on_key`, installing one `keydown` listener on `document` and removing it on
+  `unmount`. Active `TNode::KeyBind` entries stay in the live mounted part tree
+  in document order without emitting DOM nodes. On `keydown`,
+  `matchKeyBind(openDialogs, active, ev, bindings)` evaluates the pure dispatch
+  decision (mirroring `proofs/Noon/KeyBind.lean`): it returns no match when
+  `ev.defaultPrevented`, `ev.isComposing`, or `ev.keyCode === 229`, or on
+  `Escape` while a dialog is open; restricts eligible bindings to the topmost
+  open dialog (or page scope when none is open); skips unmodified bindings
+  (`!(ctrl || alt || meta)`) in text fields (`input`, `textarea`, `select`,
+  `contenteditable`); skips bare `Enter` and `Space` on focused `button` or
+  `a[href]`; matches unit keys by exact modifiers and `Key::Char` without
+  comparing `ev.shiftKey`; and returns the first matching binding in document
+  order. When a binding matches, the listener calls `ev.preventDefault()`
+  synchronously before running its handler.
+- Outside `Dialog` open/close focus handoff, no update calls `focus()`, reads
+  `activeElement`, or rebuilds a node that still exists, so focus, selection,
+  and composition stay on their node.
 - A view instance created or adopted counts as one render.
 
 ## Client reactivity & `SimDOM`
@@ -672,17 +751,25 @@ dropped, and numeric character references are decoded. Its canonical
 serialization omits comments.
 
 `SimDOM` nodes keep their identity across updates: `insertBefore` of a
-connected node moves it and counts as one operation, and a reference node
-that is not a child of the parent is an error. `dispatchEvent(type)` runs the
-listeners of the target (`eventPhase` 2) and then, for the bubbling types
-`click`, `input`, `submit`, and `focusin`, those of each ancestor up to and
-including `body` (`eventPhase` 3), innermost first. `event.target` is the
-element the event was dispatched at, and `event.currentTarget` is the node
-whose listeners are running (null after dispatch). `focus` runs at the target
-only. Listeners start in order without waiting for each other; a listener
-that throws does not stop the others. The returned promise settles when every
-handler has finished, with `false` when a listener called `preventDefault()`.
-An enabled `submit` button's `click` whose default was not prevented then
-dispatches `submit` at its form. Focusing an element as the user (`noon
-drive`'s `focus`) dispatches `focus` and then `focusin`. There is no capture
-phase, `stopPropagation`, `activeElement`, or focusability check.
+connected node moves it and counts as one operation, and a reference node that
+is not a child of the parent is an error. `SimElement.tagName` returns
+uppercase HTML tag names (selectors and `domPath` compare/emit lowercase), and
+elements support `contains`, `querySelectorAll`, `isConnected`, `focus()`,
+`removeEventListener`, `<input>`/`<textarea>` selection properties, `<select>`
+selectedness and disabled gating, and `<dialog>` `open`/`showModal()`/`close()`
+with a top-layer modal stack, inertness outside the topmost dialog, and user
+activation tracking (`click`, `select`, `input`, and non-`Escape` keys grant
+activation; a canceled `cancel` consumes it). `dispatchEvent(type, init)`
+follows WHATWG dispatch: it snapshots the propagation path from target through
+`body` to `document`, runs listeners on each node in registration order with an
+inter-listener microtask checkpoint (`await Promise.resolve()`), honors
+`stopPropagation()` and `cancelable`/`preventDefault()`, runs the default
+action if not prevented, and resolves to
+`{ event, defaultPrevented, handlersSettled }` so `driver.mjs` can drain
+`ClientSession`'s FIFO request queue deterministically (preserving
+`hold`/`release`). `document.activeElement` falls back to `body` whenever the
+focused element disconnects, becomes inert, becomes disabled, or (`<a>`) loses
+`href`; `focus()` on an already-focused element is a no-op, and otherwise
+updates `activeElement` and dispatches non-bubbling `focus` followed by
+bubbling `focusin`. Each `connect`, `navigate`, or redirect calls `unmount()`
+on the previous route and creates a fresh simulated document.

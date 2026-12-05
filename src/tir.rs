@@ -787,7 +787,7 @@ impl TirProgram {
     }
 }
 
-/// Returns true for the 23 compile-time-only built-in names (`Color`, `Public`, `Any`, `Route`, and 19 enums).
+/// Returns true for the 25 compile-time-only built-in names (`Color`, `Public`, `Any`, `Route`, and 21 enums).
 pub fn is_compile_time_builtin(name: &str) -> bool {
     matches!(
         name,
@@ -814,6 +814,8 @@ pub fn is_compile_time_builtin(name: &str) -> bool {
             | "ObjectFit"
             | "Overflow"
             | "WhiteSpace"
+            | "Key"
+            | "KeyMod"
     )
 }
 

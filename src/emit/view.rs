@@ -189,10 +189,22 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
 
     let uses_dialog = views.iter().any(|v| has_dialog(&v.nodes))
         || cv.js.nir.not_found.values().any(|t| has_dialog(&t.nodes));
-    let mount_call = if uses_dialog {
-        "return mountView(__V, __ROUTES, root, store, host, init, adopt, { dialog: createDialogHooks() });"
+    let uses_keybind = views.iter().any(|v| has_keybind(&v.nodes))
+        || cv.js.nir.not_found.values().any(|t| has_keybind(&t.nodes));
+    let mut hook_entries = Vec::new();
+    if uses_dialog {
+        hook_entries.push("dialog: createDialogHooks()");
+    }
+    if uses_keybind {
+        hook_entries.push("key: createKeyHooks()");
+    }
+    let mount_call = if hook_entries.is_empty() {
+        "return mountView(__V, __ROUTES, root, store, host, init, adopt);".to_string()
     } else {
-        "return mountView(__V, __ROUTES, root, store, host, init, adopt);"
+        format!(
+            "return mountView(__V, __ROUTES, root, store, host, init, adopt, {{ {} }});",
+            hook_entries.join(", ")
+        )
     };
 
     out.push_str("export const __NOON_CANCEL = Symbol(\"noon_cancel\");\n\n");
@@ -486,7 +498,7 @@ impl ClientViews<'_, '_> {
 
     fn node_summary(&self, t: &ViewTemplate, n: &TNode, s: &mut Summary) {
         match n {
-            TNode::Static(_) => {}
+            TNode::Static(_) | TNode::KeyBind(_) => {}
             TNode::Text { slot, value } | TNode::Local { slot, value, .. } => {
                 s.entries(&self.slot_entries(t, *slot, &[value]))
             }
@@ -712,6 +724,18 @@ impl ClientViews<'_, '_> {
                     "{{ k: 5, w: {}, a: [{}], d: {d} }}",
                     json_string(view),
                     xs.join(", ")
+                )
+            }
+            TNode::KeyBind(kb) => {
+                let h = self.handler_js(&kb.handler, ind);
+                format!(
+                    "{{ k: 7, key: {}, ch: {}, ctrl: {}, alt: {}, shift: {}, meta: {}, h: {h} }}",
+                    json_string(&kb.key),
+                    kb.is_char,
+                    kb.ctrl,
+                    kb.alt,
+                    kb.shift,
+                    kb.meta,
                 )
             }
         }
@@ -1240,6 +1264,16 @@ fn has_dialog(nodes: &[TNode]) -> bool {
     })
 }
 
+fn has_keybind(nodes: &[TNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TNode::KeyBind(_) => true,
+        TNode::Element(el) => matches!(&el.content, TContent::Children(c) if has_keybind(c)),
+        TNode::Region { region, .. } => region_branches(region).into_iter().any(|b| has_keybind(b)),
+        TNode::List { list, .. } => has_keybind(list_body(list)),
+        _ => false,
+    })
+}
+
 fn region_branches(r: &Region) -> Vec<&Vec<TNode>> {
     match r {
         Region::If {
@@ -1389,5 +1423,52 @@ mod tests {
             let mut buf = String::new();
             assert!(!static_element(&el, &mut buf), "{tag} must not be static");
         }
+
+        let kb = TNode::KeyBind(TKeyBind {
+            key: "j".into(),
+            is_char: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            handler: THandler {
+                event: "keydown",
+                expr: ast::Expr {
+                    kind: AK::HandlerBlock {
+                        param: None,
+                        body: ast::Block {
+                            stmts: Vec::new(),
+                            span: crate::source::Span {
+                                file: crate::source::FileId(0),
+                                start: 0,
+                                end: 0,
+                            },
+                        },
+                    },
+                    span: crate::source::Span {
+                        file: crate::source::FileId(0),
+                        start: 0,
+                        end: 0,
+                    },
+                },
+                env: Vec::new(),
+            },
+        });
+        let el_with_kb = TElement {
+            tag: "div",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Children(vec![kb]),
+        };
+        let mut kb_buf = String::new();
+        assert!(
+            !static_element(&el_with_kb, &mut kb_buf),
+            "element containing KeyBind must not be static"
+        );
     }
 }

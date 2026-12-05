@@ -1,0 +1,109 @@
+synced entity Item {
+  name: String
+}
+
+policy Item {
+  allow [Action::Read] for Public
+}
+
+client resource Ui {
+  n: Int = 0
+  open: Bool = false
+  flag: Bool = false
+  choice: String = "a"
+}
+
+query AllItems() {
+  Item.all()
+}
+
+view EscapeChild {
+  on_key Key::Escape { Ui.n <- Ui.n + 1 }
+}
+
+view KeyChild {
+  on_key Key::Char("8") { Ui.n <- Ui.n + 1 }
+}
+
+view DupChild {
+  on_key Key::Char("c") { Ui.n <- Ui.n + 1 }
+}
+
+route "/items/:item" to ItemPage(item: Item) {
+  when Route::Loading {
+    on_key Key::Char("6") { Ui.n <- Ui.n + 1 }
+    KeyChild
+    P("loading")
+  }
+  when Route::NotFound {
+    on_key Key::Char("7") { Ui.n <- Ui.n + 1 }
+    KeyChild
+    P("not found")
+  }
+}
+
+view ItemPage(item: Item) {
+  items = AllItems()
+  Main {
+    # Escape inside Dialog: unmodified, modified, and via child view
+    Dialog(aria_label: "Direct Escape", on_close: { Ui.open <- false }) {
+      on_key Key::Escape { Ui.n <- Ui.n + 1 }
+      on_key Key::Escape with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+      P("direct")
+    }
+    Dialog(aria_label: "Child Escape", on_close: { Ui.open <- false }) {
+      EscapeChild
+      P("child")
+    }
+
+    # Invalid element parents and loops
+    Button(on_click: { Ui.n <- Ui.n + 1 }) {
+      "Click"
+      on_key Key::Char("1") { Ui.n <- Ui.n + 1 }
+    }
+    P {
+      "Text"
+      on_key Key::Char("2") { Ui.n <- Ui.n + 1 }
+    }
+    Select(aria_label: "Choice", value: Ui.choice, on_change: { v => Ui.choice <- v }) {
+      SelectOption("A", value: "a")
+      on_key Key::Char("3") { Ui.n <- Ui.n + 1 }
+    }
+    Ul {
+      Li {
+        P("item")
+      }
+      on_key Key::Char("4") { Ui.n <- Ui.n + 1 }
+    }
+    items.each { it =>
+      Box {
+        on_key Key::Char("5") { Ui.n <- Ui.n + 1 }
+        P(it.name)
+      }
+    }
+
+    # Duplicate unconditional binding in page scope
+    on_key Key::Char("a") { Ui.n <- Ui.n + 1 }
+    Box {
+      on_key Key::Char("a") { Ui.n <- Ui.n + 2 }
+    }
+
+    # Duplicate in same if branch
+    if Ui.flag {
+      on_key Key::Char("b") { Ui.n <- Ui.n + 1 }
+      on_key Key::Char("b") { Ui.n <- Ui.n + 2 }
+    }
+
+    # Duplicate across repeated child-view calls
+    DupChild
+    DupChild
+
+    # Duplicate in same Dialog scope
+    Dialog(aria_label: "Dup Dialog", on_close: { Ui.open <- false }) {
+      on_key Key::Char("d") { Ui.n <- Ui.n + 1 }
+      Box {
+        on_key Key::Char("d") { Ui.n <- Ui.n + 2 }
+      }
+    }
+  }
+}

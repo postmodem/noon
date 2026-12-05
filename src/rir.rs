@@ -1359,6 +1359,7 @@ impl<'a> RouteCollector<'a> {
                 self.visit_block(body, &mut child);
             }
             ast::StmtKind::Expr(e) => self.visit_expr(e, env),
+            ast::StmtKind::OnKey { body, .. } => self.visit_expr(body, env),
             ast::StmtKind::Return { value: Some(e), .. } => self.visit_expr(e, env),
             ast::StmtKind::Navigate { target } => self.visit_expr(target, env),
             _ => {}

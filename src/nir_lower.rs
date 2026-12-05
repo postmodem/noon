@@ -1690,6 +1690,7 @@ impl<'a> FnLower<'a> {
                     s.span
                 )
             }
+            StmtKind::OnKey { .. } => {}
         }
     }
 

@@ -763,32 +763,59 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         shiftKey: parsed.shiftKey,
         metaKey: parsed.metaKey,
         isComposing: composing,
+        keyCode: composing ? 229 : 0,
       });
       trackDispatch(client, keyRes);
       const prefix = composing ? "composing " : "";
       const hasMod = parsed.ctrlKey || parsed.altKey || parsed.shiftKey || parsed.metaKey;
-      if (
-        !keyRes.defaultPrevented &&
-        !composing &&
-        !hasMod &&
-        parsed.key === "Escape" &&
-        client.doc._modalDialogs.length > 0
-      ) {
-        const dlgRes = await client.doc.requestCloseTopmostDialog();
-        if (dlgRes) {
-          trackDispatch(client, dlgRes.cancelRes);
-          trackDispatch(client, dlgRes.closeRes);
+      if (keyRes.defaultPrevented) {
+        await drain(client);
+        process.stdout.write(`key ${cname} ${prefix}${spec} -> handled\n`);
+      } else if (!composing && !hasMod) {
+        const active = client.doc.activeElement;
+        if (
+          (parsed.key === "Enter" &&
+            active &&
+            (active._tag === "button" || (active._tag === "a" && active.hasAttribute("href")))) ||
+          (parsed.key === " " && active && active._tag === "button")
+        ) {
+          const clickRes = await active.dispatchEvent("click", { button: 0 });
+          trackDispatch(client, clickRes);
           await drain(client);
-          const outcome = dlgRes.outcome === "canceled" ? "canceled dialog" : "closed dialog";
-          process.stdout.write(`key ${cname} ${prefix}${spec} -> ${outcome}\n`);
+          process.stdout.write(`key ${cname} ${prefix}${spec} -> default click\n`);
+        } else if (parsed.key === "Enter" && active && active._tag === "input") {
+          let form = active.parentNode;
+          while (form && !(form.nodeType === 1 && form._tag === "form")) {
+            form = form.parentNode;
+          }
+          if (form) {
+            const submitRes = await form.dispatchEvent("submit");
+            trackDispatch(client, submitRes);
+            await drain(client);
+            process.stdout.write(`key ${cname} ${prefix}${spec} -> default submit\n`);
+          } else {
+            await drain(client);
+            process.stdout.write(`key ${cname} ${prefix}${spec} -> unhandled\n`);
+          }
+        } else if (parsed.key === "Escape" && client.doc._modalDialogs.length > 0) {
+          const dlgRes = await client.doc.requestCloseTopmostDialog();
+          if (dlgRes) {
+            trackDispatch(client, dlgRes.cancelRes);
+            trackDispatch(client, dlgRes.closeRes);
+            await drain(client);
+            const outcome = dlgRes.outcome === "canceled" ? "canceled dialog" : "closed dialog";
+            process.stdout.write(`key ${cname} ${prefix}${spec} -> ${outcome}\n`);
+          } else {
+            await drain(client);
+            process.stdout.write(`key ${cname} ${prefix}${spec} -> unhandled\n`);
+          }
         } else {
           await drain(client);
           process.stdout.write(`key ${cname} ${prefix}${spec} -> unhandled\n`);
         }
       } else {
         await drain(client);
-        const outcome = keyRes.defaultPrevented ? "handled" : "unhandled";
-        process.stdout.write(`key ${cname} ${prefix}${spec} -> ${outcome}\n`);
+        process.stdout.write(`key ${cname} ${prefix}${spec} -> unhandled\n`);
       }
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]

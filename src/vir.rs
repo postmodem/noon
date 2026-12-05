@@ -290,6 +290,7 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
         ast::StmtKind::Each { body, .. } => {
             collect_view_block_css(body, keys);
         }
+        ast::StmtKind::OnKey { .. } => {}
         ast::StmtKind::Expr(expr) => match &expr.kind {
             ExprKind::If {
                 then_block,
