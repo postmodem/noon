@@ -2,4 +2,4 @@ error: missing color value after `:`
  --> tests/fail/missing_color_after_hash.noon:2:5
   |
 2 |   bg: #f6f4ef
-  |     ^ `#` starts a comment; use `Color.hex("#rrggbb")` or `Color(r, g, b)`
+  |     ^ `#` starts a comment; use `Color.hex("#rrggbb")` or `Color.rgb(r, g, b)`

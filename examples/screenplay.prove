@@ -1,6 +1,6 @@
 certificate screenplay.noon
-  noon 0.8.1, Lean 4.35.0, SQLite 3.54.0
-  schema_version 05cd4028eaaf7937, statements 47, stmt_table_sha256 4b312db391080e54fb2edbd912605f7458d33216a06eac847eefa1db1408bbe4
+  noon 0.9.0, Lean 4.35.0, SQLite 3.54.0
+  schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc1a0aa356b748c5ddaeda85b17f29354275c13916bdf523e3387f
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
   JavaScript policy checks equal the policy rules: 0 questions at 0 sites
@@ -40,5 +40,5 @@ not claimed:
   deployments other than one local SQLite file (LiteFS, Turso, D1, remote libSQL, rqlite, dqlite, cr-sqlite)
   signed provenance from certificate to bundle, and attestation of a running server
 reveal points (2):
-  - server action ChangePassword: Password.verify hash (User.password_hash)
-  - server action Login: Password.verify hash (User.password_hash)
+  - server action ChangePassword: Password.verify? hash (User.password_hash)
+  - server action Login: Password.verify? hash (User.password_hash)

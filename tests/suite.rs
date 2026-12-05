@@ -44,7 +44,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout, "noon 0.8.1\n");
+    assert_eq!(stdout, "noon 0.9.0\n");
 }
 
 #[test]
@@ -665,7 +665,7 @@ const r11c = await fetch(`${{base}}/scripts/${{newScriptId}}`, {{ headers: {{ co
 assert.equal(r11c.status, 302);
 assert.equal(r11c.headers.get("location"), "/login");
 
-// Login with wrong password returns Err; Login with new password returns Ok + fresh cookie
+// Login with wrong password returns Error; Login with new password returns Ok + fresh cookie
 const r11d = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
   headers: {{ "content-type": "application/json", "x-noon-request": "1" }},
@@ -673,7 +673,7 @@ const r11d = await fetch(`${{base}}/_noon/action`, {{
 }});
 assert.equal(r11d.status, 200);
 const j11d = await r11d.json();
-assert.equal(j11d.value.__tag, "Err");
+assert.equal(j11d.value.__tag, "Error");
 
 const r11e = await fetch(`${{base}}/_noon/action`, {{
   method: "POST",
@@ -804,96 +804,90 @@ fn v02_color_and_overlay_determinism() {
     std::fs::create_dir_all(&base).unwrap();
 
     let prog_a = r##"
-theme Studio
-  color
-    bg: Color(246, 244, 239, 255)
+theme Studio {
+  color {
+    bg: Color.rgba(246, 244, 239, 255)
     ink: Color.hex("#1c1917ff")
-  end
-end
+  }
+  when Media::Dark {
+    color {
+      bg: Color.hex("#141312")
+    }
+  }
+}
 
-theme Studio, when: Media::Dark
-  color
-    bg: Color.hex("#141312")
-  end
-end
+style BoxA {
+  bg: Color.rgba(28, 25, 23, 128)
+  when State::Hover {
+    ink: Theme.color.ink
+  }
+  when Media::Print {
+    bg: Color.hex("#1c191780")
+  }
+}
 
-style BoxA
-  bg: Color(28, 25, 23, 128)
-end
-
-style BoxA, when: State::Hover
-  ink: color.ink
-end
-
-style BoxA, when: Media::Print
+style BoxB {
   bg: Color.hex("#1c191780")
-end
+}
 
-style BoxB
-  bg: Color.hex("#1c191780")
-end
-
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-view Home
-  Main(style: BoxA) do
+view Home {
+  Main(style: BoxA) {
     P("hi", style: BoxB)
-  end
-end
+  }
+}
 "##;
 
     // Reverse theme overlay and style overlay declaration order; output must be byte-identical.
     let prog_b = r##"
-theme Studio, when: Media::Dark
-  color
-    bg: Color.hex("#141312")
-  end
-end
-
-theme Studio
-  color
+theme Studio {
+  when Media::Dark {
+    color {
+      bg: Color.hex("#141312")
+    }
+  }
+  color {
     bg: Color.hex("#f6f4ef")
-    ink: Color(28, 25, 23)
-  end
-end
+    ink: Color.rgb(28, 25, 23)
+  }
+}
 
-style BoxA, when: Media::Print
-  bg: Color(28, 25, 23, 128)
-end
-
-style BoxA, when: State::Hover
-  ink: color.ink
-end
-
-style BoxA
+style BoxA {
+  when Media::Print {
+    bg: Color.rgba(28, 25, 23, 128)
+  }
+  when State::Hover {
+    ink: Theme.color.ink
+  }
   bg: Color.hex("#1c191780")
-end
+}
 
-style BoxB
-  bg: Color(28, 25, 23, 128)
-end
+style BoxB {
+  bg: Color.rgba(28, 25, 23, 128)
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-view Home
-  Main(style: BoxA) do
+view Home {
+  Main(style: BoxA) {
     P("hi", style: BoxB)
-  end
-end
+  }
+}
 "##;
 
     let path_a = base.join("a.noon");
@@ -945,29 +939,29 @@ fn v03_query_and_css_checks() {
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
 
-    // Zero-parameter `query` declaration and bare call check cleanly under `noon check`.
+    // Zero-parameter `query` declaration and call check cleanly under `noon check`.
     let query_prog = r#"
-synced entity Post
+synced entity Post {
   title: String
   published: Bool
-end
+}
 
-policy Post
-  allow Action::Read, for: Public
-end
+policy Post {
+  allow [Action::Read] for Public
+}
 
-query PublicPosts
-  Post.all.where do |p| p.published end
-end
+query PublicPosts() {
+  Post.all().where { p => p.published }
+}
 
-view Feed
-  posts = PublicPosts
-  Main do
-    posts.each(key: |p| p.id) do |p|
+view Feed {
+  posts = PublicPosts()
+  Main {
+    posts.each(key: { p => p.id }) { p =>
       P(p.title)
-    end
-  end
-end
+    }
+  }
+}
 "#;
     let qpath = base.join("zero_arg_query.noon");
     std::fs::write(&qpath, query_prog).unwrap();
@@ -1022,111 +1016,111 @@ fn v05_slice1_enum_schema_version_and_pragmas() {
     // 1. Unit enum TEXT CHECK with sorted variants, COLLATE BINARY on ORDER BY,
     //    declaration-order independence of schema_version, and true `_ =` discard.
     let prog_a = r##"
-enum Role
+enum Role {
   Reader
   Owner
   Editor
-end
+}
 
-scope Project
+scope Project {
   name: String
   stamped updated_at: Instant
-end
+}
 
-policy Project
-  allow Action::Read, for: Public
-end
+policy Project {
+  allow [Action::Read] for Public
+}
 
-synced entity Member, in: Project
+synced entity Member in Project {
   email: String
   role: Role
   server secret_note: String = ""
-  index by_role(role)
-  unique index by_email(email)
-end
+  index [role]
+  unique index [email]
+}
 
-policy Member
-  allow Action::Read, for: Public
-end
+policy Member {
+  allow [Action::Read] for Public
+}
 
-derive MembersByRole(p: Project)
-  Member.in(p).order do |m| m.role end
-end
+query MembersByRole(p: Project) {
+  Member.in(p).order { m => m.role }
+}
 
-def discard_demo -> Int
+function discard_demo() -> Int {
   _ = 42
   _ = "different type"
   _ = Role::Owner
   7
-end
+}
 
-route "/p/:p" -> Page(p: Project)
-  loading
+route "/p/:p" to Page(p: Project) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
-view Page(p: Project)
-  rows = MembersByRole(p)
-  Main do
-    rows.each(key: |m| m.id) do |m|
+  }
+}
+view Page(p: Project) {
+  rows = MembersByRole(p: p)
+  Main {
+    rows.each(key: { m => m.id }) { m =>
       P("#{m.email}:#{m.role}")
-    end
-  end
-end
+    }
+  }
+}
 "##;
 
     // Reorder enum variants, columns, indexes, and table declarations.
     let prog_b = r##"
-enum Role
+enum Role {
   Owner
   Editor
   Reader
-end
+}
 
-synced entity Member, in: Project
+synced entity Member in Project {
   server secret_note: String = ""
   role: Role
   email: String
-  unique index by_email(email)
-  index by_role(role)
-end
+  unique index [email]
+  index [role]
+}
 
-policy Member
-  allow Action::Read, for: Public
-end
+policy Member {
+  allow [Action::Read] for Public
+}
 
-scope Project
+scope Project {
   stamped updated_at: Instant
   name: String
-end
+}
 
-policy Project
-  allow Action::Read, for: Public
-end
+policy Project {
+  allow [Action::Read] for Public
+}
 
-derive MembersByRole(p: Project)
-  Member.in(p).order do |m| m.role end
-end
+query MembersByRole(p: Project) {
+  Member.in(p).order { m => m.role }
+}
 
-route "/p/:p" -> Page(p: Project)
-  loading
+route "/p/:p" to Page(p: Project) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
-view Page(p: Project)
-  rows = MembersByRole(p)
-  Main do
-    rows.each(key: |m| m.id) do |m|
+  }
+}
+view Page(p: Project) {
+  rows = MembersByRole(p: p)
+  Main {
+    rows.each(key: { m => m.id }) { m =>
       P("#{m.email}:#{m.role}")
-    end
-  end
-end
+    }
+  }
+}
 "##;
 
     // Toggling `server` column -> `synced` must change schema_version.
@@ -1410,56 +1404,56 @@ fn v05_slice3_migration_fold_and_create() {
     let mig_dir = base.join("migrations");
 
     let v1 = r#"
-enum Role
+enum Role {
   Owner
   Reader
   Guest
-end
+}
 
-enum UiTone
+enum UiTone {
   Info
   Warn
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   server password_hash: String
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-scope Screenplay
+scope Screenplay {
   title: String
   subtitle: Option<String>
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read, for: Public
-end
+policy Screenplay {
+  allow [Action::Read] for Public
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   text: String
   role: Role
   server internal_flag: Bool = false
-end
+}
 
-policy Block
-  allow Action::Read, for: Public
-end
+policy Block {
+  allow [Action::Read] for Public
+}
 
-def clean_label(s: String) -> String
-  s.trim.to_lower
-end
+function clean_label(s: String) -> String {
+  s.trim().to_lower()
+}
 
-def read_user_email(u: User) -> String
+function read_user_email(u: User) -> String {
   u.email
-end
+}
 "#;
     std::fs::write(&app_path, v1).unwrap();
 
@@ -1597,7 +1591,7 @@ end
     assert!(plan.contains("rebuild: block, screenplay"), "{plan}");
 
     // 4. Narrowing `Screenplay.subtitle: Option<String> -> String` is refused by `migrate create`
-    //    and succeeds with explicit `alter_column ..., using: |r| case r.subtitle ...` + `backfill` calling schema-independent `clean_label`.
+    //    and succeeds with explicit `alter_column ... using { r => match r.subtitle ... }` + `backfill` calling schema-independent `clean_label`.
     let v3 = v2.replace("  subtitle: Option<String>\n", "  subtitle: String\n");
     std::fs::write(&app_path, &v3).unwrap();
     let narrow_refuse = Command::new(noon_bin())
@@ -1611,20 +1605,20 @@ end
         .output()
         .unwrap();
     assert!(!narrow_refuse.status.success());
-    assert!(String::from_utf8_lossy(&narrow_refuse.stderr).contains("using: |r|"));
+    assert!(String::from_utf8_lossy(&narrow_refuse.stderr).contains("using { r =>"));
 
     let m3_path = mig_dir.join("0003_narrow_sub.noon");
     std::fs::write(
         &m3_path,
-        r##"migration 0003, name: "narrow_sub"
-  alter_column Screenplay.subtitle: String, using: |r| case r.subtitle when Some(v) then v.trim.to_lower when None then "default-#{r.title}" end
-  backfill
-    rows = Screenplay.all
-    rows.each do |s|
-      s.update(subtitle: clean_label(s.subtitle))
-    end
-  end
-end
+        r##"migration 0003 "narrow_sub" {
+  alter_column Screenplay.subtitle: String using { r => match r.subtitle { Some(v) { v.trim().to_lower() } None { "default-#{r.title}" } } }
+  backfill {
+    rows = Screenplay.all()
+    rows.each { s =>
+      s.update!(subtitle: clean_label(s.subtitle))
+    }
+  }
+}
 "##,
     )
     .unwrap();
@@ -1638,7 +1632,7 @@ end
         String::from_utf8_lossy(&chk3.stderr)
     );
 
-    // 5. Negative static checks: schema-dependent def in backfill, `.despawn` in rebuild migration,
+    // 5. Negative static checks: schema-dependent function in backfill, `.despawn!()` in rebuild migration,
     //    `Password.hash` with DDL, and bad header `migration 1`.
     let bad_dir = base.join("bad_migs");
     std::fs::create_dir_all(&bad_dir).unwrap();
@@ -1654,17 +1648,17 @@ end
     .unwrap();
     std::fs::write(
         bad_dir.join("0003_bad_backfill.noon"),
-        r#"migration 0003, name: "bad_backfill"
-  alter_column Screenplay.subtitle: String, using: |r| case r.subtitle when Some(v) then v when None then "" end
-  backfill
+        r#"migration 0003 "bad_backfill" {
+  alter_column Screenplay.subtitle: String using { r => match r.subtitle { Some(v) { v } None { "" } } }
+  backfill {
     _ = Password.hash("secret")
-    users = User.all
-    users.each do |u|
+    users = User.all()
+    users.each { u =>
       _ = read_user_email(u)
-      u.despawn
-    end
-  end
-end
+      u.despawn!()
+    }
+  }
+}
 "#,
     )
     .unwrap();
@@ -1680,12 +1674,14 @@ end
     assert!(!bad_chk.status.success());
     let bad_err = String::from_utf8_lossy(&bad_chk.stderr);
     assert!(
-        bad_err.contains("cannot call schema-dependent `def` `read_user_email` inside `backfill`"),
+        bad_err.contains(
+            "cannot call schema-dependent `function` `read_user_email` inside `backfill`"
+        ),
         "{bad_err}"
     );
     assert!(
         bad_err.contains(
-            "cannot call `.despawn` inside `backfill` in a migration that rebuilds tables"
+            "cannot call `.despawn!()` inside `backfill` in a migration that rebuilds tables"
         ),
         "{bad_err}"
     );
@@ -1700,7 +1696,7 @@ end
     std::fs::create_dir_all(&bad_hdr_dir).unwrap();
     std::fs::write(
         bad_hdr_dir.join("0001_bad.noon"),
-        "migration 1, name: \"bad\"\nend\n",
+        "migration 1 \"bad\" {\n}\n",
     )
     .unwrap();
     let bad_hdr = Command::new(noon_bin())
@@ -1732,33 +1728,33 @@ fn v05_slice4_multi_version_migrations_and_drive() {
     std::fs::write(
         &app_path,
         r##"
-enum Priority
+enum Priority {
   Medium
   High
   Urgent
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Project
+scope Project {
   name: String
-end
+}
 
-synced entity Card, in: Project
+synced entity Card in Project {
   heading: String
   subtitle: Option<String>
   tag_line: Option<String>
@@ -1767,36 +1763,34 @@ synced entity Card, in: Project
   priority: Priority
   stamped updated_at: Instant
 
-  unique index by_heading(heading)
-end
+  unique index [heading]
+}
 
-synced component Note, on: Card
+synced component Note on Card {
   memo: String
-end
+}
 
-policy Project
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
-end
+policy Project {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Viewer
+}
 
-policy Card
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
-end
+policy Card {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Viewer
+}
 
-policy Note
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Viewer
-end
+policy Note {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Viewer
+}
 
-seed SeedV2 -> (user: User, project: Project, card: Card)
+seed SeedV2() -> (user: User, project: Project, card: Card) {
   pw = Password.hash("seed-pass")
-  u = ensure User(
-    by: by_email,
+  u = ensure User by [email] (
     email: "seed@example.com",
     display_name: "Seeder",
     password_hash: pw,
   )
-  p = ensure Project(by: id, id: Id.named("main"), name: "Seeded Project")
-  c = ensure Card(
-    by: by_heading,
+  p = ensure Project by [id] (id: Id.named("main"), name: "Seeded Project")
+  c = ensure Card by [heading] (
     scope: p,
     heading: "Seeded Card",
     subtitle: None,
@@ -1806,74 +1800,73 @@ seed SeedV2 -> (user: User, project: Project, card: Card)
     priority: Priority::Urgent,
   )
   (user: u, project: p, card: c)
-end
+}
 
-mutation BumpScore(card: Card)
-  card.update(score: card.score + 1)
-end
+mutation BumpScore(card: Card) {
+  card.update!(score: card.score + 1)
+}
 
-server action Login(email: String, password: String) -> Result<User, String>
-  found = User.where do |u| u.email == email end.first
-  stored = case found
-  when Some(u) then Some(u.password_hash)
-  when None then None
-  end
-  if !Password.verify(password, stored)
-    return Err("invalid")
-  end
-  case found
-  when Some(u)
-    Session.create(u)
-    Ok(u)
-  when None
-    Err("invalid")
-  end
-end
+server action Login(email: String, password: String) -> Result<User, String> {
+  found = User.all().where { u => u.email == email }.first()
+  stored = found.map { u => u.password_hash }
+  if !Password.verify?(password, stored) {
+    return Error("invalid")
+  }
+  match found {
+    Some(u) {
+      Session.create!(u)
+      Ok(u)
+    }
+    None {
+      Error("invalid")
+    }
+  }
+}
 
-policy Login
-  allow Action::Call, for: Public
-end
+policy Login {
+  allow [Action::Call] for Public
+}
 
-query ProjectCards(project: Project) -> [Card]
-  Card.in(project).order do |c| c.heading end
-end
+query ProjectCards(project: Project) -> [Card] {
+  Card.in(project).order { c => c.heading }
+}
 
-route "/projects/:project" -> ProjectPage(project: Project)
-  unauthenticated: Routes.LoginPage
-  loading
+route "/projects/:project" to ProjectPage(project: Project) {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/login" -> LoginPage
-  loading
+route "/login" to LoginPage {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view ProjectPage(project: Project)
-  cards = ProjectCards(project)
-  Column do
+view ProjectPage(project: Project) {
+  cards = ProjectCards(project: project)
+  Column {
     H1(project.name)
-    cards.each do |card|
-      tag_val = case card.tag_line
-      when Some(t) then t
-      when None then "none"
-      end
+    cards.each { card =>
+      tag_val = match card.tag_line {
+        Some(t) { t }
+        None { "none" }
+      }
       P("#{card.heading}|#{card.body}|#{card.score}|#{card.priority}|#{tag_val}")
-    end
-  end
-end
+    }
+  }
+}
 
-view LoginPage
+view LoginPage {
   P("login")
-end
+}
 "##,
     )
     .unwrap();
@@ -1882,37 +1875,37 @@ end
     std::fs::write(
         mig_dir.join("0001_initial.noon"),
         r##"
-migration 0001, name: "initial"
-  create_enum Priority
+migration 0001 "initial" {
+  create enum Priority {
     Low
     Med
     High
-  end
+  }
 
-  create_entity synced User
+  create synced entity User {
     email: String
     display_name: String
     server password_hash: String
-    unique index by_email(email)
-  end
+    unique index [email]
+  }
 
   set_auth User
 
-  create_scope Board
+  create scope Board {
     name: String
-  end
+  }
 
-  create_entity synced Card, in: Board
+  create synced entity Card in Board {
     title: String
     body: Option<String>
     legacy_note: String
     priority: Priority
-  end
+  }
 
-  create_component synced Note, on: Card
+  create synced component Note on Card {
     memo: String
-  end
-end
+  }
+}
 "##,
     )
     .unwrap();
@@ -1922,29 +1915,29 @@ end
     std::fs::write(
         mig_dir.join("0002_evolve_schema.noon"),
         r##"
-migration 0002, name: "evolve_schema"
-  rename_table Board, to: Project
-  rename_column Card.title, to: heading
+migration 0002 "evolve_schema" {
+  rename_table Board to Project
+  rename_column Card.title to heading
   add_column Card.subtitle: Option<String>
-  add_column Card.tag_line: Option<String>, fill: |r| Some("sub-#{r.heading}")
-  add_column Card.score: Int, fill: |r| 10
-  add_column Card.stamped updated_at: Instant
-  alter_column Card.body: String, using: |r| case r.body when Some(v) then v when None then "empty" end
+  add_column Card.tag_line: Option<String> fill { r => Some("sub-#{r.heading}") }
+  add_column Card.score: Int fill { r => 10 }
+  add_column stamped Card.updated_at: Instant
+  alter_column Card.body: String using { r => match r.body { Some(v) { v } None { "empty" } } }
   add_enum_variant Priority::Urgent
-  rename_enum_variant Priority::Med, to: Medium
-  drop_enum_variant Priority::Low, map_to: Priority::Medium
-  add_unique_index Card.by_heading(heading)
+  rename_enum_variant Priority::Med to Priority::Medium
+  drop_enum_variant Priority::Low map_to Priority::Medium
+  add_unique_index Card [heading]
   drop_column Card.legacy_note
 
-  backfill
-    cards = Card.all
-    cards.each do |c|
-      if c.priority == Priority::High
-        c.update(score: c.score + 5)
-      end
-    end
-  end
-end
+  backfill {
+    cards = Card.all()
+    cards.each { c =>
+      if c.priority == Priority::High {
+        c.update!(score: c.score + 5)
+      }
+    }
+  }
+}
 "##,
     )
     .unwrap();
@@ -1953,15 +1946,15 @@ end
     std::fs::write(
         mig_dir.join("0003_hash_passwords.noon"),
         r##"
-migration 0003, name: "hash_passwords"
-  backfill
+migration 0003 "hash_passwords" {
+  backfill {
     new_hash = Password.hash("migrated-secret")
-    users = User.all
-    users.each do |u|
-      u.update(password_hash: new_hash)
-    end
-  end
-end
+    users = User.all()
+    users.each { u =>
+      u.update!(password_hash: new_hash)
+    }
+  }
+}
 "##,
     )
     .unwrap();
@@ -2100,7 +2093,7 @@ db.exec(`
     display_name TEXT NOT NULL,
     password_hash TEXT NOT NULL
   ) STRICT;
-  CREATE UNIQUE INDEX idx_user_by_email ON user(email);
+  CREATE UNIQUE INDEX idx_user_email ON user(email);
   CREATE TABLE noon_sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES user(id) ON DELETE CASCADE,
@@ -2405,70 +2398,70 @@ fn v05_slice4_drift_tamper_startup_and_baseline() {
     std::fs::write(
         &app_v1,
         r#"
-synced entity Item
+synced entity Item {
   title: String
-end
+}
 
-policy Item
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Item {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("not found")
-  end
-end
+  }
+}
 
-view Home
+view Home {
   P("ok")
-end
+}
 "#,
     )
     .unwrap();
     std::fs::write(
         &app_v2,
         r#"
-synced entity Item
+synced entity Item {
   title: String
   note: Option<String>
-end
+}
 
-policy Item
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Item {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("not found")
-  end
-end
+  }
+}
 
-view Home
+view Home {
   P("ok")
-end
+}
 "#,
     )
     .unwrap();
 
     let m1_path = mig_dir.join("0001_initial.noon");
-    let m1_src = r#"migration 0001, name: "initial"
-  create_entity synced Item
+    let m1_src = r#"migration 0001 "initial" {
+  create synced entity Item {
     title: String
-  end
-end
+  }
+}
 "#;
     std::fs::write(&m1_path, m1_src).unwrap();
     std::fs::write(
         mig_dir.join("0002_add_note.noon"),
-        r#"migration 0002, name: "add_note"
+        r#"migration 0002 "add_note" {
   add_column Item.note: Option<String>
-end
+}
 "#,
     )
     .unwrap();
@@ -2876,152 +2869,152 @@ GREETING_LIMIT = BASE_LIMIT + 5
 BASE_LIMIT = 10
 "#;
     let schema_part = r#"
-enum Status
+enum Status {
   Open
   Closed
-end
+}
 
-scope Board
+scope Board {
   title: String
   stamped updated_at: Instant
-end
+}
 
-synced entity Item, in: Board
+synced entity Item in Board {
   title: String
   status: Status = Status::Open
-  index by_title(title)
-end
+  index [title]
+}
 
-synced component Details, on: Item
+synced component Details on Item {
   note: String = "none"
-end
+}
 
-synced tag Pinned, on: Board
+synced tag Pinned on Board
 
-client resource UiState
+client resource UiState {
   limit: Int = GREETING_LIMIT
-end
+}
 "#;
     let policies_part = r#"
-predicate always_ok(b: Board) -> Bool
+predicate always_ok?(b: Board) {
   b.title != ""
-end
+}
 
-policy Board
-  allow Action::Read, Action::Insert, Action::Update, for: Public do |b|
-    always_ok(b)
-  end
-end
+policy Board {
+  allow [Action::Read, Action::Insert, Action::Update] for Public { b =>
+    always_ok?(b)
+  }
+}
 "#;
     let domain_part = r##"
-derive AllBoards
-  Board.all.order do |b| b.title end
-end
+query AllBoards() {
+  Board.all().order { b => b.title }
+}
 
-derive BoardItems(b: Board)
-  Item.in(b).order do |it| it.title end
-end
+query BoardItems(b: Board) {
+  Item.in(b).order { it => it.title }
+}
 
-derive ItemCount(b: Board)
-  BoardItems(b).length
-end
+derive ItemCount(b: Board) {
+  BoardItems(b: b).length()
+}
 
-def format_item(it: Item) -> String
+function format_item(it: Item) -> String {
   "#{it.title}"
-end
+}
 
-mutation RenameItem(it: Item, title: String)
-  it.update(title: title)
-end
+mutation RenameItem(it: Item, title: String) {
+  it.update!(title: title)
+}
 
-server action Ping(msg: String) -> String
+server action Ping(msg: String) -> String {
   "pong:#{msg}"
-end
+}
 
-policy Ping
-  allow Action::Call, for: Public
-end
+policy Ping {
+  allow [Action::Call] for Public
+}
 "##;
     let theme_part = r##"
-theme Studio
-  color
+theme Studio {
+  color {
     bg: Color.hex("#ffffff")
     ink: Color.hex("#111111")
-  end
-  space
+  }
+  space {
     sm: 8px
-  end
-end
+  }
+}
 
-style Shell
-  bg: color.bg
-  ink: color.ink
-  pad: space.sm
-end
+style Shell {
+  bg: Theme.color.bg
+  ink: Theme.color.ink
+  pad: Theme.space.sm
+}
 "##;
     let views_part = r##"
-view HomePage
-  boards = AllBoards
-  Main(Layout::Column, style: Shell) do
+view HomePage {
+  boards = AllBoards()
+  Main(layout: Layout::Column, style: Shell) {
     H1("Boards (#{UiState.limit})")
-    boards.each do |b|
-      Link(b.title, to: Routes.BoardPage(b))
-    end
-  end
-end
+    boards.each { b =>
+      Link(b.title, to: Routes::BoardPage(b: b))
+    }
+  }
+}
 
-view NewItemPage
-  Main(Layout::Column, style: Shell) do
+view NewItemPage {
+  Main(layout: Layout::Column, style: Shell) {
     H1("New Item")
-  end
-end
+  }
+}
 
-view BoardPage(b: Board)
-  items = BoardItems(b)
-  Main(Layout::Column, style: Shell) do
-    H1("#{b.title} (#{ItemCount(b)})")
-    items.each do |it|
+view BoardPage(b: Board) {
+  items = BoardItems(b: b)
+  Main(layout: Layout::Column, style: Shell) {
+    H1("#{b.title} (#{ItemCount(b: b)})")
+    items.each { it =>
       P(format_item(it))
-    end
-  end
-end
+    }
+  }
+}
 "##;
     let seeds_part = r#"
-seed DemoBoard -> (board: Board, item: Item)
-  b = ensure Board(by: id, id: Id.named("main-board"), title: "Main")
-  it = ensure Item(by: id, id: Id.named("first-item"), scope: b, title: "Alpha", status: DEFAULT_STATUS)
+seed DemoBoard() -> (board: Board, item: Item) {
+  b = ensure Board by [id] (id: Id.named("main-board"), title: "Main")
+  it = ensure Item by [id] (id: Id.named("first-item"), scope: b, title: "Alpha", status: DEFAULT_STATUS)
   (board: b, item: it)
-end
+}
 "#;
     // Deliberately put `/items/:b` BEFORE `/items/new` to verify canonical specificity ordering
     // always matches `/items/new` before `/items/:b`.
     let routes_part = r#"
-route "/items/:b" -> BoardPage(b: Board)
-  loading
+route "/items/:b" to BoardPage(b: Board) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/items/new" -> NewItemPage
-  loading
+route "/items/new" to NewItemPage {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/" -> HomePage
-  loading
+route "/" to HomePage {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 "#;
 
     // 1. Single-file app
@@ -3344,7 +3337,7 @@ fn v06_slice1_require_diagnostics() {
     std::fs::create_dir_all(mig_dir.join("migrations")).unwrap();
     std::fs::write(
         mig_dir.join("migrations/0001_init.noon"),
-        "migration 0001, name: \"init\"\nend\n",
+        "migration 0001 \"init\" {\n}\n",
     )
     .unwrap();
     std::fs::write(
@@ -3363,12 +3356,12 @@ fn v06_slice1_require_diagnostics() {
     std::fs::create_dir_all(mig_req_in.join("migrations")).unwrap();
     std::fs::write(
         mig_req_in.join("app.noon"),
-        "synced entity Item\n  title: String\nend\npolicy Item\n  allow Action::Read, for: Public\nend\n",
+        "synced entity Item {\n  title: String\n}\npolicy Item {\n  allow [Action::Read] for Public\n}\n",
     )
     .unwrap();
     std::fs::write(
         mig_req_in.join("migrations/0001_init.noon"),
-        "require \"../app\"\nmigration 0001, name: \"init\"\n  create_entity synced Item\n    title: String\n  end\nend\n",
+        "require \"../app\"\nmigration 0001 \"init\" {\n  create synced entity Item {\n    title: String\n  }\n}\n",
     )
     .unwrap();
     let mig_in_err = check_err(&mig_req_in.join("app.noon"));
@@ -3380,11 +3373,7 @@ fn v06_slice1_require_diagnostics() {
     // 7c. Misplaced `migration 0001` in a required file is rejected
     let bad_mig = base.join("bad_mig");
     std::fs::create_dir_all(&bad_mig).unwrap();
-    std::fs::write(
-        bad_mig.join("extra.noon"),
-        "migration 0001, name: \"bad\"\nend\n",
-    )
-    .unwrap();
+    std::fs::write(bad_mig.join("extra.noon"), "migration 0001 \"bad\" {\n}\n").unwrap();
     std::fs::write(bad_mig.join("app.noon"), "require \"extra\"\nVAL_X = 1\n").unwrap();
     let bad_mig_err = check_err(&bad_mig.join("app.noon"));
     assert!(
@@ -3412,223 +3401,223 @@ fn v06_slice2_pushdown_count_and_offset() {
     std::fs::write(
         &app_path,
         r##"
-enum Status
+enum Status {
   Open
   Closed
-end
+}
 
-synced entity User
+synced entity User {
   email: String
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-synced entity Task
+synced entity Task {
   title: String
   status: Status = Status::Open
   archived: Bool = false
   assignee: Option<String> = None
   priority: Int = 0
-  index by_status(status)
-end
+  index [status]
+}
 
-policy Task
-  allow Action::Read, Action::Insert, Action::Update, for: Public
-end
+policy Task {
+  allow [Action::Read, Action::Insert, Action::Update] for Public
+}
 
-synced entity SecretNote
-  owner: User
+synced entity SecretNote {
+  owner: Id<User>
   text: String
-end
+}
 
-policy SecretNote
-  allow Action::Read, for: Viewer do |viewer, n|
+policy SecretNote {
+  allow [Action::Read] for Viewer { viewer, n =>
     n.owner == viewer.id
-  end
-end
+  }
+}
 
-def title_starts_a(t: Task) -> Bool
+function title_starts_a?(t: Task) -> Bool {
   t.title == "Alpha" || t.title == "Apricot"
-end
+}
 
-derive AllTasks
-  Task.all.order do |t| t.title end
-end
+query AllTasks() {
+  Task.all().order { t => t.title }
+}
 
-derive OpenCount -> Int
-  Task.all.where do |t| t.status == Status::Open end.count
-end
+query OpenCount() -> Int {
+  Task.all().where { t => t.status == Status::Open }.count()
+}
 
-derive ClosedCount -> Int
-  Task.all.where do |t| t.status == Status::Closed end.count
-end
+query ClosedCount() -> Int {
+  Task.all().where { t => t.status == Status::Closed }.count()
+}
 
-derive ClosedBanner -> String
-  "Closed=#{ClosedCount}"
-end
+derive ClosedBanner() -> String {
+  "Closed=#{ClosedCount()}"
+}
 
-derive MyNotesCount -> Int
-  SecretNote.all.count
-end
+query MyNotesCount() -> Int {
+  SecretNote.all().count()
+}
 
-derive NotBobAndActive
-  Task.all
-    .where do |t| !(t.archived || t.assignee == Some("bob")) end
-    .order do |t| t.title end
-end
+query NotBobAndActive() {
+  Task.all()
+    .where { t => !(t.archived || t.assignee == Some("bob")) }
+    .order { t => t.title }
+}
 
-derive UnassignedTasks
-  Task.all
-    .where do |t| t.assignee == None end
-    .order do |t| t.title end
-end
+query UnassignedTasks() {
+  Task.all()
+    .where { t => t.assignee == None }
+    .order { t => t.title }
+}
 
-derive NotBobViaNeq
-  Task.all
-    .where do |t| t.assignee != Some("bob") end
-    .order do |t| t.title end
-end
+query NotBobViaNeq() {
+  Task.all()
+    .where { t => t.assignee != Some("bob") }
+    .order { t => t.title }
+}
 
-derive PagedTasks(skip: Int, take: Int)
-  Task.all
-    .order(desc: true) do |t| t.priority end
+query PagedTasks(skip: Int, take: Int) {
+  Task.all()
+    .order(desc: true) { t => t.priority }
     .offset(skip)
     .limit(take)
-end
+}
 
-query PageSlice(skip: Int, take: Int) -> [Task]
-  Task.all
-    .where do |t| !t.archived end
-    .order(desc: true) do |t| t.priority end
+query PageSlice(skip: Int, take: Int) -> [Task] {
+  Task.all()
+    .where { t => !t.archived }
+    .order(desc: true) { t => t.priority }
     .offset(skip)
     .limit(take)
-end
+}
 
-query SkipOnly(skip: Int) -> [Task]
-  Task.all
-    .order(desc: true) do |t| t.priority end
+query SkipOnly(skip: Int) -> [Task] {
+  Task.all()
+    .order(desc: true) { t => t.priority }
     .offset(skip)
-end
+}
 
-query ResidualPaged(skip: Int, take: Int) -> [Task]
-  Task.all
-    .where do |t| t.status == Status::Open && title_starts_a(t) end
-    .order do |t| t.title end
+query ResidualPaged(skip: Int, take: Int) -> [Task] {
+  Task.all()
+    .where { t => t.status == Status::Open && title_starts_a?(t) }
+    .order { t => t.title }
     .offset(skip)
     .limit(take)
-end
+}
 
-query CountByAssignee(who: Option<String>) -> Int
-  Task.all
-    .where do |t| t.assignee == who end
-    .count
-end
+query CountByAssignee(who: Option<String>) -> Int {
+  Task.all()
+    .where { t => t.assignee == who }
+    .count()
+}
 
-mutation RenameTask(t: Task, title: String)
-  t.update(title: title)
-end
+mutation RenameTask(t: Task, title: String) {
+  t.update!(title: title)
+}
 
-mutation SetStatus(t: Task, status: Status)
-  t.update(status: status)
-end
+mutation SetStatus(t: Task, status: Status) {
+  t.update!(status: status)
+}
 
-server action RunQueries(skip: Int, take: Int) -> String
-  p1 = PageSlice(skip, take)
-  p2 = SkipOnly(skip)
-  p3 = ResidualPaged(0, 1)
-  c_none = CountByAssignee(None)
-  c_bob = CountByAssignee(Some("bob"))
-  c_open = Task.all.where do |t| t.status == Status::Open end.count
-  p1_t = p1.length > 0 ? p1[0].title : "empty"
-  p3_t = p3.length > 0 ? p3[0].title : "empty"
-  "p1=#{p1.length}:#{p1_t}|p2=#{p2.length}|p3=#{p3.length}:#{p3_t}|cn=#{c_none}|cb=#{c_bob}|co=#{c_open}"
-end
+server action RunQueries(skip: Int, take: Int) -> String {
+  p1 = PageSlice(skip: skip, take: take)
+  p2 = SkipOnly(skip: skip)
+  p3 = ResidualPaged(skip: 0, take: 1)
+  c_none = CountByAssignee(who: None)
+  c_bob = CountByAssignee(who: Some("bob"))
+  c_open = Task.all().where { t => t.status == Status::Open }.count()
+  p1_t = p1.length() > 0 ? p1[0].title : "empty"
+  p3_t = p3.length() > 0 ? p3[0].title : "empty"
+  "p1=#{p1.length()}:#{p1_t}|p2=#{p2.length()}|p3=#{p3.length()}:#{p3_t}|cn=#{c_none}|cb=#{c_bob}|co=#{c_open}"
+}
 
-policy RunQueries
-  allow Action::Call, for: Public
-end
+policy RunQueries {
+  allow [Action::Call] for Public
+}
 
-server action SignOut -> Unit
-  Session.revoke
-end
+server action SignOut() -> Unit {
+  Session.revoke!()
+}
 
-policy SignOut
-  allow Action::Call, for: Public
-end
+policy SignOut {
+  allow [Action::Call] for Public
+}
 
-seed Demo -> (u1: User, u2: User, t_open: Task, t_closed: Task)
-  u1 = ensure User(by: by_email, email: "alice@example.com")
-  u2 = ensure User(by: by_email, email: "bob@example.com")
-  t1 = ensure Task(by: id, id: Id.named("t1"), title: "Alpha", status: Status::Open, archived: false, assignee: None, priority: 30)
-  _t2 = ensure Task(by: id, id: Id.named("t2"), title: "Beta", status: Status::Open, archived: false, assignee: Some("bob"), priority: 20)
-  t3 = ensure Task(by: id, id: Id.named("t3"), title: "Gamma", status: Status::Closed, archived: false, assignee: Some("alice"), priority: 10)
-  _t4 = ensure Task(by: id, id: Id.named("t4"), title: "Apricot", status: Status::Open, archived: true, assignee: None, priority: 40)
-  _n1 = ensure SecretNote(by: id, id: Id.named("n1"), owner: u1, text: "a1")
-  _n2 = ensure SecretNote(by: id, id: Id.named("n2"), owner: u1, text: "a2")
-  _n3 = ensure SecretNote(by: id, id: Id.named("n3"), owner: u2, text: "b1")
+seed Demo() -> (u1: User, u2: User, t_open: Task, t_closed: Task) {
+  u1 = ensure User by [email] (email: "alice@example.com")
+  u2 = ensure User by [email] (email: "bob@example.com")
+  t1 = ensure Task by [id] (id: Id.named("t1"), title: "Alpha", status: Status::Open, archived: false, assignee: None, priority: 30)
+  _t2 = ensure Task by [id] (id: Id.named("t2"), title: "Beta", status: Status::Open, archived: false, assignee: Some("bob"), priority: 20)
+  t3 = ensure Task by [id] (id: Id.named("t3"), title: "Gamma", status: Status::Closed, archived: false, assignee: Some("alice"), priority: 10)
+  _t4 = ensure Task by [id] (id: Id.named("t4"), title: "Apricot", status: Status::Open, archived: true, assignee: None, priority: 40)
+  _n1 = ensure SecretNote by [id] (id: Id.named("n1"), owner: u1, text: "a1")
+  _n2 = ensure SecretNote by [id] (id: Id.named("n2"), owner: u1, text: "a2")
+  _n3 = ensure SecretNote by [id] (id: Id.named("n3"), owner: u2, text: "b1")
   (u1: u1, u2: u2, t_open: t1, t_closed: t3)
-end
+}
 
-route "/counts" -> CountsPage
-  loading
+route "/counts" to CountsPage {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-route "/all" -> AllTasksPage
-  loading
+route "/all" to AllTasksPage {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-route "/nulls" -> NullsPage
-  loading
+route "/nulls" to NullsPage {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-view CountsPage
-  Main(Layout::Column) do
-    H1("#{ClosedBanner} Notes=#{MyNotesCount}")
-  end
-end
+view CountsPage {
+  Main(layout: Layout::Column) {
+    H1("#{ClosedBanner()} Notes=#{MyNotesCount()}")
+  }
+}
 
-view AllTasksPage
-  tasks = AllTasks
-  Main(Layout::Column) do
-    H1("Open=#{OpenCount}")
-    tasks.each do |t|
+view AllTasksPage {
+  tasks = AllTasks()
+  Main(layout: Layout::Column) {
+    H1("Open=#{OpenCount()}")
+    tasks.each { t =>
       P(t.title)
-    end
-  end
-end
+    }
+  }
+}
 
-view NullsPage
-  a = NotBobAndActive
-  u = UnassignedTasks
-  n = NotBobViaNeq
-  pg = PagedTasks(1, 2)
-  Main(Layout::Column) do
-    P("not_bob_active=#{a.length}|unassigned=#{u.length}|neq_bob=#{n.length}|paged=#{pg.length}")
-    pg.each do |t|
+view NullsPage {
+  a = NotBobAndActive()
+  u = UnassignedTasks()
+  n = NotBobViaNeq()
+  pg = PagedTasks(skip: 1, take: 2)
+  Main(layout: Layout::Column) {
+    P("not_bob_active=#{a.length()}|unassigned=#{u.length()}|neq_bob=#{n.length()}|paged=#{pg.length()}")
+    pg.each { t =>
       P("pg:#{t.title}")
-    end
-  end
-end
+    }
+  }
+}
 "##,
     )
     .unwrap();
@@ -3815,173 +3804,173 @@ fn v06_slice3_map_group_by_sort_by_and_fk_id() {
     std::fs::write(
         &app_path,
         r##"
-enum Priority
+enum Priority {
   Low
   High
-end
+}
 
-synced entity User
+synced entity User {
   name: String
   server secret_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-synced entity Parent
+synced entity Parent {
   title: String
-end
+}
 
-policy Parent
-  allow Action::Read, for: Public
-end
+policy Parent {
+  allow [Action::Read, Action::Update] for Public
+}
 
-synced entity Child
-  parent: Parent
+synced entity Child {
+  parent: Id<Parent>
   label: String
   rank: Option<Int> = None
-end
+}
 
-policy Child
-  allow Action::Read, Action::Update, for: Public
-end
+policy Child {
+  allow [Action::Read, Action::Update] for Public
+}
 
-client resource UiState
+client resource UiState {
   desc: Bool = false
   action_summary: String = ""
-end
+}
 
-EMPTY_COUNTS: Map<String, Int> = Map.empty
+EMPTY_COUNTS: Map<String, Int> = Map.empty()
 
-def test_cow_and_eq -> String
-  m1: Map<String, Int> = Map.empty
-  m1.set("b", 2)
-  m1.set("a", 1)
-  m2 = m1
-  m2.set("c", 3)
-  m1.set("d", 4)
-  m3 = EMPTY_COUNTS
-  m3.set("z", 9)
+function test_cow_and_eq() -> String {
+  m1: Map<String, Int> <- Map.empty()
+  m1.set!("b", 2)
+  m1.set!("a", 1)
+  m2 <- m1
+  m2.set!("c", 3)
+  m1.set!("d", 4)
+  m3 <- EMPTY_COUNTS
+  m3.set!("z", 9)
 
   # Order-independent equality
-  ma: Map<Int, Bool> = Map.empty
-  ma.set(10, true)
-  ma.set(2, false)
-  mb: Map<Int, Bool> = Map.empty
-  mb.set(2, false)
-  mb.set(10, true)
+  ma: Map<Int, Bool> <- Map.empty()
+  ma.set!(10, true)
+  ma.set!(2, false)
+  mb: Map<Int, Bool> <- Map.empty()
+  mb.set!(2, false)
+  mb.set!(10, true)
   eq_ok = ma == mb
-  int_keys = ma.keys
-  ma.remove(10)
+  int_keys = ma.keys()
+  ma.remove!(10)
   has10 = ma.has?(10)
 
   # Bool key sorting (false < true)
-  bm: Map<Bool, String> = Map.empty
-  bm.set(true, "T")
-  bm.set(false, "F")
-  bvals = bm.values
+  bm: Map<Bool, String> <- Map.empty()
+  bm.set!(true, "T")
+  bm.set!(false, "F")
+  bvals = bm.values()
 
   # Enum key sorting
-  em: Map<Priority, Int> = Map.empty
-  em.set(Priority::Low, 1)
-  em.set(Priority::High, 2)
-  ekeys = em.keys
+  em: Map<Priority, Int> <- Map.empty()
+  em.set!(Priority::Low, 1)
+  em.set!(Priority::High, 2)
+  ekeys = em.keys()
 
-  "m1=#{m1.length}|m2=#{m2.length}|m3=#{m3.length}|const=#{EMPTY_COUNTS.length}|eq=#{eq_ok}|ik=#{int_keys[0]},#{int_keys[1]}|has10=#{has10}|bv=#{bvals[0]},#{bvals[1]}|ek=#{ekeys[0]},#{ekeys[1]}"
-end
+  "m1=#{m1.length()}|m2=#{m2.length()}|m3=#{m3.length()}|const=#{EMPTY_COUNTS.length()}|eq=#{eq_ok}|ik=#{int_keys[0]},#{int_keys[1]}|has10=#{has10}|bv=#{bvals[0]},#{bvals[1]}|ek=#{ekeys[0]},#{ekeys[1]}"
+}
 
-derive AllParents
-  Parent.all.order do |p| p.title end
-end
+query AllParents() {
+  Parent.all().order { p => p.title }
+}
 
-derive AllChildren
-  Child.all.order do |c| c.label end
-end
+query AllChildren() {
+  Child.all().order { c => c.label }
+}
 
-derive ChildrenByParent -> Map<Id<Parent>, [Child]>
-  AllChildren.group_by do |c| c.parent.id end
-end
+derive ChildrenByParent() -> Map<Id<Parent>, [Child]> {
+  AllChildren().group_by { c => c.parent }
+}
 
-derive SortedChildren -> [Child]
-  AllChildren.sort_by(desc: UiState.desc, nulls: Nulls::Last) do |c| c.rank end
-end
+derive SortedChildren() -> [Child] {
+  AllChildren().sort_by(desc: UiState.desc, nulls: Nulls::Last) { c => c.rank }
+}
 
-server action InspectAndReturnMap(counts: Map<String, Int>) -> (users: Map<String, User>, total: Int)
-  total = 0
-  counts.entries.each do |e|
-    total += e.value
-  end
-  users_map: Map<String, User> = Map.empty
-  User.all.each do |u|
-    users_map.set(u.name, u)
-  end
+server action InspectAndReturnMap(counts: Map<String, Int>) -> (users: Map<String, User>, total: Int) {
+  total <- 0
+  counts.entries().each { e =>
+    total <- total + e.value
+  }
+  users_map: Map<String, User> <- Map.empty()
+  User.all().each { u =>
+    users_map.set!(u.name, u)
+  }
   (users: users_map, total: total)
-end
+}
 
-policy InspectAndReturnMap
-  allow Action::Call, for: Public
-end
+policy InspectAndReturnMap {
+  allow [Action::Call] for Public
+}
 
-mutation ApplyMapArg(m: Map<String, Int>) -> Int
-  m.length
-end
+mutation ApplyMapArg(p: Parent, m: Map<String, Int>) {
+  p.update!(title: "len=#{m.length()}")
+}
 
-seed Demo -> (p1: Parent, p2: Parent, counts: Map<String, Int>)
-  _u = ensure User(by: id, id: Id.named("u1"), name: "Alice", secret_hash: "TOP_SECRET_HASH")
-  p1 = ensure Parent(by: id, id: Id.named("p1"), title: "BoardA")
-  p2 = ensure Parent(by: id, id: Id.named("p2"), title: "BoardB")
-  _c1 = ensure Child(by: id, id: Id.named("c1"), parent: p1, label: "A-first", rank: Some(2))
-  _c2 = ensure Child(by: id, id: Id.named("c2"), parent: p1, label: "B-tie", rank: Some(1))
-  _c3 = ensure Child(by: id, id: Id.named("c3"), parent: p1, label: "C-tie", rank: Some(1))
-  _c4 = ensure Child(by: id, id: Id.named("c4"), parent: p2, label: "D-null", rank: None)
-  cm: Map<String, Int> = Map.empty
-  cm.set("x", 1)
+seed Demo() -> (p1: Parent, p2: Parent, counts: Map<String, Int>) {
+  _u = ensure User by [id] (id: Id.named("u1"), name: "Alice", secret_hash: "TOP_SECRET_HASH")
+  p1 = ensure Parent by [id] (id: Id.named("p1"), title: "BoardA")
+  p2 = ensure Parent by [id] (id: Id.named("p2"), title: "BoardB")
+  _c1 = ensure Child by [id] (id: Id.named("c1"), parent: p1, label: "A-first", rank: Some(2))
+  _c2 = ensure Child by [id] (id: Id.named("c2"), parent: p1, label: "B-tie", rank: Some(1))
+  _c3 = ensure Child by [id] (id: Id.named("c3"), parent: p1, label: "C-tie", rank: Some(1))
+  _c4 = ensure Child by [id] (id: Id.named("c4"), parent: p2, label: "D-null", rank: None)
+  cm: Map<String, Int> <- Map.empty()
+  cm.set!("x", 1)
   (p1: p1, p2: p2, counts: cm)
-end
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("...")
-  end
-end
+  }
+}
 
-view Home
-  parents = AllParents
-  grouped = ChildrenByParent
-  sorted = SortedChildren
-  Main(Layout::Column) do
-    P("cow=#{test_cow_and_eq}")
-    parents.each do |p|
-      kids = case grouped.get(p.id)
-      when Some(ks) then ks
-      when None then []
-      end
-      P("grp:#{p.title}=#{kids.length}")
-    end
-    sorted.each do |c|
+view Home {
+  parents = AllParents()
+  grouped = ChildrenByParent()
+  sorted = SortedChildren()
+  Main(layout: Layout::Column) {
+    P("cow=#{test_cow_and_eq()}")
+    parents.each { p =>
+      kids = match grouped.get(p.id) {
+        Some(ks) { ks }
+        None { [] }
+      }
+      P("grp:#{p.title}=#{kids.length()}")
+    }
+    sorted.each { c =>
       P("sort:#{c.label}")
-    end
-    Button("ToggleDesc", on_click: do
-      UiState.desc = !UiState.desc
-    end)
-    Button("CallMapAction", on_click: do
-      req: Map<String, Int> = Map.empty
-      req.set("b", 10)
-      req.set("a", 5)
+    }
+    Button("ToggleDesc", on_click: {
+      UiState.desc <- !UiState.desc
+    })
+    Button("CallMapAction", on_click: {
+      req: Map<String, Int> <- Map.empty()
+      req.set!("b", 10)
+      req.set!("a", 5)
       res = call InspectAndReturnMap(counts: req)
-      alice_name = case res.users.get("Alice")
-      when Some(u) then u.name
-      when None then "missing"
-      end
-      UiState.action_summary = "total=#{res.total}|alice=#{alice_name}|keys=#{res.users.length}"
-    end)
+      alice_name = match res.users.get("Alice") {
+        Some(u) { u.name }
+        None { "missing" }
+      }
+      UiState.action_summary <- "total=#{res.total}|alice=#{alice_name}|keys=#{res.users.length()}"
+    })
     P("act=#{UiState.action_summary}")
-  end
-end
+  }
+}
 "##,
     )
     .unwrap();
@@ -4119,10 +4108,10 @@ const mutRes = app.executeMutation(host, null, {{
   schema_version: app.schemaVersion,
   path: null,
   mutation: "ApplyMapArg",
-  args: {{ m: [["k1", 10], ["k2", 20]] }},
+  args: {{ p: seedRes.result.p1, m: [["k1", 10], ["k2", 20]] }},
 }});
 assert.equal(mutRes.httpStatus, 200);
-assert.equal(mutRes.body.result, 2);
+assert.equal(host.db.prepare("SELECT title FROM parent WHERE id = ?").get(seedRes.result.p1).title, "len=2");
 
 // Mutation rejects duplicate wire Map keys!
 const mutBad = app.executeMutation(host, null, {{
@@ -4131,7 +4120,7 @@ const mutBad = app.executeMutation(host, null, {{
   schema_version: app.schemaVersion,
   path: null,
   mutation: "ApplyMapArg",
-  args: {{ m: [["k1", 10], ["k1", 20]] }},
+  args: {{ p: seedRes.result.p1, m: [["k1", 10], ["k1", 20]] }},
 }});
 assert.equal(mutBad.httpStatus, 400);
 
@@ -4192,40 +4181,40 @@ ZERO_LOOP_1 = Regex.compile("(a*)*")
 ZERO_LOOP_2 = Regex.compile("(\\b)*")
 EMOJI_RE = Regex.compile("🚀(\\w+)")
 
-synced entity Item
+synced entity Item {
   title: String
   score: Int
-end
+}
 
-policy Item
-  allow Action::Read, Action::Insert, for: Public
-end
+policy Item {
+  allow [Action::Read, Action::Insert] for Public
+}
 
-client resource UiState
+client resource UiState {
   fallback_hits: Int = 0
   last_unwrap: String = ""
-end
+}
 
-derive AllItems
-  Item.all.order do |i| i.score end
-end
+query AllItems() {
+  Item.all().order { i => i.score }
+}
 
-server action RecordFallback -> String
-  spawn Item(id: Id.new, title: "fallback-hit", score: 99)
+server action RecordFallback() -> String {
+  spawn Item(id: Id.new(), title: "fallback-hit", score: 99)
   "from-server"
-end
+}
 
-policy RecordFallback
-  allow Action::Call, for: Public
-end
+policy RecordFallback {
+  allow [Action::Call] for Public
+}
 
-client def run_unwrap_check(use_some: Bool)
+client function run_unwrap_check!(use_some: Bool) {
   opt: Option<String> = use_some ? Some("fast") : None
-  val = opt.unwrap_or(call RecordFallback)
-  UiState.last_unwrap = val
-end
+  val = opt.unwrap_or(call RecordFallback())
+  UiState.last_unwrap <- val
+}
 
-def check_stdlib -> String
+function check_stdlib() -> String {
   # 1. String methods including non-BMP Unicode scalars
   s_emoji = "a🚀b🚀c"
   idx_b = s_emoji.index_of("b").unwrap_or(-1)
@@ -4239,107 +4228,108 @@ def check_stdlib -> String
   rep_lit = "aaa".replace("aa", "$1$&")
   rep_empty_empty = "".replace("", "x")
   rep_emoji_empty = "a🚀".replace("", "-")
-  up = "ab🚀cd".to_upper
-  has_sub = s_emoji.contains("🚀b") && s_emoji.contains("") && !s_emoji.contains("z")
-  sw_ew = s_emoji.starts_with("a🚀") && s_emoji.ends_with("🚀c")
+  up = "ab🚀cd".to_upper()
+  has_sub = s_emoji.contains?("🚀b") && s_emoji.contains?("") && !s_emoji.contains?("z")
+  sw_ew = s_emoji.starts_with?("a🚀") && s_emoji.ends_with?("🚀c")
 
   # 2. Strict BigInt parse_int and finite parse_float
-  pi_max = "9007199254740991".parse_int.unwrap_or(-1)
-  pi_over = "9007199254740992".parse_int.unwrap_or(-1)
-  pi_min = "-9007199254740991".parse_int.unwrap_or(0)
-  pi_under = "-9007199254740992".parse_int.unwrap_or(0)
-  pi_neg0 = "-0".parse_int.unwrap_or(99)
-  pi_bad = "+1".parse_int == None && " 1".parse_int == None && "".parse_int == None
-  pf_neg0 = "-0.0".parse_float.unwrap_or(1.0).to_s
-  pf_dot = ".5".parse_float.unwrap_or(0.0)
-  pf_bad = "1e309".parse_float == None && "NaN".parse_float == None && "Infinity".parse_float == None && " 1.0".parse_float == None && "1.".parse_float == None
+  pi_max = "9007199254740991".parse_int().unwrap_or(-1)
+  pi_over = "9007199254740992".parse_int().unwrap_or(-1)
+  pi_min = "-9007199254740991".parse_int().unwrap_or(0)
+  pi_under = "-9007199254740992".parse_int().unwrap_or(0)
+  pi_neg0 = "-0".parse_int().unwrap_or(99)
+  pi_bad = "+1".parse_int() == None && " 1".parse_int() == None && "".parse_int() == None
+  pf_neg0 = "-0.0".parse_float().unwrap_or(1.0).to_s()
+  pf_dot = ".5".parse_float().unwrap_or(0.0)
+  pf_bad = "1e309".parse_float() == None && "NaN".parse_float() == None && "Infinity".parse_float() == None && " 1.0".parse_float() == None && "1.".parse_float() == None
 
   # 3. [T] methods, short-circuit, and expected-type inference
   nums = [1, 2, 3, 4]
   empty_nums: [Int] = []
-  f1 = nums.first.unwrap_or(-1)
-  l1 = nums.last.unwrap_or(-1)
-  f0 = empty_nums.first.unwrap_or(-1)
-  l0 = empty_nums.last.unwrap_or(-1)
-  has_pair = [[1, 2], [3, 4]].contains([3, 4]) && ![[1, 2]].contains([3, 4])
+  f1 = nums.first().unwrap_or(-1)
+  l1 = nums.last().unwrap_or(-1)
+  f0 = empty_nums.first().unwrap_or(-1)
+  l0 = empty_nums.last().unwrap_or(-1)
+  has_pair = [[1, 2], [3, 4]].contains?([3, 4]) && ![[1, 2]].contains?([3, 4])
   # Short-circuit: dividing by zero on second element must NOT execute!
-  sc_any = [1, 0].any? do |x| x == 1 || (10 / x) == 1 end
-  sc_all = [0, 0].all? do |x| x != 0 && (10 / x) == 1 end
-  vac_all = empty_nums.all? do |x| x > 100 end
-  joined = nums.filter do |x| x % 2 == 0 end.map do |x| x.to_s end.join("-")
+  sc_any = [1, 0].any? { x => x == 1 || (10 / x) == 1 }
+  sc_all = [0, 0].all? { x => x != 0 && (10 / x) == 1 }
+  vac_all = empty_nums.all? { x => x > 100 }
+  joined = nums.filter { x => x % 2 == 0 }.map { x => x.to_s() }.join("-")
 
   # 4. Int / Float abs, min, max & lazy Option.unwrap_or
-  math_ok = (-7).abs == 7 && 3.min(8) == 3 && 3.max(8) == 8 && (-2.5).abs == 2.5 && (1.5).min(2.5) == 1.5 && (1.5).max(2.5) == 2.5
+  math_ok = (-7).abs() == 7 && 3.min(8) == 3 && 3.max(8) == 8 && (-2.5).abs() == 2.5 && (1.5).min(2.5) == 1.5 && (1.5).max(2.5) == 2.5
   lazy_ok = Some(42).unwrap_or(1 / 0) == 42
   opt_list: Option<[Int]> = None
   inf_list = opt_list.unwrap_or([])
   opt_map: Option<Map<String, Int>> = None
-  inf_map = opt_map.unwrap_or(Map.empty)
+  inf_map = opt_map.unwrap_or(Map.empty())
 
   # 5. PikeVM Regex & RegexMatch
-  price_str = case PRICE_RE.find("Cost: $19.95!")
-  when Some(m) then "#{m.text}@#{m.start}..#{m.end}:#{m.group(1).unwrap_or("none")}"
-  when None then "none"
-  end
+  price_str = match PRICE_RE.find("Cost: $19.95!") {
+    Some(m) { "#{m.text}@#{m.start}..#{m.end}:#{m.group(1).unwrap_or("none")}" }
+    None { "none" }
+  }
   kw_ok = KW_RE.match?("A CLASSIC item") && !KW_RE.match?("classical")
-  neg_ci = NEG_ALPHA_CI.find_all("aB1zY2").map do |m| m.text end.join(",")
-  star_a = STAR_A_RE.find_all("a").map do |m| "#{m.text}@#{m.start}..#{m.end}" end.join("|")
-  anc_a = ANCHOR_A_RE.find_all("aa").map do |m| "#{m.text}@#{m.start}..#{m.end}" end.join("|")
-  greedy_g = case GREEDY_RE.find("aaa")
-  when Some(m) then m.group(1).unwrap_or("")
-  when None then ""
-  end
-  lazy_g = case LAZY_RE.find("aaa")
-  when Some(m) then m.group(1).unwrap_or("")
-  when None then ""
-  end
-  opt_g_ok = case OPT_GROUP_RE.find("a")
-  when Some(m) then m.group(1) == Some("a") && m.group(2) == None && m.group(0) == None && m.group(5) == None
-  when None then false
-  end
+  neg_ci = NEG_ALPHA_CI.find_all("aB1zY2").map { m => m.text }.join(",")
+  star_a = STAR_A_RE.find_all("a").map { m => "#{m.text}@#{m.start}..#{m.end}" }.join("|")
+  anc_a = ANCHOR_A_RE.find_all("aa").map { m => "#{m.text}@#{m.start}..#{m.end}" }.join("|")
+  greedy_g = match GREEDY_RE.find("aaa") {
+    Some(m) { m.group(1).unwrap_or("") }
+    None { "" }
+  }
+  lazy_g = match LAZY_RE.find("aaa") {
+    Some(m) { m.group(1).unwrap_or("") }
+    None { "" }
+  }
+  opt_g_ok = match OPT_GROUP_RE.find("a") {
+    Some(m) { m.group(1) == Some("a") && m.group(2) == None && m.group(0) == None && m.group(5) == None }
+    None { false }
+  }
   m_eq = PRICE_RE.find("$5") == PRICE_RE.find("$5") && PRICE_RE.find("$5") != PRICE_RE.find("$6")
-  emoji_m = case EMOJI_RE.find("hi🚀ok!")
-  when Some(m)
-    sliced = "hi🚀ok!".slice(m.start, m.end)
-    "#{m.text}|#{m.start}..#{m.end}|#{sliced == m.text}|#{m.group(1).unwrap_or("")}"
-  when None then "none"
-  end
+  emoji_m = match EMOJI_RE.find("hi🚀ok!") {
+    Some(m) {
+      sliced = "hi🚀ok!".slice(m.start, m.end)
+      "#{m.text}|#{m.start}..#{m.end}|#{sliced == m.text}|#{m.group(1).unwrap_or("")}"
+    }
+    None { "none" }
+  }
   re_rep = PRICE_RE.replace("a $1 and $2.50", "$1$&")
   # Pathological linear-time & zero-width loop safety
   a30 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"
   a25 = "aaaaaaaaaaaaaaaaaaaaaaaaa"
   patho_ok = !PATHO_1_RE.match?(a30) && PATHO_2_RE.match?(a25) && ZERO_LOOP_1.match?("aa") && ZERO_LOOP_2.match?("hi")
 
-  "idx=#{idx_b},#{idx_rocket},#{idx_empty},#{idx_miss};split=#{split_chars.join("|")}/#{split_empty_chars.length}/#{split_empty_comma.length}/#{split_trailing.length};rep=#{rep_lit}/#{rep_empty_empty}/#{rep_emoji_empty};up=#{up};sub=#{has_sub}/#{sw_ew};pi=#{pi_max}/#{pi_over}/#{pi_min}/#{pi_under}/#{pi_neg0}/#{pi_bad};pf=#{pf_neg0}/#{pf_dot}/#{pf_bad};list=#{f1},#{l1},#{f0},#{l0}/#{has_pair}/#{sc_any}/#{!sc_all}/#{vac_all}/#{joined};math=#{math_ok}/#{lazy_ok}/#{inf_list.length}/#{inf_map.length};re=#{price_str};kw=#{kw_ok};neg=#{neg_ci};star=#{star_a};anc=#{anc_a};gl=#{greedy_g}/#{lazy_g}/#{opt_g_ok}/#{m_eq};em=#{emoji_m};rrep=#{re_rep};patho=#{patho_ok}"
-end
+  "idx=#{idx_b},#{idx_rocket},#{idx_empty},#{idx_miss};split=#{split_chars.join("|")}/#{split_empty_chars.length()}/#{split_empty_comma.length()}/#{split_trailing.length()};rep=#{rep_lit}/#{rep_empty_empty}/#{rep_emoji_empty};up=#{up};sub=#{has_sub}/#{sw_ew};pi=#{pi_max}/#{pi_over}/#{pi_min}/#{pi_under}/#{pi_neg0}/#{pi_bad};pf=#{pf_neg0}/#{pf_dot}/#{pf_bad};list=#{f1},#{l1},#{f0},#{l0}/#{has_pair}/#{sc_any}/#{!sc_all}/#{vac_all}/#{joined};math=#{math_ok}/#{lazy_ok}/#{inf_list.length()}/#{inf_map.length()};re=#{price_str};kw=#{kw_ok};neg=#{neg_ci};star=#{star_a};anc=#{anc_a};gl=#{greedy_g}/#{lazy_g}/#{opt_g_ok}/#{m_eq};em=#{emoji_m};rrep=#{re_rep};patho=#{patho_ok}"
+}
 
-seed Demo
+seed Demo() {
   spawn Item(id: Id.named("i1"), title: "Alpha", score: 10)
   spawn Item(id: Id.named("i2"), title: "Beta", score: 20)
-end
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
+  }
+}
 
-view Home
-  first_title = case AllItems.first
-  when Some(it) then it.title
-  when None then "empty"
-  end
-  has_high = AllItems.any? do |it| it.score >= 20 end
-  Main do
-    P("summary:#{check_stdlib}")
-    P("view:first=#{first_title};high=#{has_high};count=#{AllItems.length};unwrap=#{UiState.last_unwrap}")
-    Button("Fast", on_click: run_unwrap_check(true))
-    Button("Slow", on_click: run_unwrap_check(false))
-  end
-end
+view Home {
+  first_title = match AllItems().first() {
+    Some(it) { it.title }
+    None { "empty" }
+  }
+  has_high = AllItems().any? { it => it.score >= 20 }
+  Main {
+    P("summary:#{check_stdlib()}")
+    P("view:first=#{first_title};high=#{has_high};count=#{AllItems().length()};unwrap=#{UiState.last_unwrap}")
+    Button("Fast", on_click: { run_unwrap_check!(true) })
+    Button("Slow", on_click: { run_unwrap_check!(false) })
+  }
+}
 "##;
 
     let app_path = base.join("app.noon");
@@ -4413,7 +4403,7 @@ quit
     std::fs::write(split_a.join("re_a.noon"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
     std::fs::write(
         split_a.join("app.noon"),
-        "require \"re_z\"\nrequire \"re_a\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
+        "require \"re_z\"\nrequire \"re_a\"\nfunction test_re?(s: String) -> Bool {\n  RE_A.match?(s) || RE_Z.match?(s)\n}\n",
     )
     .unwrap();
 
@@ -4425,7 +4415,7 @@ quit
     std::fs::write(split_b.join("re_a.noon"), "RE_A = Regex.compile(\"a+\")\n").unwrap();
     std::fs::write(
         split_b.join("app.noon"),
-        "require \"re_a\"\nrequire \"re_z\"\ndef test_re(s: String) -> Bool\n  RE_A.match?(s) || RE_Z.match?(s)\nend\n",
+        "require \"re_a\"\nrequire \"re_z\"\nfunction test_re?(s: String) -> Bool {\n  RE_A.match?(s) || RE_Z.match?(s)\n}\n",
     )
     .unwrap();
 
@@ -4527,29 +4517,29 @@ fn v07_guard_project(base: &Path, tag: &str, ratio_ty: &str, fill: &str) -> Guar
     std::fs::create_dir_all(&mig).unwrap();
     let app_src = |extra: &str| {
         format!(
-            r#"synced entity Item
+            r#"synced entity Item {{
   a: Int
   b: Int
   x: Float
   y: Float
-{extra}end
+{extra}}}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {{
+  allow [Action::Read] for Public
+}}
 
-route "/" -> Home
-  loading
+route "/" to Home {{
+  when Route::Loading {{
     P("loading")
-  end
-  not_found
+  }}
+  when Route::NotFound {{
     P("not found")
-  end
-end
+  }}
+}}
 
-view Home
+view Home {{
   P("ok")
-end
+}}
 "#
         )
     };
@@ -4557,21 +4547,21 @@ end
     let app = dir.join("app.noon");
     std::fs::write(&app_v1, app_src("")).unwrap();
     std::fs::write(&app, app_src(&format!("  ratio: {ratio_ty}\n"))).unwrap();
-    let m1 = r#"migration 0001, name: "initial"
-  create_entity synced Item
+    let m1 = r#"migration 0001 "initial" {
+  create synced entity Item {
     a: Int
     b: Int
     x: Float
     y: Float
-  end
-end
+  }
+}
 "#;
     std::fs::write(mig_v1.join("0001_initial.noon"), m1).unwrap();
     std::fs::write(mig.join("0001_initial.noon"), m1).unwrap();
     std::fs::write(
         mig.join("0002_add_ratio.noon"),
         format!(
-            "migration 0002, name: \"add_ratio\"\n  add_column Item.ratio: {ratio_ty}, fill: |row| {fill}\nend\n"
+            "migration 0002 \"add_ratio\" {{\n  add_column Item.ratio: {ratio_ty} fill {{ row => {fill} }}\n}}\n"
         ),
     )
     .unwrap();
@@ -6160,31 +6150,35 @@ fn v07_migration_case_mapping() {
     }
     let app_src = |cols: &str, body: &str| {
         format!(
-            r#"synced entity Item
+            r#"synced entity Item {{
   name: String
-{cols}end
+{cols}}}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {{
+  allow [Action::Read] for Public
+}}
 
-route "/" -> Home
-  loading
+query AllItems() {{
+  Item.all()
+}}
+
+route "/" to Home {{
+  when Route::Loading {{
     P("loading")
-  end
-  not_found
+  }}
+  when Route::NotFound {{
     P("not found")
-  end
-end
+  }}
+}}
 
-view Home
-  Main do
-{body}  end
-end
+view Home {{
+  Main {{
+{body}  }}
+}}
 "#
         )
     };
-    // No program calls `.to_lower` or `.to_upper`, so any case table comes from the migrations.
+    // No program calls `.to_lower()` or `.to_upper()`, so any case table comes from the migrations.
     let app_v1 = base.join("app_v1.noon");
     let app = base.join("app.noon");
     let app_trim = base.join("app_trim.noon");
@@ -6198,39 +6192,39 @@ end
         &app,
         app_src(
             cols,
-            "    every Item do |i|\n      P(\"[#{i.lo}] [#{i.up}] [#{i.tr}] [#{i.nick}] #{i.tr.length}\")\n    end\n",
+            "    AllItems().each { i =>\n      P(\"[#{i.lo}] [#{i.up}] [#{i.tr}] [#{i.nick}] #{i.tr.length()}\")\n    }\n",
         ),
     )
     .unwrap();
     std::fs::write(&app_trim, app_src(cols, "    P(\"ok\")\n")).unwrap();
-    let m1 = r#"migration 0001, name: "initial"
-  create_entity synced Item
+    let m1 = r#"migration 0001 "initial" {
+  create synced entity Item {
     name: String
     nick: Option<String>
-  end
-end
+  }
+}
 "#;
     for d in [&mig_v1, &mig, &mig_trim] {
         std::fs::write(d.join("0001_initial.noon"), m1).unwrap();
     }
     let m2 = |lo: &str, up: &str, tr: &str, nick: &str| {
         format!(
-            "migration 0002, name: \"case\"\n  add_column Item.lo: String, fill: |row| {lo}\n  add_column Item.up: String, fill: |row| {up}\n  add_column Item.tr: String, fill: |row| {tr}\n  alter_column Item.nick: String, using: |r| case r.nick when Some(v) then {nick} when None then \"none\" end\nend\n"
+            "migration 0002 \"case\" {{\n  add_column Item.lo: String fill {{ row => {lo} }}\n  add_column Item.up: String fill {{ row => {up} }}\n  add_column Item.tr: String fill {{ row => {tr} }}\n  alter_column Item.nick: String using {{ r => match r.nick {{ Some(v) {{ {nick} }} None {{ \"none\" }} }} }}\n}}\n"
         )
     };
     std::fs::write(
         mig.join("0002_case.noon"),
         m2(
-            "row.name.to_lower",
-            "row.name.to_upper",
-            "row.name.trim",
-            "v.trim.to_lower",
+            "row.name.to_lower()",
+            "row.name.to_upper()",
+            "row.name.trim()",
+            "v.trim().to_lower()",
         ),
     )
     .unwrap();
     std::fs::write(
         mig_trim.join("0002_case.noon"),
-        m2("row.name", "row.name", "row.name.trim", "v.trim"),
+        m2("row.name", "row.name", "row.name.trim()", "v.trim()"),
     )
     .unwrap();
 
@@ -6472,74 +6466,74 @@ fn v07_modules_use_typed_equality() {
     let _ = std::fs::remove_dir_all(&bundle);
 }
 
-const OWNERSHIP_PROGRAM: &str = r#"def count_keys(m: Map<Int, Int>) -> Int
-  m.length
-end
+const OWNERSHIP_PROGRAM: &str = r#"function count_keys(m: Map<Int, Int>) -> Int {
+  m.length()
+}
 
-def build_map -> Int
-  m: Map<Int, Int> = Map.empty
-  i = 0
-  total = 0
-  while i < 1000
-    m.set(i, i * 2)
-    total += count_keys(m)
-    i += 1
-  end
+function build_map() -> Int {
+  m: Map<Int, Int> <- Map.empty()
+  i <- 0
+  total <- 0
+  while i < 1000 {
+    m.set!(i, i * 2)
+    total <- total + count_keys(m)
+    i <- i + 1
+  }
   total
-end
+}
 
-def alias_set -> String
-  m1: Map<String, Int> = Map.empty
-  m1.set("a", 1)
-  m2 = m1
-  m2.set("b", 2)
-  "m1=#{m1.length}|m2=#{m2.length}|a=#{m1.has?("b")}"
-end
+function alias_set() -> String {
+  m1: Map<String, Int> <- Map.empty()
+  m1.set!("a", 1)
+  m2 <- m1
+  m2.set!("b", 2)
+  "m1=#{m1.length()}|m2=#{m2.length()}|a=#{m1.has?("b")}"
+}
 
-def same_map(m: Map<String, Int>) -> Map<String, Int>
+function same_map(m: Map<String, Int>) -> Map<String, Int> {
   m
-end
+}
 
-def alias_through_def -> String
-  m1: Map<String, Int> = Map.empty
-  m1.set("a", 1)
-  m2 = same_map(m1)
-  m2.remove("a")
-  "m1=#{m1.length}|m2=#{m2.length}"
-end
+function alias_through_def() -> String {
+  m1: Map<String, Int> <- Map.empty()
+  m1.set!("a", 1)
+  m2 <- same_map(m1)
+  m2.remove!("a")
+  "m1=#{m1.length()}|m2=#{m2.length()}"
+}
 
-def list_alias -> String
+function list_alias() -> String {
   xs = [1, 2]
-  ys = xs
-  ys.push(3)
-  "xs=#{xs.length}|ys=#{ys.length}"
-end
+  ys <- xs
+  ys.push!(3)
+  "xs=#{xs.length()}|ys=#{ys.length()}"
+}
 
-def push_param(xs: [Int]) -> Int
-  ys = xs
-  ys.push(9)
-  ys.length
-end
+function push_param(xs: [Int]) -> Int {
+  ys <- xs
+  ys.push!(9)
+  ys.length()
+}
 
-def list_param -> String
+function list_param() -> String {
   xs = [1]
   n = push_param(xs)
-  "xs=#{xs.length}|n=#{n}"
-end
+  "xs=#{xs.length()}|n=#{n}"
+}
 
-def push_while_iterating -> String
-  xs = [1, 2]
-  xs.each do |x|
-    xs.push(x * 10)
-  end
-  "xs=#{xs.length}|last=#{xs[3]}"
-end
+function push_while_iterating() -> String {
+  xs <- [1, 2]
+  xs.each { x =>
+    xs.push!(x * 10)
+  }
+  "xs=#{xs.length()}|last=#{xs[3]}"
+}
 
-ALIAS = alias_set
-ALIAS_DEF = alias_through_def
-LIST_ALIAS = list_alias
-LIST_PARAM = list_param
-LIST_ITER = push_while_iterating
+ALIAS = alias_set()
+ALIAS_DEF = alias_through_def()
+LIST_ALIAS = list_alias()
+LIST_PARAM = list_param()
+LIST_ITER = push_while_iterating()
 "#;
 
 #[test]
@@ -6610,30 +6604,30 @@ assert.equal(s.fn_push_while_iterating(), "xs=4|last=20");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-const SORT_ELISION_PROGRAM: &str = r#"synced entity Item
+const SORT_ELISION_PROGRAM: &str = r#"synced entity Item {
   label: String
   rank: Int
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+}
 
-def keep(s: String) -> Bool
-  s.length > 2
-end
+function keep?(s: String) -> Bool {
+  s.length() > 2
+}
 
-derive Kept
-  Item.where do |i| keep(i.label) end.order do |i| i.rank end
-end
+query Kept() {
+  Item.all().where { i => keep?(i.label) }.order { i => i.rank }
+}
 
-derive KeptDesc
-  Item.where do |i| keep(i.label) end.order(desc: true) do |i| i.label end.limit(3)
-end
+query KeptDesc() {
+  Item.all().where { i => keep?(i.label) }.order(desc: true) { i => i.label }.limit(3)
+}
 
-derive KeptLength
-  Item.where do |i| keep(i.label) end.order do |i| i.label.length end
-end
+query KeptLength() {
+  Item.all().where { i => keep?(i.label) }.order { i => i.label.length() }
+}
 "#;
 
 /// The text of `function NAME(...) { ... }` in `module`.
@@ -6761,7 +6755,7 @@ fn v07_ssr_templates() {
     assert!(!stats.contains("escapeHtml"), "{stats}");
     assert!(
         stats.contains(
-            "\"<span class=\\\"n30 n19\\\">\" + (stats).scenes + \" scenes, \" + (stats).blocks + \" blocks</span>\""
+            "\"<span class=\\\"n26 n18\\\">\" + (stats).scenes + \" scenes, \" + (stats).blocks + \" blocks</span>\""
         ),
         "{stats}"
     );
@@ -6960,31 +6954,35 @@ host.sql.close();
     let _ = std::fs::remove_dir_all(&bundle);
 }
 
-const PREPARED_MIGRATIONS_PROGRAM: &str = r##"synced entity Note
+const PREPARED_MIGRATIONS_PROGRAM: &str = r##"synced entity Note {
   title: String
   tag: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-route "/" -> Home
-  loading
+query AllNotes() {
+  Note.all()
+}
+
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    every Note do |n|
+view Home {
+  Main {
+    AllNotes().each { n =>
       P("#{n.title} #{n.tag}")
-    end
-  end
-end
+    }
+  }
+}
 "##;
 
 #[test]
@@ -6997,12 +6995,12 @@ fn v07_prepared_after_intermediate_migration() {
     std::fs::write(&src, PREPARED_MIGRATIONS_PROGRAM).unwrap();
     std::fs::write(
         mig.join("0001_initial.noon"),
-        "migration 0001, name: \"initial\"\n  create_entity synced Note\n    title: String\n  end\nend\n",
+        "migration 0001 \"initial\" {\n  create synced entity Note {\n    title: String\n  }\n}\n",
     )
     .unwrap();
     std::fs::write(
         mig.join("0002_add_tag.noon"),
-        "migration 0002, name: \"add_tag\"\n  add_column Note.tag: String, fill: |row| \"new\"\nend\n",
+        "migration 0002 \"add_tag\" {\n  add_column Note.tag: String fill { row => \"new\" }\n}\n",
     )
     .unwrap();
     let bundle = dir.join("dist");
@@ -8028,7 +8026,7 @@ fn v08_migrate_create_writes_noon() {
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(
         base.join("app.noon"),
-        "synced entity Item\n  title: String\nend\n\npolicy Item\n  allow Action::Read, for: Public\nend\n",
+        "synced entity Item {\n  title: String\n}\n\npolicy Item {\n  allow [Action::Read] for Public\n}\n",
     )
     .unwrap();
 
@@ -8056,7 +8054,7 @@ fn v08_migrate_create_writes_noon() {
     assert_eq!(names, ["0001_initial.noon"]);
     let migration = std::fs::read_to_string(base.join("migrations/0001_initial.noon")).unwrap();
     assert!(
-        migration.starts_with("migration 0001, name: \"initial\"\n"),
+        migration.starts_with("migration 0001 \"initial\" {\n"),
         "unexpected migration text:\n{migration}"
     );
 
@@ -8271,59 +8269,59 @@ fn v08_option_entity_update_wire_and_policy() {
     let bundle = base.join("dist");
     std::fs::write(
         &app,
-        r##"synced entity User
+        r##"synced entity User {
   email: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-synced entity Task
+synced entity Task {
   title: String
-  owner: User
-  assignee: Option<User>
-end
+  owner: Id<User>
+  assignee: Option<Id<User>>
+}
 
-policy Task
-  allow Action::Read, Action::Insert, Action::Delete, for: Public
-  allow Action::Update, for: Public do |t|
+policy Task {
+  allow [Action::Read, Action::Insert, Action::Delete] for Public
+  allow [Action::Update] for Public { t =>
     t.assignee == None || t.assignee == Some(t.owner)
-  end
-end
+  }
+}
 
-derive AllTasks
-  Task.all
-end
+query AllTasks() {
+  Task.all()
+}
 
-mutation AssignTask(task: Task, user: User)
-  task.update(assignee: Some(user))
-end
+mutation AssignTask(task: Task, user: User) {
+  task.update!(assignee: Some(user))
+}
 
-seed Demo -> (alice: User, task: Task)
-  alice = ensure User(by: id, id: Id.named("u1"), email: "a@example.com", password_hash: "TOP_SECRET_HASH")
-  task = ensure Task(by: id, id: Id.named("t1"), title: "Ship", owner: alice, assignee: None)
+seed Demo() -> (alice: User, task: Task) {
+  alice = ensure User by [id] (id: Id.named("u1"), email: "a@example.com", password_hash: "TOP_SECRET_HASH")
+  task = ensure Task by [id] (id: Id.named("t1"), title: "Ship", owner: alice, assignee: None)
   (alice: alice, task: task)
-end
+}
 
-view TasksView
-  tasks = AllTasks
-  Main do
-    tasks.each do |t|
+view TasksView {
+  tasks = AllTasks()
+  Main {
+    tasks.each { t =>
       P("#{t.title}:#{t.assignee != None}")
-    end
-  end
-end
+    }
+  }
+}
 
-route "/tasks" -> TasksView
-  loading
+route "/tasks" to TasksView {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 "##,
     )
     .unwrap();
@@ -8396,70 +8394,70 @@ fn v08_http_security_and_runtime_hardening() {
     let bundle = base.join("dist");
     std::fs::write(
         &app,
-        r#"synced entity User
+        r#"synced entity User {
   email: String
   active: Bool
   server password_hash: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |v, u|
+policy User {
+  allow [Action::Read] for Viewer { v, u =>
     v.id == u.id
-  end
-end
+  }
+}
 
 auth User
 
-synced entity Log
+synced entity Log {
   note: String
-end
+}
 
-policy Log
-  allow Action::Read, Action::Insert, for: Public
-end
+policy Log {
+  allow [Action::Read, Action::Insert] for Public
+}
 
-server action SensitiveWrite(secret: String, note: String) -> Bool
+server action SensitiveWrite(secret: String, note: String) -> Bool {
   _h = Password.hash(secret)
-  spawn Log(id: Id.new, note: note)
+  spawn Log(id: Id.new(), note: note)
   true
-end
+}
 
-policy SensitiveWrite
-  allow Action::Call, for: Viewer do |v|
+policy SensitiveWrite {
+  allow [Action::Call] for Viewer { v =>
     v.active
-  end
-end
+  }
+}
 
-server action HashOnly(secret: String) -> Bool
+server action HashOnly(secret: String) -> Bool {
   _h = Password.hash(secret)
   true
-end
+}
 
-policy HashOnly
-  allow Action::Call, for: Public
-end
+policy HashOnly {
+  allow [Action::Call] for Public
+}
 
-seed Demo -> User
-  alice = ensure User(by: by_email, email: "alice@example.com", active: true, password_hash: "x")
+seed Demo() -> User {
+  alice = ensure User by [email] (email: "alice@example.com", active: true, password_hash: "x")
   alice
-end
+}
 
-view Home
-  Main do
+view Home {
+  Main {
     P("hello")
-  end
-end
+  }
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 "#,
     )
     .unwrap();
@@ -8704,46 +8702,46 @@ fn v08_client_password_dupkey_routes_simdom_and_scaling() {
     let bundle = base.join("dist");
     std::fs::write(
         &app,
-        r#"synced entity Item
+        r#"synced entity Item {
   title: String
   flag: Bool
   rank: Int
-end
+}
 
-policy Item
-  allow Action::Read, Action::Insert, Action::Update, for: Public
-end
+policy Item {
+  allow [Action::Read, Action::Insert, Action::Update] for Public
+}
 
-client resource FormState
+client resource FormState {
   pw: String = "initial_secret"
   items: [String] = ["dup", "dup", "uniq"]
-end
+}
 
-derive ByPrefix(p: String)
-  Item.all.where do |i| i.title == p end
-end
+query ByPrefix(p: String) {
+  Item.all().where { i => i.title == p }
+}
 
-view Page(a: String, b: String)
-  Main do
-    Input(label: "Password", kind: InputKind::Password, value: FormState.pw, on_input: do |v| FormState.pw = v end)
-    Button("Clear", on_click: do FormState.pw = "" end)
-    Button("Shrink", on_click: do FormState.items = ["dup"] end)
-    Section do
-      FormState.items.each(key: |x| x) do |x|
+view Page(a: String, b: String) {
+  Main {
+    Input(aria_label: "Password", kind: InputKind::Password, value: FormState.pw, on_input: { v => FormState.pw <- v })
+    Button("Clear", on_click: { FormState.pw <- "" })
+    Button("Shrink", on_click: { FormState.items <- ["dup"] })
+    Section {
+      FormState.items.each(key: { x => x }) { x =>
         P(x)
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}
 
-route "/:a/:b" -> Page(a: String, b: String)
-  loading
+route "/:a/:b" to Page(a: String, b: String) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 "#,
     )
     .unwrap();

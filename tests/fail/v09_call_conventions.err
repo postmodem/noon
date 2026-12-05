@@ -1,0 +1,119 @@
+error: named argument `a:` is not allowed on `inc`
+  --> tests/fail/v09_call_conventions.noon:71:12
+   |
+71 |   _a = inc(a: 1)
+   |            ^ pass arguments positionally to `inc`
+
+error: named argument `needle:` is not allowed on `String.contains?`
+  --> tests/fail/v09_call_conventions.noon:72:20
+   |
+72 |   _b = s.contains?(needle: "a")
+   |                    ^^^^^^ pass arguments positionally to `String.contains?`
+
+error: `Pair(...)` requires named field arguments
+  --> tests/fail/v09_call_conventions.noon:74:13
+   |
+74 |   _p = Pair(1)
+   |             ^ pass `a:` by name
+
+error: missing `()` on call to function `zero_val`
+  --> tests/fail/v09_call_conventions.noon:76:8
+   |
+76 |   _z = zero_val
+   |        ^^^^^^^^ add `()` to call `zero_val()`
+
+error: missing `()` on method call `.length`
+  --> tests/fail/v09_call_conventions.noon:77:10
+   |
+77 |   _l = s.length
+   |          ^^^^^^ add `()` to call `.length()`
+
+error: empty `()` is not allowed on unit variant `Tone::Info`
+  --> tests/fail/v09_call_conventions.noon:79:18
+   |
+79 |   _u = Tone::Info()
+   |                  ^^ write `Tone::Info` without `()`
+
+error: expression is not callable
+  --> tests/fail/v09_call_conventions.noon:80:8
+   |
+80 |   _c = MAX_ITEMS()
+   |        ^^^^^^^^^
+
+error: type `Note` has no method `body`
+  --> tests/fail/v09_call_conventions.noon:81:10
+   |
+81 |   _f = n.body()
+   |          ^^^^
+
+error: empty `()` is not allowed on zero-argument call `.each`
+  --> tests/fail/v09_call_conventions.noon:83:10
+   |
+83 |   xs.each() { _ => }
+   |          ^^ write `.each` without `()`
+
+error: `NotesByBody` requires named arguments
+  --> tests/fail/v09_call_conventions.noon:89:21
+   |
+89 |   _q1 = NotesByBody("hi")
+   |                     ^^^^ pass `body:` by name
+
+error: `NoteCount` requires named arguments
+  --> tests/fail/v09_call_conventions.noon:90:19
+   |
+90 |   _d1 = NoteCount("hi")
+   |                   ^^^^ pass `body:` by name
+
+error: missing `()` on call to `query AllNotes`
+  --> tests/fail/v09_call_conventions.noon:92:9
+   |
+92 |   _q0 = AllNotes
+   |         ^^^^^^^^ add `()` to call `AllNotes()`
+
+error: missing `()` on call to `derive TotalNotes`
+  --> tests/fail/v09_call_conventions.noon:93:9
+   |
+93 |   _d0 = TotalNotes
+   |         ^^^^^^^^^^ add `()` to call `TotalNotes()`
+
+error: empty `()` is not allowed on zero-parameter style `Card`
+  --> tests/fail/v09_call_conventions.noon:95:22
+   |
+95 |   P("hi", style: Card())
+   |                      ^^ remove `()` from zero-parameter style `Card`
+
+error: expected `PascalCase` tag name in `.has?(Tag)`
+  --> tests/fail/v09_call_conventions.noon:96:17
+   |
+96 |   _has = n.has?(Pinned())
+   |                 ^^^^^^^^
+
+error: empty `()` is not allowed on zero-argument call `EmptyView`
+  --> tests/fail/v09_call_conventions.noon:97:12
+   |
+97 |   EmptyView()
+   |            ^^ write `EmptyView` without `()`
+
+error: positional argument is not allowed on `Badge`
+  --> tests/fail/v09_call_conventions.noon:98:9
+   |
+98 |   Badge("hi")
+   |         ^^^^ pass `text:` by name
+
+error: `EditNote` requires named arguments
+   --> tests/fail/v09_call_conventions.noon:101:18
+    |
+101 |     run EditNote(n)
+    |                  ^ pass `n:` by name
+
+error: `Echo` requires named arguments
+   --> tests/fail/v09_call_conventions.noon:102:20
+    |
+102 |     _r = call Echo("x")
+    |                    ^^^ pass `text:` by name
+
+error: missing `()` on call to `Id.new`
+   --> tests/fail/v09_call_conventions.noon:104:21
+    |
+104 |     _id: Id<Note> = Id.new
+    |                     ^^^^^^ add `()` to call `Id.new()`

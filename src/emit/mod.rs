@@ -1083,7 +1083,7 @@ pub(crate) mod server_plan_tests {
         let src = dir.join("app.noon");
         std::fs::write(
             &src,
-            "synced entity Note\n  text: String\nend\n\npolicy Note\n  allow Action::Read, Action::Insert, Action::Update, for: Public\nend\n\nserver action Fill(n: Int) -> Int\n  i = 0\n  while i < n\n    spawn Note(id: Id.new, text: \"x\")\n    i += 1\n  end\n  i\nend\n\npolicy Fill\n  allow Action::Call, for: Public\nend\n\nserver action Touch -> Int\n  notes = Note.all\n  notes.each do |n|\n    n.update(text: \"y\")\n  end\n  notes.length\nend\n\npolicy Touch\n  allow Action::Call, for: Public\nend\n",
+            "synced entity Note {\n  text: String\n}\n\npolicy Note {\n  allow [Action::Read, Action::Insert, Action::Update] for Public\n}\n\nserver action Fill(n: Int) -> Int {\n  i <- 0\n  while i < n {\n    spawn Note(id: Id.new(), text: \"x\")\n    i <- i + 1\n  }\n  i\n}\n\npolicy Fill {\n  allow [Action::Call] for Public\n}\n\nserver action Touch() -> Int {\n  notes = Note.all()\n  notes.each { n =>\n    n.update!(text: \"y\")\n  }\n  notes.length()\n}\n\npolicy Touch {\n  allow [Action::Call] for Public\n}\n",
         )
         .unwrap();
         let mut sources = crate::source::SourceMap::new();

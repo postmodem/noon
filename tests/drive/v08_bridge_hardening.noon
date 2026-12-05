@@ -1,215 +1,213 @@
 MIN_LEVEL = 1
 
-synced entity User
+synced entity User {
   email: String
   level: Int
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
+policy User {
   # P4: `auth` user read policy referencing a `const` (binds in `emit_viewer`).
-  allow Action::Read, for: Viewer do |user, u|
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id && u.level >= MIN_LEVEL
-  end
-end
+  }
+}
 
 auth User
 
-scope Workspace
+scope Workspace {
   name: String
-end
+}
 
-synced entity Member
-  ws: Workspace
-  user: User
+synced entity Member {
+  ws: Id<Workspace>
+  user: Id<User>
   active: Bool
 
-  unique index by_ws_user(ws, user)
-  index by_user(user)
-end
+  unique index [ws, user]
+  index [user]
+}
 
-policy Member
-  allow Action::Read, for: Viewer do |user, m|
+policy Member {
+  allow [Action::Read] for Viewer { user, m =>
     m.user == user.id
-  end
-end
+  }
+}
 
-predicate is_member(user: Viewer, ws: Workspace) -> Bool
-  Member.all
-    .where do |m| m.ws == ws && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, ws: Id<Workspace>) {
+  Member.all()
+    .where { m => m.ws == ws && m.user == user.id }
+    .any?()
+}
 
-policy Workspace
-  allow Action::Read, for: Viewer do |user, ws|
-    is_member(user, ws)
-  end
-  allow Action::Update, for: Viewer do |user, ws|
-    is_member(user, ws)
-  end
-end
+policy Workspace {
+  allow [Action::Read] for Viewer { user, ws =>
+    is_member?(user, ws.id)
+  }
+  allow [Action::Update] for Viewer { user, ws =>
+    is_member?(user, ws.id)
+  }
+}
 
-def visible_code(code: String) -> Bool
-  !code.starts_with("priv-")
-end
+function visible_code?(code: String) -> Bool {
+  !code.starts_with?("priv-")
+}
 
-def good_body(body: String) -> Bool
-  body.length > 0 && !body.starts_with("bad:")
-end
+function good_body?(body: String) -> Bool {
+  body.length() > 0 && !body.starts_with?("bad:")
+}
 
-predicate can_update_item(user: Viewer, code: String) -> Bool
-  Member.all
-    .where do |m| m.user == user.id && visible_code(code) end
-    .any?
-end
+predicate can_update_item?(user: Viewer, code: String) {
+  Member.all()
+    .where { m => m.user == user.id && visible_code?(code) }
+    .any?()
+}
 
-predicate can_write_note(user: Viewer, body: String) -> Bool
-  Member.all
-    .where do |m| m.user == user.id && m.active && good_body(body) end
-    .any?
-end
+predicate can_write_note?(user: Viewer, body: String) {
+  Member.all()
+    .where { m => m.user == user.id && m.active && good_body?(body) }
+    .any?()
+}
 
-synced entity Item, in: Workspace
+synced entity Item in Workspace {
   title: String
   code: String
   open: Bool
-end
+}
 
-policy Item
+policy Item {
   # P6: scoped entity with mixed own policy + join-eligible parent policy.
-  allow Action::Read, for: Viewer do |_user, it|
-    it.open && visible_code(it.code)
-  end
+  allow [Action::Read] for Viewer { _user, it =>
+    it.open && visible_code?(it.code)
+  }
   # P7: mixed policy whose predicate `.where` contains a residual call.
-  allow Action::Update, for: Viewer do |user, it|
-    it.open && can_update_item(user, it.code)
-  end
-end
+  allow [Action::Update] for Viewer { user, it =>
+    it.open && can_update_item?(user, it.code)
+  }
+}
 
-synced tag Starred, on: Item
+synced tag Starred on Item
 
-policy Starred
+policy Starred {
   # P5: SQL-lowerable tag read policy in Count slice.
-  allow Action::Read, for: Viewer do |user, it|
+  allow [Action::Read] for Viewer { user, it =>
     it.open && user.level >= MIN_LEVEL
-  end
-end
+  }
+}
 
-synced tag Flagged, on: Item
+synced tag Flagged on Item
 
-policy Flagged
+policy Flagged {
   # P5: residual tag read policy in Count slice.
-  allow Action::Read, for: Viewer do |_user, it|
-    visible_code(it.code) && it.title != "secret"
-  end
-end
+  allow [Action::Read] for Viewer { _user, it =>
+    visible_code?(it.code) && it.title != "secret"
+  }
+}
 
-synced component Note, on: Item
+synced component Note on Item {
   body: String
-end
+}
 
-policy Note
+policy Note {
   # P5: residual component policy in Count slice.
-  allow Action::Read, for: Viewer do |_user, n|
-    good_body(n.body)
-  end
+  allow [Action::Read] for Viewer { _user, n =>
+    good_body?(n.body)
+  }
   # H5 + P7: component write policy lowered row-by-row (general_js passes entity_id).
-  allow Action::Insert, Action::Update, for: Viewer do |user, n|
-    can_write_note(user, n.body)
-  end
-end
+  allow [Action::Insert, Action::Update] for Viewer { user, n =>
+    can_write_note?(user, n.body)
+  }
+}
 
-derive VisibleItems(ws: Workspace)
+query VisibleItems(ws: Workspace) {
   Item.in(ws)
-end
+}
 
-derive StarredCount(ws: Workspace)
-  Item.in(ws).where do |it| it.has?(Starred) end.count
-end
+query StarredCount(ws: Workspace) {
+  Item.in(ws).where { it => it.has?(Starred) }.count()
+}
 
-derive FlaggedCount(ws: Workspace)
-  Item.in(ws).where do |it| it.has?(Flagged) end.count
-end
+query FlaggedCount(ws: Workspace) {
+  Item.in(ws).where { it => it.has?(Flagged) }.count()
+}
 
-derive NotedCount(ws: Workspace)
-  Item.in(ws).where do |it| it.get(Note) != None end.count
-end
+query NotedCount(ws: Workspace) {
+  Item.in(ws).where { it => it.get(Note) != None }.count()
+}
 
-route "/w/:ws" -> Board(ws: Workspace)
-  loading
+route "/w/:ws" to Board(ws: Workspace) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-route "/counts/:ws" -> Counts(ws: Workspace)
-  loading
+route "/counts/:ws" to Counts(ws: Workspace) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Board(ws: Workspace)
-  items = VisibleItems(ws)
-  starred = StarredCount(ws)
-  flagged = FlaggedCount(ws)
-  noted = NotedCount(ws)
-  Main do
+view Board(ws: Workspace) {
+  items = VisibleItems(ws: ws)
+  starred = StarredCount(ws: ws)
+  flagged = FlaggedCount(ws: ws)
+  noted = NotedCount(ws: ws)
+  Main {
     P("starred=#{starred} flagged=#{flagged} noted=#{noted}")
-    items.each do |it|
+    items.each { it =>
       P(it.title)
-      if it.has?(Starred)
+      if it.has?(Starred) {
         P("star")
-      end
-      if it.has?(Flagged)
+      }
+      if it.has?(Flagged) {
         P("flag")
-      end
-      case it.get(Note)
-      when Some(n)
+      }
+      if Some(n) = it.get(Note) {
         P(n.body)
-      when None
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}
 
-view Counts(ws: Workspace)
-  starred = StarredCount(ws)
-  flagged = FlaggedCount(ws)
-  noted = NotedCount(ws)
-  Main do
+view Counts(ws: Workspace) {
+  starred = StarredCount(ws: ws)
+  flagged = FlaggedCount(ws: ws)
+  noted = NotedCount(ws: ws)
+  Main {
     P("counts starred=#{starred} flagged=#{flagged} noted=#{noted}")
-  end
-end
+  }
+}
 
-mutation RenameItem(item: Item, title: String)
-  item.update(title: title)
-end
+mutation RenameItem(item: Item, title: String) {
+  item.update!(title: title)
+}
 
-mutation SetNote(item: Item, body: String)
-  item.add(Note(body: body))
-end
+mutation SetNote(item: Item, body: String) {
+  item.add!(Note(body: body))
+}
 
-seed Demo -> (alice: User, low: User, ws: Workspace, a: Item, b: Item, c: Item)
-  alice = ensure User(by: by_email, email: "alice@example.com", level: 2)
-  low = ensure User(by: by_email, email: "low@example.com", level: 0)
-  ws = ensure Workspace(by: id, id: Id.named("ws"), name: "Main")
-  ensure Member(by: by_ws_user, ws: ws, user: alice, active: true)
-  ensure Member(by: by_ws_user, ws: ws, user: low, active: false)
-  a = ensure Item(by: id, id: Id.named("a"), scope: ws, title: "Alpha", code: "ok-1", open: true)
-  b = ensure Item(by: id, id: Id.named("b"), scope: ws, title: "secret", code: "ok-2", open: true)
-  c = ensure Item(by: id, id: Id.named("c"), scope: ws, title: "Hidden", code: "priv-3", open: true)
-  a.add(Starred)
-  a.add(Flagged)
-  a.add(Note(body: "hello"))
-  b.add(Starred)
-  b.add(Flagged)
-  b.add(Note(body: "bad:hide"))
-  c.add(Starred)
+seed Demo() -> (alice: User, low: User, ws: Workspace, a: Item, b: Item, c: Item) {
+  alice = ensure User by [email] (email: "alice@example.com", level: 2)
+  low = ensure User by [email] (email: "low@example.com", level: 0)
+  ws = ensure Workspace by [id] (id: Id.named("ws"), name: "Main")
+  ensure Member by [ws, user] (ws: ws.id, user: alice.id, active: true)
+  ensure Member by [ws, user] (ws: ws.id, user: low.id, active: false)
+  a = ensure Item by [id] (id: Id.named("a"), scope: ws.id, title: "Alpha", code: "ok-1", open: true)
+  b = ensure Item by [id] (id: Id.named("b"), scope: ws.id, title: "secret", code: "ok-2", open: true)
+  c = ensure Item by [id] (id: Id.named("c"), scope: ws.id, title: "Hidden", code: "priv-3", open: true)
+  a.add!(Starred)
+  a.add!(Flagged)
+  a.add!(Note(body: "hello"))
+  b.add!(Starred)
+  b.add!(Flagged)
+  b.add!(Note(body: "bad:hide"))
+  c.add!(Starred)
   (alice: alice, low: low, ws: ws, a: a, b: b, c: c)
-end
+}

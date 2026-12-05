@@ -1,34 +1,33 @@
-synced entity Item
+synced entity Item {
   title: String
-end
+}
 
-policy Item
-  allow Action::Read, Action::Insert, for: Public
-end
+policy Item {
+  allow [Action::Read, Action::Insert] for Public
+}
 
-derive AllItems
-  Item.all
-    .order do |i| i.id end
-end
+query AllItems() {
+  Item.all()
+    .order { i => i.id }
+}
 
-mutation AddItem(id: Id<Item>, title: String) -> String
+mutation AddItem(id: Id<Item>, title: String) {
   spawn Item(id: id, title: title)
-  "added #{title}"
-end
+}
 
-route "/items" -> ItemsView
-  loading
+route "/items" to ItemsView {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view ItemsView
-  Main do
-    AllItems.each do |item|
+view ItemsView {
+  Main {
+    AllItems().each { item =>
       P(item.title)
-    end
-  end
-end
+    }
+  }
+}

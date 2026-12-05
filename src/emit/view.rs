@@ -175,7 +175,9 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
             .collect();
         let nf = match cv.js.nir.not_found.get(&r_idx).cloned() {
             Some(t) => cv.range_js(&t, &t.nodes, 2),
-            None => "{ nodes: [], g: [], n: [] }".into(),
+            None => {
+                "{ nodes: [{ k: 0, h: \"<p>Not Found</p>\", m: [\"p\"] }], g: [], n: [] }".into()
+            }
         };
         out.push_str(&format!(
             "  {}: {{ params: [{}], nf: {nf} }},\n",
@@ -313,9 +315,11 @@ fn walk_stmts(stmts: &[Stmt], visit: &mut dyn FnMut(&Expr)) {
     for s in stmts {
         match s {
             Stmt::Decl(_) | Stmt::Break | Stmt::Next | Stmt::Trap(_) | Stmt::Return(None) => {}
-            Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-                walk_expr(e, visit)
-            }
+            Stmt::Let(_, e)
+            | Stmt::Assign(_, e)
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::ReturnCommit(e) => walk_expr(e, visit),
             Stmt::If(c, t, e) => {
                 walk_expr(c, visit);
                 walk_stmts(t, visit);
@@ -798,7 +802,9 @@ impl ClientViews<'_, '_> {
         let mut param = None;
         let body = match &h.expr.kind {
             AK::HandlerBlock { param: p, body } => {
-                if let Some(p) = p {
+                if let Some(p) = p
+                    && p.name != "_"
+                {
                     self.js.bind_var(&p.name, Ty::String);
                     param = Some(p.name.clone());
                 }

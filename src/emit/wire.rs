@@ -81,10 +81,14 @@ fn row_builder(slice: &RouteSlice) -> String {
         fields.push(format!("has_{t}: c[{j}][i]"));
         j += 1;
     }
+    let id_idx = slice.projected_columns.iter().position(|c| c == "id");
     for (cname, ccols) in &slice.joined_components {
         let has = j;
         j += 1;
         let mut obj = Vec::new();
+        if let Some(ii) = id_idx {
+            obj.push(format!("entity_id: c[{ii}][i]"));
+        }
         for c in ccols {
             obj.push(format!("{c}: c[{j}][i]"));
             j += 1;

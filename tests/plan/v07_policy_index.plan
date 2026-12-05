@@ -1,4 +1,4 @@
-schema_version: 850452494baecdea
+schema_version: ee07a6385126fbd3
 tables: 1 scopes, 2 entities, 0 components, 0 tags
 auth: User (noon_sessions)
 viewer wire: [id]
@@ -18,7 +18,7 @@ route / -> Home
        index: SCAN member + PRIMARY KEY (project.id)
        maintenance: keyed, policy point check; requery on write to Member
   index warnings: 1
-    - route / slice 1 Project: policy join on `Member` scans; add `index by_user(user)` to `Member`
+    - route / slice 1 Project: policy join on `Member` scans; add `index [user]` to `Member`
 
 derives (1):
   - AllProjects: incremental (relational filter/sort)
@@ -27,4 +27,4 @@ seeds:
   seed Demo [dev/test] -> (alice: User, alpha: Project)
     writes: member, project, user
 
-css: 0 atomic rules, 187 bytes
+css: 0 atomic rules, 196 bytes

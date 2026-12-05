@@ -1,53 +1,5 @@
-error: `every` is not allowed in route `loading` or `not_found` blocks
-  --> tests/fail/every_errors.noon:25:5
+error: `every` is not supported
+  --> tests/fail/every_errors.noon:15:5
    |
-25 |     every Task, in: project do |t|
-   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep `loading` and `not_found` static
-
-error: `every` `in:` expression must reference a view parameter, parameter field, or top-level constant
-  --> tests/fail/every_errors.noon:25:21
-   |
-25 |     every Task, in: project do |t|
-   |                     ^^^^^^^ pass the view's `Scope` parameter or a constant so queries stay statically shreddable
-
-error: unknown variable `project`
-  --> tests/fail/every_errors.noon:25:21
-   |
-25 |     every Task, in: project do |t|
-   |                     ^^^^^^^
-
-error: cannot read `server component Secret` in `every`
-  --> tests/fail/every_errors.noon:36:17
-   |
-36 |     every Task, Secret, in: project do |t, s|
-   |                 ^^^^^^ server components cannot cross into client views
-
-error: cannot read column `Secret.flag` of `server` table `Secret` in this context
-  --> tests/fail/every_errors.noon:38:11
-   |
-38 |       P(s.flag.to_s)
-   |           ^^^^ `server` tables cannot be read outside `policy`, `predicate`, `server action`, or `seed`
-
-error: positional component `Note` cannot also appear in `with:`
-  --> tests/fail/every_errors.noon:40:43
-   |
-40 |     every Task, Note, in: project, with: [Note, Done], without: Done do |t, n|
-   |                                           ^^^^
-
-error: contradictory `with:` and `without:` filter on `Done`
-  --> tests/fail/every_errors.noon:40:65
-   |
-40 |     every Task, Note, in: project, with: [Note, Done], without: Done do |t, n|
-   |                                                                 ^^^^
-
-error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/every_errors.noon:41:14
-   |
-41 |       _dup = Task.get(t.id)
-   |              ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
-
-error: `every` cannot be nested inside `.each` or another `every`
-  --> tests/fail/every_errors.noon:43:7
-   |
-43 |       every Task, in: project do |inner|
-   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ hoist the query or flatten the iteration to prevent N+1 queries
+15 |     every Task in project { t =>
+   |     ^^^^^ define a `query` and iterate with `.each { x => ... }`

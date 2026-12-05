@@ -1,56 +1,60 @@
-# Pure `def`s that read components, called from SSR views, client views, and
+# Pure `function`s that read components, called from SSR views, client views, and
 # server-side mutations.
 
-synced entity Item
+synced entity Item {
   title: String
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-  allow Action::Update, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Public
+}
 
-synced component Note, on: Item
+synced component Note on Item {
   body: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-def marker -> String
+query AllItems() {
+  Item.all()
+}
+
+function marker() -> String {
   "*"
-end
+}
 
-def note_body(i: Item) -> String
-  case i.get(Note)
-  when Some(n) then n.body
-  when None then ""
-  end
-end
+function note_body(i: Item) -> String {
+  match i.get(Note) {
+    Some(n) { n.body }
+    None { "" }
+  }
+}
 
-def headline(i: Item) -> String
+function headline(i: Item) -> String {
   "#{i.title}: #{note_body(i)}"
-end
+}
 
-mutation CopyNote(item: Item)
-  item.update(title: "#{note_body(item)}#{marker}")
-end
+mutation CopyNote(item: Item) {
+  item.update!(title: "#{note_body(item)}#{marker()}")
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    every Item do |i|
+view Home {
+  Main {
+    AllItems().each { i =>
       P(headline(i))
-      Button("Copy", on_click: run CopyNote(i))
-    end
-  end
-end
+      Button("Copy", on_click: { run CopyNote(item: i) })
+    }
+  }
+}

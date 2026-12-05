@@ -1,5 +1,5 @@
 error: `scope Project` requires a `policy` declaration
  --> tests/fail/missing_scope_policy.noon:1:1
   |
-1 | scope Project
-  | ^^^^^^^^^^^^^ add top-level `policy Project ... end` (all scopes are default-deny)
+1 | scope Project {
+  | ^^^^^^^^^^^^^^^ add top-level `policy Project { ... }` (all scopes are default-deny)

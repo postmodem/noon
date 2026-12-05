@@ -1,11 +1,11 @@
-error: `User.locked` decides whether server action `Enter` calls `Session.create`
-  --> tests/fail/v08_session.noon:26:9
+error: `User.locked` decides whether server action `Enter` calls `Session.create!`
+  --> tests/fail/v08_session.noon:26:11
    |
-26 |     if !u.locked
-   |         ^^^^^^^^ declare it with `reveals: [User.locked]` on `Enter`, or remove the flow
+26 |       if !u.locked {
+   |           ^^^^^^^^ declare it with `reveals [User.locked]` on `Enter`, or remove the flow
 
-error: `Team.owner` reaches the argument of `Session.revoke_all` in server action `EjectOwner`
-  --> tests/fail/v08_session.noon:39:22
+error: `Team.owner` reaches the argument of `Session.revoke_all!` in server action `EjectOwner`
+  --> tests/fail/v08_session.noon:40:23
    |
-39 |   Session.revoke_all(team.owner)
-   |                      ^^^^^^^^^^ declare it with `reveals: [Team.owner]` on `EjectOwner`, or remove the flow
+40 |   Session.revoke_all!(team.owner)
+   |                       ^^^^^^^^^^ declare it with `reveals [Team.owner]` on `EjectOwner`, or remove the flow

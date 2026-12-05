@@ -158,7 +158,13 @@ pub fn format_plan(
                 &m.params,
                 &nir.functions[nir.mutation_fns[&idx]],
             );
-            write_routes(&mut out, tir, rir, nir, &nir.functions[nir.mutation_fns[&idx]]);
+            write_routes(
+                &mut out,
+                tir,
+                rir,
+                nir,
+                &nir.functions[nir.mutation_fns[&idx]],
+            );
         }
     }
 
@@ -716,9 +722,11 @@ pub(crate) fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
     }
     for s in stmts {
         match s {
-            Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-                expr(e, fx)
-            }
+            Stmt::Let(_, e)
+            | Stmt::Assign(_, e)
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::ReturnCommit(e) => expr(e, fx),
             Stmt::If(c, a, b) => {
                 expr(c, fx);
                 visit_exprs(a, fx);

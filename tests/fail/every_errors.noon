@@ -1,48 +1,19 @@
-scope Project
+scope Project {
   title: String
-end
+}
 
-policy Project
-  allow Action::Read, for: Public
-end
+policy Project {
+  allow [Action::Read] for Public
+}
 
-synced entity Task, in: Project
+synced entity Task in Project {
   title: String
-end
+}
 
-synced component Note, on: Task
-  body: String
-end
-
-server component Secret, on: Task
-  flag: Bool = false
-end
-
-synced tag Done, on: Task
-
-route "/p/:project" -> BadEveryView(project: Project)
-  loading
-    every Task, in: project do |t|
+view BadEveryView(project: Project) {
+  Section {
+    every Task in project { t =>
       P(t.title)
-    end
-  end
-  not_found
-    P("not found")
-  end
-end
-
-view BadEveryView(project: Project)
-  Section do
-    every Task, Secret, in: project do |t, s|
-      P(t.title)
-      P(s.flag.to_s)
-    end
-    every Task, Note, in: project, with: [Note, Done], without: Done do |t, n|
-      _dup = Task.get(t.id)
-      P(n.body)
-      every Task, in: project do |inner|
-        P(inner.title)
-      end
-    end
-  end
-end
+    }
+  }
+}

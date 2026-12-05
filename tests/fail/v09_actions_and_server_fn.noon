@@ -1,0 +1,106 @@
+enum MyErr {
+  Bad
+}
+
+synced entity User {
+  email: String
+  server password_hash: String
+}
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+auth User
+
+synced entity Note {
+  body: String
+}
+
+policy Note {
+  allow [Action::Read, Action::Update] for Public
+}
+
+# Viewer.required() outside server action (in server function and function)
+server function bad_req_in_sfn() -> User {
+  Viewer.required()
+}
+
+function bad_req_in_fn() -> User {
+  Viewer.required()
+}
+
+# return commit outside server action
+server function bad_commit_in_sfn() -> Result<Int, MyErr> {
+  return commit Error(MyErr::Bad)
+}
+
+# Viewer.required() in for Public action + return commit on non-Error
+server action PublicAction() -> Result<Int, MyErr> {
+  _u = Viewer.required()
+  return commit Ok(1)
+}
+
+policy PublicAction {
+  allow [Action::Call] for Public
+}
+
+# server function helpers for call-site and seed guardrail tests
+server function pure_sfn() -> Int {
+  1
+}
+
+server function uses_session!() {
+  Session.revoke!()
+}
+
+server function uses_verify?(pw: String) -> Bool {
+  Password.verify?(pw, None)
+}
+
+server function uses_viewer() -> Option<User> {
+  Viewer.current()
+}
+
+server function uses_despawn!(n: Note) {
+  n.despawn!()
+}
+
+server function uses_hash(pw: String) -> String {
+  Password.hash(pw)
+}
+
+# Calling server function from mutation, view, query, function, client function
+mutation BadMutCall() {
+  _x = pure_sfn()
+}
+
+query BadQueryCall() {
+  Note.all().where { _ => pure_sfn() > 0 }
+}
+
+function bad_fn_call() -> Int {
+  pure_sfn()
+}
+
+client function bad_client_fn_call() -> Int {
+  pure_sfn()
+}
+
+view BadViewCall {
+  _x = pure_sfn()
+  P("hi")
+}
+
+# Seed calling server functions that use Session / Password.verify? / Viewer.current()
+seed BadSeedCalls() {
+  uses_session!()
+  _v = uses_verify?("pw")
+  _me = uses_viewer()
+}
+
+# Bootstrap seed calling server functions that use despawn! / Password.hash
+bootstrap seed BadBootstrapCalls(n: Note) {
+  _h = uses_hash("pw")
+  uses_despawn!(n)
+}

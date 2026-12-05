@@ -1,4 +1,4 @@
-def bad_regex_compile(pat: String, flag: Bool) -> Unit
+function bad_regex_compile(pat: String, flag: Bool) -> Unit {
   _e1 = Regex.compile("(abc")
   _e2 = Regex.compile("(a)\\1")
   _e3 = Regex.compile("(?=a)")
@@ -13,5 +13,5 @@ def bad_regex_compile(pat: String, flag: Bool) -> Unit
   r1 = Regex.compile("a")
   r2 = Regex.compile("b")
   _eq = r1 == r2
-  _has = [r1].contains(r2)
-end
+  _has = [r1].contains?(r2)
+}

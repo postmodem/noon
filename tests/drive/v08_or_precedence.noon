@@ -1,69 +1,69 @@
 # A `||` in a slice filter stays inside its parentheses: the read policy and the scope apply to both sides.
-enum Status
+enum Status {
   Open
   Closed
-end
+}
 
-synced entity User
+synced entity User {
   name: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |viewer, u|
+policy User {
+  allow [Action::Read] for Viewer { viewer, u =>
     u.id == viewer.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Board
+scope Board {
   title: String
-end
+}
 
-policy Board
-  allow Action::Read, for: Viewer
-end
+policy Board {
+  allow [Action::Read] for Viewer
+}
 
-synced entity Task, in: Board
-  owner: User
+synced entity Task in Board {
+  owner: Id<User>
   title: String
   status: Status
   archived: Bool = false
-end
+}
 
-policy Task
-  allow Action::Read, for: Viewer do |viewer, t|
+policy Task {
+  allow [Action::Read] for Viewer { viewer, t =>
     t.owner == viewer.id
-  end
-end
+  }
+}
 
-derive OpenOrArchived(board: Board)
-  Task.in(board).where do |t| t.status == Status::Open || t.archived end
-end
+query OpenOrArchived(board: Board) {
+  Task.in(board).where { t => t.status == Status::Open || t.archived }
+}
 
-route "/boards/:board" -> BoardView(board: Board)
-  loading
+route "/boards/:board" to BoardView(board: Board) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view BoardView(board: Board)
-  tasks = OpenOrArchived(board)
-  Main(Layout::Column) do
+view BoardView(board: Board) {
+  tasks = OpenOrArchived(board: board)
+  Main(layout: Layout::Column) {
     H1(board.title)
-    tasks.each do |t|
+    tasks.each { t =>
       P(t.title)
-    end
-  end
-end
+    }
+  }
+}
 
-server action CountOpenOrArchived(board: Board) -> Int
-  Task.in(board).where do |t| t.status == Status::Open || t.archived end.count
-end
+server action CountOpenOrArchived(board: Board) -> Int {
+  Task.in(board).where { t => t.status == Status::Open || t.archived }.count()
+}
 
-policy CountOpenOrArchived
-  allow Action::Call, for: Viewer
-end
+policy CountOpenOrArchived {
+  allow [Action::Call] for Viewer
+}

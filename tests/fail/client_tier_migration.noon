@@ -1,25 +1,25 @@
-synced entity Note
+synced entity Note {
   body: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-local tag Selected, on: Note
+local tag Selected on Note
 
-local resource UiState
+local resource UiState {
   open: Bool = false
-end
+}
 
-local def reset
-  Selected.clear
-end
+local function reset!() {
+  Selected.clear!()
+}
 
-local entity BadLocal
+local entity BadLocal {
   x: Int
-end
+}
 
-client entity BadClient
+client entity BadClient {
   x: Int
-end
+}

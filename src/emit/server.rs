@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use super::js::JsEmitter;
-use super::nir_js::FxCtx;
+use super::nir_js::{FxCtx, WriteBind};
 use crate::ast::{PolicyAction, StorageTier};
 use crate::nir::{
     CountNode, Effect, Expr, ExprKind, FnId, Function, LocalId, Op, OwnerKind, Stmt, WriteKind,
@@ -158,9 +158,11 @@ fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
     }
     for s in stmts {
         match s {
-            Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-                expr(e, fx)
-            }
+            Stmt::Let(_, e)
+            | Stmt::Assign(_, e)
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::ReturnCommit(e) => expr(e, fx),
             Stmt::If(c, a, b) => {
                 expr(c, fx);
                 visit_exprs(a, fx);
@@ -230,6 +232,7 @@ pub fn cascade_children(tir: &crate::tir::TirProgram, t: TableRef) -> Vec<(Table
             let refs = match &c.ty {
                 Ty::Entity(i) => TableRef::Entity(*i) == t,
                 Ty::Scope(i) => TableRef::Scope(*i) == t,
+                Ty::Id(tr) => *tr == t,
                 _ => false,
             };
             if refs {
@@ -311,7 +314,7 @@ impl<'a> JsEmitter<'a> {
                     None => return false,
                 },
                 ExprKind::Op(Op::OptPayload, xs) if xs.len() == 1 => e = &xs[0],
-                ExprKind::Effect(Effect::ViewerCurrent, _) => return true,
+                ExprKind::Effect(Effect::ViewerCurrent | Effect::ViewerRequired, _) => return true,
                 _ => return false,
             }
         }
@@ -322,7 +325,10 @@ impl<'a> JsEmitter<'a> {
     /// other owners).
     pub fn cf_action(&mut self, n: CountNode) {
         if let Some(r) = self.stmts.as_mut()
-            && r.owner_kind() == Some(OwnerKind::ServerAction)
+            && matches!(
+                r.owner_kind(),
+                Some(OwnerKind::ServerAction | OwnerKind::Def)
+            )
         {
             r.push_node(n);
         }
@@ -2534,7 +2540,7 @@ impl<'a> JsEmitter<'a> {
 
     /// A row write in a mutation or server action body.
     #[allow(clippy::too_many_arguments)]
-    pub fn tx_row_write(
+    pub(super) fn tx_row_write(
         &mut self,
         f: &Function,
         table: TableRef,
@@ -2544,6 +2550,7 @@ impl<'a> JsEmitter<'a> {
         ops: &[Expr],
         ctx: FxCtx,
         ind: usize,
+        bind_out: WriteBind<'_>,
     ) -> String {
         let p = " ".repeat(ind);
         let tir = self.tir;
@@ -2582,6 +2589,7 @@ impl<'a> JsEmitter<'a> {
             }
         };
         let mut out = String::new();
+        let mut insert_img: Option<String> = None;
         match (table, kind) {
             (TableRef::Scope(_) | TableRef::Entity(_), WriteKind::Insert) => {
                 let scoped =
@@ -2694,16 +2702,28 @@ impl<'a> JsEmitter<'a> {
                     ));
                 }
                 self.invalidate(table, None);
-                if stmt_write
-                    && let Sym::Local(l) = self.sym_of(&ops[0])
-                    && let Some(tx) = self.tx.as_mut()
-                {
-                    tx.held.push(Held {
-                        local: l,
-                        table,
-                        var: img.clone(),
-                    });
+                if stmt_write {
+                    let bound_local = self.tx.as_mut().and_then(|tx| tx.binding.take());
+                    if let Sym::Local(l) = self.sym_of(&ops[0])
+                        && let Some(tx) = self.tx.as_mut()
+                    {
+                        tx.held.push(Held {
+                            local: l,
+                            table,
+                            var: img.clone(),
+                        });
+                    }
+                    if let Some(l) = bound_local
+                        && let Some(tx) = self.tx.as_mut()
+                    {
+                        tx.held.push(Held {
+                            local: l,
+                            table,
+                            var: img.clone(),
+                        });
+                    }
                 }
+                insert_img = Some(img);
             }
             (TableRef::Scope(_) | TableRef::Entity(_), WriteKind::Update | WriteKind::Delete) => {
                 let action = if kind == WriteKind::Update {
@@ -2995,7 +3015,20 @@ impl<'a> JsEmitter<'a> {
             }
         }
         let _ = f;
-        format!("{p}{{\n{out}{p}}}")
+        if let Some(img) = insert_img {
+            match bind_out {
+                WriteBind::None => format!("{p}{{\n{out}{p}}}"),
+                WriteBind::Const(v) => format!("{p}{{\n{out}{p}}}\n{p}const {v} = {img};"),
+                WriteBind::Let(v) => format!("{p}{{\n{out}{p}}}\n{p}let {v} = {img};"),
+                WriteBind::Assign(v) => format!("{p}{{\n{out}{p}}}\n{p}{v} = {img};"),
+                WriteBind::Return => {
+                    out.push_str(&format!("{p}return {img};\n"));
+                    format!("{p}{{\n{out}{p}}}")
+                }
+            }
+        } else {
+            format!("{p}{{\n{out}{p}}}")
+        }
     }
 
     /// The current image of a write's target row and its checks: the held

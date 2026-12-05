@@ -1,333 +1,332 @@
-enum AuthErr
+enum AuthErr {
   InvalidCredentials
   EmailTaken
   WeakPassword
   Unauthenticated
-end
+}
 
-enum BoardErr
+enum BoardErr {
   EmptyTitle
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   is_admin: Bool = false
   server password_hash: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id || user.is_admin
-  end
-end
+  }
+}
 
-server entity AuditLog
+server entity AuditLog {
   event: String
   email: String
   at: Instant
-end
+}
 
-scope Board
+scope Board {
   title: String
-  owner: User
-end
+  owner: Id<User>
+}
 
-policy Board
-  allow Action::Read, for: Viewer do |user, b|
+policy Board {
+  allow [Action::Read] for Viewer { user, b =>
     b.owner == user.id || user.is_admin
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, b|
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Viewer { user, b =>
     b.owner == user.id || user.is_admin
-  end
-end
+  }
+}
 
-synced entity Card, in: Board
+synced entity Card in Board {
   title: String
   notes: String
-end
+}
 
-client tag Starred, on: Card
+client tag Starred on Card
 
-client resource UiState
+client resource UiState {
   draft_note: String = ""
-end
+}
 
-query CountBoardCards(board: Board) -> Int
-  Card.in(board).length
-end
+query CountBoardCards(board: Board) -> Int {
+  Card.in(board).count()
+}
 
-derive MyBoards
-  Board.all
-    .where do |b|
-      case Viewer.current
-      when Some(me)
-        b.owner == me.id
-      when None
-        false
-      end
-    end
-    .order do |b| b.id end
-end
+query MyBoards() {
+  Board.all()
+    .where { b =>
+      match Viewer.current() {
+        Some(me) { b.owner == me.id }
+        None { false }
+      }
+    }
+    .order { b => b.id }
+}
 
-derive BoardCards(board: Board)
+query BoardCards(board: Board) {
   Card.in(board)
-    .order do |c| c.id end
-end
+    .order { c => c.id }
+}
 
-server action SignUp(email: String, display_name: String, password: String) -> Result<User, AuthErr>
-  norm = email.trim.to_lower
-  return Err(AuthErr::WeakPassword) if password.length < 8
+server action SignUp(email: String, display_name: String, password: String) -> Result<User, AuthErr> {
+  norm = email.trim().to_lower()
+  if password.length() < 8 {
+    return Error(AuthErr::WeakPassword)
+  }
   hash = Password.hash(password)
-  case User.all.where do |u| u.email == norm end.first
-  when Some(_)
-    spawn AuditLog(id: Id.new, event: "signup_dup", email: norm, at: Instant.now)
-    return Err(AuthErr::EmailTaken)
-  when None
-  end
-  uid: Id<User> = Id.new
+  if Some(_) = User.all().where { u => u.email == norm }.first() {
+    spawn AuditLog(id: Id.new(), event: "signup_dup", email: norm, at: Instant.now())
+    return commit Error(AuthErr::EmailTaken)
+  }
+  uid: Id<User> = Id.new()
   spawn User(
     id: uid,
     email: norm,
-    display_name: display_name.trim,
+    display_name: display_name.trim(),
     is_admin: false,
     password_hash: hash,
   )
-  spawn AuditLog(id: Id.new, event: "signup_ok", email: norm, at: Instant.now)
-  u = User.get!(uid)
-  Session.create(u)
+  spawn AuditLog(id: Id.new(), event: "signup_ok", email: norm, at: Instant.now())
+  u = User.must_get(uid)
+  Session.create!(u)
   Ok(u)
-end
+}
 
-policy SignUp
-  allow Action::Call, for: Public
-end
+policy SignUp {
+  allow [Action::Call] for Public
+}
 
-server action Login(email: String, password: String) -> Result<User, AuthErr>
-  norm = email.trim.to_lower
-  found = User.all.where do |u| u.email == norm end.first
-  stored = case found
-  when Some(u) then Some(u.password_hash)
-  when None then None
-  end
-  valid = Password.verify(password, stored)
-  case found
-  when Some(u)
-    if !valid
-      spawn AuditLog(id: Id.new, event: "login_bad_pw", email: norm, at: Instant.now)
-      return Err(AuthErr::InvalidCredentials)
-    end
-    spawn AuditLog(id: Id.new, event: "login_ok", email: norm, at: Instant.now)
-    Session.create(u)
-    Ok(u)
-  when None
-    spawn AuditLog(id: Id.new, event: "login_unknown", email: norm, at: Instant.now)
-    Err(AuthErr::InvalidCredentials)
-  end
-end
+server action Login(email: String, password: String) -> Result<User, AuthErr> {
+  norm = email.trim().to_lower()
+  found = User.all().where { u => u.email == norm }.first()
+  stored = found.map { u => u.password_hash }
+  valid = Password.verify?(password, stored)
+  match found {
+    Some(u) {
+      if !valid {
+        spawn AuditLog(id: Id.new(), event: "login_bad_pw", email: norm, at: Instant.now())
+        return commit Error(AuthErr::InvalidCredentials)
+      }
+      spawn AuditLog(id: Id.new(), event: "login_ok", email: norm, at: Instant.now())
+      Session.create!(u)
+      Ok(u)
+    }
+    None {
+      spawn AuditLog(id: Id.new(), event: "login_unknown", email: norm, at: Instant.now())
+      return commit Error(AuthErr::InvalidCredentials)
+    }
+  }
+}
 
-policy Login
-  allow Action::Call, for: Public
-end
+policy Login {
+  allow [Action::Call] for Public
+}
 
-server action Logout -> Unit
-  Session.revoke
+server action Logout() -> Unit {
+  Session.revoke!()
   Unit
-end
+}
 
-policy Logout
-  allow Action::Call, for: Viewer
-end
+policy Logout {
+  allow [Action::Call] for Viewer
+}
 
-server action ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthErr>
-  return Err(AuthErr::WeakPassword) if new_password.length < 8
-  me = case Viewer.current
-  when Some(u) then u
-  when None then return Err(AuthErr::Unauthenticated)
-  end
-  return Err(AuthErr::InvalidCredentials) if !Password.verify(current_password, Some(me.password_hash))
+server action ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthErr> {
+  if new_password.length() < 8 {
+    return Error(AuthErr::WeakPassword)
+  }
+  me = match Viewer.current() {
+    Some(u) { u }
+    None { return Error(AuthErr::Unauthenticated) }
+  }
+  if !Password.verify?(current_password, Some(me.password_hash)) {
+    return Error(AuthErr::InvalidCredentials)
+  }
   new_hash = Password.hash(new_password)
-  me.update(password_hash: new_hash)
-  Session.revoke_all(me)
-  Session.create(me)
+  me.update!(password_hash: new_hash)
+  Session.revoke_all!(me)
+  Session.create!(me)
   Ok(Unit)
-end
+}
 
-policy ChangePassword
-  allow Action::Call, for: Viewer
-end
+policy ChangePassword {
+  allow [Action::Call] for Viewer
+}
 
-server action CreateBoard(title: String) -> Result<Board, BoardErr>
-  clean = title.trim
-  return Err(BoardErr::EmptyTitle) if clean.length == 0
-  me = case Viewer.current
-  when Some(u) then u
-  when None then return Err(BoardErr::EmptyTitle)
-  end
-  bid: Id<Board> = Id.new
-  spawn Board(id: bid, title: clean, owner: me)
-  b = Board.get!(bid)
-  spawn Card(id: Id.new, scope: b, title: "First card", notes: "Initial")
+server action CreateBoard(title: String) -> Result<Board, BoardErr> {
+  clean = title.trim()
+  if clean.length() == 0 {
+    return Error(BoardErr::EmptyTitle)
+  }
+  me = match Viewer.current() {
+    Some(u) { u }
+    None { return Error(BoardErr::EmptyTitle) }
+  }
+  bid: Id<Board> = Id.new()
+  spawn Board(id: bid, title: clean, owner: me.id)
+  b = Board.must_get(bid)
+  spawn Card(id: Id.new(), scope: b.id, title: "First card", notes: "Initial")
   Ok(b)
-end
+}
 
-policy CreateBoard
-  allow Action::Call, for: Viewer
-end
+policy CreateBoard {
+  allow [Action::Call] for Viewer
+}
 
-server action AdminSummary(board: Board) -> Result<String, BoardErr>, reveals: [AuditLog]
-  cards = BoardCards(board)
-  card_count = CountBoardCards(board)
-  audits = AuditLog.all.where do |a| a.email == "alice@example.com" end.length
-  Ok("#{board.title}: cards=#{cards.length}/#{card_count}, alice_audits=#{audits}")
-end
+server action AdminSummary(board: Board) -> Result<String, BoardErr> reveals [AuditLog] {
+  cards = BoardCards(board: board)
+  card_count = CountBoardCards(board: board)
+  audits = AuditLog.all().where { a => a.email == "alice@example.com" }.length()
+  Ok("#{board.title}: cards=#{cards.length()}/#{card_count}, alice_audits=#{audits}")
+}
 
-policy AdminSummary
-  allow Action::Call, for: Viewer do |user|
+policy AdminSummary {
+  allow [Action::Call] for Viewer { user =>
     user.is_admin
-  end
-end
+  }
+}
 
-client def star_card(card: Card) -> Unit
-  card.add(Starred)
-  UiState.draft_note = "starred:#{card.title}"
-end
+client function star_card!(card: Card) -> Unit {
+  card.add!(Starred)
+  UiState.draft_note <- "starred:#{card.title}"
+}
 
-route "/" -> HomePage
-  unauthenticated: Routes.LoginPage
-  loading
+route "/" to HomePage {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/login" -> LoginPage
-  authenticated: Routes.HomePage
-  loading
+route "/login" to LoginPage {
+  when Route::Authenticated { goto Routes::HomePage }
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/boards/:board" -> BoardPage(board: Board)
-  unauthenticated: Routes.LoginPage
-  loading
+route "/boards/:board" to BoardPage(board: Board) {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view LoginPage
-  Main(Layout::Column) do
+view LoginPage {
+  Main(layout: Layout::Column) {
     H1("Sign in")
-    Input(kind: InputKind::Password, label: "Password", value: UiState.draft_note, on_input: do |v| UiState.draft_note = v end)
-  end
-end
+    Input(kind: InputKind::Password, aria_label: "Password", value: UiState.draft_note, on_input: { v => UiState.draft_note <- v })
+  }
+}
 
-view HomePage
-  boards = MyBoards
-  Main(Layout::Column) do
+view HomePage {
+  boards = MyBoards()
+  Main(layout: Layout::Column) {
     H1("Home")
-    case Viewer.current
-    when Some(me)
+    if Some(me) = Viewer.current() {
       Span("Viewer: #{me.display_name}")
-    when None
-    end
+    }
     Span("Draft: #{UiState.draft_note}")
-    Column do
-      boards.each do |b|
-        Link(b.title, to: Routes.BoardPage(b))
-      end
-    end
-  end
-end
+    Column {
+      boards.each { b =>
+        Link(b.title, to: Routes::BoardPage(board: b))
+      }
+    }
+  }
+}
 
-view BoardPage(board: Board)
-  cards = BoardCards(board)
-  Main(Layout::Column) do
+view BoardPage(board: Board) {
+  cards = BoardCards(board: board)
+  Main(layout: Layout::Column) {
     H1(board.title)
     Span("Draft: #{UiState.draft_note}")
     Button(
       "Summary",
-      on_click: do
-        case call AdminSummary(board)
-        when Ok(msg)
-          UiState.draft_note = msg
-        when Err(_)
-          UiState.draft_note = "err"
-        end
-      end,
+      on_click: {
+        match call AdminSummary(board: board) {
+          Ok(msg) {
+            UiState.draft_note <- msg
+          }
+          Error(_) {
+            UiState.draft_note <- "err"
+          }
+        }
+      },
     )
-    Column do
-      cards.each do |c|
-        Row do
+    Column {
+      cards.each { c =>
+        Row {
           Span(c.title)
-          Span("STAR", when: c.has?(Starred))
-          Button("Star", on_click: star_card(c))
-        end
-      end
-    end
-  end
-end
+          if c.has?(Starred) {
+            Span("STAR")
+          }
+          Button("Star", on_click: { star_card!(c) })
+        }
+      }
+    }
+  }
+}
 
-seed DemoWorkspace -> (
+seed DemoWorkspace() -> (
   admin: User,
   member: User,
   admin_board: Board,
   member_board: Board,
-)
+) {
   admin_hash = Password.hash("admin-dev-pass")
   member_hash = Password.hash("member-dev-pass")
 
-  admin = ensure User(
-    by: by_email,
+  admin = ensure User by [email] (
     email: "admin@example.com",
     display_name: "Admin",
     is_admin: true,
     password_hash: admin_hash,
   )
-  member = ensure User(
-    by: by_email,
+  member = ensure User by [email] (
     email: "member@example.com",
     display_name: "Member",
     is_admin: false,
     password_hash: member_hash,
   )
 
-  admin_board = ensure Board(
-    by: id,
+  admin_board = ensure Board by [id] (
     id: Id.named("b_admin"),
     title: "Admin Board",
-    owner: admin,
+    owner: admin.id,
   )
-  ensure Card(
-    by: id,
+  ensure Card by [id] (
     id: Id.named("c_admin"),
-    scope: admin_board,
+    scope: admin_board.id,
     title: "Admin Card",
     notes: "Secret",
   )
 
-  member_board = ensure Board(
-    by: id,
+  member_board = ensure Board by [id] (
     id: Id.named("b_member"),
     title: "Member Board",
-    owner: member,
+    owner: member.id,
   )
-  ensure Card(
-    by: id,
+  ensure Card by [id] (
     id: Id.named("c_member"),
-    scope: member_board,
+    scope: member_board.id,
     title: "Member Card",
     notes: "Note",
   )
@@ -338,4 +337,4 @@ seed DemoWorkspace -> (
     admin_board: admin_board,
     member_board: member_board,
   )
-end
+}

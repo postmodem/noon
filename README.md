@@ -25,8 +25,8 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.8.1, Lean 4.35.0, SQLite 3.54.0
-  schema_version 05cd4028eaaf7937, statements 47, stmt_table_sha256 4b312db39108…
+  noon 0.9.0, Lean 4.35.0, SQLite 3.54.0
+  schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
   …
@@ -46,8 +46,8 @@ What that means:
   certificate proves that SQL gives the same answer as your rules for every
   database the schema allows and every viewer, signed in or not.
 - **Server secrets stay on the server.** A `server` column reaches a browser
-  only through a point you declare (`reveals: [User.banned]`) or a built-in
-  one such as `Password.verify`. Anything else is a compile error, and
+  only through a point you declare (`reveals [User.banned]`) or a built-in
+  one such as `Password.verify?`. Anything else is a compile error, and
   `noon plan` lists every reveal point. For route loads this is proved; for
   server actions it is a compile-time check that the tests exercise.
 - **Every claim says how it is known.** Next to the certificate, `noon prove`
@@ -92,53 +92,58 @@ Everything runs through one [Nix](https://nixos.org) flake:
 
 ## A first look
 
-```ruby
-scope Screenplay
+```
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   text: String
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-synced tag Archived, on: Screenplay
+synced tag Archived on Screenplay
 
-policy Screenplay
-  allow Action::Read, for: Viewer do |user, s| is_member(user, s) end
-  allow Action::Update, for: Viewer do |user, s| can_edit(user, s) end
-  forbid Action::Update, Action::Delete do |s| s.has?(Archived) end
-end
+policy Screenplay {
+  allow [Action::Read] for Viewer { user, s => member?(user, s) }
+  allow [Action::Update] for Viewer { user, s => can_edit?(user, s) }
+  forbid [Action::Update, Action::Delete] for Any { s => s.has?(Archived) }
+}
 
-derive OrderedBlocks(script: Screenplay)
+query OrderedBlocks(script: Screenplay) {
   Block.in(script)
-    .order do |b| b.order_key end
-    .then_order do |b| b.id end
-end
+    .order { b => b.order_key }
+    .then_order { b => b.id }
+}
 
-mutation UpdateBlockText(block: Block, text: String)
-  block.update(text: text)
-end
+mutation UpdateBlockText(block: Block, text: String) {
+  block.update!(text: text)
+}
 
-route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
-  loading
+style PageTitle {
+  font_size: 18px
+  weight: Weight::Semibold
+}
+
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Loading {
     P("Loading script...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Screenplay not found or access denied.")
-  end
-end
+  }
+}
 
-view ScriptWorkspace(script: Screenplay)
-  Main(Layout::Column, width: Size::Fill) do
-    H1(script.title, font_size: 18px, weight: Weight::Semibold)
-    OrderedBlocks(script).each do |block|
+view ScriptWorkspace(script: Screenplay) {
+  Main(layout: Layout::Column, width: Size::Fill) {
+    H1(script.title, style: PageTitle)
+    OrderedBlocks(script: script).each { block =>
       P(block.text)
-    end
-  end
-end
+    }
+  }
+}
 ```
 
 Ask the compiler what a route will query and guard before running it
@@ -149,7 +154,7 @@ route /scripts/:script -> ScriptWorkspace
   auth gate: unauthenticated -> /login
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
-    - Screenplay.read (script) via is_member
+    - Screenplay.read (script) via member?
       sql: SELECT EXISTS (SELECT 1 FROM "screenplay" AS t WHERE t."id" = ? AND EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1)) AS ok
   …
   slices (2):
@@ -159,7 +164,7 @@ route /scripts/:script -> ScriptWorkspace
     2. Block
        sql: SELECT t."id", t."order_key", t."kind", t."text" FROM "block" AS t WHERE t."_scope" = ? ORDER BY t."order_key" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
-       index: INDEX idx_block_by_script_order (seek + ordered)
+       index: INDEX idx_block_order_key__id (seek + ordered)
 ```
 
 ## What it does
@@ -171,18 +176,18 @@ Every table and column sits in a tier: `synced`, `server`, or `client`.
 client views, derives, or synced mutations. A server action may return or
 write data derived from `server` data only when its head says so:
 
-```ruby
-server action CheckHandle(handle: String) -> Bool, reveals: [User.banned]
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then !u.banned
-  when None then false
-  end
-end
+```
+server action CheckHandle(handle: String) -> Bool reveals [User.banned] {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { !u.banned }
+    None { false }
+  }
+}
 ```
 
 Explicit and implicit flows both count (a branch on `server` data decides what
 the branch writes or returns). Policy reads of `server` data and the hash
-argument of `Password.verify` are built-in reveal points, and `noon plan`
+argument of `Password.verify?` are built-in reveal points, and `noon plan`
 lists every reveal point.
 
 ### Default-deny policies, compiled to SQL
@@ -196,9 +201,9 @@ unauthorized rows.
 
 ### Route-coalesced queries and incremental derives
 
-Relational chains and `every` loops in views become flat parameterized SQL
-slices per route, with exact column pruning and `NULL`-safe filters; N+1
-queries are compile errors, and derives update from row-level deltas.
+`query` declarations compile into flat parameterized SQL slices per route,
+with exact column pruning and `NULL`-safe filters; N+1 queries are compile
+errors, and `derive` computations update incrementally from row-level deltas.
 
 ### Row deltas and surgical DOM updates
 
@@ -284,8 +289,8 @@ Errors point to the exact source line with a fix hint:
 error: `User.banned` decides the result of server action `CheckHandle`
   --> app.noon:5:8
    |
- 5 |     if u.banned then false else true end
-   |        ^^^^^^^^ declare it with `reveals: [User.banned]` on `CheckHandle`, or remove the flow
+ 5 |     if u.banned { false } else { true }
+   |        ^^^^^^^^ declare it with `reveals [User.banned]` on `CheckHandle`, or remove the flow
 ```
 
 The compiler is Rust with no external crates. It emits self-contained ESM for
@@ -298,7 +303,7 @@ Lean's core library only.
 | Read this | For |
 | --- | --- |
 | [`docs/guarantees.md`](docs/guarantees.md) | What is proved, tested, assumed, and not claimed, and how to check a certificate by hand |
-| [`docs/language.md`](docs/language.md) | The `0.8` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.9` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire format, replies, client views, and `SimDOM` |

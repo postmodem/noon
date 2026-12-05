@@ -37,26 +37,26 @@ error: `Map` value type cannot be `Option<Int>`
 error: `Map` value type cannot be `Unit`
   --> tests/fail/v06_map_and_option_errors.noon:32:19
    |
-32 |   _f: Map<String, Unit>
+32 |   _f: Map<String, Unit>,
    |                   ^^^^ use a `Bool` or `enum` instead of `Option<Unit>`
 
 error: client resource field `BadRes.leaked` cannot use server-only type `Map<Id<Secret>, Int>`
   --> tests/fail/v06_map_and_option_errors.noon:15:11
    |
-15 |   leaked: Map<Id<Secret>, Int> = Map.empty
+15 |   leaked: Map<Id<Secret>, Int> = Map.empty()
    |           ^^^^^^^^^^^^^^^^^^^^ client resources cannot store server-only types
 
-error: cannot infer key and value types for `Map.empty`
+error: cannot infer key and value types for `Map.empty()`
   --> tests/fail/v06_map_and_option_errors.noon:38:8
    |
-38 |   _u = Map.empty
-   |        ^^^^^^^^^ add a type annotation such as `m: Map<String, Int> = Map.empty`
+38 |   _u = Map.empty()
+   |        ^^^^^^^^^^^ add a type annotation such as `m: Map<String, Int> = Map.empty()`
 
-error: empty `()` is not allowed on zero-argument call `Map.empty`
-  --> tests/fail/v06_map_and_option_errors.noon:39:17
+error: missing `()` on call to `Map.empty`
+  --> tests/fail/v06_map_and_option_errors.noon:39:8
    |
-39 |   _p = Map.empty()
-   |                 ^^ write `Map.empty` without `()`
+39 |   _p = Map.empty
+   |        ^^^^^^^^^ add `()` to call `Map.empty()`
 
 error: nested `Option<Option<Int>>` is not allowed
   --> tests/fail/v06_map_and_option_errors.noon:40:13
@@ -64,32 +64,38 @@ error: nested `Option<Option<Int>>` is not allowed
 40 |   _nested = Some(opt)
    |             ^^^^^^^^^ use an explicit `enum` instead of nested `Option<Option<T>>`
 
-error: cannot call `.set` on read-only parameter `param_map`
+error: cannot call `.set!` on immutable parameter `param_map`
   --> tests/fail/v06_map_and_option_errors.noon:41:3
    |
-41 |   param_map.set("k", 1)
-   |   ^^^^^^^^^^^^^^^^^^^^^ assign to a mutable local variable first, e.g. `next = param`
+41 |   param_map.set!("k", 1)
+   |   ^^^^^^^^^^^^^^^^^^^^^^ assign `param_map` to a mutable local with `next <- ...` first
 
-error: map mutation `.set` cannot be used as a value
+error: map mutation `.set!` cannot be used as a value
   --> tests/fail/v06_map_and_option_errors.noon:43:15
    |
-43 |   _expr_val = local_m.set("a", 1)
-   |               ^^^^^^^^^^^^^^^^^^^ call it as a standalone statement on a mutable local `Map` variable
+43 |   _expr_val = local_m.set!("a", 1)
+   |               ^^^^^^^^^^^^^^^^^^^^ call it as a standalone statement on a `<-`-declared mutable local `Map` variable
 
 error: `.group_by` key has type `Task`, which cannot be used as a `Map` key
   --> tests/fail/v06_map_and_option_errors.noon:44:35
    |
-44 |   _bad_gb = tasks.group_by do |t| t end
+44 |   _bad_gb = tasks.group_by { t => t }
    |                                   ^ use `Id<Task>` via `.id` as the `Map` key
+
+error: mutable local `local_m` is never mutated
+  --> tests/fail/v06_map_and_option_errors.noon:42:3
+   |
+42 |   local_m: Map<String, Int> <- Map.empty()
+   |   ^^^^^^^ use `local_m = ...` for immutable local `local_m`
 
 error: `server action BadWireAction` cannot expose `Id<Secret>` across the wire
   --> tests/fail/v06_map_and_option_errors.noon:18:32
    |
-18 | server action BadWireAction(m: Map<Id<Secret>, Int>) -> Int
+18 | server action BadWireAction(m: Map<Id<Secret>, Int>) -> Int {
    |                                ^^^^^^^^^^^^^^^^^^^^ `server` tables, `Viewer`, `client resource`, `Stamped`, and route targets cannot appear in parameters or return types
 
-error: `Table.get`/`Table.get!` cannot be called inside `.each` or `every` in a `view`
-  --> tests/fail/v06_map_and_option_errors.noon:55:10
+error: `Table.get`/`Table.must_get` cannot be called inside `.each` in a `view`
+  --> tests/fail/v06_map_and_option_errors.noon:55:11
    |
-55 |     case Task.get(t.id)
-   |          ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries
+55 |     match Task.get(t.id) {
+   |           ^^^^^^^^^^^^^^ lift lookups outside loops to prevent N+1 queries

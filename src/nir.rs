@@ -333,6 +333,7 @@ pub enum Effect {
     CompGet(usize),
     TagHas(usize),
     ViewerCurrent,
+    ViewerRequired,
     DeriveCall(usize),
     QueryCall(usize),
     ResourceRead {
@@ -505,6 +506,8 @@ pub enum Stmt {
     Break,
     Next,
     Return(Option<Expr>),
+    /// `return commit Error(...)` in a `server action` (commit transaction instead of rolling back).
+    ReturnCommit(Expr),
     Trap(&'static str),
     Expr(Expr),
     /// `local.push(value)`; `owned` mutates in place, otherwise the local
@@ -540,6 +543,7 @@ pub struct Local {
 pub enum FnOrigin {
     Def(usize),
     ClientDef(usize),
+    ServerDef(usize),
     ComputeDerive(usize),
     Style(usize),
     ConstInit(usize),

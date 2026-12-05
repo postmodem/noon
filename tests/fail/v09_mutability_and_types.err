@@ -1,0 +1,83 @@
+error: foreign-key column `author` cannot use bare table type `Author`
+  --> tests/fail/v09_mutability_and_types.noon:15:11
+   |
+15 |   author: Author
+   |           ^^^^^^ use `Id<Author>` for a foreign-key column
+
+error: foreign-key column `coauthor` cannot use bare table type `Option<Author>`
+  --> tests/fail/v09_mutability_and_types.noon:16:13
+   |
+16 |   coauthor: Option<Author>
+   |             ^^^^^^^^^^^^^^ use `Option<Id<Author>>` for a foreign-key column
+
+error: cannot reassign immutable local `immut`
+  --> tests/fail/v09_mutability_and_types.noon:31:3
+   |
+31 |   immut <- 2
+   |   ^^^^^ declare `immut` with `immut <- ...` to mutate it
+
+error: list mutation `.push!` cannot be used as a value
+  --> tests/fail/v09_mutability_and_types.noon:39:9
+   |
+39 |   _e1 = arr.push!(1)
+   |         ^^^^^^^^^^^^ call `xs.push!(val)` as a standalone statement on a `<-`-declared mutable local list
+
+error: map mutation `.set!` cannot be used as a value
+  --> tests/fail/v09_mutability_and_types.noon:41:9
+   |
+41 |   _e2 = mp.set!("a", 1)
+   |         ^^^^^^^^^^^^^^^ call it as a standalone statement on a `<-`-declared mutable local `Map` variable
+
+error: map mutation `.remove!` cannot be used as a value
+  --> tests/fail/v09_mutability_and_types.noon:42:9
+   |
+42 |   _e3 = mp.remove!("a")
+   |         ^^^^^^^^^^^^^^^ call it as a standalone statement on a `<-`-declared mutable local `Map` variable
+
+error: `Book.get!` is not supported
+  --> tests/fail/v09_mutability_and_types.noon:45:13
+   |
+45 |   _b = Book.get!(id)
+   |             ^^^^ use `Book.must_get(id)` instead of `get!`
+
+error: `Option.map` cannot produce nested `Option<Option<Int>>`
+  --> tests/fail/v09_mutability_and_types.noon:48:28
+   |
+48 |   _nested = opt.map { x => Some(x) }
+   |                            ^^^^^^^ use `match` instead of returning `Option<T>` inside `Option.map`
+
+error: `Option.map` cannot produce `Option<Unit>`
+  --> tests/fail/v09_mutability_and_types.noon:49:26
+   |
+49 |   _unit = opt.map { _ => Unit }
+   |                          ^^^^ use `if Some(x) = ...` for side effects on an `Option`
+
+error: `Err(...)` is not supported
+  --> tests/fail/v09_mutability_and_types.noon:53:3
+   |
+53 |   Err(MyErr::Bad)
+   |   ^^^ use `Error(...)` instead of `Err(...)`
+
+error: mutable local `unused_mut` is never mutated
+  --> tests/fail/v09_mutability_and_types.noon:34:3
+   |
+34 |   unused_mut <- 10
+   |   ^^^^^^^^^^ use `unused_mut = ...` for immutable local `unused_mut`
+
+error: mutable local `arr` is never mutated
+  --> tests/fail/v09_mutability_and_types.noon:38:3
+   |
+38 |   arr: [Int] <- []
+   |   ^^^ use `arr = ...` for immutable local `arr`
+
+error: mutable local `mp` is never mutated
+  --> tests/fail/v09_mutability_and_types.noon:40:3
+   |
+40 |   mp: Map<String, Int> <- Map.empty()
+   |   ^^ use `mp = ...` for immutable local `mp`
+
+error: cannot mutate `client resource` field `Form.text` with `=`
+  --> tests/fail/v09_mutability_and_types.noon:57:3
+   |
+57 |   Form.text = "oops"
+   |   ^^^^^^^^^^^^^^^^^^ use `<-` to mutate `Form.text`

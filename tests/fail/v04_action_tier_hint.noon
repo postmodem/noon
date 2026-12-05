@@ -1,3 +1,3 @@
-synced action BadSync
+synced action BadSync() {
   Unit
-end
+}

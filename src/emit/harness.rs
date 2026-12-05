@@ -288,7 +288,7 @@ pub fn json_like(tir: &TirProgram, ty: &Type, v: &Value) -> String {
             let (tag, t) = if matches!(v, Value::Ok(_)) {
                 ("Ok", ok)
             } else {
-                ("Err", err)
+                ("Error", err)
             };
             format!("{{\"__tag\":\"{tag}\",\"value\":{}}}", json_like(tir, t, x))
         }
@@ -395,7 +395,7 @@ pub fn harness_js(tir: &TirProgram, ty: &Type, v: &Value) -> String {
             let (tag, t) = if matches!(v, Value::Ok(_)) {
                 ("Ok", ok)
             } else {
-                ("Err", err)
+                ("Error", err)
             };
             format!("{{ __tag: \"{tag}\", value: {} }}", harness_js(tir, t, x))
         }
@@ -569,6 +569,7 @@ impl Effects for World<'_, '_> {
                 return Ok(Value::Bool(has));
             }
             Effect::NextId
+            | Effect::ViewerRequired
             | Effect::RelQuery { .. }
             | Effect::RowWrite { .. }
             | Effect::EnsureRow { .. }
@@ -646,6 +647,7 @@ fn uses_unscripted_effect(stmts: &[Stmt]) -> bool {
         match &e.kind {
             ExprKind::Effect(
                 Effect::NextId
+                | Effect::ViewerRequired
                 | Effect::RelQuery { .. }
                 | Effect::RowWrite { .. }
                 | Effect::EnsureRow { .. }
@@ -668,7 +670,7 @@ fn uses_unscripted_effect(stmts: &[Stmt]) -> bool {
         Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::ListPush { value: e, .. } => {
             expr(e)
         }
-        Stmt::Return(Some(e)) => expr(e),
+        Stmt::Return(Some(e)) | Stmt::ReturnCommit(e) => expr(e),
         Stmt::If(c, t, f) => expr(c) || uses_unscripted_effect(t) || uses_unscripted_effect(f),
         Stmt::Switch { arms, default, .. } => {
             arms.iter().any(|a| uses_unscripted_effect(&a.body))
@@ -777,7 +779,7 @@ pub fn build_harness(
         .collect();
     rel_derives.sort_by(|a, b| tir.derives[*a].name.cmp(&tir.derives[*b].name));
     for d in rel_derives {
-        let Some(rq) = crate::rir::find_derive_rq(tir, d) else {
+        let Some(rq) = super::js::find_derive_or_query_rq(tir, d) else {
             continue;
         };
         let row_ty = match &rq.source.kind {
@@ -874,7 +876,7 @@ pub fn build_harness(
         .items
         .iter()
         .filter_map(|item| match &item.kind {
-            ast::ItemKind::Def(d) => Some(d),
+            ast::ItemKind::Def(d) if d.tier != ast::DefTier::Server => Some(d),
             _ => None,
         })
         .collect();
@@ -1167,7 +1169,7 @@ mod tests {
             }
         }
         eprintln!("checked {functions} functions");
-        assert_eq!(functions, 166, "functions checked");
+        assert_eq!(functions, 180, "functions checked");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

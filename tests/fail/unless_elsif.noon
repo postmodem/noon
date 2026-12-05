@@ -1,7 +1,7 @@
-def bad(x: Bool) -> Int
-  unless x
+function bad(x: Bool) -> Int {
+  unless x {
     1
-  elsif x
+  } elsif x {
     2
-  end
-end
+  }
+}

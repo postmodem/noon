@@ -1,11 +1,11 @@
 action anon Peek -> ok (Ok)
 reply anon: {"status":"ok","value":{"__tag":"Ok","value":"h2"}}
-action anon Peek -> ok (Err)
-reply anon: {"status":"ok","value":{"__tag":"Err","value":"Missing"}}
+action anon Peek -> ok
+reply anon: {"status":"ok","value":{"__tag":"Error","value":"Missing"}}
 action alice MyNote -> ok
 reply alice: {"status":"ok","value":"likes tea"}
-action anon Explain -> ok (Err)
-reply anon: {"status":"ok","value":{"__tag":"Err","value":"note: likes tea"}}
+action anon Explain -> ok
+reply anon: {"status":"ok","value":{"__tag":"Error","value":"note: likes tea"}}
 action alice CheckPhrase -> ok
 reply alice: {"status":"ok","value":false}
 action anon CheckHandle -> ok

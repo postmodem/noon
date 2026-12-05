@@ -1,27 +1,27 @@
-server entity AuditLog
+server entity AuditLog {
   msg: String
-end
+}
 
-server action WriteThenHash(pw: String) -> String
-  spawn AuditLog(id: Id.new, msg: "first")
+server action WriteThenHash(pw: String) -> String {
+  spawn AuditLog(id: Id.new(), msg: "first")
   Password.hash(pw)
-end
+}
 
-policy WriteThenHash
-  allow Action::Call, for: Public
-end
+policy WriteThenHash {
+  allow [Action::Call] for Public
+}
 
-server action LoopWriteHash(pw: String, items: [String])
-  items.each do |it|
+server action LoopWriteHash(pw: String, items: [String]) {
+  items.each { it =>
     _h = Password.hash(pw)
-    spawn AuditLog(id: Id.new, msg: it)
-  end
-end
+    spawn AuditLog(id: Id.new(), msg: it)
+  }
+}
 
-policy LoopWriteHash
-  allow Action::Call, for: Public
-end
+policy LoopWriteHash {
+  allow [Action::Call] for Public
+}
 
-def hash_outside(pw: String) -> String
+function hash_outside(pw: String) -> String {
   Password.hash(pw)
-end
+}

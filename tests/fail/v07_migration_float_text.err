@@ -1,5 +1,5 @@
-error: expression in `fill:` cannot lower to SQL
- --> tests/fail/v07_migration_float_text/migrations/0003_add_label.noon:3:18
+error: expression in `fill` cannot lower to SQL
+ --> tests/fail/v07_migration_float_text/migrations/0003_add_label.noon:2:48
   |
-3 |     fill: |row| "#{row.ratio}"
-  |                  ^^^^^^^^^^^^ `Float` text differs in SQL; compute it in a `backfill ... end` block
+2 |   add_column Item.label: String fill { row => "#{row.ratio}" }
+  |                                                ^^^^^^^^^^^^ `Float` text differs in SQL; compute it in a `backfill { ... }` block

@@ -1,0 +1,81 @@
+synced entity Note {
+  body: String
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+theme Palette {
+  color {
+    bg: Color.hex("#fff")
+    ink: Color.hex("#000")
+  }
+  space {
+    md: 16px
+  }
+  font {
+    ui: ["Inter", Font::SystemSans]
+  }
+}
+
+# Theme.* inside page
+page PrintSheet {
+  size: Paper::Letter
+  pad: Theme.space.md
+}
+
+# Legacy Color(...) constructor
+style LegacyColor {
+  bg: Color(10, 20, 30)
+}
+
+style PadBox {
+  pad: 12px
+  width: 200px
+}
+
+# view Row colliding with built-in view element
+view Row {
+  P("bad")
+}
+
+view NotePage(note: Note) {
+  P(note.body)
+}
+
+# Entity route missing when Route::NotFound
+route "/notes/:note" to NotePage(note: Note) {
+}
+
+view BadView {
+  # Inline non-layout props (bg:, ink:, font:, size:)
+  P("text", bg: Theme.color.bg, ink: Theme.color.ink, font: Theme.font.ui, size: 14px)
+  # Inline layout prop colliding with unconditional style: property
+  Box(style: PadBox, pad: 8px, width: 100px) {
+    P("collide")
+  }
+  # layout: on Column / Row / Wrap / Grid
+  Column(layout: Layout::Row) {
+    P("a")
+  }
+  Row(layout: Layout::Column) {
+    P("b")
+  }
+  Wrap(layout: Layout::Wrap) {
+    P("c")
+  }
+  Grid(layout: Layout::Grid) {
+    P("d")
+  }
+  # label: instead of aria_label:
+  Input(value: "", label: "Email")
+  # disabled: on non-control (Box / P)
+  Box(disabled: true) {
+    P("x", disabled: true)
+  }
+  # Bare non-String in view body
+  P {
+    42
+  }
+}

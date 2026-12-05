@@ -1,10 +1,10 @@
-synced entity User
+synced entity User {
   email: String
-end
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 auth User
@@ -12,28 +12,22 @@ auth User
 CONST_A = CONST_B + 1
 CONST_B = CONST_A + 1
 
-view ItemA(a: User)
+view ItemA(a: User) {
   P(a.email)
-end
+}
 
-view ItemB(b: User)
+view ItemB(b: User) {
   P(b.email)
-end
+}
 
-route "/items/:a" -> ItemA(a: User)
-  loading
+route "/items/:a" to ItemA(a: User) {
+  when Route::NotFound {
     P("...")
-  end
-  not_found
-    P("...")
-  end
-end
+  }
+}
 
-route "/items/:b" -> ItemB(b: User)
-  loading
+route "/items/:b" to ItemB(b: User) {
+  when Route::NotFound {
     P("...")
-  end
-  not_found
-    P("...")
-  end
-end
+  }
+}

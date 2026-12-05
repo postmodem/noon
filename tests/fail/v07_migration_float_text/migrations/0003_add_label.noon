@@ -1,4 +1,3 @@
-migration 0003, name: "add_label"
-  add_column Item.label: String,
-    fill: |row| "#{row.ratio}"
-end
+migration 0003 "add_label" {
+  add_column Item.label: String fill { row => "#{row.ratio}" }
+}

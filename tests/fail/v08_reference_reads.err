@@ -1,35 +1,35 @@
-error: `notice.author` is a reference to a `User` row: only its `id` can be read
-  --> tests/fail/v08_reference_reads.noon:32:3
+error: type `Id<User>` has no field `handle`
+  --> tests/fail/v08_reference_reads.noon:32:17
    |
 32 |   notice.author.handle
-   |   ^^^^^^^^^^^^^^^^^^^^ fetch the row first with `User.get!(notice.author.id)`
+   |                 ^^^^^^
 
-error: `author` is a reference to a `User` row: only its `id` can be read
-  --> tests/fail/v08_reference_reads.noon:37:3
+error: type `Id<User>` has no field `handle`
+  --> tests/fail/v08_reference_reads.noon:37:10
    |
 37 |   author.handle
-   |   ^^^^^^^^^^^^^ fetch the row first with `User.get!(author.id)`
+   |          ^^^^^^
 
-error: `r` is a reference to a `User` row: only its `id` can be read
-  --> tests/fail/v08_reference_reads.noon:42:21
+error: type `Id<User>` has no field `handle`
+  --> tests/fail/v08_reference_reads.noon:42:17
    |
-42 |   when Some(r) then r.handle
-   |                     ^^^^^^^^ fetch the row first with `User.get!(r.id)`
+42 |     Some(r) { r.handle }
+   |                 ^^^^^^
 
-error: `notice.scope` is a reference to a `Board` row: only its `id` can be read
-  --> tests/fail/v08_reference_reads.noon:48:3
+error: type `Id<Board>` has no field `title`
+  --> tests/fail/v08_reference_reads.noon:48:16
    |
 48 |   notice.scope.title
-   |   ^^^^^^^^^^^^^^^^^^ fetch the row first with `Board.get!(notice.scope.id)`
+   |                ^^^^^
 
-error: `notice.scope` is a reference to a `Board` row: only its `id` can be read
-  --> tests/fail/v08_reference_reads.noon:52:3
+error: type `Id<Board>` has no method `has?`
+  --> tests/fail/v08_reference_reads.noon:52:16
    |
 52 |   notice.scope.has?(Pinned)
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^ fetch the row first with `Board.get!(notice.scope.id)`
+   |                ^^^^
 
-error: `m.author` is a reference to a `User` row: only its `id` can be read
-   --> tests/fail/v08_reference_reads.noon:109:9
+error: type `Id<User>` has no field `handle`
+   --> tests/fail/v08_reference_reads.noon:103:18
     |
-109 |       P(m.author.handle)
-    |         ^^^^^^^^^^^^^^^ fetch the row in a `derive` with `User.get!(m.author.id)`
+103 |       P(m.author.handle)
+    |                  ^^^^^^

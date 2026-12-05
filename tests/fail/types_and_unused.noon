@@ -1,4 +1,4 @@
-def add_mixed(a: Int, b: Float) -> Float
+function add_mixed(a: Int, b: Float) -> Float {
   titel = a + b
   b
-end
+}

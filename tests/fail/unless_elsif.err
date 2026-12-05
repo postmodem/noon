@@ -1,5 +1,5 @@
-error: `unless` cannot have an `elsif`
- --> tests/fail/unless_elsif.noon:4:3
+error: `unless` is not supported
+ --> tests/fail/unless_elsif.noon:2:3
   |
-4 |   elsif x
-  |   ^^^^^ use `if / elsif / else` instead
+2 |   unless x {
+  |   ^^^^^^ use `if !...` instead of `unless`

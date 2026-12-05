@@ -9,9 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
 };
-use crate::diag::{
-    Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag,
-};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::style;
 use crate::tir::*;
@@ -1197,13 +1195,9 @@ fn resolve_columns(
 
 fn is_valid_column_type(tir: &TirProgram, ty: &Ty, inside_option: bool) -> bool {
     match ty {
-        Ty::Int
-        | Ty::Float
-        | Ty::Bool
-        | Ty::String
-        | Ty::Instant
-        | Ty::OrderKey
-        | Ty::Id(_) => true,
+        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Instant | Ty::OrderKey | Ty::Id(_) => {
+            true
+        }
         Ty::Enum(idx) => tir.enums[*idx].is_unit,
         Ty::Option(inner) if !inside_option => is_valid_column_type(tir, inner, true),
         _ => false,
@@ -1823,9 +1817,7 @@ fn collect_const_refs_in_block(
             ast::StmtKind::Assign { value, .. } => {
                 collect_const_refs_in_expr(value, map, out);
             }
-            ast::StmtKind::Return { value: Some(e), .. } => {
-                collect_const_refs_in_expr(e, map, out)
-            }
+            ast::StmtKind::Return { value: Some(e), .. } => collect_const_refs_in_expr(e, map, out),
             _ => {}
         }
     }
@@ -2201,7 +2193,9 @@ fn check_defs_for_tiers(
                         ),
                         ret_span,
                     )
-                    .label("`function` and `client function` signatures cannot use server-only types"),
+                    .label(
+                        "`function` and `client function` signatures cannot use server-only types",
+                    ),
                 );
             }
             if contains_viewer_type(tir, &ret) {
@@ -2398,7 +2392,9 @@ fn finalize_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Dia
                 if !ends_q {
                     let base = name.trim_end_matches('!');
                     let hint = if ends_b {
-                        format!("remove `!` and add `?` on read-only `Bool`-returning function `{base}?`")
+                        format!(
+                            "remove `!` and add `?` on read-only `Bool`-returning function `{base}?`"
+                        )
                     } else {
                         format!("add trailing `?` to read-only `Bool`-returning function `{base}?`")
                     };
@@ -2574,6 +2570,11 @@ fn check_derives_and_queries(
             .map(|(_, d_idx)| d_idx)
             .collect();
 
+        let kind_plural = if kind_word == "query" {
+            "queries"
+        } else {
+            "derives"
+        };
         let params = tir.derives[idx].params.clone();
         for ((pname, pty), ast_p) in params.iter().zip(ast_params.iter()) {
             if !pty.is_error() && is_server_only_type(tir, pty) {
@@ -2586,7 +2587,7 @@ fn check_derives_and_queries(
                         ),
                         ast_p.ty.span,
                     )
-                    .label(format!("{kind_word}s cannot expose server-only types")),
+                    .label(format!("{kind_plural} cannot expose server-only types")),
                 );
             }
             if contains_viewer_type(tir, pty) {
@@ -2615,7 +2616,7 @@ fn check_derives_and_queries(
                         ),
                         ret_span,
                     )
-                    .label(format!("{kind_word}s cannot expose server-only types")),
+                    .label(format!("{kind_plural} cannot expose server-only types")),
                 );
             }
             if contains_viewer_type(tir, &rt) {
@@ -3415,7 +3416,7 @@ fn check_crypto_before_write_expr(
                             expr.span,
                         )
                         .label(
-                            "hash passwords and apply user-hashing seeds before writing to the database",
+                            "hash passwords and run user-hashing seeds before writing to the database",
                         ),
                     );
                 }
@@ -3499,30 +3500,31 @@ fn check_crypto_before_write_expr(
             {
                 let d_info = &tir.defs[d_idx];
                 if d_info.tier == ast::DefTier::Server {
-                    if w && (d_info.uses_password_hash || d_info.uses_password_verify) {
-                        if is_seed {
-                            errors.push(
-                                Diagnostic::new(
-                                    format!(
-                                        "cannot call `server function {}` (uses `Password.hash`) after a database write",
-                                        d_info.name
-                                    ),
-                                    expr.span,
-                                )
-                                .label("call password-hashing helpers before writing to the database"),
-                            );
-                        } else {
-                            errors.push(
-                                Diagnostic::new(
-                                    format!(
-                                        "cannot call `server function {}` (uses `Password`) after database or session writes",
-                                        d_info.name
-                                    ),
-                                    expr.span,
-                                )
-                                .label("compute `Password.hash` or `Password.verify?` before writing to the database or session"),
-                            );
-                        }
+                    if w && is_seed && d_info.uses_password_hash {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot call `server function {}` (uses `Password.hash`) after a database write",
+                                    d_info.name
+                                ),
+                                expr.span,
+                            )
+                            .label("call password-hashing helpers before writing to the database"),
+                        );
+                    } else if w
+                        && !is_seed
+                        && (d_info.uses_password_hash || d_info.uses_password_verify)
+                    {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot call `server function {}` (uses `Password`) after database or session writes",
+                                    d_info.name
+                                ),
+                                expr.span,
+                            )
+                            .label("compute `Password.hash` or `Password.verify?` before writing to the database or session"),
+                        );
                     }
                     if !d_info.writes_tables.is_empty() || d_info.uses_session {
                         w = true;
@@ -4024,8 +4026,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                         None
                     }
                 }
-                ast::ExprKind::Field { target, field }
-                    if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
+                ast::ExprKind::Field { target, field } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
                 {
                     errors.push(
                         Diagnostic::new(
@@ -4039,8 +4040,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                     );
                     None
                 }
-                ast::ExprKind::MethodCall { target, method, .. }
-                    if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
+                ast::ExprKind::MethodCall { target, method, .. } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
                 {
                     errors.push(
                         Diagnostic::new(

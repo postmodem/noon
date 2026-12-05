@@ -312,24 +312,24 @@ pub fn is_single_table_relational_count_derive(tir: &TirProgram, d_idx: usize) -
     rq.is_count && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
 }
 
-fn find_derive_decl(tir: &TirProgram, d_idx: usize) -> Option<&ast::DeriveDecl> {
+fn find_derive_body(tir: &TirProgram, d_idx: usize) -> Option<&ast::Block> {
     let target_name = &tir.derives[d_idx].name;
     for item in &tir.ast.items {
-        if let ast::ItemKind::Derive(d) = &item.kind
-            && &d.name.name == target_name
-        {
-            return Some(d);
+        match &item.kind {
+            ast::ItemKind::Derive(d) if &d.name.name == target_name => return Some(&d.body),
+            ast::ItemKind::Query(q) if &q.name.name == target_name => return Some(&q.body),
+            _ => {}
         }
     }
     None
 }
 
 pub fn find_derive_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
-    let d = find_derive_decl(tir, d_idx)?;
+    let body = find_derive_body(tir, d_idx)?;
     if let Some(ast::Stmt {
         kind: ast::StmtKind::Expr(expr),
         ..
-    }) = d.body.stmts.first()
+    }) = body.stmts.first()
     {
         return tir.relational_queries.get(&expr.span);
     }
@@ -809,21 +809,22 @@ fn sql_column_def(tir: &TirProgram, col: &ColumnInfo) -> String {
         ),
         Ty::Float => format!("{qc} REAL{null_clause}"),
         Ty::Bool => format!("{qc} INTEGER{null_clause} CHECK({qc} IN (0, 1))"),
-        Ty::String | Ty::OrderKey | Ty::Id(_) => format!("{qc} TEXT{null_clause}"),
-        Ty::Scope(s_idx) => {
+        Ty::String | Ty::OrderKey => format!("{qc} TEXT{null_clause}"),
+        Ty::Id(TableRef::Scope(s_idx)) | Ty::Scope(s_idx) => {
             let target = sql_table_name(&tir.scopes[*s_idx].name);
             format!(
                 "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
                 q_ident(&target)
             )
         }
-        Ty::Entity(e_idx) => {
+        Ty::Id(TableRef::Entity(e_idx)) | Ty::Entity(e_idx) => {
             let target = sql_table_name(&tir.entities[*e_idx].name);
             format!(
                 "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
                 q_ident(&target)
             )
         }
+        Ty::Id(_) => format!("{qc} TEXT{null_clause}"),
         Ty::Enum(e_idx) => {
             let mut names: Vec<&str> = tir.enums[*e_idx]
                 .variants
@@ -969,7 +970,9 @@ impl<'a> RouteCollector<'a> {
         let mut all_args_static = true;
         for (i, (pname, _)) in dinfo.params.iter().enumerate() {
             let val_opt = call_args
-                .get(i)
+                .iter()
+                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                .or_else(|| call_args.get(i).filter(|a| a.name.is_none()))
                 .and_then(|a| eval_sql_val(self.tir, caller_env, &a.value));
             match val_opt {
                 Some(sv) => {
@@ -1001,18 +1004,18 @@ impl<'a> RouteCollector<'a> {
         // Non-scalar derive: direct tables are row-reachable; upstream derives are visited recursively.
         self.row_reach_tables
             .extend(dinfo.direct_read_tables.iter().copied());
-        if let Some(ddecl) = find_derive_decl(self.tir, d_idx) {
+        if let Some(dbody) = find_derive_body(self.tir, d_idx) {
             if dinfo.kind == DeriveKind::Relational
                 && let Some(ast::Stmt {
                     kind: ast::StmtKind::Expr(expr),
                     ..
-                }) = ddecl.body.stmts.first()
+                }) = dbody.stmts.first()
                 && let Some(rq) = self.tir.relational_queries.get(&expr.span)
             {
                 self.visit_relational_query(rq, &child_env);
             } else {
                 let mut local_env = child_env;
-                self.visit_block(&ddecl.body, &mut local_env);
+                self.visit_block(dbody, &mut local_env);
             }
         }
     }
@@ -1090,7 +1093,9 @@ impl<'a> RouteCollector<'a> {
                 let mut up_env = SubstEnv::new();
                 for (i, (pname, _)) in up_info.params.iter().enumerate() {
                     if let Some(sv) = args
-                        .get(i)
+                        .iter()
+                        .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                        .or_else(|| args.get(i).filter(|a| a.name.is_none()))
                         .and_then(|a| eval_sql_val(self.tir, env, &a.value))
                     {
                         up_env.insert(pname.clone(), SubstVal::Sql(sv));
@@ -1403,7 +1408,9 @@ impl<'a> RouteCollector<'a> {
                         let mut q_env = SubstEnv::new();
                         for (i, (pname, _)) in self.tir.queries[q_idx].params.iter().enumerate() {
                             if let Some(sv) = args
-                                .get(i)
+                                .iter()
+                                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                                .or_else(|| args.get(i).filter(|a| a.name.is_none()))
                                 .and_then(|a| eval_sql_val(self.tir, env, &a.value))
                             {
                                 q_env.insert(pname.clone(), SubstVal::Sql(sv));
@@ -1489,9 +1496,14 @@ impl<'a> RouteCollector<'a> {
                     self.visit_block(eb, &mut eenv);
                 }
             }
-            ast::ExprKind::IfLet { value, body, .. } => {
+            ast::ExprKind::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
                 self.visit_expr(value, env);
                 let mut child = env.clone();
+                shadow_pattern(pattern, &mut child);
                 self.visit_block(body, &mut child);
             }
             ast::ExprKind::Case {
@@ -1502,6 +1514,9 @@ impl<'a> RouteCollector<'a> {
                 self.visit_expr(subject, env);
                 for arm in arms {
                     let mut aenv = env.clone();
+                    for pat in &arm.patterns {
+                        shadow_pattern(pat, &mut aenv);
+                    }
                     self.visit_block(&arm.body, &mut aenv);
                 }
                 if let Some(eb) = else_block {
@@ -1531,7 +1546,10 @@ impl<'a> RouteCollector<'a> {
                     self.visit_expr(&a.value, env);
                 }
             }
-            ast::ExprKind::Run { args, .. } | ast::ExprKind::Spawn { args, .. } => {
+            ast::ExprKind::Run { args, .. }
+            | ast::ExprKind::CallAction { args, .. }
+            | ast::ExprKind::Spawn { args, .. }
+            | ast::ExprKind::Ensure { args, .. } => {
                 for a in args {
                     self.visit_expr(&a.value, env);
                 }
@@ -1545,6 +1563,30 @@ impl<'a> RouteCollector<'a> {
             }
             _ => {}
         }
+    }
+}
+
+fn shadow_pattern(pat: &ast::Pattern, env: &mut SubstEnv) {
+    match &pat.kind {
+        ast::PatternKind::PreludePayload {
+            binding: ast::PatternBinding::Ident(id),
+            ..
+        } => {
+            env.insert(id.name.clone(), SubstVal::Dynamic);
+        }
+        ast::PatternKind::EnumVariant {
+            fields, positional, ..
+        } => {
+            for (_, bind) in fields {
+                if let ast::PatternBinding::Ident(id) = bind {
+                    env.insert(id.name.clone(), SubstVal::Dynamic);
+                }
+            }
+            if let Some(ast::PatternBinding::Ident(id)) = positional {
+                env.insert(id.name.clone(), SubstVal::Dynamic);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1996,7 +2038,7 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
             let fix = if eq.is_empty() {
                 "add an index on the columns it compares".to_string()
             } else {
-                format!("add `index by_{}({})`", eq.join("_"), eq.join(", "))
+                format!("add `index [{}]`", eq.join(", "))
             };
             index_warnings.push(format!(
                 "route {} slice {} {}: {form} on `{decl}` scans; {fix} to `{decl}`",
@@ -3135,9 +3177,8 @@ fn analyze_index(
     let warning = if suggested.is_empty() {
         format!("table `{type_name}` lacks an index covering its filter/sort order")
     } else {
-        let idx_name = format!("by_{}", suggested.join("_"));
         format!(
-            "table `{type_name}` lacks an index covering its filter/sort order (consider `index {idx_name}({})`)",
+            "table `{type_name}` lacks an index covering its filter/sort order (consider `index [{}]`)",
             suggested.join(", ")
         )
     };
@@ -3420,6 +3461,9 @@ fn collect_policy_expr_refs(
                 collect_policy_expr_refs(tir, &a.value, preds, deps);
             }
         }
+        ast::ExprKind::Field { target, .. } => {
+            collect_policy_expr_refs(tir, target, preds, deps);
+        }
         ast::ExprKind::MethodCall {
             target,
             method,
@@ -3427,7 +3471,7 @@ fn collect_policy_expr_refs(
             ..
         } => {
             collect_policy_expr_refs(tir, target, preds, deps);
-            if matches!(method.name.as_str(), "get" | "get!")
+            if matches!(method.name.as_str(), "get" | "must_get")
                 && let ast::ExprKind::TypeRef(tname) = &target.kind
             {
                 deps.insert(tname.clone());

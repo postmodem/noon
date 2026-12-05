@@ -462,7 +462,10 @@ fn generate_diff_steps(
             if keep {
                 cur_kept_idxs.insert(eff.name);
             } else {
-                steps.push(format!("drop_index {tname} [{}]", orig_i.columns.join(", ")));
+                steps.push(format!(
+                    "drop_index {tname} [{}]",
+                    orig_i.columns.join(", ")
+                ));
             }
         }
 

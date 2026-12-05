@@ -1,5 +1,5 @@
 error: cannot read `server component Moderation` in this context
-  --> tests/fail/server_component_in_view.noon:14:17
+  --> tests/fail/server_component_in_view.noon:14:18
    |
-14 |   case item.get(Moderation)
-   |                 ^^^^^^^^^^ server components cannot cross into client views, derives, or synced mutations
+14 |   match item.get(Moderation) {
+   |                  ^^^^^^^^^^ server components cannot cross into client views, derives, or synced mutations

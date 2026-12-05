@@ -1,0 +1,9 @@
+view Home {
+  P("hi")
+}
+
+route "/" to Home {}
+
+client function old_nav!() {
+  navigate(Routes::Home)
+}

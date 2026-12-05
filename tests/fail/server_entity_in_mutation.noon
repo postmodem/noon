@@ -1,7 +1,7 @@
-server entity AuditLog
+server entity AuditLog {
   event: String
-end
+}
 
-mutation WriteAudit(id: Id<AuditLog>, event: String)
+mutation WriteAudit(id: Id<AuditLog>, event: String) {
   spawn AuditLog(id: id, event: event)
-end
+}

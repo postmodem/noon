@@ -411,6 +411,15 @@ fn extract_row_col(
                 {
                     return Some(("_scope".to_string(), Ty::Scope(sc_idx), false));
                 }
+                if field.name == "entity"
+                    && let TableRef::Component(c_idx) = row_tref
+                {
+                    return Some((
+                        "entity_id".to_string(),
+                        Ty::Id(tir.components[c_idx].target),
+                        false,
+                    ));
+                }
                 let col = tir
                     .table_columns(row_tref)
                     .iter()

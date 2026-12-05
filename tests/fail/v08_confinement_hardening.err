@@ -1,41 +1,41 @@
 error: `Audit` decides the result of server action `AuditExists`
-  --> tests/fail/v08_confinement_hardening.noon:52:10
+  --> tests/fail/v08_confinement_hardening.noon:52:13
    |
-52 |     case Audit.get(aid)
-   |          ^^^^^^^^^^^^^^ declare it with `reveals: [Audit]` on `AuditExists`, or remove the flow
+52 |       match Audit.get(aid) {
+   |             ^^^^^^^^^^^^^^ declare it with `reveals [Audit]` on `AuditExists`, or remove the flow
 
-error: `User.secret` reaches the result of server action `NamedDefSwap`
-  --> tests/fail/v08_confinement_hardening.noon:66:16
+error: `User.secret` reaches the result of server action `PositionalFnLeak`
+  --> tests/fail/v08_confinement_hardening.noon:67:14
    |
-66 |   pick(second: u.secret, first: "ok")
-   |                ^^^^^^^^ declare it with `reveals: [User.secret]` on `NamedDefSwap`, or remove the flow
+67 |   pick("ok", u.secret)
+   |              ^^^^^^^^ declare it with `reveals [User.secret]` on `PositionalFnLeak`, or remove the flow
 
-error: `User.secret` reaches the plaintext of `Password.verify` in server action `NamedVerifySwap`
-  --> tests/fail/v08_confinement_hardening.noon:75:59
+error: `User.secret` reaches the plaintext of `Password.verify?` in server action `VerifyPlaintextLeak`
+  --> tests/fail/v08_confinement_hardening.noon:76:20
    |
-75 |   Password.verify(hash: Some(u.password_hash), plaintext: u.secret)
-   |                                                           ^^^^^^^^ declare it with `reveals: [User.secret]` on `NamedVerifySwap`, or remove the flow
+76 |   Password.verify?(u.secret, Some(u.password_hash))
+   |                    ^^^^^^^^ declare it with `reveals [User.secret]` on `VerifyPlaintextLeak`, or remove the flow
 
 error: `User.locked` decides the result of server action `ImplicitVerifyHash`
-  --> tests/fail/v08_confinement_hardening.noon:84:7
+  --> tests/fail/v08_confinement_hardening.noon:85:7
    |
-84 |   h = u.locked ? Some(u.password_hash) : None
-   |       ^^^^^^^^ declare it with `reveals: [User.locked]` on `ImplicitVerifyHash`, or remove the flow
+85 |   h = u.locked ? Some(u.password_hash) : None
+   |       ^^^^^^^^ declare it with `reveals [User.locked]` on `ImplicitVerifyHash`, or remove the flow
 
 error: `User.banned` decides whether server action `ShortCircuitWrite` writes `Post`
-  --> tests/fail/v08_confinement_hardening.noon:94:9
+  --> tests/fail/v08_confinement_hardening.noon:95:9
    |
-94 |   _ok = u.banned && (if true
-   |         ^^^^^^^^ declare it with `reveals: [User.banned]` on `ShortCircuitWrite`, or remove the flow
+95 |   _ok = u.banned && (if true {
+   |         ^^^^^^^^ declare it with `reveals [User.banned]` on `ShortCircuitWrite`, or remove the flow
 
 error: `User.secret` reaches the result of server action `MutualRecLeak`
-   --> tests/fail/v08_confinement_hardening.noon:108:17
+   --> tests/fail/v08_confinement_hardening.noon:109:17
     |
-108 |   ping(2, "ok", u.secret)
-    |                 ^^^^^^^^ declare it with `reveals: [User.secret]` on `MutualRecLeak`, or remove the flow
+109 |   ping(2, "ok", u.secret)
+    |                 ^^^^^^^^ declare it with `reveals [User.secret]` on `MutualRecLeak`, or remove the flow
 
 error: `User.banned` decides whether server action `AnyShortCircuitWrite` writes `Post`
-   --> tests/fail/v08_confinement_hardening.noon:120:7
+   --> tests/fail/v08_confinement_hardening.noon:121:7
     |
-120 |       u.banned
-    |       ^^^^^^^^ declare it with `reveals: [User.banned]` on `AnyShortCircuitWrite`, or remove the flow
+121 |       u.banned
+    |       ^^^^^^^^ declare it with `reveals [User.banned]` on `AnyShortCircuitWrite`, or remove the flow

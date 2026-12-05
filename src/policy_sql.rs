@@ -577,6 +577,7 @@ impl<'a> Translator<'a> {
                         Some(VBind::Row(RowRef::Subject, t)) => {
                             let col = match (field.name.as_str(), t) {
                                 ("scope", TableRef::Entity(_)) => "_scope".to_string(),
+                                ("entity", TableRef::Component(_)) => "entity_id".to_string(),
                                 (n, _) => n.to_string(),
                             };
                             if let Some(c) = cols.as_mut() {
@@ -604,7 +605,7 @@ impl<'a> Translator<'a> {
                 args,
                 ..
             } => {
-                if matches!(method.name.as_str(), "has?" | "get" | "get!") {
+                if matches!(method.name.as_str(), "has?" | "get" | "must_get") {
                     return false;
                 }
                 if matches!(
@@ -924,6 +925,15 @@ impl<'a> Translator<'a> {
         {
             return Some((Term::Col(r, "_scope".into()), false, Ty::Scope(s)));
         }
+        if field == "entity"
+            && let TableRef::Component(c) = t
+        {
+            return Some((
+                Term::Col(r, "entity_id".into()),
+                false,
+                Ty::Id(tir.components[c].target),
+            ));
+        }
         let col = tir.table_columns(t).iter().find(|c| c.name == field)?;
         let (nullable, inner) = split_opt(&col.ty);
         if !scalar(tir, &inner) {
@@ -968,17 +978,24 @@ impl<'a> Translator<'a> {
                     }
                     _ => return None,
                 },
-                Ty::Entity(_) | Ty::Scope(_) => {
+                Ty::Entity(_) | Ty::Scope(_) | Ty::Id(TableRef::Entity(_) | TableRef::Scope(_)) => {
                     let table = match pty {
                         Ty::Entity(e) => TableRef::Entity(*e),
                         Ty::Scope(s) => TableRef::Scope(*s),
+                        Ty::Id(t) => *t,
                         _ => unreachable!(),
                     };
                     match &arg.value.kind {
                         ast::ExprKind::Var(v) => match env.get(v)? {
                             VBind::Row(r, _) => VBind::Row(*r, table),
                             VBind::Id(t, _) => VBind::Id(t.clone(), table),
-                            VBind::Viewer => return None,
+                            VBind::Viewer => {
+                                if matches!(pty, Ty::Id(_)) {
+                                    VBind::Id(Term::ViewerId, table)
+                                } else {
+                                    return None;
+                                }
+                            }
                         },
                         _ => {
                             let (t, nullable, _) = self.val(&arg.value, env)?;

@@ -1,110 +1,107 @@
-theme BadTheme
-  font
-    body: "Inter\"; background: url(x)", Font::SansSerif
-  end
-end
+theme BadTheme {
+  font {
+    body: ["Inter\"; background: url(x)", Font::SansSerif]
+  }
+}
 
-style BadCond(on: Bool)
-  color: if on
-  else
-    Color(0, 0, 0)
-  end
-end
+style BadCond(on: Bool) {
+  color: on ? Color.rgb(1, 2, 3) : Color.rgb(0, 0, 0)
+}
 
-synced entity User
+synced entity User {
   name: String
-end
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-synced entity Note
-  owner: User
+synced entity Note {
+  owner: Id<User>
   text: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-struct Holder
+struct Holder {
   u: User
-end
+}
 
-def read_user_name(u: User) -> String
+function read_user_name(u: User) -> String {
   u.name
-end
+}
 
-def handle_escapes(n: Note, flag: Bool) -> String
-  # 1. Handle through `if`
-  a = if flag
+function handle_escapes(n: Note, flag: Bool) -> String {
+  # 1. Id<User> through `if`
+  a = if flag {
     n.owner
-  else
+  } else {
     n.owner
-  end
+  }
   _s1 = a.name
-  # 2. Handle through `case`
-  b = case Some(n.owner)
-  when Some(u) then u
-  when None then n.owner
-  end
+  # 2. Id<User> through `match`
+  b = match Some(n.owner) {
+    Some(u) { u }
+    None { n.owner }
+  }
   _s2 = b.name
-  # 3. Handle through list indexing
+  # 3. Id<User> through list indexing
   xs = [n.owner]
   _s3 = xs[0].name
-  # 4. Handle through struct field
+  # 4. Id<User> passed to struct expecting User
   h = Holder(u: n.owner)
   _s4 = h.u.name
-  # 5. Handle passed to `def`
+  # 5. Id<User> passed to `function` expecting User
   read_user_name(n.owner)
-end
+}
 
-derive AllNotes
-  Note.all
-end
+query AllNotes() {
+  Note.all()
+}
 
-view ParaChild
+view ParaChild {
   P("nested")
-end
+}
 
-view BtnChild
+view BtnChild {
   Button("click")
-end
+}
 
-view QueryChild
-  notes = AllNotes
-  Span(notes.length.to_s)
-end
+view QueryChild {
+  notes = AllNotes()
+  Span(notes.length().to_s())
+}
 
-view UserBadge(u: User)
+view UserBadge(u: User) {
   Span(u.name)
-end
+}
 
-view BadView
-  notes = AllNotes
-  Main do
+view BadView {
+  notes = AllNotes()
+  Main {
     # 6. Nested `Label`
-    Label do
-      Label do
+    Label {
+      Label {
         Span("inner")
-      end
-    end
+      }
+    }
     # 7. `while` in view
-    while false
+    while false {
       P("loop")
-    end
+    }
     # 8. Child view HTML5 nesting: `P` in `P`, `Button` in `Button`
-    P do
+    P {
       ParaChild
-    end
-    Button do
+    }
+    Button {
       BtnChild
-    end
-    # 9. Child view N+1 (`AllNotes` inside `.each`) and handle passed to child view
-    notes.each do |n|
+    }
+    # 9. Child view N+1 (`AllNotes` inside `.each`) and Id<User> passed to child view
+    notes.each { n =>
       QueryChild
-      UserBadge(n.owner)
-    end
-  end
-end
+      UserBadge(u: n.owner)
+    }
+  }
+}

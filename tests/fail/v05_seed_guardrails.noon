@@ -1,77 +1,66 @@
-synced entity User
+synced entity User {
   email: String
   ext_id: Option<String>
+  role: String
   server password_hash: String
-  unique index by_email(email)
-  unique index by_ext(ext_id)
-  index by_email_nonuniq(email)
-end
+  unique index [email]
+  unique index [ext_id]
+  index [role]
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-synced component Profile, on: User
+synced component Profile on User {
   bio: String
-end
+}
 
-synced tag Verified, on: User
+synced tag Verified on User
 
-mutation TouchUser(u: User)
-  u.update(email: "x@example.com")
-end
+mutation TouchUser(u: User) {
+  u.update!(email: "x@example.com")
+}
 
-query MyProfile
-  v = Viewer.current
-  case v
-  when Some(u) then u.email
-  when None then ""
-  end
-end
+server function read_viewer() -> Option<User> {
+  Viewer.current()
+}
 
-policy MyProfile
-  allow Action::Read, for: Public
-end
-
-seed DevUsers
+seed DevUsers() {
   h = Password.hash("dev-pass")
-  ensure User(by: by_email, email: "a@example.com", password_hash: h)
-end
+  ensure User by [email] (email: "a@example.com", role: "dev", password_hash: h)
+}
 
-bootstrap seed BadBootstrap
+bootstrap seed BadBootstrap() {
   h = Password.hash("hardcoded")
-  u = ensure User(by: by_email, email: "b@example.com", password_hash: h)
-  u.despawn
-  apply DevUsers
-end
+  u = ensure User by [email] (email: "b@example.com", role: "boot", password_hash: h)
+  u.despawn!()
+  run DevUsers()
+}
 
-seed BadEnsureAndIds
-  _ = ensure Profile(by: id, id: Id.named("p1"), bio: "x")
-  _ = ensure Verified(by: id, id: Id.named("v1"))
-  _ = ensure User(by: by_email_nonuniq, email: "c@example.com", password_hash: "x")
-  _ = ensure User(by: by_ext, ext_id: Some("e1"), email: "d@example.com", password_hash: "x")
+seed BadEnsureAndIds() {
+  _ = ensure Profile by [id] (id: Id.named("p1"), bio: "x")
+  _ = ensure Verified by [id] (id: Id.named("v1"))
+  _ = ensure User by [role] (email: "c@example.com", role: "r", password_hash: "x")
+  _ = ensure User by [ext_id] (ext_id: Some("e1"), email: "d@example.com", role: "r", password_hash: "x")
   _ = Id.named("untyped")
-  _ = Viewer.current
-  _ = MyProfile
-  apply TouchUser
-end
+  _ = Viewer.current()
+  _ = read_viewer()
+  run TouchUser(u: Id.named("u1"))
+}
 
-seed BadZeroArg()
-  _ = apply DevUsers()
-end
+seed CycleA() {
+  run CycleB()
+}
 
-seed CycleA
-  apply CycleB
-end
+seed CycleB() {
+  run CycleA()
+}
 
-seed CycleB
-  apply CycleA
-end
-
-seed BadCryptoOrder
-  ensure User(by: by_email, email: "first@example.com", password_hash: "x")
+seed BadCryptoOrder() {
+  ensure User by [email] (email: "first@example.com", role: "r", password_hash: "x")
   _ = Password.hash("too-late")
-  apply DevUsers
-end
+  run DevUsers()
+}

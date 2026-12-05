@@ -8,21 +8,21 @@ MICRO = "#{1e-6}"
 HALF = 1.0 / 2.0
 SUM = 0.1 + 0.2
 
-def label(x: Float) -> String
+function label(x: Float) -> String {
   "x=#{x}"
-end
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
+view Home {
+  Main {
     P(BIG)
     P(TINY)
     P(SMALL)
@@ -30,5 +30,5 @@ view Home
     P(label(HALF))
     P(label(SUM))
     P(label(SUM * 1e21))
-  end
-end
+  }
+}

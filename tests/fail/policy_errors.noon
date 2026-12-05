@@ -1,40 +1,39 @@
-synced entity User
+synced entity User {
   name: String
-end
+}
 
-policy User
-  allow Action::Read, Action::Read, for: Viewer do |user, u| u.id == user.id end
-  forbid Action::Delete, for: Public do |u| u.name == "" end
-end
+policy User {
+  allow [Action::Read, Action::Read] for Viewer { user, u => u.id == user.id }
+  forbid [Action::Delete] for Public { u => u.name == "" }
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-server entity SecretLog
+server entity SecretLog {
   msg: String
-end
+}
 
-policy SecretLog
-  allow Action::Read, for: Public
-end
+policy SecretLog {
+  allow [Action::Read] for Public
+}
 
-query FindUsers(user: String)
-  User.all.where do |u| u.name == user end
-end
+query FindUsers(user: String) {
+  User.all().where { u => u.name == user }
+}
 
-policy FindUsers
-  allow Action::Read, for: Viewer do |user| user.length > 0 end
-  allow Action::Insert, for: Viewer do |v| v.id == v.id end
-end
+policy FindUsers {
+  allow [Action::Read] for Viewer { user => user.length() > 0 }
+}
 
-synced entity Note
+synced entity Note {
   title: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Viewer do |user, note| user.id == user.id end
-  allow Action::Update, for: Viewer do |only_one| only_one.id == only_one.id end
-end
+policy Note {
+  allow [Action::Read] for Viewer { user, _note => user.id == user.id }
+  allow [Action::Update] for Viewer { only_one => only_one.id == only_one.id }
+}

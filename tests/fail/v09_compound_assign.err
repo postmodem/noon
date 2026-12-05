@@ -1,0 +1,5 @@
+error: compound assignment `+=` is not supported
+ --> tests/fail/v09_compound_assign.noon:3:5
+  |
+3 |   x += 2
+  |     ^^ use `x <- x + ...` instead of `+=`

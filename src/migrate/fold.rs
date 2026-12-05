@@ -1121,7 +1121,10 @@ pub fn fold_migrations(
                             Some(t) if t.kind == TableKind::Scope => Some(sc.name.clone()),
                             _ => {
                                 errors.push(Diagnostic::new(
-                                    format!("unknown scope `{}` in `create synced entity`", sc.name),
+                                    format!(
+                                        "unknown scope `{}` in `create synced entity`",
+                                        sc.name
+                                    ),
                                     sc.span,
                                 ));
                                 continue;
@@ -2022,7 +2025,10 @@ pub fn fold_migrations(
                                 .eq(columns.iter().map(|c| c.name.as_str()))
                     }) {
                         errors.push(Diagnostic::new(
-                            format!("index `[{cols_display}]` already exists on `{}`", table.name),
+                            format!(
+                                "index `[{cols_display}]` already exists on `{}`",
+                                table.name
+                            ),
                             name.span,
                         ));
                         continue;
@@ -3954,9 +3960,7 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
         ExprKind::CallAction { args, .. }
         | ExprKind::Run { args, .. }
         | ExprKind::Spawn { args, .. }
-        | ExprKind::Ensure { args, .. } => {
-            args.iter().any(|a| expr_refs_any_name(&a.value, names))
-        }
+        | ExprKind::Ensure { args, .. } => args.iter().any(|a| expr_refs_any_name(&a.value, names)),
         ExprKind::List(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_any_name(x, names)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {

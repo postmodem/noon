@@ -1,13 +1,13 @@
-enum Button
-  A
-end
+view Button {
+  P("bad")
+}
 
-struct Color
+struct Color {
   x: Int
-end
+}
 
-theme Paper
-  color
-    bg: Color(0, 0, 0)
-  end
-end
+theme Paper {
+  color {
+    bg: Color.rgb(0, 0, 0)
+  }
+}

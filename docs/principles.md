@@ -66,11 +66,16 @@ tries to hide the network or the trust boundary:
 - The boundary between database, server, and client is syntactically
   unmistakable.
 - Server-only data reaches clients only through reveal points: the ones a
-  server action declares (`reveals: [User.banned]`) and the built-in ones
-  (policy reads, `Password.verify`). The compiler rejects every other flow,
+  server action declares (`reveals [User.banned]`) and the built-in ones
+  (policy reads, `Password.verify?`). The compiler rejects every other flow,
   and `noon plan` lists every reveal point.
-- Every query, sync slice, and mutation declares its authorization policy
-  explicitly.
+- Every scope, global synced table, and server action declares its
+  authorization policy explicitly; queries inherit the policies of the tables
+  they read.
+- Mutability (`x <- expr`), read-only block inputs (`{ x => ... }`), return
+  types (`->`), effect suffixes (`?` for read-only `Bool`, `!` for state
+  mutation), and cross-boundary verbs (`run`, `call`, `goto`) are unmistakable
+  at a glance.
 - The compiler explains its decisions: `noon plan` prints the queries, wire
   payloads, access-control matrix, reveal points, and client/server splits of
   the whole program.

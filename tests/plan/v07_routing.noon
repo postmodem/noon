@@ -1,60 +1,60 @@
-enum Kind
+enum Kind {
   Heading
   Body
-end
+}
 
-scope Doc
+scope Doc {
   title: String
-end
+}
 
-policy Doc
-  allow Action::Read, for: Public
-  allow Action::Update, for: Public
-end
+policy Doc {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Public
+}
 
-synced entity Para, in: Doc
+synced entity Para in Doc {
   kind: Kind
   note: Option<String>
   text: String
-end
+}
 
-derive Headings(doc: Doc)
+query Headings(doc: Doc) {
   Para.in(doc)
-    .where do |p| p.kind == Kind::Heading end
-end
+    .where { p => p.kind == Kind::Heading }
+}
 
-derive BodyCount(doc: Doc)
+query BodyCount(doc: Doc) {
   Para.in(doc)
-    .where do |p| p.kind == Kind::Body end
-    .count
-end
+    .where { p => p.kind == Kind::Body }
+    .count()
+}
 
-route "/docs/:doc" -> DocView(doc: Doc)
-  loading
+route "/docs/:doc" to DocView(doc: Doc) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view DocView(doc: Doc)
-  Main do
-    P("#{BodyCount(doc)} paragraphs")
-    Headings(doc).each do |p|
+view DocView(doc: Doc) {
+  Main {
+    P("#{BodyCount(doc: doc)} paragraphs")
+    Headings(doc: doc).each { p =>
       P(p.text)
-    end
-  end
-end
+    }
+  }
+}
 
-mutation SetKind(para: Para, kind: Kind)
-  para.update(kind: kind)
-end
+mutation SetKind(para: Para, kind: Kind) {
+  para.update!(kind: kind)
+}
 
-mutation SetNote(para: Para, note: Option<String>)
-  para.update(note: note)
-end
+mutation SetNote(para: Para, note: Option<String>) {
+  para.update!(note: note)
+}
 
-mutation Retitle(doc: Doc, title: String)
-  doc.update(title: title)
-end
+mutation Retitle(doc: Doc, title: String) {
+  doc.update!(title: title)
+}

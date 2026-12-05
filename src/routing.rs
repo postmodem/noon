@@ -909,70 +909,70 @@ mod tests {
     #[test]
     fn v08_cyclic_cascade_terminates_and_stamped_server_update_routes() {
         let src = r#"
-synced entity A
+synced entity A {
   title: String
   stamped updated_at: Instant
   server secret: String = ""
-end
+}
 
-policy A
-  allow Action::Read, Action::Update, Action::Delete, for: Public
-end
+policy A {
+  allow [Action::Read, Action::Update, Action::Delete] for Public
+}
 
-synced entity B
-  a_ref: A
-  c_ref: C
-end
+synced entity B {
+  a_ref: Id<A>
+  c_ref: Id<C>
+}
 
-policy B
-  allow Action::Read, Action::Delete, for: Public
-end
+policy B {
+  allow [Action::Read, Action::Delete] for Public
+}
 
-synced entity C
-  b_ref: B
-end
+synced entity C {
+  b_ref: Id<B>
+}
 
-policy C
-  allow Action::Read, Action::Delete, for: Public
-end
+policy C {
+  allow [Action::Read, Action::Delete] for Public
+}
 
-derive AllA
-  A.all
-end
+query AllA() {
+  A.all()
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  as_ = AllA
-  Main do
-    as_.each do |a|
+view Home {
+  as_ = AllA()
+  Main {
+    as_.each { a =>
       P(a.title)
-      case a.updated_at
-      when Stamped::Confirmed(t) then P(t.to_s)
-      when Stamped::Pending then P("...")
-      end
-    end
-  end
-end
+      match a.updated_at {
+        Stamped::Confirmed(t) { P(t.to_s()) }
+        Stamped::Pending { P("...") }
+      }
+    }
+  }
+}
 
-mutation DropA(a: A)
-  a.despawn
-end
+mutation DropA(a: A) {
+  a.despawn!()
+}
 
-server action TouchSecret(a: A) -> Unit
-  a.update(secret: "x")
-end
+server action TouchSecret(a: A) -> Unit {
+  a.update!(secret: "x")
+}
 
-policy TouchSecret
-  allow Action::Call, for: Public
-end
+policy TouchSecret {
+  allow [Action::Call] for Public
+}
 "#;
         let prog = crate::parser::parse(crate::source::FileId(0), src).expect("parse");
         let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("check: {e:?}"));

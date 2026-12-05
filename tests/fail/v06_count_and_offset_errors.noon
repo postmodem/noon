@@ -1,62 +1,62 @@
-enum Status
+enum Status {
   Open
   Closed
-end
+}
 
-synced entity Task
+synced entity Task {
   title: String
   status: Status
-end
+}
 
-predicate bad_pred_count -> Bool
-  Task.all.count > 0
-end
+predicate bad_pred_count?() {
+  Task.all().count() > 0
+}
 
-policy Task
-  allow Action::Read, for: Public do |t|
-    Task.all.count > 0
-  end
-end
+policy Task {
+  allow [Action::Read] for Public { _ =>
+    Task.all().count() > 0
+  }
+}
 
-derive BadDirectCount -> Int
-  Task.count
-end
+query BadDirectCount() -> Int {
+  Task.count()
+}
 
-derive BadParensCount -> Int
-  Task.all.count()
-end
+query BadBareCount() -> Int {
+  Task.all().count
+}
 
-derive BadCountAfterOrder -> Int
-  Task.all
-    .order do |t| t.title end
-    .count
-end
+query BadCountAfterOrder() -> Int {
+  Task.all()
+    .order { t => t.title }
+    .count()
+}
 
-derive BadCountAfterLimit -> Int
-  Task.all
+query BadCountAfterLimit() -> Int {
+  Task.all()
     .limit(5)
-    .count
-end
+    .count()
+}
 
-derive BadOffsetAfterLimit -> [Task]
-  Task.all
+query BadOffsetAfterLimit() -> [Task] {
+  Task.all()
     .limit(5)
     .offset(1)
-end
+}
 
-derive BadDupOffset -> [Task]
-  Task.all
+query BadDupOffset() -> [Task] {
+  Task.all()
     .offset(1)
     .offset(2)
-end
+}
 
-derive BadWhereAfterOffset -> [Task]
-  Task.all
+query BadWhereAfterOffset() -> [Task] {
+  Task.all()
     .offset(1)
-    .where do |t| t.status == Status::Open end
-end
+    .where { t => t.status == Status::Open }
+}
 
-derive BadOffsetType -> [Task]
-  Task.all
+query BadOffsetType() -> [Task] {
+  Task.all()
     .offset("one")
-end
+}

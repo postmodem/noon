@@ -279,7 +279,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 .flat_map(|s| s.keys().cloned())
                 .chain(scope.iter().filter(|(_, b)| b.used).map(|(k, _)| k.clone()))
                 .collect();
-            for (name, binding) in &scope {
+            let mut entries: Vec<(&String, &LocalBinding)> = scope.iter().collect();
+            entries.sort_by_key(|(name, b)| (b.span.start, *name));
+            for (name, binding) in entries {
                 if binding.check_unused {
                     self.tir
                         .local_mutated
@@ -935,12 +937,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
     }
 
-    fn check_spawn(
-        &mut self,
-        target: &ast::Ident,
-        args: &[CallArg],
-        span: Span,
-    ) -> Ty {
+    fn check_spawn(&mut self, target: &ast::Ident, args: &[CallArg], span: Span) -> Ty {
         self.mutates_non_local = true;
         if !self.kind.allows_db_writes() {
             self.error(
@@ -1093,7 +1090,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
         if !provided.contains("id") {
             self.error(
-                format!("`spawn {}` requires an explicit `id:` argument", target.name),
+                format!(
+                    "`spawn {}` requires an explicit `id:` argument",
+                    target.name
+                ),
                 span,
                 Some("pass an explicit `Id<T>` argument (for example `Id.new()`)"),
             );
@@ -1173,7 +1173,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                                     .insert(expr.span, EntityOp::AddTag { tag_idx: t_idx });
                             } else if self.tir.component_by_name.contains_key(name) {
                                 self.error(
-                                    format!("`entity.add!({name})` requires `(...)` for components"),
+                                    format!(
+                                        "`entity.add!({name})` requires `(...)` for components"
+                                    ),
                                     args[0].value.span,
                                     Some(&format!("write `entity.add!({name}(...))`")),
                                 );
@@ -2470,11 +2472,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             let matched = indexes.iter().find(|idx| {
                 idx.unique
                     && idx.columns.len() == by.len()
-                    && idx
-                        .columns
-                        .iter()
-                        .zip(by.iter())
-                        .all(|(c, b)| c == &b.name)
+                    && idx.columns.iter().zip(by.iter()).all(|(c, b)| c == &b.name)
             });
             match matched {
                 Some(idx) => {
@@ -2701,6 +2699,22 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     }
 
     fn check_run_seed(&mut self, name: &ast::Ident, args: &[CallArg], span: Span) -> Ty {
+        if self.tir.server_action_by_name.contains_key(&name.name) {
+            self.error(
+                format!(
+                    "`{}` is a `server action`, not a {}",
+                    name.name,
+                    if self.kind.is_seed() {
+                        "`seed`"
+                    } else {
+                        "`mutation`"
+                    }
+                ),
+                name.span,
+                Some(&format!("use `call {}(...)` instead", name.name)),
+            );
+            return Ty::Error;
+        }
         if !self.kind.is_seed() {
             self.error(
                 "`run` on a `seed` is only allowed inside a `seed` or `bootstrap seed`",
@@ -3194,9 +3208,15 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             ExprKind::Run { name, args, .. } => {
                 if self.tir.mutation_by_name.contains_key(&name.name) {
                     self.error(
-                        format!("`run {}` is statement-only and does not return a value", name.name),
+                        format!(
+                            "`run {}` is statement-only and does not return a value",
+                            name.name
+                        ),
                         expr.span,
-                        Some(&format!("call `run {}(...)` as a standalone statement", name.name)),
+                        Some(&format!(
+                            "call `run {}(...)` as a standalone statement",
+                            name.name
+                        )),
                     );
                     Ty::Error
                 } else {
@@ -3340,8 +3360,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             let params = self.tir.routes[r_idx].params.clone();
             if params.is_empty() {
                 if let Some(ep) = empty_parens {
-                    self.errors
-                        .push(empty_parens_variant_diag(&format!("Routes::{view_name}"), ep));
+                    self.errors.push(empty_parens_variant_diag(
+                        &format!("Routes::{view_name}"),
+                        ep,
+                    ));
                 } else if !args.is_empty() {
                     self.error(
                         format!("route `Routes::{view_name}` takes no arguments"),
@@ -3754,7 +3776,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.error(
                     format!("`{type_name}.clear!()` cannot be used as a value"),
                     span,
-                    Some(&format!("call `{type_name}.clear!()` as a standalone statement")),
+                    Some(&format!(
+                        "call `{type_name}.clear!()` as a standalone statement"
+                    )),
                 );
                 return Ty::Error;
             }
@@ -4031,7 +4055,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             table_name, col.name
                         ),
                         field.span,
-                        Some("stamped columns are server-assigned and read as `Stamped<T>` in views"),
+                        Some(
+                            "stamped columns are server-assigned and read as `Stamped<T>` in views",
+                        ),
                     );
                 } else {
                     self.error(
@@ -4081,7 +4107,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             self.error(
                                 "cannot infer entity type for `Id.new()`",
                                 span,
-                                Some("add a type annotation such as `new_id: Id<Block> = Id.new()`"),
+                                Some(
+                                    "add a type annotation such as `new_id: Id<Block> = Id.new()`",
+                                ),
                             );
                             return Ty::Error;
                         }
@@ -4203,7 +4231,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return Ty::Bool;
                 }
                 ("Password", "verify?") => {
-                    if !matches!(self.kind, ContextKind::ServerAction | ContextKind::ServerDef) {
+                    if !matches!(
+                        self.kind,
+                        ContextKind::ServerAction | ContextKind::ServerDef
+                    ) {
                         self.error(
                             "`Password.verify?` is only allowed inside `server action` or `server function`",
                             span,
@@ -4229,7 +4260,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 ("Session", "create!") => {
                     self.mutates_non_local = true;
-                    if !matches!(self.kind, ContextKind::ServerAction | ContextKind::ServerDef) {
+                    if !matches!(
+                        self.kind,
+                        ContextKind::ServerAction | ContextKind::ServerDef
+                    ) {
                         self.error(
                             "`Session.create!` is only allowed inside `server action` or `server function`",
                             span,
@@ -4246,7 +4280,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         return Ty::Unit;
                     };
                     let params = vec![("user".into(), Ty::Entity(u_idx))];
-                    self.check_positional_args_with_fk("Session.create!", &params, args, span, true);
+                    self.check_positional_args_with_fk(
+                        "Session.create!",
+                        &params,
+                        args,
+                        span,
+                        true,
+                    );
                     return Ty::Unit;
                 }
                 ("Session", "revoke") => {
@@ -4267,13 +4307,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     self.error(
                         "`Session.revoke_all` is not supported",
                         method.span,
-                        Some("add trailing `!` to state-mutating method: `Session.revoke_all!(...)`"),
+                        Some(
+                            "add trailing `!` to state-mutating method: `Session.revoke_all!(...)`",
+                        ),
                     );
                     return Ty::Unit;
                 }
                 ("Session", "revoke_all!") => {
                     self.mutates_non_local = true;
-                    if !matches!(self.kind, ContextKind::ServerAction | ContextKind::ServerDef) {
+                    if !matches!(
+                        self.kind,
+                        ContextKind::ServerAction | ContextKind::ServerDef
+                    ) {
                         self.error(
                             "`Session.revoke_all!` is only allowed inside `server action` or `server function`",
                             span,
@@ -4339,9 +4384,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.error(
                             format!("`{type_name}.get!` is not supported"),
                             method.span,
-                            Some(&format!(
-                                "use `{type_name}.must_get(id)` instead of `get!`"
-                            )),
+                            Some(&format!("use `{type_name}.must_get(id)` instead of `get!`")),
                         );
                         return Ty::Error;
                     }
@@ -4378,9 +4421,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.error(
                             format!("`{type_name}.pending` is not supported"),
                             method.span,
-                            Some(&format!(
-                                "add trailing `?`: `{type_name}.pending?()`"
-                            )),
+                            Some(&format!("add trailing `?`: `{type_name}.pending?()`")),
                         );
                         return Ty::Bool;
                     }
@@ -4463,7 +4504,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             (Ty::List(inner), "first" | "last") => {
                 if !args.is_empty() {
-                    self.error(format!("`.{}()` takes no arguments", method.name), span, None);
+                    self.error(
+                        format!("`.{}()` takes no arguments", method.name),
+                        span,
+                        None,
+                    );
                 }
                 match inner.as_ref() {
                     Ty::Option(_) => {
@@ -4496,7 +4541,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.error(
                     "`.contains` is not supported",
                     method.span,
-                    Some("add trailing `?` to read-only `Bool`-returning method: `.contains?(...)`"),
+                    Some(
+                        "add trailing `?` to read-only `Bool`-returning method: `.contains?(...)`",
+                    ),
                 );
                 Ty::Bool
             }
@@ -4563,17 +4610,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             (Ty::Float, "min" | "max") => {
                 let params = vec![("other".into(), Ty::Float)];
-                self.check_positional_args(
-                    &format!("Float.{}", method.name),
-                    &params,
-                    args,
-                    span,
-                );
+                self.check_positional_args(&format!("Float.{}", method.name), &params, args, span);
                 Ty::Float
             }
             (Ty::Float, "to_i" | "floor" | "ceil" | "round") => {
                 if !args.is_empty() {
-                    self.error(format!("`.{}()` takes no arguments", method.name), span, None);
+                    self.error(
+                        format!("`.{}()` takes no arguments", method.name),
+                        span,
+                        None,
+                    );
                 }
                 Ty::Int
             }
@@ -4632,7 +4678,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             (Ty::String, "trim" | "to_lower" | "to_upper") => {
                 if !args.is_empty() {
-                    self.error(format!("`.{}()` takes no arguments", method.name), span, None);
+                    self.error(
+                        format!("`.{}()` takes no arguments", method.name),
+                        span,
+                        None,
+                    );
                 }
                 Ty::String
             }
@@ -4666,12 +4716,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     _ => "suffix",
                 };
                 let params = vec![(param_name.into(), Ty::String)];
-                self.check_positional_args(
-                    &format!("String.{}", method.name),
-                    &params,
-                    args,
-                    span,
-                );
+                self.check_positional_args(&format!("String.{}", method.name), &params, args, span);
                 Ty::Bool
             }
             (Ty::String, "index_of") => {
@@ -4721,7 +4766,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 if let Some(ep) = empty_parens {
                     self.errors.push(empty_parens_call_diag(".text", ep));
                 } else {
-                    self.error("`.text` is a field, not a method", span, Some("write `.text` without `()`"));
+                    self.error(
+                        "`.text` is a field, not a method",
+                        span,
+                        Some("write `.text` without `()`"),
+                    );
                 }
                 Ty::String
             }
@@ -4830,7 +4879,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             (
                 Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_),
-                "update" | "add" | "remove" | "despawn" | "update!" | "add!" | "remove!" | "despawn!",
+                "update" | "add" | "remove" | "despawn" | "update!" | "add!" | "remove!"
+                | "despawn!",
             ) => {
                 self.error(
                     format!(
@@ -5209,7 +5259,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                         if self.kind == ContextKind::View && self.in_view_each_depth > 0 {
                             self.error(
-                                format!("`query {name}` cannot be called inside `.each` in a `view`"),
+                                format!(
+                                    "`query {name}` cannot be called inside `.each` in a `view`"
+                                ),
                                 span,
                                 Some("hoist the query outside `.each` to prevent N+1 queries"),
                             );
@@ -5267,7 +5319,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 // Compile-time-only built-ins like `Color(...)` used as runtime values
                 if is_compile_time_builtin(name) {
                     let hint = if name == "Color" {
-                        Some("use `Color.rgb(r, g, b)` or `Color.rgba(r, g, b, a)` inside `theme` or `style`")
+                        Some(
+                            "use `Color.rgb(r, g, b)` or `Color.rgba(r, g, b, a)` inside `theme` or `style`",
+                        )
                     } else {
                         None
                     };
@@ -5503,7 +5557,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         for (i, arg) in args.iter().enumerate() {
             if let Some(key) = &arg.name {
                 self.error(
-                    format!("named argument `{}:` is not allowed on `{callee_name}`", key.name),
+                    format!(
+                        "named argument `{}:` is not allowed on `{callee_name}`",
+                        key.name
+                    ),
                     key.span,
                     Some(&format!("pass arguments positionally to `{callee_name}`")),
                 );
@@ -5689,7 +5746,11 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
     fn check_get(&mut self, must: bool, entity: &ast::Ident, id: &Expr, span: Span) -> Ty {
         if !self.kind.allows_db_reads() {
-            self.error("`get`/`must_get` is not allowed in this context", span, None);
+            self.error(
+                "`get`/`must_get` is not allowed in this context",
+                span,
+                None,
+            );
             return Ty::Error;
         }
         if self.kind == ContextKind::View && self.in_view_each_depth > 0 {
@@ -7072,7 +7133,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         self.uses_client = true;
                         if !self.kind.allows_local_reads() {
                             let hint = if self.kind == ContextKind::Query {
-                                Some("filter by `client tag` in a `derive` using `.filter { x => x.has?(Tag) }`")
+                                Some(
+                                    "filter by `client tag` in a `derive` using `.filter { x => x.has?(Tag) }`",
+                                )
                             } else {
                                 None
                             };
@@ -7194,13 +7257,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
     }
 
-    fn check_if_let(
-        &mut self,
-        pattern: &Pattern,
-        value: &Expr,
-        body: &ast::Block,
-        _span: Span,
-    ) {
+    fn check_if_let(&mut self, pattern: &Pattern, value: &Expr, body: &ast::Block, _span: Span) {
         let val_ty = self.check_expr(value, None);
         let mut tracker = Exhaustiveness::new(&val_ty, self.tir);
         if matches!(pattern.kind, PatternKind::Wildcard) {
@@ -7447,7 +7504,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
     }
 
     fn check_session_revoke(&mut self, span: Span) -> Ty {
-        if !matches!(self.kind, ContextKind::ServerAction | ContextKind::ServerDef) {
+        if !matches!(
+            self.kind,
+            ContextKind::ServerAction | ContextKind::ServerDef
+        ) {
             self.error(
                 "`Session.revoke!()` is only allowed inside `server action` or `server function`",
                 span,
@@ -7917,11 +7977,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             _ => {
                 if event_name == "on_input" {
-                    self.error(
-                        "`on_input` requires `{ val => ... }`",
-                        expr.span,
-                        None,
-                    );
+                    self.error("`on_input` requires `{ val => ... }`", expr.span, None);
                 }
                 if !self.try_check_entity_op_stmt(expr) {
                     let _ = self.check_expr(expr, None);
@@ -8155,7 +8211,10 @@ impl Exhaustiveness {
         } else {
             errors.push(
                 Diagnostic::new(
-                    format!("`match` on `{}` requires a `_` fallback arm", ty.display(tir)),
+                    format!(
+                        "`match` on `{}` requires a `_` fallback arm",
+                        ty.display(tir)
+                    ),
                     span,
                 )
                 .label("add `_ => ...` to handle remaining values"),

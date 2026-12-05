@@ -1060,7 +1060,13 @@ impl<'t> Flow<'t> {
         if let Some(l) = self.in_progress.get(&key) {
             return l.clone();
         }
-        if self.in_progress.keys().filter(|(id, _, _)| *id == d).count() >= 16 {
+        if self
+            .in_progress
+            .keys()
+            .filter(|(id, _, _)| *id == d)
+            .count()
+            >= 16
+        {
             let mut l = call_pc.implicit();
             for a in args {
                 l.join(a);
@@ -1459,9 +1465,11 @@ pub(crate) fn policy_reveal_points(tir: &TirProgram) -> Vec<(String, Vec<String>
                 PolicyTarget::Entity(i) => tir.entities[i].name.clone(),
                 PolicyTarget::Component(i) => tir.components[i].name.clone(),
                 PolicyTarget::Tag(i) => tir.tags[i].name.clone(),
-                PolicyTarget::Query(i) => {
-                    tir.queries.get(i).map(|q| q.name.clone()).unwrap_or_default()
-                }
+                PolicyTarget::Query(i) => tir
+                    .queries
+                    .get(i)
+                    .map(|q| q.name.clone())
+                    .unwrap_or_default(),
                 PolicyTarget::ServerAction(i) => tir.server_actions[i].name.clone(),
             };
             (name, decl)

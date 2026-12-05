@@ -1,5 +1,5 @@
-error: cannot query `server entity AuditLog` in a client-visible derive or query
+error: cannot query `server entity AuditLog` in a client-visible `query`
  --> tests/fail/server_entity_in_derive.noon:6:3
   |
-6 |   AuditLog.all
-  |   ^^^^^^^^ server entities are restricted to server-side `policy` and `predicate`
+6 |   AuditLog.all()
+  |   ^^^^^^^^ server entities are restricted to server-side `policy`, `predicate`, `server action`, `server function`, `seed`, and `backfill`

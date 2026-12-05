@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, AssignTarget, BinaryOp, CallArg, ExprKind as AK, PatternBinding, PatternKind,
-    StmtKind, StyleEntry as AstStyleEntry, TagTier, UnaryOp,
+    self, AssignTarget, BinaryOp, CallArg, ExprKind as AK, PatternBinding, PatternKind, StmtKind,
+    StyleEntry as AstStyleEntry, TagTier, UnaryOp,
 };
 use crate::diag::Diagnostic;
 use crate::nir::*;
@@ -178,10 +178,10 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
 
     for (idx, d) in &def_decls {
         let info = &tir.defs[*idx];
-        let origin = if info.tier == ast::DefTier::Client {
-            FnOrigin::ClientDef(*idx)
-        } else {
-            FnOrigin::Def(*idx)
+        let origin = match info.tier {
+            ast::DefTier::Shared => FnOrigin::Def(*idx),
+            ast::DefTier::Client => FnOrigin::ClientDef(*idx),
+            ast::DefTier::Server => FnOrigin::ServerDef(*idx),
         };
         let f = FnLower::new(tir, &prog).lower_body(
             &info.name,
@@ -219,10 +219,10 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
             .collect();
         let f = Function {
             name: info.name.clone(),
-            origin: if info.tier == ast::DefTier::Client {
-                FnOrigin::ClientDef(idx)
-            } else {
-                FnOrigin::Def(idx)
+            origin: match info.tier {
+                ast::DefTier::Shared => FnOrigin::Def(idx),
+                ast::DefTier::Client => FnOrigin::ClientDef(idx),
+                ast::DefTier::Server => FnOrigin::ServerDef(idx),
             },
             params,
             locals: fl.locals,
@@ -270,15 +270,30 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
                 (&info.name, FnOrigin::Seed(i), params, &info.ret, &s.body)
             }
             ast::ItemKind::Query(q) => {
-                let i = tir.query_by_name[&q.name.name];
-                let info = &tir.queries[i];
-                (
-                    &info.name,
-                    FnOrigin::Query(i),
-                    info.params.clone(),
-                    &info.ret,
-                    &q.body,
-                )
+                if let Some(&i) = tir.derive_by_name.get(&q.name.name) {
+                    let info = &tir.derives[i];
+                    if info.kind != DeriveKind::Relational || info.uses_client {
+                        continue;
+                    }
+                    (
+                        &info.name,
+                        FnOrigin::RelDerive(i),
+                        info.params.clone(),
+                        &info.ret,
+                        &q.body,
+                    )
+                } else if let Some(&i) = tir.query_by_name.get(&q.name.name) {
+                    let info = &tir.queries[i];
+                    (
+                        &info.name,
+                        FnOrigin::Query(i),
+                        info.params.clone(),
+                        &info.ret,
+                        &q.body,
+                    )
+                } else {
+                    continue;
+                }
             }
             ast::ItemKind::Predicate(p) => {
                 let i = tir.predicate_by_name[&p.name.name];
@@ -555,8 +570,8 @@ impl StyleLower<'_> {
                     self.prop(&p.name.name, &p.value, layer, pseudo, cls, out)
                 }
                 AstStyleEntry::Overlay { conds, entries, .. } => {
-                    if let Some(first) = conds.first() {
-                        let kind = match (first.enum_name.name.as_str(), first.variant.name.as_str())
+                    for cond in conds {
+                        let kind = match (cond.enum_name.name.as_str(), cond.variant.name.as_str())
                         {
                             ("State", "Hover") => Some(ast::StyleStateKind::Hover),
                             ("State", "Focus") => Some(ast::StyleStateKind::Focus),
@@ -632,12 +647,74 @@ impl StyleLower<'_> {
 
     fn cond(&self, e: &ast::Expr) -> Expr {
         match &e.kind {
-            AK::Var(name) => Expr::local(Type::Bool, self.params[name]),
+            AK::Bool(b) => Expr::lit(Type::Bool, Value::Bool(*b)),
+            AK::Var(name) => {
+                let id = self.params[name];
+                Expr::local(self.locals[id].ty.clone(), id)
+            }
+            AK::EnumVariant {
+                enum_name, variant, ..
+            } => {
+                let e_idx = self.tir.enum_by_name[&enum_name.name];
+                let v_idx = variant_index(self.tir, e_idx, &variant.name);
+                Expr::lit(Type::Enum(e_idx), Value::Variant(v_idx, Vec::new()))
+            }
             AK::Unary {
                 op: UnaryOp::Not,
                 expr,
             } => Expr::op(Type::Bool, Op::Not, vec![self.cond(expr)]),
-            _ => panic!("style condition is not a parameter"),
+            AK::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => Expr::new(
+                Type::Bool,
+                ExprKind::And(Box::new(self.cond(left)), Box::new(self.cond(right))),
+            ),
+            AK::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } => Expr::new(
+                Type::Bool,
+                ExprKind::Or(Box::new(self.cond(left)), Box::new(self.cond(right))),
+            ),
+            AK::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            } => Expr::op(
+                Type::Bool,
+                Op::Eq(EqKind::Scalar),
+                vec![self.cond(left), self.cond(right)],
+            ),
+            AK::Binary {
+                op: BinaryOp::Ne,
+                left,
+                right,
+            } => Expr::op(
+                Type::Bool,
+                Op::Ne(EqKind::Scalar),
+                vec![self.cond(left), self.cond(right)],
+            ),
+            _ => panic!("invalid style condition expression at {:?}", e.span),
+        }
+    }
+
+    fn push_decl(
+        &self,
+        layer: CssLayer,
+        pseudo: &str,
+        decl: &str,
+        cls: LocalId,
+        out: &mut Vec<Stmt>,
+    ) {
+        if let Some(c) = class_for(self.vir, layer, pseudo, decl) {
+            out.push(Stmt::ListPush {
+                local: cls,
+                value: Expr::lit(Type::String, Value::Str(c.to_string())),
+                owned: false,
+            });
         }
     }
 
@@ -688,17 +765,33 @@ impl StyleLower<'_> {
                 self.prop(name, else_expr, layer, pseudo, cls, &mut f);
                 out.push(Stmt::If(c, t, f));
             }
-            _ => {
-                for decl in prop_to_css_decls(name, value) {
-                    if let Some(c) = class_for(self.vir, layer, pseudo, &decl) {
-                        out.push(Stmt::ListPush {
-                            local: cls,
-                            value: Expr::lit(Type::String, Value::Str(c.to_string())),
-                            owned: false,
-                        });
+            _ => match name {
+                "uppercase" if !matches!(value.kind, AK::Bool(_)) => {
+                    let c = self.cond(value);
+                    let mut t = Vec::new();
+                    self.push_decl(layer, pseudo, "text-transform:uppercase", cls, &mut t);
+                    let mut f = Vec::new();
+                    self.push_decl(layer, pseudo, "text-transform:none", cls, &mut f);
+                    out.push(Stmt::If(c, t, f));
+                }
+                "hide" if !matches!(value.kind, AK::Bool(_)) => {
+                    let c = self.cond(value);
+                    let mut t = Vec::new();
+                    self.push_decl(layer, pseudo, "display:none", cls, &mut t);
+                    out.push(Stmt::If(c, t, Vec::new()));
+                }
+                "keep_with_next" if !matches!(value.kind, AK::Bool(_)) => {
+                    let c = self.cond(value);
+                    let mut t = Vec::new();
+                    self.push_decl(layer, pseudo, "break-after:avoid", cls, &mut t);
+                    out.push(Stmt::If(c, t, Vec::new()));
+                }
+                _ => {
+                    for decl in prop_to_css_decls(name, value) {
+                        self.push_decl(layer, pseudo, &decl, cls, out);
                     }
                 }
-            }
+            },
         }
     }
 }
@@ -718,11 +811,6 @@ pub fn column_default(tir: &TirProgram, table: TableRef, col: &str) -> Option<as
             .find(|c| c.name.name == col)
             .and_then(|c| c.default.clone());
     }
-    None
-}
-
-/// The declared default of parameter `param` of seed `seed`.
-pub fn seed_param_default(_tir: &TirProgram, _seed: &str, _param: &str) -> Option<ast::Expr> {
     None
 }
 
@@ -1465,12 +1553,19 @@ impl<'a> FnLower<'a> {
                 value,
             } => match target {
                 AssignTarget::Local(id) if id.name == "_" => {
-                    let v = self.expr(value, out);
+                    let v = if let AK::Spawn { target, args } = &value.kind {
+                        self.spawn_effect(target, args, out)
+                    } else {
+                        self.expr(value, out)
+                    };
                     out.push(Stmt::Expr(v));
                 }
                 AssignTarget::Local(id) => {
-                    let v = self.expr(value, out);
-                    let _ = op;
+                    let v = if let AK::Spawn { target, args } = &value.kind {
+                        self.spawn_effect(target, args, out)
+                    } else {
+                        self.expr(value, out)
+                    };
                     if let Some(local) = self.lookup(&id.name) {
                         out.push(Stmt::Assign(local, v));
                     } else {
@@ -1481,7 +1576,8 @@ impl<'a> FnLower<'a> {
                             }
                             None => v.ty.clone(),
                         };
-                        let mutable = *self.tir.local_mutated.get(&id.span).unwrap_or(&false);
+                        let mutable = *op == ast::AssignOp::MutAssign
+                            || *self.tir.local_mutated.get(&id.span).unwrap_or(&false);
                         let local = self.declare(&id.name, ty, mutable);
                         out.push(Stmt::Let(local, v));
                     }
@@ -1502,12 +1598,15 @@ impl<'a> FnLower<'a> {
                     )));
                 }
             },
-            StmtKind::Return {
-                commit: _,
-                value: e,
-            } => {
+            StmtKind::Return { commit, value: e } => {
                 let v = e.as_ref().map(|e| self.expr(e, out));
-                out.push(Stmt::Return(v));
+                if *commit {
+                    out.push(Stmt::ReturnCommit(
+                        v.unwrap_or_else(|| Expr::lit(Type::Unit, Value::Unit)),
+                    ));
+                } else {
+                    out.push(Stmt::Return(v));
+                }
             }
             StmtKind::Break => out.push(Stmt::Break),
             StmtKind::Next => out.push(Stmt::Next),
@@ -1655,7 +1754,7 @@ impl<'a> FnLower<'a> {
         ))
     }
 
-    fn spawn(&mut self, target: &ast::Ident, args: &[CallArg], out: &mut Vec<Stmt>) {
+    fn spawn_effect(&mut self, target: &ast::Ident, args: &[CallArg], out: &mut Vec<Stmt>) -> Expr {
         let table = match self.tir.scope_by_name.get(&target.name) {
             Some(&s) => TableRef::Scope(s),
             None => TableRef::Entity(self.tir.entity_by_name[&target.name]),
@@ -1671,24 +1770,36 @@ impl<'a> FnLower<'a> {
         }
         let (cols, vals) = self.column_values(table, &mut provided, out);
         ops.extend(vals);
-        out.push(self.write(table, WriteKind::Insert, cols, ops));
+        Expr::new(
+            Type::row(table),
+            ExprKind::Effect(
+                Effect::RowWrite {
+                    table,
+                    kind: WriteKind::Insert,
+                    cols,
+                },
+                ops,
+            ),
+        )
     }
 
     fn update(&mut self, target: &ast::Expr, args: &[CallArg], out: &mut Vec<Stmt>) {
         let t = self.expr(target, out);
         let t = self.operand(t, out);
         let table = self.table_of(&t.ty);
+        let mut provided = self.named_operands(args, out);
         let mut cols = Vec::new();
         let mut ops = vec![t];
-        for a in args {
-            if let Some(k) = &a.name {
-                let v = self.expr(&a.value, out);
-                let v = self.operand(v, out);
-                cols.push(k.name.clone());
+        let table_cols = self.tir.table_columns(table).to_vec();
+        for col in &table_cols {
+            if col.modifier != ColumnModifier::Stamped
+                && let Some(v) = provided.remove(&col.name)
+            {
+                cols.push(col.name.clone());
                 ops.push(v);
             }
         }
-        for col in self.tir.table_columns(table).to_vec() {
+        for col in &table_cols {
             if col.modifier == ColumnModifier::Stamped {
                 cols.push(col.name.clone());
                 ops.push(self.now());
@@ -1808,23 +1919,15 @@ impl<'a> FnLower<'a> {
         args: &[CallArg],
         out: &mut Vec<Stmt>,
     ) -> (Vec<String>, Vec<Expr>) {
-        let mut keys = Vec::new();
-        let mut vals = Vec::new();
-        for (i, a) in args.iter().enumerate() {
-            let key = a
-                .name
-                .as_ref()
-                .map(|k| k.name.clone())
-                .unwrap_or_else(|| params[i].0.clone());
-            let v = self.expr(&a.value, out);
-            let is_ref = params
-                .iter()
-                .find(|(n, _)| n == &key)
-                .is_some_and(|(_, t)| matches!(t, Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_)));
-            keys.push(key);
-            vals.push(if is_ref { self.to_id(v) } else { v });
+        let vals = self.ordered_args(params, args, out);
+        let mut keys = Vec::with_capacity(params.len());
+        let mut out_vals = Vec::with_capacity(params.len());
+        for ((name, ty), v) in params.iter().zip(vals) {
+            let is_ref = matches!(ty, Ty::Scope(_) | Ty::Entity(_) | Ty::Id(_));
+            keys.push(name.clone());
+            out_vals.push(if is_ref { self.to_id(v) } else { v });
         }
-        (keys, vals)
+        (keys, out_vals)
     }
 
     fn expr_stmt(&mut self, e: &ast::Expr, out: &mut Vec<Stmt>) {
@@ -1901,7 +2004,7 @@ impl<'a> FnLower<'a> {
                 method,
                 args,
                 ..
-            } if method.name == "push" && matches!(target.kind, AK::Var(_)) => {
+            } if method.name == "push!" && matches!(target.kind, AK::Var(_)) => {
                 let AK::Var(vname) = &target.kind else {
                     unreachable!()
                 };
@@ -1917,7 +2020,10 @@ impl<'a> FnLower<'a> {
                 let v = self.expr(e, out);
                 out.push(Stmt::Expr(v));
             }
-            AK::Spawn { target, args } => self.spawn(target, args, out),
+            AK::Spawn { target, args } => {
+                let eff = self.spawn_effect(target, args, out);
+                out.push(Stmt::Expr(eff));
+            }
             AK::If {
                 cond,
                 then_block,
@@ -1930,6 +2036,13 @@ impl<'a> FnLower<'a> {
                     .map(|b| self.scoped_stmts(&b.stmts))
                     .unwrap_or_default();
                 out.push(Stmt::If(c, t, f));
+            }
+            AK::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
+                self.if_let(pattern, value, body, out);
             }
             AK::Case {
                 subject,
@@ -1949,6 +2062,39 @@ impl<'a> FnLower<'a> {
                 out.push(Stmt::Expr(v));
             }
         }
+    }
+
+    fn if_let(
+        &mut self,
+        pattern: &ast::Pattern,
+        value: &ast::Expr,
+        body: &ast::Block,
+        out: &mut Vec<Stmt>,
+    ) {
+        let s = self.expr(value, out);
+        let sty = s.ty.clone();
+        let subj = match s.kind {
+            ExprKind::Local(id) => id,
+            _ => {
+                let t = self.temp(sty.clone(), false);
+                out.push(Stmt::Let(t, s));
+                t
+            }
+        };
+        self.push_scope();
+        let mut arm_body = Vec::new();
+        let pat = self.pattern(pattern, &sty);
+        self.pattern_bindings(pattern, subj, &sty, &mut arm_body);
+        self.stmts(&body.stmts, &mut arm_body);
+        self.pop_scope();
+        out.push(Stmt::Switch {
+            subject: subj,
+            arms: vec![Arm {
+                pats: vec![pat],
+                body: arm_body,
+            }],
+            default: Some(Vec::new()),
+        });
     }
 
     fn each(
@@ -2047,7 +2193,7 @@ impl<'a> FnLower<'a> {
             PatternKind::PreludePayload { variant, .. } => match variant.as_str() {
                 "Some" => Pat::Some,
                 "Ok" => Pat::Ok,
-                "Err" => Pat::Err,
+                "Error" => Pat::Err,
                 other => panic!("unknown prelude pattern `{other}`"),
             },
             PatternKind::EnumVariant {
@@ -2084,7 +2230,7 @@ impl<'a> FnLower<'a> {
                 let (op, ty) = match (variant.as_str(), sty) {
                     ("Some", Type::Option(inner)) => (Op::OptPayload, (**inner).clone()),
                     ("Ok", Type::Result(ok, _)) => (Op::ResultPayload, (**ok).clone()),
-                    ("Err", Type::Result(_, err)) => (Op::ResultPayload, (**err).clone()),
+                    ("Error", Type::Result(_, err)) => (Op::ResultPayload, (**err).clone()),
                     _ => panic!("payload pattern on wrong subject type"),
                 };
                 let local = self.declare(&id.name, ty.clone(), false);
@@ -2164,10 +2310,28 @@ impl<'a> FnLower<'a> {
         match &e.kind {
             AK::Ensure { args, .. } => self.ensure(e, args, out),
             AK::Spawn { target, args } => {
-                self.spawn(target, args, out);
-                Expr::lit(Type::Unit, Value::Unit)
+                let eff = self.spawn_effect(target, args, out);
+                let ty = eff.ty.clone();
+                let tmp = self.temp(ty.clone(), false);
+                out.push(Stmt::Let(tmp, eff));
+                Expr::local(ty, tmp)
             }
             AK::Run { name, args, .. } => {
+                if let Some(&s_idx) = self.tir.seed_by_name.get(&name.name) {
+                    let params: Vec<(String, Ty)> = self.tir.seeds[s_idx]
+                        .params
+                        .iter()
+                        .map(|(n, t, _)| (n.clone(), t.clone()))
+                        .collect();
+                    let xs = self.ordered_args(&params, args, out);
+                    let ty = self
+                        .tir
+                        .expr_types
+                        .get(&e.span)
+                        .map(nir_type)
+                        .unwrap_or_else(|| nir_type(&self.tir.seeds[s_idx].ret));
+                    return Expr::new(ty, ExprKind::Effect(Effect::SeedCall(s_idx), xs));
+                }
                 let m_idx = self.tir.mutation_by_name[&name.name];
                 let params = self.tir.mutations[m_idx].params.clone();
                 let (keys, vals) = self.named_args(&params, args, out);
@@ -2254,6 +2418,14 @@ impl<'a> FnLower<'a> {
                 ..
             } => {
                 let ty = self.ty(e);
+                if enum_name.name == "Routes" {
+                    let v_idx = self.tir.view_by_name[&variant.name];
+                    let r_idx = self.tir.route_by_view[&v_idx];
+                    let params = self.tir.routes[r_idx].params.clone();
+                    let xs = self.ordered_args(&params, args, out);
+                    let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
+                    return Expr::op(ty, Op::RouteUrl(r_idx), xs);
+                }
                 if enum_name.name == "Stamped" {
                     return if variant.name == "Pending" {
                         Expr::op(ty, Op::StampedPending, Vec::new())
@@ -2364,6 +2536,23 @@ impl<'a> FnLower<'a> {
                 }
                 out.push(Stmt::If(c, t, f));
                 Expr::local(ty, d)
+            }
+            AK::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
+                self.if_let(pattern, value, body, out);
+                Expr::lit(Type::Unit, Value::Unit)
+            }
+            AK::Each {
+                collection,
+                binding,
+                body,
+                ..
+            } => {
+                self.each(collection, binding, body, e.span, out);
+                Expr::lit(Type::Unit, Value::Unit)
             }
             AK::Case {
                 subject,
@@ -2588,6 +2777,13 @@ impl<'a> FnLower<'a> {
             (Type::RegexMatch, "end") => return one(Op::MatchEnd, t),
             (_, "to_s") => return self.to_text(t),
             (Type::Row { .. }, "scope") => return one(Op::RowScope, t),
+            (
+                Type::Row {
+                    table: TableRef::Component(_),
+                    ..
+                },
+                "entity",
+            ) => return one(Op::RowField("entity_id".into()), t),
             _ => {}
         }
         match &tty {
@@ -2637,6 +2833,13 @@ impl<'a> FnLower<'a> {
                     return Expr::new(ty, ExprKind::Effect(Effect::Now, Vec::new()));
                 }
                 ("OrderKey", "first") => return Expr::op(ty, Op::OrderKeyFirst, Vec::new()),
+                ("Map", "empty") => return Expr::op(ty, Op::MapEmpty, Vec::new()),
+                ("Viewer", "current") => {
+                    return Expr::new(ty, ExprKind::Effect(Effect::ViewerCurrent, Vec::new()));
+                }
+                ("Viewer", "required") => {
+                    return Expr::new(ty, ExprKind::Effect(Effect::ViewerRequired, Vec::new()));
+                }
                 ("OrderKey", m @ ("after" | "before" | "between")) => {
                     let xs: Vec<Expr> = args.iter().map(|a| self.expr(&a.value, out)).collect();
                     let o = match m {
@@ -2655,7 +2858,7 @@ impl<'a> FnLower<'a> {
                     let pw = self.expr(&args[0].value, out);
                     return Expr::new(ty, ExprKind::Effect(Effect::PasswordHash, vec![pw]));
                 }
-                ("Password", "verify") => {
+                ("Password", "verify?") => {
                     let params = vec![
                         ("plaintext".to_string(), Ty::String),
                         ("hash".to_string(), Ty::Option(Box::new(Ty::String))),
@@ -2663,10 +2866,10 @@ impl<'a> FnLower<'a> {
                     let xs = self.ordered_args(&params, args, out);
                     return Expr::new(ty, ExprKind::Effect(Effect::PasswordVerify, xs));
                 }
-                ("Session", m @ ("create" | "revoke" | "revoke_all")) => {
+                ("Session", m @ ("create!" | "revoke!" | "revoke_all!")) => {
                     let op = match m {
-                        "create" => SessionOp::Create,
-                        "revoke" => SessionOp::Revoke,
+                        "create!" => SessionOp::Create,
+                        "revoke!" => SessionOp::Revoke,
                         _ => SessionOp::RevokeAll,
                     };
                     let xs: Vec<Expr> = args.iter().map(|a| self.expr(&a.value, out)).collect();
@@ -2690,7 +2893,7 @@ impl<'a> FnLower<'a> {
                     let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
                     return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
-                (_, "get" | "get!")
+                (_, "get" | "must_get")
                     if self.tir.scope_by_name.contains_key(type_name)
                         || self.tir.entity_by_name.contains_key(type_name) =>
                 {
@@ -2707,10 +2910,17 @@ impl<'a> FnLower<'a> {
                         ExprKind::Effect(
                             Effect::StoreGetRow {
                                 table,
-                                bang: method.name == "get!",
+                                bang: method.name == "must_get",
                             },
                             vec![id],
                         ),
+                    );
+                }
+                (_, "pending?") if self.tir.server_action_by_name.contains_key(type_name) => {
+                    let a_idx = self.tir.server_action_by_name[type_name];
+                    return Expr::new(
+                        ty,
+                        ExprKind::Effect(Effect::ActionPending(a_idx), Vec::new()),
                     );
                 }
                 _ => {}
@@ -2758,10 +2968,10 @@ impl<'a> FnLower<'a> {
             (Type::String, "to_upper") => Op::StrUpper,
             (Type::String, "parse_int") => Op::StrParseInt,
             (Type::String, "parse_float") => Op::StrParseFloat,
-            (Type::String, "contains") => Op::StrContains,
-            (Type::List(elem), "contains") => Op::ListContains(eq_kind(self.tir, elem)),
-            (Type::String, "starts_with") => Op::StrStartsWith,
-            (Type::String, "ends_with") => Op::StrEndsWith,
+            (Type::String, "contains?") => Op::StrContains,
+            (Type::List(elem), "contains?") => Op::ListContains(eq_kind(self.tir, elem)),
+            (Type::String, "starts_with?") => Op::StrStartsWith,
+            (Type::String, "ends_with?") => Op::StrEndsWith,
             (Type::String, "index_of") => Op::StrIndexOf,
             (Type::String, "split") => Op::StrSplit,
             (Type::Regex, "replace") => {
@@ -2809,6 +3019,9 @@ impl<'a> FnLower<'a> {
             (Type::String, "length") => Op::StrLen,
             (Type::List(_), "length") => Op::ListLen,
             (Type::Map(..), "length") => Op::MapLen,
+            (Type::Map(..), "keys") => Op::MapKeys,
+            (Type::Map(..), "values") => Op::MapValues,
+            (Type::Map(..), "entries") => Op::MapEntries,
             (Type::String, "slice") => Op::StrSlice,
             (Type::List(_), "slice") => Op::ListSlice,
             (Type::Map(..), "has?") => Op::MapHas,
@@ -2922,7 +3135,7 @@ impl<'a> FnLower<'a> {
                     let v = self.expr(&args[0].value, out);
                     Expr::op(ty, Op::ResultOk, vec![v])
                 }
-                "Err" => {
+                "Error" => {
                     let v = self.expr(&args[0].value, out);
                     Expr::op(ty, Op::ResultErr, vec![v])
                 }
@@ -2975,10 +3188,52 @@ impl<'a> FnLower<'a> {
         out: &mut Vec<Stmt>,
     ) -> Expr {
         let ty = self.ty(e);
-        let list = self.expr(target, out);
-        let list = self.hold(list, out);
-        let elem = list.ty.list_elem().clone();
+        let recv = self.expr(target, out);
         let m = method.name.as_str();
+        if m == "map"
+            && let Type::Option(inner) = recv.ty.clone()
+        {
+            let subj = match recv.kind {
+                ExprKind::Local(id) => id,
+                _ => {
+                    let t = self.temp(recv.ty.clone(), false);
+                    out.push(Stmt::Let(t, recv));
+                    t
+                }
+            };
+            let res = self.temp(ty.clone(), true);
+            out.push(Stmt::Let(res, Expr::lit(ty.clone(), Value::None)));
+            self.push_scope();
+            let mut arm_body = Vec::new();
+            let payload = Expr::op(
+                (*inner).clone(),
+                Op::OptPayload,
+                vec![Expr::local(Type::Option(inner.clone()), subj)],
+            );
+            if let Some(p) = params.first()
+                && p.name != "_"
+            {
+                let local = self.declare(&p.name, (*inner).clone(), false);
+                arm_body.push(Stmt::Let(local, payload));
+            }
+            let v = self.expr(body, &mut arm_body);
+            arm_body.push(Stmt::Assign(
+                res,
+                Expr::op(ty.clone(), Op::OptSome, vec![v]),
+            ));
+            self.pop_scope();
+            out.push(Stmt::Switch {
+                subject: subj,
+                arms: vec![Arm {
+                    pats: vec![Pat::Some],
+                    body: arm_body,
+                }],
+                default: Some(Vec::new()),
+            });
+            return Expr::local(ty, res);
+        }
+        let list = self.hold(recv, out);
+        let elem = list.ty.list_elem().clone();
         // Accumulator.
         let (acc, acc_ty) = match m {
             "any?" => (self.temp(Type::Bool, true), Type::Bool),

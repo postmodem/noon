@@ -1,39 +1,39 @@
-enum Role
+enum Role {
   Owner
-end
+}
 
-theme Palette
-  color
+theme Palette {
+  color {
     bad_hex: Color.hex("#12345")
-    bad_ch: Color(300, 0, 0)
+    bad_ch: Color.rgb(300, 0, 0)
     bad_kw: Color::Transparent
-    border: Color(0, 0, 0)
-  end
-  font
-    ui: "Inter", system_sans
-  end
-end
+    border: Color.rgb(0, 0, 0)
+  }
+  font {
+    ui: ["Inter", system_sans]
+  }
+}
 
-page PrintOut
+page PrintOut {
   size: letter
-end
+}
 
-style BadStyle
+style BadStyle {
   width: FontSize::Inherit
   font_size: Size::Fill
   font: Font::Monospace
-  border: (1px, Line::None, color.border)
+  border: (width: 1px, line: Line::None, color: Theme.color.border)
   weight: semibold
   bg: transparent
-end
+}
 
-def bad_types(c: Color, a: Align) -> Role
+function bad_types(c: Color, a: Align) -> Role {
   Role.Owner
-end
+}
 
-view BadView(flag: Bool)
-  Header(row) do
+view BadView(flag: Bool) {
+  Header(layout: row) {
     Button("A", submit: true)
     Button("B", submit: flag)
-  end
-end
+  }
+}

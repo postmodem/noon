@@ -1,0 +1,5 @@
+error: `navigate(...)` is not supported
+ --> tests/fail/v09_legacy_navigate_hint.noon:8:3
+  |
+8 |   navigate(Routes::Home)
+  |   ^^^^^^^^ use `goto Routes::...` instead of `navigate(...)`

@@ -33,6 +33,21 @@ impl FxCtx {
     }
 }
 
+/// How an entity/scope `RowWrite` (`spawn`) delivers its created row handle.
+#[derive(Clone, Copy)]
+pub(super) enum WriteBind<'a> {
+    /// Standalone statement (`Stmt::Expr`), discard handle.
+    None,
+    /// `const <var> = <row>;` emitted after the write block.
+    Const(&'a str),
+    /// `let <var> = <row>;` emitted after the write block.
+    Let(&'a str),
+    /// `<var> = <row>;` emitted after the write block.
+    Assign(&'a str),
+    /// Return `<row>` from an expression IIFE.
+    Return,
+}
+
 /// Module-local helpers that NIR emission may call.
 const SORT_BY_KEYS_JS: &str = r#"function __sortByKeys(items, keys, desc, nullsFirst, kind) {
   const idx = new Array(items.length);
@@ -189,6 +204,37 @@ impl JsEmitter<'_> {
         match s {
             Stmt::Decl(l) => out.push_str(&format!("{p}let {};\n", self.local_name(f, *l))),
             Stmt::Let(l, e) => {
+                if let ExprKind::Effect(
+                    eff @ Effect::RowWrite {
+                        table: TableRef::Scope(_) | TableRef::Entity(_),
+                        kind: WriteKind::Insert,
+                        ..
+                    },
+                    args,
+                ) = &e.kind
+                {
+                    let a = self.nir_args(f, args, ctx);
+                    let vname = self.local_name(f, *l);
+                    let bind = if f.locals[*l].mutable {
+                        WriteBind::Let(&vname)
+                    } else {
+                        WriteBind::Const(&vname)
+                    };
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = true;
+                        if !f.locals[*l].mutable {
+                            tx.binding = Some(*l);
+                        }
+                    }
+                    let block = self.nir_row_write(f, eff, &a, args, ctx, ind, bind);
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = false;
+                        tx.binding = None;
+                    }
+                    out.push_str(&block);
+                    out.push('\n');
+                    return;
+                }
                 let kw = if f.locals[*l].mutable { "let" } else { "const" };
                 if let ExprKind::Effect(Effect::StoreGetRow { .. }, _) = &e.kind
                     && let Some(tx) = self.tx.as_mut()
@@ -202,6 +248,29 @@ impl JsEmitter<'_> {
                 out.push_str(&format!("{p}{kw} {} = {v};\n", self.local_name(f, *l)));
             }
             Stmt::Assign(l, e) => {
+                if let ExprKind::Effect(
+                    eff @ Effect::RowWrite {
+                        table: TableRef::Scope(_) | TableRef::Entity(_),
+                        kind: WriteKind::Insert,
+                        ..
+                    },
+                    args,
+                ) = &e.kind
+                {
+                    let a = self.nir_args(f, args, ctx);
+                    let vname = self.local_name(f, *l);
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = true;
+                    }
+                    let block =
+                        self.nir_row_write(f, eff, &a, args, ctx, ind, WriteBind::Assign(&vname));
+                    if let Some(tx) = self.tx.as_mut() {
+                        tx.stmt_write = false;
+                    }
+                    out.push_str(&block);
+                    out.push('\n');
+                    return;
+                }
                 let v = self.nir_expr(f, e, ctx);
                 out.push_str(&format!("{p}{} = {v};\n", self.local_name(f, *l)));
             }
@@ -343,6 +412,13 @@ impl JsEmitter<'_> {
                 self.cf_node(crate::nir::CountNode::Exit);
                 out.push_str(&format!("{p}return {v};\n"));
             }
+            Stmt::ReturnCommit(e) => {
+                let v = self.nir_expr(f, e, ctx);
+                self.cf_node(crate::nir::CountNode::Exit);
+                out.push_str(&format!(
+                    "{p}const __rv = {v};\n{p}__rt.markCommitError();\n{p}return __rv;\n"
+                ));
+            }
             Stmt::Trap(name) => {
                 self.cf_node(crate::nir::CountNode::Exit);
                 out.push_str(&format!("{p}throw new NoonTrap({});\n", json_string(name)))
@@ -353,7 +429,7 @@ impl JsEmitter<'_> {
                     if let Some(tx) = self.tx.as_mut() {
                         tx.stmt_write = true;
                     }
-                    let block = self.nir_row_write(f, eff, &a, args, ctx, ind);
+                    let block = self.nir_row_write(f, eff, &a, args, ctx, ind, WriteBind::None);
                     if let Some(tx) = self.tx.as_mut() {
                         tx.stmt_write = false;
                     }
@@ -413,7 +489,7 @@ impl JsEmitter<'_> {
             Pat::None => format!("{subj} === null"),
             Pat::Some => format!("{subj} !== null"),
             Pat::Ok => format!("{subj}.__tag === \"Ok\""),
-            Pat::Err => format!("{subj}.__tag === \"Err\""),
+            Pat::Err => format!("{subj}.__tag === \"Error\""),
             Pat::Pending => format!("{subj}.__tag === \"Pending\""),
             Pat::Confirmed => format!("{subj}.__tag === \"Confirmed\""),
             Pat::Variant(v) => {
@@ -462,6 +538,18 @@ impl JsEmitter<'_> {
             }
             ExprKind::Call(callee, args) => {
                 let target = &self.nir.functions[*callee];
+                if let FnOrigin::ServerDef(d_idx) = target.origin {
+                    let n = self.tir.defs[d_idx].name.clone();
+                    let jn = crate::emit::js::js_ident(&n);
+                    let mut xs = vec![
+                        "__host".to_string(),
+                        "__viewer".to_string(),
+                        "__rt".to_string(),
+                    ];
+                    xs.extend(self.nir_args(f, args, ctx));
+                    self.count_call(crate::nir::OwnerKind::Def, &n);
+                    return format!("(await srvfn_{jn}({}))", xs.join(", "));
+                }
                 let name = crate::emit::js::js_ident(&target.name);
                 let client = matches!(target.origin, FnOrigin::ClientDef(_));
                 let mut xs = Vec::new();
@@ -612,6 +700,7 @@ impl JsEmitter<'_> {
                     "__store.getViewer()".into()
                 }
             }
+            Effect::ViewerRequired => "__viewer.user".into(),
             Effect::DeriveCall(d) => {
                 let name = self.tir.derives[*d].name.clone();
                 if ctx.server() {
@@ -715,7 +804,7 @@ impl JsEmitter<'_> {
                 s
             }
             Effect::RowWrite { .. } => {
-                let body = self.nir_row_write(f, eff, &a, args, ctx, 2);
+                let body = self.nir_row_write(f, eff, &a, args, ctx, 2, WriteBind::Return);
                 format!("(() => {{\n{body}\n}})()")
             }
             Effect::EnsureRow { span, table, cols } if self.table_mode() => {
@@ -824,6 +913,7 @@ impl JsEmitter<'_> {
     }
 
     /// A block performing row write `eff` with operands `ops` printed as `a`.
+    #[allow(clippy::too_many_arguments)]
     fn nir_row_write(
         &mut self,
         f: &Function,
@@ -832,12 +922,13 @@ impl JsEmitter<'_> {
         ops: &[Expr],
         ctx: FxCtx,
         ind: usize,
+        bind_out: WriteBind<'_>,
     ) -> String {
         let Effect::RowWrite { table, kind, cols } = eff else {
             unreachable!()
         };
         if self.table_mode() {
-            return self.tx_row_write(f, *table, *kind, cols, a, ops, ctx, ind);
+            return self.tx_row_write(f, *table, *kind, cols, a, ops, ctx, ind, bind_out);
         }
         let p = pad(ind);
         let action = ctx != FxCtx::Mutation;
@@ -903,17 +994,30 @@ impl JsEmitter<'_> {
                     q_ident(&sql_tbl),
                     qnames.join(", ")
                 );
-                if action {
+                let make_row = format!("{{ __noon_table: {tname:?}, {} }}", obj.join(", "));
+                let body = if action {
                     format!(
-                        "{p}{{\n{p}  __ensureTx();\n{p}  __host.sql.run({sql:?}, [{}]);\n{p}}}",
+                        "{p}  __ensureTx();\n{p}  const __newRow = {make_row};\n{p}  __host.sql.run({sql:?}, [{}]);\n",
                         vals.join(", ")
                     )
                 } else {
                     format!(
-                        "{p}{{\n{p}  const __newRow = {{ __noon_table: {tname:?}, {} }};\n{p}  if (!policy_{tname}(__host, __viewer, \"insert\", __newRow)) throw new __NoonDenied();\n{p}  __host.sql.run({sql:?}, [{}]);\n{p}}}",
-                        obj.join(", "),
+                        "{p}  const __newRow = {make_row};\n{p}  if (!policy_{tname}(__host, __viewer, \"insert\", __newRow)) throw new __NoonDenied();\n{p}  __host.sql.run({sql:?}, [{}]);\n",
                         vals.join(", ")
                     )
+                };
+                match bind_out {
+                    WriteBind::None => format!("{p}{{\n{body}{p}}}"),
+                    WriteBind::Const(v) => {
+                        format!("{p}const {v} = (() => {{\n{body}{p}  return __newRow;\n{p}}})();")
+                    }
+                    WriteBind::Let(v) => {
+                        format!("{p}let {v} = (() => {{\n{body}{p}  return __newRow;\n{p}}})();")
+                    }
+                    WriteBind::Assign(v) => {
+                        format!("{p}{v} = (() => {{\n{body}{p}  return __newRow;\n{p}}})();")
+                    }
+                    WriteBind::Return => format!("{body}{p}  return __newRow;"),
                 }
             }
             (TableRef::Scope(_) | TableRef::Entity(_), WriteKind::Update) => {
@@ -1231,7 +1335,7 @@ impl JsEmitter<'_> {
             Op::ListJoin => format!("({}).join({})", a[0], a[1]),
             Op::OptIsSome => format!("(({}) !== null)", a[0]),
             Op::ResultOk => format!("({{ __tag: \"Ok\", value: {} }})", a[0]),
-            Op::ResultErr => format!("({{ __tag: \"Err\", value: {} }})", a[0]),
+            Op::ResultErr => format!("({{ __tag: \"Error\", value: {} }})", a[0]),
             Op::ResultPayload | Op::StampedPayload => format!("({}).value", a[0]),
             Op::StampedPending => "({ __tag: \"Pending\" })".into(),
             Op::StampedConfirmed => format!("({{ __tag: \"Confirmed\", value: {} }})", a[0]),

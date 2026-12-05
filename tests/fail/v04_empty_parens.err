@@ -1,47 +1,5 @@
-error: empty `()` is not allowed on zero-parameter `server action` `Logout`
-  --> tests/fail/v04_empty_parens.noon:11:21
+error: `call Logout` requires `()`
+  --> tests/fail/v04_empty_parens.noon:28:12
    |
-11 | server action Logout()
-   |                     ^^ write `Logout` without `()`
-
-error: empty `()` is not allowed on zero-argument call `Session.revoke`
-  --> tests/fail/v04_empty_parens.noon:12:17
-   |
-12 |   Session.revoke()
-   |                 ^^ write `Session.revoke` without `()`
-
-error: empty `()` is not allowed on zero-argument call `Viewer.current`
-  --> tests/fail/v04_empty_parens.noon:13:22
-   |
-13 |   _v = Viewer.current()
-   |                      ^^ write `Viewer.current` without `()`
-
-error: empty `()` is not allowed on zero-argument call `.trim`
-  --> tests/fail/v04_empty_parens.noon:14:17
-   |
-14 |   _s = "Hi".trim().to_lower()
-   |                 ^^ write `.trim` without `()`
-
-error: empty `()` is not allowed on zero-argument call `.to_lower`
-  --> tests/fail/v04_empty_parens.noon:14:28
-   |
-14 |   _s = "Hi".trim().to_lower()
-   |                            ^^ write `.to_lower` without `()`
-
-error: empty `()` is not allowed on zero-argument call `Unit`
-  --> tests/fail/v04_empty_parens.noon:15:12
-   |
-15 |   _u = Unit()
-   |            ^^ write `Unit` without `()`
-
-error: empty `()` is not allowed on zero-argument call `Logout.pending?`
-  --> tests/fail/v04_empty_parens.noon:25:30
-   |
-25 |     disabled: Logout.pending?(),
-   |                              ^^ write `Logout.pending?` without `()`
-
-error: empty `()` is not allowed on zero-argument call `call Logout`
-  --> tests/fail/v04_empty_parens.noon:26:26
-   |
-26 |     on_click: call Logout(),
-   |                          ^^ write `call Logout` without `()`
+28 |       call Logout
+   |            ^^^^^^ write `call Logout()`

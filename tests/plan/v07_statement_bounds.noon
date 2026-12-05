@@ -1,57 +1,57 @@
-synced entity Note
+synced entity Note {
   text: String
   stamped edited_at: Instant
-end
+}
 
-policy Note
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Note {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-mutation AddNotes(ids: [Id<Note>], text: String)
-  ids.each do |i|
+mutation AddNotes(ids: [Id<Note>], text: String) {
+  ids.each { i =>
     spawn Note(id: i, text: text)
-  end
-end
+  }
+}
 
-mutation EditOrDrop(note: Note, text: String)
-  if text.length == 0
-    note.despawn
-  else
-    note.update(text: text)
-  end
-end
+mutation EditOrDrop(note: Note, text: String) {
+  if text.length() == 0 {
+    note.despawn!()
+  } else {
+    note.update!(text: text)
+  }
+}
 
-server action Fill(count: Int) -> Int
-  n = 0
-  while n < count
-    spawn Note(id: Id.new, text: "note #{n}")
-    n = n + 1
-  end
+server action Fill(count: Int) -> Int {
+  n <- 0
+  while n < count {
+    spawn Note(id: Id.new(), text: "note #{n}")
+    n <- n + 1
+  }
   n
-end
+}
 
-policy Fill
-  allow Action::Call, for: Public
-end
+policy Fill {
+  allow [Action::Call] for Public
+}
 
-derive AllNotes
-  Note.all
-end
+query AllNotes() {
+  Note.all()
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
+  }
+}
 
-view Home
-  notes = AllNotes
-  Column do
-    notes.each do |n|
+view Home {
+  notes = AllNotes()
+  Column {
+    notes.each { n =>
       P(n.text)
-    end
-  end
-end
+    }
+  }
+}

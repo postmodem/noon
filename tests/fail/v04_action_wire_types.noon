@@ -1,32 +1,32 @@
-synced entity User
+synced entity User {
   email: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
-end
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
 
 auth User
 
-server entity SecretLog
+server entity SecretLog {
   msg: String
-end
+}
 
-struct LeakBox
+struct LeakBox {
   log: SecretLog
-end
+}
 
-client resource FormState
+client resource FormState {
   val: String = ""
-end
+}
 
-server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int>
+server action BadSig(a: LeakBox, b: Viewer, c: FormState) -> Stamped<Int> {
   _a = a.log.msg
   _b = b.id
   _c = c
   Stamped::Pending
-end
+}
 
-policy BadSig
-  allow Action::Call, for: Public
-end
+policy BadSig {
+  allow [Action::Call] for Public
+}

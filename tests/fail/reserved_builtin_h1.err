@@ -1,5 +1,5 @@
-error: cannot redeclare built-in name `H1`
- --> tests/fail/reserved_builtin_h1.noon:1:1
+error: cannot redeclare built-in view element `H1`
+ --> tests/fail/reserved_builtin_h1.noon:1:6
   |
-1 | H1 = 1
-  | ^^ `H1`..`H6` are built-in view elements
+1 | view H1 {
+  |      ^^ choose a different `view` name

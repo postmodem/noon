@@ -2,4 +2,4 @@ error: unexpected `|>`
  --> tests/fail/lex_pipe_gt.noon:2:5
   |
 2 |   x |> y
-  |     ^^ use method chaining such as `.where do |x| ... end`
+  |     ^^ use method chaining such as `.where { x => ... }`

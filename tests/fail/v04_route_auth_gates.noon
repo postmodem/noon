@@ -1,74 +1,53 @@
-synced entity User
+synced entity User {
   email: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
-end
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
 
 auth User
 
-scope Project
+scope Project {
   name: String
-end
+}
 
-policy Project
-  allow Action::Read, for: Public
-end
+policy Project {
+  allow [Action::Read] for Public
+}
 
-route "/a" -> PageA
-  unauthenticated: Routes.PageB
-  loading
-    P("L")
-  end
-  not_found
+route "/a" to PageA {
+  when Route::Unauthenticated { goto Routes::PageB }
+}
+
+route "/b" to PageB {
+  when Route::Unauthenticated { goto Routes::PageA }
+}
+
+route "/both" to PageBoth {
+  when Route::Unauthenticated { goto Routes::PageA }
+  when Route::Authenticated { goto Routes::PageB }
+}
+
+route "/p/:proj" to ProjPage(proj: Project) {
+  when Route::Unauthenticated { goto Routes::ProjPage(proj: proj) }
+  when Route::NotFound {
     P("N")
-  end
-end
+  }
+}
 
-route "/b" -> PageB
-  unauthenticated: Routes.PageA
-  loading
-    P("L")
-  end
-  not_found
-    P("N")
-  end
-end
-
-route "/both" -> PageBoth
-  unauthenticated: Routes.PageA
-  authenticated: Routes.PageB
-  loading
-    P("L")
-  end
-  not_found
-    P("N")
-  end
-end
-
-route "/p/:proj" -> ProjPage(proj: Project)
-  unauthenticated: Routes.ProjPage(proj)
-  loading
-    P("L")
-  end
-  not_found
-    P("N")
-  end
-end
-
-view PageA
+view PageA {
   P("A")
-end
+}
 
-view PageB
+view PageB {
   P("B")
-end
+}
 
-view PageBoth
+view PageBoth {
   P("Both")
-end
+}
 
-view ProjPage(proj: Project)
+view ProjPage(proj: Project) {
   P(proj.name)
-end
+}

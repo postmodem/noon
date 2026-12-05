@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v08_nullable_forbid.noon
--- schema_version 6beecc57d1304969, statements 18, stmt_table_sha256 482e4f52e8680c6bd2b4807b652c0c60678829d8178f70ddd1642eb02d8e07ee
+-- noon 0.9.0 certificate for v08_nullable_forbid.noon
+-- schema_version 6beecc57d1304969, statements 18, stmt_table_sha256 5de5d5a7db1e1ab2e7341582ee44afb9570b6d85c46aeb236c68b78bba645bec
 import Noon
 open Noon
 
@@ -61,15 +61,15 @@ def s3 : StmtEntry := {
   policyOf := [] }
 
 def s4 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s5 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
@@ -211,7 +211,7 @@ def cert : Certificate := {
   stmts := [
   [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17]]
   decisions := [⟨.question ⟨3, .insert, false⟩, .tt, [95, 95, 110, 101, 119, 49], [116, 114, 117, 101]⟩, ⟨.question ⟨3, .read, false⟩, (.not (.and (.cmp (.subj 5) .isNot (.lit (.str [111, 112, 101, 110]))) (.isNull (.subj 5) true))), [110], [33, 40, 40, 105, 100, 79, 102, 40, 110, 46, 115, 116, 97, 116, 117, 115, 41, 32, 33, 61, 61, 32, 105, 100, 79, 102, 40, 34, 111, 112, 101, 110, 34, 41, 41, 32, 38, 38, 32, 40, 110, 46, 115, 116, 97, 116, 117, 115, 32, 33, 61, 61, 32, 110, 117, 108, 108, 41, 41]⟩, ⟨.question ⟨3, .read, false⟩, (.not (.and (.cmp (.subj 5) .isNot (.lit (.str [111, 112, 101, 110]))) (.isNull (.subj 5) true))), [111], [33, 40, 40, 105, 100, 79, 102, 40, 111, 46, 115, 116, 97, 116, 117, 115, 41, 32, 33, 61, 61, 32, 105, 100, 79, 102, 40, 34, 111, 112, 101, 110, 34, 41, 41, 32, 38, 38, 32, 40, 111, 46, 115, 116, 97, 116, 117, 115, 32, 33, 61, 61, 32, 110, 117, 108, 108, 41, 41]⟩]
-  routes := [⟨[47], [13, 4, 5, 14], ⟨[], []⟩⟩]
+  routes := [⟨[47], [13, 5, 4, 14], ⟨[], []⟩⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

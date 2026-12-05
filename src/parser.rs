@@ -144,10 +144,8 @@ impl<'a> Parser<'a> {
         self.in_header_expr = prev_header;
         let val = res?;
         if self.at_contextual("end") {
-            return Err(
-                Diagnostic::new("`end` is not supported", self.peek().span)
-                    .label("use `{ ... }` blocks instead of `do`/`end`"),
-            );
+            return Err(Diagnostic::new("`end` is not supported", self.peek().span)
+                .label("use `{ ... }` blocks instead of `do`/`end`"));
         }
         if !self.at(&TokenKind::RBrace) {
             return Err(self.unexpected("expected `}` to close block"));
@@ -324,10 +322,11 @@ impl<'a> Parser<'a> {
 
     fn expect_stmt_end(&mut self) -> Parse<()> {
         if self.at_kw(Kw::If) || self.at_contextual("unless") {
-            return Err(
-                Diagnostic::new("postfix `if`/`unless` is not supported", self.peek().span)
-                    .label("wrap in `if cond { ... }`"),
-            );
+            return Err(Diagnostic::new(
+                "postfix `if`/`unless` is not supported",
+                self.peek().span,
+            )
+            .label("wrap in `if cond { ... }`"));
         }
         match self.peek().kind {
             TokenKind::Newline => {
@@ -354,7 +353,10 @@ impl<'a> Parser<'a> {
         while i < self.tokens.len() && self.tokens[i].kind == TokenKind::Newline {
             i += 1;
         }
-        if !matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_))) {
+        if !matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::Ident(_))
+        ) {
             return false;
         }
         loop {
@@ -367,14 +369,20 @@ impl<'a> Parser<'a> {
                 while i < self.tokens.len() && self.tokens[i].kind == TokenKind::Newline {
                     i += 1;
                 }
-                if !matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::Ident(_))) {
+                if !matches!(
+                    self.tokens.get(i).map(|t| &t.kind),
+                    Some(TokenKind::Ident(_))
+                ) {
                     return false;
                 }
             } else {
                 break;
             }
         }
-        matches!(self.tokens.get(i).map(|t| &t.kind), Some(TokenKind::FatArrow))
+        matches!(
+            self.tokens.get(i).map(|t| &t.kind),
+            Some(TokenKind::FatArrow)
+        )
     }
 
     fn parse_closure_params(&mut self, what: &str) -> Parse<Vec<Ident>> {
@@ -896,21 +904,24 @@ impl<'a> Parser<'a> {
         let name = self.expect_type_ident("expected `PascalCase` entity name")?;
         let scope = if self.eat_contextual("in") {
             if self.at(&TokenKind::Colon) {
-                return Err(
-                    Diagnostic::new("unexpected `:` after `in` in entity header", self.peek().span)
-                        .label(format!(
-                            "omit comma and colon: `synced entity {} in Scope {{ ... }}`",
-                            name.name
-                        )),
-                );
+                return Err(Diagnostic::new(
+                    "unexpected `:` after `in` in entity header",
+                    self.peek().span,
+                )
+                .label(format!(
+                    "omit comma and colon: `synced entity {} in Scope {{ ... }}`",
+                    name.name
+                )));
             }
             Some(self.expect_type_ident("expected `PascalCase` scope name after `in`")?)
         } else if self.at(&TokenKind::Comma) {
             return Err(
-                Diagnostic::new("unexpected `,` in entity header", self.peek().span).label(format!(
-                    "omit comma and colon: `synced entity {} in Scope {{ ... }}`",
-                    name.name
-                )),
+                Diagnostic::new("unexpected `,` in entity header", self.peek().span).label(
+                    format!(
+                        "omit comma and colon: `synced entity {} in Scope {{ ... }}`",
+                        name.name
+                    ),
+                ),
             );
         } else {
             None
@@ -975,13 +986,14 @@ impl<'a> Parser<'a> {
         };
         let target = if self.eat_contextual("on") {
             if self.at(&TokenKind::Colon) {
-                return Err(
-                    Diagnostic::new("unexpected `:` after `on` in tag header", self.peek().span)
-                        .label(format!(
-                            "omit comma and colon: `{tier_kw} tag {} on Target`",
-                            name.name
-                        )),
-                );
+                return Err(Diagnostic::new(
+                    "unexpected `:` after `on` in tag header",
+                    self.peek().span,
+                )
+                .label(format!(
+                    "omit comma and colon: `{tier_kw} tag {} on Target`",
+                    name.name
+                )));
             }
             self.expect_type_ident("expected `PascalCase` target name after `on`")?
         } else if self.at(&TokenKind::Comma) {
@@ -1005,15 +1017,16 @@ impl<'a> Parser<'a> {
 
     fn parse_client_resource(&mut self) -> Parse<ClientResourceDecl> {
         let name = self.expect_type_ident("expected `PascalCase` client resource name")?;
-        let (_, fields, _) = self.with_braces("expected `{` to open `client resource` body", |p| {
-            p.skip_newlines();
-            let mut fields = Vec::new();
-            while !p.at(&TokenKind::RBrace) && !p.at(&TokenKind::Eof) {
-                fields.push(p.parse_field_decl()?);
+        let (_, fields, _) =
+            self.with_braces("expected `{` to open `client resource` body", |p| {
                 p.skip_newlines();
-            }
-            Ok(fields)
-        })?;
+                let mut fields = Vec::new();
+                while !p.at(&TokenKind::RBrace) && !p.at(&TokenKind::Eof) {
+                    fields.push(p.parse_field_decl()?);
+                    p.skip_newlines();
+                }
+                Ok(fields)
+            })?;
         Ok(ClientResourceDecl { name, fields })
     }
 
@@ -1103,8 +1116,10 @@ impl<'a> Parser<'a> {
         )?;
         let list_span = lb.to(rb);
         if columns.is_empty() {
-            return Err(Diagnostic::new("empty index column list is not allowed", list_span)
-                .label("list at least one column, e.g. `index [col]`"));
+            return Err(
+                Diagnostic::new("empty index column list is not allowed", list_span)
+                    .label("list at least one column, e.g. `index [col]`"),
+            );
         }
         Ok((columns, list_span))
     }
@@ -1115,8 +1130,9 @@ impl<'a> Parser<'a> {
         if let TokenKind::Ident(_) = &self.peek().kind {
             let prefix = if unique { "unique index" } else { "index" };
             return Err(
-                Diagnostic::new("named indexes are not supported", self.peek().span)
-                    .label(format!("write `{prefix} [col1, col2]` without an index name")),
+                Diagnostic::new("named indexes are not supported", self.peek().span).label(
+                    format!("write `{prefix} [col1, col2]` without an index name"),
+                ),
             );
         }
         let (columns, list_span) = self.parse_index_columns()?;
@@ -1219,10 +1235,11 @@ impl<'a> Parser<'a> {
         }
 
         if self.at(&TokenKind::Comma) {
-            return Err(
-                Diagnostic::new("unexpected `,` before `for` in policy rule", self.peek().span)
-                    .label("omit comma and colon: `for Viewer` / `for Public` / `for Any`"),
-            );
+            return Err(Diagnostic::new(
+                "unexpected `,` before `for` in policy rule",
+                self.peek().span,
+            )
+            .label("omit comma and colon: `for Viewer` / `for Public` / `for Any`"));
         }
 
         if !self.eat_contextual("for") {
@@ -1239,10 +1256,11 @@ impl<'a> Parser<'a> {
         }
 
         if self.at(&TokenKind::Colon) {
-            return Err(
-                Diagnostic::new("unexpected `:` after `for` in policy rule", self.peek().span)
-                    .label("omit colon: `for Viewer` / `for Public` / `for Any`"),
-            );
+            return Err(Diagnostic::new(
+                "unexpected `:` after `for` in policy rule",
+                self.peek().span,
+            )
+            .label("omit colon: `for Viewer` / `for Public` / `for Any`"));
         }
 
         let audience = match &self.peek().kind {
@@ -1257,10 +1275,11 @@ impl<'a> Parser<'a> {
             TokenKind::TypeIdent(s) if s == "Any" => {
                 let any_span = self.advance().span;
                 if effect == PolicyEffect::Allow {
-                    return Err(
-                        Diagnostic::new("`for Any` is only valid on `forbid` rules", any_span)
-                            .label("use `for Viewer` or `for Public` on `allow`"),
-                    );
+                    return Err(Diagnostic::new(
+                        "`for Any` is only valid on `forbid` rules",
+                        any_span,
+                    )
+                    .label("use `for Viewer` or `for Public` on `allow`"));
                 }
                 PolicyAudience::Any
             }
@@ -1286,9 +1305,7 @@ impl<'a> Parser<'a> {
                 .label("use `for Any` instead of `for any`"));
             }
             _ => {
-                return Err(
-                    self.unexpected("expected `Viewer`, `Public`, or `Any` after `for`")
-                );
+                return Err(self.unexpected("expected `Viewer`, `Public`, or `Any` after `for`"));
             }
         };
 
@@ -1494,6 +1511,24 @@ impl<'a> Parser<'a> {
         Ok((params, empty_parens))
     }
 
+    fn parse_required_params(
+        &mut self,
+        what: &str,
+        name: &Ident,
+    ) -> Parse<(Vec<Param>, Option<Span>)> {
+        if !self.at(&TokenKind::LParen) {
+            return Err(Diagnostic::new(
+                format!("`{what} {}` requires a parameter list `(...)`", name.name),
+                name.span,
+            )
+            .label(format!(
+                "write `{what} {}()` when there are no parameters",
+                name.name
+            )));
+        }
+        self.parse_params()
+    }
+
     fn parse_optional_params(&mut self) -> Parse<(Vec<Param>, Option<Span>)> {
         if self.at(&TokenKind::LParen) {
             self.parse_params()
@@ -1505,7 +1540,7 @@ impl<'a> Parser<'a> {
     fn parse_predicate(&mut self) -> Parse<PredicateDecl> {
         self.expect_kw(Kw::Predicate)?;
         let name = self.expect_ident("expected `snake_case` predicate name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_required_params("predicate", &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1526,7 +1561,7 @@ impl<'a> Parser<'a> {
     fn parse_derive(&mut self) -> Parse<DeriveDecl> {
         self.expect_kw(Kw::Derive)?;
         let name = self.expect_type_ident("expected `PascalCase` derive name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_required_params("derive", &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1554,7 +1589,7 @@ impl<'a> Parser<'a> {
             .label("use `PascalCase` for `query` declarations"));
         }
         let name = self.expect_type_ident("expected `PascalCase` query name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_required_params("query", &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1576,7 +1611,12 @@ impl<'a> Parser<'a> {
     fn parse_fn(&mut self, tier: DefTier) -> Parse<DefDecl> {
         self.expect_kw(Kw::Function)?;
         let name = self.expect_ident("expected `snake_case` function name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let what = match tier {
+            DefTier::Shared => "function",
+            DefTier::Client => "client function",
+            DefTier::Server => "server function",
+        };
+        let (params, empty_parens) = self.parse_required_params(what, &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1605,7 +1645,7 @@ impl<'a> Parser<'a> {
             .label("use `PascalCase` for `mutation` declarations"));
         }
         let name = self.expect_type_ident("expected `PascalCase` mutation name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_required_params("mutation", &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1632,7 +1672,7 @@ impl<'a> Parser<'a> {
             .label("use `PascalCase` for `server action` declarations"));
         }
         let name = self.expect_type_ident("expected `PascalCase` server action name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_required_params("server action", &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -1698,9 +1738,8 @@ impl<'a> Parser<'a> {
             |p| {
                 let mut entries = Vec::new();
                 while !p.at(&TokenKind::RBracket) && !p.at(&TokenKind::Eof) {
-                    let table = p.expect_type_ident(
-                        "expected `Table` or `Table.column` in `reveals`",
-                    )?;
+                    let table =
+                        p.expect_type_ident("expected `Table` or `Table.column` in `reveals`")?;
                     let column = if p.eat(&TokenKind::Dot) {
                         Some(p.expect_ident("expected a `snake_case` column name after `.`")?)
                     } else {
@@ -1768,7 +1807,12 @@ impl<'a> Parser<'a> {
             .label("use `PascalCase` for `seed` declarations"));
         }
         let name = self.expect_type_ident("expected `PascalCase` seed name")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let what = if is_bootstrap {
+            "bootstrap seed"
+        } else {
+            "seed"
+        };
+        let (params, empty_parens) = self.parse_required_params(what, &name)?;
         let ret = if self.eat(&TokenKind::Arrow) {
             self.skip_newlines();
             Some(self.parse_type()?)
@@ -2060,7 +2104,9 @@ impl<'a> Parser<'a> {
                         "`when` overlays are only allowed at the top level of a `style` block",
                         self.peek().span,
                     )
-                    .label("move `when ... { ... }` out of nested `if`, `match`, or `when` blocks"));
+                    .label(
+                        "move `when ... { ... }` out of nested `if`, `match`, or `when` blocks",
+                    ));
                 }
                 let start = self.advance().span;
                 let conds = self.parse_overlay_conds()?;
@@ -2120,8 +2166,10 @@ impl<'a> Parser<'a> {
             p.parse_style_entries(false)
         })?;
         let else_entries = if self.at_contextual("elsif") {
-            return Err(Diagnostic::new("`elsif` is not supported", self.peek().span)
-                .label("use `else if` instead of `elsif`"));
+            return Err(
+                Diagnostic::new("`elsif` is not supported", self.peek().span)
+                    .label("use `else if` instead of `elsif`"),
+            );
         } else if self.eat_kw(Kw::Else) {
             if self.at_kw(Kw::If) {
                 Some(vec![self.parse_style_if()?])
@@ -2202,8 +2250,11 @@ impl<'a> Parser<'a> {
                 TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof
             )
         {
-            return Err(Diagnostic::new("missing color value after `:`", colon_span)
-                .label("`#` starts a comment; use `Color.hex(\"#rrggbb\")` or `Color.rgb(r, g, b)`"));
+            return Err(
+                Diagnostic::new("missing color value after `:`", colon_span).label(
+                    "`#` starts a comment; use `Color.hex(\"#rrggbb\")` or `Color.rgb(r, g, b)`",
+                ),
+            );
         }
         let value = self.with_percent_dim(true, |p| p.parse_expr())?;
         self.expect_stmt_end()?;
@@ -2454,7 +2505,8 @@ impl<'a> Parser<'a> {
                     |p| {
                         let mut fields = Vec::new();
                         while !p.at(&TokenKind::RParen) && !p.at(&TokenKind::Eof) {
-                            let f_name = p.expect_ident("expected `snake_case` tuple field name")?;
+                            let f_name =
+                                p.expect_ident("expected `snake_case` tuple field name")?;
                             p.expect(&TokenKind::Colon, "expected `:` in named tuple type")?;
                             let f_ty = p.parse_type()?;
                             fields.push((f_name, f_ty));
@@ -2539,27 +2591,24 @@ impl<'a> Parser<'a> {
             && matches!(&self.peek_raw_at(1).kind, TokenKind::TypeIdent(s) if s == "Error" || s == "Err")
             && self.peek_raw_at(2).kind == TokenKind::LParen
         {
-            return Err(
-                Diagnostic::new("`commit` must follow `return`", start)
-                    .label("write `return commit Error(...)`"),
-            );
+            return Err(Diagnostic::new("`commit` must follow `return`", start)
+                .label("write `return commit Error(...)`"));
         }
 
         // Control statements.
         if self.eat_kw(Kw::Return) {
-            let (commit, val) = if self.at_contextual("commit")
-                && starts_expr_token(&self.peek_raw_at(1).kind)
-            {
-                self.advance(); // 'commit'
-                (true, Some(self.parse_expr()?))
-            } else if matches!(
-                self.peek().kind,
-                TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof | TokenKind::InterpEnd
-            ) {
-                (false, None)
-            } else {
-                (false, Some(self.parse_expr()?))
-            };
+            let (commit, val) =
+                if self.at_contextual("commit") && starts_expr_token(&self.peek_raw_at(1).kind) {
+                    self.advance(); // 'commit'
+                    (true, Some(self.parse_expr()?))
+                } else if matches!(
+                    self.peek().kind,
+                    TokenKind::Newline | TokenKind::RBrace | TokenKind::Eof | TokenKind::InterpEnd
+                ) {
+                    (false, None)
+                } else {
+                    (false, Some(self.parse_expr()?))
+                };
             let stmt = Stmt {
                 kind: StmtKind::Return { commit, value: val },
                 span: self.span_from(start),
@@ -2604,9 +2653,7 @@ impl<'a> Parser<'a> {
                 } else if self.eat(&TokenKind::LeftArrow) {
                     AssignOp::MutAssign
                 } else {
-                    return Err(
-                        self.unexpected("expected `=` or `<-` after local type annotation")
-                    );
+                    return Err(self.unexpected("expected `=` or `<-` after local type annotation"));
                 };
                 self.skip_newlines();
                 let value = self.parse_expr()?;
@@ -2788,10 +2835,8 @@ impl<'a> Parser<'a> {
         }
 
         if self.at_contextual("navigate") && self.peek_raw_at(1).kind == TokenKind::LParen {
-            return Err(
-                Diagnostic::new("`navigate(...)` is not supported", start)
-                    .label("use `goto Routes::...` instead of `navigate(...)`"),
-            );
+            return Err(Diagnostic::new("`navigate(...)` is not supported", start)
+                .label("use `goto Routes::...` instead of `navigate(...)`"));
         }
 
         Ok(None)
@@ -2859,8 +2904,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_expr_inner(&mut self) -> Parse<Expr> {
-        if self.at_contextual("from")
-            && matches!(self.peek_raw_at(1).kind, TokenKind::TypeIdent(_))
+        if self.at_contextual("from") && matches!(self.peek_raw_at(1).kind, TokenKind::TypeIdent(_))
         {
             return Err(Diagnostic::new(
                 "`from ... as` queries are not supported",
@@ -3038,6 +3082,17 @@ impl<'a> Parser<'a> {
                             span,
                         }
                     }
+                    TokenKind::Kw(Kw::Match)
+                        if self.peek_raw_at(1).kind == TokenKind::Question
+                            && self.peek().span.end == self.peek_raw_at(1).span.start =>
+                    {
+                        let mspan = self.advance().span;
+                        let qspan = self.advance().span;
+                        Ident {
+                            name: "match?".into(),
+                            span: mspan.to(qspan),
+                        }
+                    }
                     _ => {
                         return Err(self.unexpected("expected field or method name after `.`"));
                     }
@@ -3052,8 +3107,8 @@ impl<'a> Parser<'a> {
                         )
                         .label("use `.each { item => ... }` instead of `do |item| ... end`"));
                     }
-                    let is_each_paren_then_block = self.at(&TokenKind::LParen)
-                        && self.looks_like_each_args_before_block();
+                    let is_each_paren_then_block =
+                        self.at(&TokenKind::LParen) && self.looks_like_each_args_before_block();
                     let is_each_direct_block = self.at(&TokenKind::LBrace)
                         && (self.looks_like_closure_block() || !self.in_header_expr);
 
@@ -3411,11 +3466,14 @@ impl<'a> Parser<'a> {
             {
                 self.advance();
                 let name = self.expect_type_ident("expected `PascalCase` server action name")?;
-                let (args, empty_parens) = if self.at(&TokenKind::LParen) {
-                    self.parse_call_args(false)?
-                } else {
-                    (Vec::new(), None)
-                };
+                if !self.at(&TokenKind::LParen) {
+                    return Err(Diagnostic::new(
+                        format!("`call {}` requires `()`", name.name),
+                        name.span,
+                    )
+                    .label(format!("write `call {}()`", name.name)));
+                }
+                let (args, empty_parens) = self.parse_call_args(false)?;
                 Ok(Expr {
                     kind: ExprKind::CallAction {
                         name,
@@ -3429,13 +3487,15 @@ impl<'a> Parser<'a> {
                 if s == "run" && matches!(self.peek_raw_at(1).kind, TokenKind::TypeIdent(_)) =>
             {
                 self.advance();
-                let name =
-                    self.expect_type_ident("expected `PascalCase` mutation or seed name")?;
-                let (args, empty_parens) = if self.at(&TokenKind::LParen) {
-                    self.parse_call_args(false)?
-                } else {
-                    (Vec::new(), None)
-                };
+                let name = self.expect_type_ident("expected `PascalCase` mutation or seed name")?;
+                if !self.at(&TokenKind::LParen) {
+                    return Err(Diagnostic::new(
+                        format!("`run {}` requires `()`", name.name),
+                        name.span,
+                    )
+                    .label(format!("write `run {}()`", name.name)));
+                }
+                let (args, empty_parens) = self.parse_call_args(false)?;
                 Ok(Expr {
                     kind: ExprKind::Run {
                         name,
@@ -3463,8 +3523,11 @@ impl<'a> Parser<'a> {
                     TokenKind::TypeIdent(n) => n.clone(),
                     _ => unreachable!(),
                 };
-                Err(Diagnostic::new("`apply` is not supported", start)
-                    .label(format!("use `run {seed_name}()` instead of `apply {seed_name}`")))
+                Err(
+                    Diagnostic::new("`apply` is not supported", start).label(format!(
+                        "use `run {seed_name}()` instead of `apply {seed_name}`"
+                    )),
+                )
             }
             TokenKind::Ident(s)
                 if s == "spawn" && matches!(self.peek_raw_at(1).kind, TokenKind::TypeIdent(_)) =>
@@ -3506,13 +3569,14 @@ impl<'a> Parser<'a> {
                 }
                 self.expect_contextual("by")?;
                 if self.at(&TokenKind::Colon) {
-                    return Err(
-                        Diagnostic::new("unexpected `:` after `by` in `ensure`", self.peek().span)
-                            .label(format!(
-                                "omit colon: `ensure {} by [col] (...)`",
-                                target.name
-                            )),
-                    );
+                    return Err(Diagnostic::new(
+                        "unexpected `:` after `by` in `ensure`",
+                        self.peek().span,
+                    )
+                    .label(format!(
+                        "omit colon: `ensure {} by [col] (...)`",
+                        target.name
+                    )));
                 }
                 if !self.at(&TokenKind::LBracket) {
                     return Err(Diagnostic::new(
@@ -3790,12 +3854,16 @@ impl<'a> Parser<'a> {
     fn parse_handler_arg(&mut self) -> Parse<Expr> {
         let start = self.peek().span;
         if self.at_contextual("do") {
-            return Err(Diagnostic::new("`do ... end` blocks are not supported", start)
-                .label("use `{ ... }` blocks instead of `do`/`end`"));
+            return Err(
+                Diagnostic::new("`do ... end` blocks are not supported", start)
+                    .label("use `{ ... }` blocks instead of `do`/`end`"),
+            );
         }
         if !self.at(&TokenKind::LBrace) {
-            return Err(Diagnostic::new("event handler must be a `{ ... }` block", start)
-                .label("wrap event handler in `{ ... }`"));
+            return Err(
+                Diagnostic::new("event handler must be a `{ ... }` block", start)
+                    .label("wrap event handler in `{ ... }`"),
+            );
         }
         let has_params = self.looks_like_closure_block();
         let (open_span, (param, stmts), close_span) =
@@ -3847,13 +3915,13 @@ impl<'a> Parser<'a> {
                         .label("`_` always matches; omit `if _ =`"),
                 );
             }
-            return Err(
-                Diagnostic::new(
-                    format!("unexpected `=` after `{s}` in `if` condition"),
-                    self.peek_raw_at(1).span,
-                )
-                .label(format!("use `{s} = expr` to bind a local, or `==` to compare")),
-            );
+            return Err(Diagnostic::new(
+                format!("unexpected `=` after `{s}` in `if` condition"),
+                self.peek_raw_at(1).span,
+            )
+            .label(format!(
+                "use `{s} = expr` to bind a local, or `==` to compare"
+            )));
         }
 
         // Try refutable single-pattern guard: `if Pat = expr { ... }`.
@@ -3896,8 +3964,10 @@ impl<'a> Parser<'a> {
         let then_block = self.parse_brace_block("expected `{` after `if` condition")?;
 
         let else_block = if self.at_contextual("elsif") {
-            return Err(Diagnostic::new("`elsif` is not supported", self.peek().span)
-                .label("use `else if` instead of `elsif`"));
+            return Err(
+                Diagnostic::new("`elsif` is not supported", self.peek().span)
+                    .label("use `else if` instead of `elsif`"),
+            );
         } else if self.eat_kw(Kw::Else) {
             if self.at_kw(Kw::If) {
                 let nested = self.parse_if_expr()?;
@@ -4398,7 +4468,9 @@ impl<'a> Parser<'a> {
         if self.at(&TokenKind::Comma) {
             return Err(
                 Diagnostic::new("unexpected `,` in migration header", self.peek().span).label(
-                    format!("omit comma and colon: `migration {version_raw} \"initial\" {{ ... }}`"),
+                    format!(
+                        "omit comma and colon: `migration {version_raw} \"initial\" {{ ... }}`"
+                    ),
                 ),
             );
         }
@@ -4423,21 +4495,21 @@ impl<'a> Parser<'a> {
             );
         }
 
-        let (_, steps, _) =
-            self.with_braces("expected `{` to open `migration` body", |p| {
+        let (_, steps, _) = self.with_braces("expected `{` to open `migration` body", |p| {
+            p.skip_newlines();
+            let mut steps: Vec<MigrationStep> = Vec::new();
+            while !p.at(&TokenKind::RBrace) && !p.at(&TokenKind::Eof) {
+                steps.push(p.parse_migration_step()?);
                 p.skip_newlines();
-                let mut steps: Vec<MigrationStep> = Vec::new();
-                while !p.at(&TokenKind::RBrace) && !p.at(&TokenKind::Eof) {
-                    steps.push(p.parse_migration_step()?);
-                    p.skip_newlines();
-                }
-                Ok(steps)
-            })?;
+            }
+            Ok(steps)
+        })?;
         let decl_span = self.span_from(start);
         self.skip_newlines();
         if !self.at(&TokenKind::Eof) {
-            return Err(self
-                .unexpected("migration file must contain exactly one `migration ... { ... }` block"));
+            return Err(self.unexpected(
+                "migration file must contain exactly one `migration ... { ... }` block",
+            ));
         }
         Ok(MigrationDecl {
             version_raw,
@@ -4456,9 +4528,7 @@ impl<'a> Parser<'a> {
         let kw = match &self.peek().kind {
             TokenKind::Ident(s) => s.clone(),
             _ => {
-                return Err(
-                    self.unexpected("expected a migration step inside `migration { ... }`")
-                );
+                return Err(self.unexpected("expected a migration step inside `migration { ... }`"));
             }
         };
         let kind = match kw.as_str() {
@@ -4525,9 +4595,8 @@ impl<'a> Parser<'a> {
                             self.parse_component(StorageTier::Server)?,
                         )
                     } else {
-                        return Err(self.unexpected(
-                            "expected `entity` or `component` after `create server`",
-                        ));
+                        return Err(self
+                            .unexpected("expected `entity` or `component` after `create server`"));
                     }
                 } else {
                     return Err(self.unexpected(
@@ -4548,8 +4617,10 @@ impl<'a> Parser<'a> {
                     .label("use `create synced entity` or `create server entity`"));
             }
             "create_component" => {
-                return Err(Diagnostic::new("`create_component` is not supported", start)
-                    .label("use `create synced component` or `create server component`"));
+                return Err(
+                    Diagnostic::new("`create_component` is not supported", start)
+                        .label("use `create synced component` or `create server component`"),
+                );
             }
             "create_tag" => {
                 return Err(Diagnostic::new("`create_tag` is not supported", start)
@@ -4692,7 +4763,10 @@ impl<'a> Parser<'a> {
                         _ => unreachable!(),
                     };
                     return Err(Diagnostic::new(
-                        format!("column modifier `{mod_word}` must appear before `{}`", table.name),
+                        format!(
+                            "column modifier `{mod_word}` must appear before `{}`",
+                            table.name
+                        ),
                         self.peek().span,
                     )
                     .label(format!(
@@ -4878,17 +4952,19 @@ impl<'a> Parser<'a> {
 
     fn expect_migration_preposition(&mut self, prep: &str) -> Parse<()> {
         if self.at(&TokenKind::Comma) {
-            return Err(
-                Diagnostic::new(format!("unexpected `,` before `{prep}`"), self.peek().span)
-                    .label(format!("use `{prep}` without comma or colon")),
-            );
+            return Err(Diagnostic::new(
+                format!("unexpected `,` before `{prep}`"),
+                self.peek().span,
+            )
+            .label(format!("use `{prep}` without comma or colon")));
         }
         self.expect_contextual(prep)?;
         if self.at(&TokenKind::Colon) {
-            return Err(
-                Diagnostic::new(format!("unexpected `:` after `{prep}`"), self.peek().span)
-                    .label(format!("use `{prep}` without comma or colon")),
-            );
+            return Err(Diagnostic::new(
+                format!("unexpected `:` after `{prep}`"),
+                self.peek().span,
+            )
+            .label(format!("use `{prep}` without comma or colon")));
         }
         Ok(())
     }
@@ -5319,7 +5395,10 @@ seed DemoUsers() -> (alice: User, bob: User) {
     #[test]
     fn migration_and_foreign_idiom_hints() {
         for (src, needle) in [
-            ("function f() -> Int {\n  let x = 1\n  x\n}\n", "declare locals"),
+            (
+                "function f() -> Int {\n  let x = 1\n  x\n}\n",
+                "declare locals",
+            ),
             ("def foo() -> Int {\n  1\n}\n", "use `function`"),
             ("fn foo() -> Int {\n  1\n}\n", "use `function`"),
             ("client def foo() {}\n", "client function"),
@@ -5348,47 +5427,134 @@ seed DemoUsers() -> (alice: User, bob: User) {
                 "function f(x: Int) -> Int {\n  match x {\n    1 { 2 }\n    else { 3 }\n  }\n}\n",
                 "_ { ... }",
             ),
-            ("function f(a: Bool, b: Bool) -> Bool {\n  a and b\n}\n", "`&&`"),
-            ("function f(a: Bool, b: Bool) -> Bool {\n  a or b\n}\n", "`||`"),
+            (
+                "function f(a: Bool, b: Bool) -> Bool {\n  a and b\n}\n",
+                "`&&`",
+            ),
+            (
+                "function f(a: Bool, b: Bool) -> Bool {\n  a or b\n}\n",
+                "`||`",
+            ),
             ("function f(a: Bool) -> Bool {\n  not a\n}\n", "`!`"),
             ("H1 = 1\n", "cannot redeclare built-in name"),
-            ("synced entity Block, in: Screenplay {\n  x: Int\n}\n", "omit comma and colon"),
-            ("synced tag Archived, on: Screenplay\n", "omit comma and colon"),
-            ("synced entity U {\n  index by_x(x)\n}\n", "named indexes are not supported"),
+            (
+                "synced entity Block, in: Screenplay {\n  x: Int\n}\n",
+                "omit comma and colon",
+            ),
+            (
+                "synced tag Archived, on: Screenplay\n",
+                "omit comma and colon",
+            ),
+            (
+                "synced entity U {\n  index by_x(x)\n}\n",
+                "named indexes are not supported",
+            ),
             ("synced entity U {\n  index [x] unique\n}\n", "unique index"),
             ("mutation update_text(x: Int) {\n  x\n}\n", "PascalCase"),
             ("query find_items(x: Int) {\n  x\n}\n", "PascalCase"),
-            ("policy U {\n  allow Action::Read for Viewer\n}\n", "wrap items in `[...]`"),
-            ("policy U {\n  forbid [Action::Read] { s => true }\n}\n", "for Any"),
-            ("policy U {\n  allow [Action::Read] for Any\n}\n", "for Viewer"),
-            ("theme T {\n  color {\n    bg: #f6f4ef\n  }\n}\n", "Color.hex"),
+            (
+                "policy U {\n  allow Action::Read for Viewer\n}\n",
+                "wrap items in `[...]`",
+            ),
+            (
+                "policy U {\n  forbid [Action::Read] { s => true }\n}\n",
+                "for Any",
+            ),
+            (
+                "policy U {\n  allow [Action::Read] for Any\n}\n",
+                "for Viewer",
+            ),
+            (
+                "theme T {\n  color {\n    bg: #f6f4ef\n  }\n}\n",
+                "Color.hex",
+            ),
             ("style S {\n  bg: #f6f4ef\n}\n", "Color.hex"),
             ("view V {\n  P(\"hi\", ink: #f6f4ef)\n}\n", "Color.hex"),
-            ("style S {\n  hover {\n    bg: Theme.color.bg\n  }\n}\n", "State::Hover"),
-            ("style S, when: State::Hover {\n  bg: Theme.color.bg\n}\n", "nest `when"),
-            ("theme T {\n  dark {\n    bg: Color.rgb(0, 0, 0)\n  }\n}\n", "Media::Dark"),
-            ("theme T, when: Media::Dark {\n  color {}\n}\n", "nest `when"),
+            (
+                "style S {\n  hover {\n    bg: Theme.color.bg\n  }\n}\n",
+                "State::Hover",
+            ),
+            (
+                "style S, when: State::Hover {\n  bg: Theme.color.bg\n}\n",
+                "nest `when",
+            ),
+            (
+                "theme T {\n  dark {\n    bg: Color.rgb(0, 0, 0)\n  }\n}\n",
+                "Media::Dark",
+            ),
+            (
+                "theme T, when: Media::Dark {\n  color {}\n}\n",
+                "nest `when",
+            ),
             ("route \"/\" -> Home {}\n", "use `to` instead of `->`"),
-            ("route \"/\" to Home {\n  loading { P(\"...\") }\n}\n", "Route::Loading"),
-            ("route \"/\" to Home {\n  not_found { P(\"...\") }\n}\n", "Route::NotFound"),
-            ("route \"/\" to Home {\n  authenticated: Routes::Home\n}\n", "Route::Authenticated"),
+            (
+                "route \"/\" to Home {\n  loading { P(\"...\") }\n}\n",
+                "Route::Loading",
+            ),
+            (
+                "route \"/\" to Home {\n  not_found { P(\"...\") }\n}\n",
+                "Route::NotFound",
+            ),
+            (
+                "route \"/\" to Home {\n  authenticated: Routes::Home\n}\n",
+                "Route::Authenticated",
+            ),
             ("view V {\n  button(\"hi\")\n}\n", "use `Button`"),
-            ("view V {\n  Textarea(value: \"a\", aria_label: \"b\")\n}\n", "use `TextArea`"),
+            (
+                "view V {\n  Textarea(value: \"a\", aria_label: \"b\")\n}\n",
+                "use `TextArea`",
+            ),
             ("view V {\n  P(\"hi\", when: true)\n}\n", "if cond"),
-            ("view V {\n  Button(\"Go\", on_click: run Save())\n}\n", "wrap event handler"),
-            ("function f(ok: Bool) {\n  return if ok\n}\n", "expected `{`"),
-            ("function f(ok: Bool) {\n  x = 1 if ok\n}\n", "postfix `if`/`unless`"),
-            ("function f(xs: [Int]) {\n  each xs { x => x }\n}\n", "collection.each"),
-            ("view V {\n  every Block { b => P(b.text) }\n}\n", "define a `query`"),
+            (
+                "view V {\n  Button(\"Go\", on_click: run Save())\n}\n",
+                "wrap event handler",
+            ),
+            (
+                "function f(ok: Bool) {\n  return if ok\n}\n",
+                "expected `{`",
+            ),
+            (
+                "function f(ok: Bool) {\n  x = 1 if ok\n}\n",
+                "postfix `if`/`unless`",
+            ),
+            (
+                "function f(xs: [Int]) {\n  each xs { x => x }\n}\n",
+                "collection.each",
+            ),
+            (
+                "view V {\n  every Block { b => P(b.text) }\n}\n",
+                "define a `query`",
+            ),
             ("seed S() {\n  apply DemoUsers()\n}\n", "run DemoUsers()"),
-            ("client function f() {\n  navigate(Routes::Home)\n}\n", "goto Routes::..."),
-            ("seed S() {\n  ensure User(by: email, email: \"a\")\n}\n", "ensure User by [col]"),
-            ("function f(a: Int) {\n  x = (1, 2)\n}\n", "positional tuples"),
-            ("function f(x: Option<Int>) {\n  if Some(v) = x { v } else { 0 }\n}\n", "use `match`"),
-            ("function f(x: Int) {\n  if _ = x { 1 }\n}\n", "omit `if _ =`"),
-            ("function f(x: Int) {\n  if y = x { 1 }\n}\n", "or `==` to compare"),
+            (
+                "client function f() {\n  navigate(Routes::Home)\n}\n",
+                "goto Routes::...",
+            ),
+            (
+                "seed S() {\n  ensure User(by: email, email: \"a\")\n}\n",
+                "ensure User by [col]",
+            ),
+            (
+                "function f(a: Int) {\n  x = (1, 2)\n}\n",
+                "positional tuples",
+            ),
+            (
+                "function f(x: Option<Int>) {\n  if Some(v) = x { v } else { 0 }\n}\n",
+                "use `match`",
+            ),
+            (
+                "function f(x: Int) {\n  if _ = x { 1 }\n}\n",
+                "omit `if _ =`",
+            ),
+            (
+                "function f(x: Int) {\n  if y = x { 1 }\n}\n",
+                "or `==` to compare",
+            ),
             ("local tag Selected on Block\n", "client tag"),
-            ("local resource State {\n  x: Bool = true\n}\n", "client resource"),
+            (
+                "local resource State {\n  x: Bool = true\n}\n",
+                "client resource",
+            ),
             ("local function reset() {}\n", "client function"),
         ] {
             let errs = parse(FileId(0), src).unwrap_err();

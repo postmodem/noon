@@ -1,17 +1,17 @@
 error: `server action MissingPolicy` requires a `policy MissingPolicy` declaration
  --> tests/fail/v04_action_policy_rules.noon:9:1
   |
-9 | server action MissingPolicy
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ add `policy MissingPolicy` with `allow Action::Call, for: ...`
+9 | server action MissingPolicy() {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ add `policy MissingPolicy` with `allow [Action::Call] for ...`
 
 error: `Action::Call` is only valid in `server action` policies
  --> tests/fail/v04_action_policy_rules.noon:6:3
   |
-6 |   allow Action::Call, for: Public
+6 |   allow [Action::Call] for Public
   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `Action::Read`, `Action::Insert`, `Action::Update`, or `Action::Delete`
 
 error: `server action` policies support only `Action::Call`
   --> tests/fail/v04_action_policy_rules.noon:18:3
    |
-18 |   allow Action::Read, for: Public
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `allow Action::Call, ...` or `forbid Action::Call ...`
+18 |   allow [Action::Read] for Public
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `allow [Action::Call] for ...` or `forbid [Action::Call] for ...`

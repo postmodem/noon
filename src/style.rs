@@ -353,9 +353,12 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
             }
             if let Some(prev_span) = seen_dark_overlay {
                 errors.push(
-                    Diagnostic::new("duplicate `when Media::Dark` overlay in `theme`", overlay.span)
-                        .label("at most one `when Media::Dark` overlay is allowed")
-                        .note("first dark overlay declared here", prev_span),
+                    Diagnostic::new(
+                        "duplicate `when Media::Dark` overlay in `theme`",
+                        overlay.span,
+                    )
+                    .label("at most one `when Media::Dark` overlay is allowed")
+                    .note("first dark overlay declared here", prev_span),
                 );
                 continue;
             }
@@ -406,7 +409,10 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     ),
                     *o_span,
                 )
-                .label(format!("declare `theme {} {{ ... }}` first", overlay.name.name)),
+                .label(format!(
+                    "declare `theme {} {{ ... }}` first",
+                    overlay.name.name
+                )),
             );
         }
     }
@@ -760,6 +766,7 @@ fn check_base_theme(
             ));
         }
         for entry in &section.entries {
+            crate::check::reject_effect_suffix(&entry.name, "theme token", errors);
             match section.kind {
                 ast::ThemeSectionKind::Color => {
                     if !color_set.insert(entry.name.name.clone()) {
@@ -927,6 +934,7 @@ fn check_dark_theme_overlay_sections(
         }
         seen_color = true;
         for entry in &section.entries {
+            crate::check::reject_effect_suffix(&entry.name, "theme token", errors);
             if !dark_set.insert(entry.name.name.clone()) {
                 errors.push(Diagnostic::new(
                     format!("duplicate dark color token `{}`", entry.name.name),
@@ -1225,7 +1233,7 @@ fn check_style_dup_paths(
                 for &p in &css_props {
                     if !reported
                         && let Some((_, (prev_span, prev_name))) =
-                            may_set.iter().find(|entry| css_props_overlap(p, *entry.0))
+                            may_set.iter().find(|entry| css_props_overlap(p, entry.0))
                     {
                         errors.push(
                             Diagnostic::new(
@@ -1521,24 +1529,26 @@ fn check_style_bool_cond(
 ) {
     match &cond.kind {
         ExprKind::Bool(_) => {}
-        ExprKind::Var(name) => match params.get(name) {
-            Some(Ty::Bool) | Some(Ty::Error) => {}
-            Some(_) => {
-                errors.push(
+        ExprKind::Var(name) => {
+            match params.get(name) {
+                Some(Ty::Bool) | Some(Ty::Error) => {}
+                Some(_) => {
+                    errors.push(
                     Diagnostic::new(
                         format!("style condition `{name}` must be `Bool`"),
                         cond.span,
                     )
                     .label("use a `Bool` style parameter or compare an enum parameter with `==`/`!=`"),
                 );
+                }
+                None => {
+                    errors.push(Diagnostic::new(
+                        format!("unknown style parameter `{name}`"),
+                        cond.span,
+                    ));
+                }
             }
-            None => {
-                errors.push(Diagnostic::new(
-                    format!("unknown style parameter `{name}`"),
-                    cond.span,
-                ));
-            }
-        },
+        }
         ExprKind::Unary {
             op: ast::UnaryOp::Not,
             expr,
@@ -1577,11 +1587,9 @@ fn check_style_bool_cond(
             }
         }
         _ => {
-            errors.push(
-                Diagnostic::new("invalid style condition", cond.span).label(
-                    "use `Bool` or unit-`enum` style parameters with `&&`, `||`, `!`, `==`, or `!=`",
-                ),
-            );
+            errors.push(Diagnostic::new("invalid style condition", cond.span).label(
+                "use `Bool` or unit-`enum` style parameters with `&&`, `||`, `!`, `==`, or `!=`",
+            ));
         }
     }
 }
@@ -1635,7 +1643,10 @@ fn infer_style_cond_operand(
             if !info.is_unit {
                 errors.push(
                     Diagnostic::new(
-                        format!("enum `{}` carries payloads and cannot be used in style conditions", info.name),
+                        format!(
+                            "enum `{}` carries payloads and cannot be used in style conditions",
+                            info.name
+                        ),
                         enum_name.span,
                     )
                     .label("only unit `enum` types are supported in styles"),
@@ -1657,7 +1668,10 @@ fn infer_style_cond_operand(
                 ));
             } else if !args.is_empty() {
                 errors.push(Diagnostic::new(
-                    format!("unit variant `{}::{}` takes no arguments", info.name, variant.name),
+                    format!(
+                        "unit variant `{}::{}` takes no arguments",
+                        info.name, variant.name
+                    ),
                     expr.span,
                 ));
             }
@@ -2067,7 +2081,10 @@ pub fn eval_color_expr(
                         if arg.name.is_some() {
                             errors.push(
                                 Diagnostic::new(
-                                    format!("`Color.{}(...)` takes positional arguments", method.name),
+                                    format!(
+                                        "`Color.{}(...)` takes positional arguments",
+                                        method.name
+                                    ),
                                     arg.span,
                                 )
                                 .label("pass arguments positionally"),
@@ -2417,7 +2434,10 @@ fn validate_radius_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagno
         } else {
             errors.push(
                 Diagnostic::new(
-                    format!("theme token `Theme.{sec}.{}` is not a radius token", tok.name),
+                    format!(
+                        "theme token `Theme.{sec}.{}` is not a radius token",
+                        tok.name
+                    ),
                     value.span,
                 )
                 .label("use a dimension literal or `Theme.radius.<token>`"),
@@ -2451,7 +2471,10 @@ pub fn validate_space_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Dia
         } else {
             errors.push(
                 Diagnostic::new(
-                    format!("theme token `Theme.{sec}.{}` is not a space token", tok.name),
+                    format!(
+                        "theme token `Theme.{sec}.{}` is not a space token",
+                        tok.name
+                    ),
                     value.span,
                 )
                 .label("use a dimension literal or `Theme.space.<token>`"),
@@ -2558,7 +2581,9 @@ pub fn check_theme_token(
     let Some(theme) = &tir.styles.theme else {
         errors.push(
             Diagnostic::new(
-                format!("theme token `Theme.{namespace}.{token}` used without a `theme` declaration"),
+                format!(
+                    "theme token `Theme.{namespace}.{token}` used without a `theme` declaration"
+                ),
                 span,
             )
             .label("declare `theme Name { ... }` to define design tokens"),

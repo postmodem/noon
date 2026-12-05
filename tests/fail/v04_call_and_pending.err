@@ -1,35 +1,35 @@
-error: `Login.pending?` is only allowed in `view`, compute `derive`, `client def`, and event handlers
+error: `Login.pending?()` is only allowed in `view`, `derive`, `client function`, and event handlers
   --> tests/fail/v04_call_and_pending.noon:18:3
    |
-18 |   Login.pending?
-   |   ^^^^^^^^^^^^^^ remove `.pending?` from server or pure declarations
+18 |   Login.pending?()
+   |   ^^^^^^^^^^^^^^^^ remove `.pending?()` from server or pure declarations
 
-error: `call` is only allowed in event handlers and `client def`
+error: `call` is only allowed in event handlers and `client function`
   --> tests/fail/v04_call_and_pending.noon:22:8
    |
-22 |   _x = call Login
-   |        ^^^^^^^^^^ move `call` into an event handler or `client def`
+22 |   _x = call Login()
+   |        ^^^^^^^^^^^^ move `call` into an event handler or `client function`
 
 error: `kind` is only valid on `Input`
-  --> tests/fail/v04_call_and_pending.noon:23:37
+  --> tests/fail/v04_call_and_pending.noon:23:42
    |
-23 |   TextArea(value: "", label: "Bio", kind: InputKind::Password)
-   |                                     ^^^^ remove `kind:` or use `Input`
+23 |   TextArea(value: "", aria_label: "Bio", kind: InputKind::Password)
+   |                                          ^^^^ remove `kind:` or use `Input`
 
 error: `Touch` is a `mutation`, not a `server action`
   --> tests/fail/v04_call_and_pending.noon:27:12
    |
-27 |       call Touch
+27 |       call Touch()
    |            ^^^^^ use `run Touch(...)` instead
 
 error: `Login` is a `server action`, not a `mutation`
   --> tests/fail/v04_call_and_pending.noon:28:11
    |
-28 |       run Login
+28 |       run Login()
    |           ^^^^^ use `call Login(...)` instead
 
 error: result of `server action Login` must be handled
   --> tests/fail/v04_call_and_pending.noon:29:7
    |
-29 |       call Login
-   |       ^^^^^^^^^^ bind the `Result` or match it with `case`
+29 |       call Login()
+   |       ^^^^^^^^^^^^ bind the `Result` or match it with `match`

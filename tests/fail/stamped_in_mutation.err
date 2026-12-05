@@ -4,8 +4,8 @@ error: cannot read `stamped` column `Note.updated_at` in a `mutation`
 11 |   _prev = note.updated_at
    |                ^^^^^^^^^^ stamped columns are server-assigned and read as `Stamped<T>` in views
 
-error: cannot modify `stamped` column `updated_at` in `mutation`
-  --> tests/fail/stamped_in_mutation.noon:12:15
+error: cannot modify `stamped` column `updated_at` in `.update!`
+  --> tests/fail/stamped_in_mutation.noon:12:16
    |
-12 |   note.update(updated_at: ts)
-   |               ^^^^^^^^^^ stamped columns are updated automatically by the server
+12 |   note.update!(updated_at: ts)
+   |                ^^^^^^^^^^ stamped columns are updated automatically by the server

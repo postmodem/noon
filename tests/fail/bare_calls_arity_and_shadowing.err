@@ -1,9 +1,3 @@
-error: cannot call `zero_fn` because parameter `zero_fn` shadows it
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:34:8
-   |
-34 |   _a = zero_fn()
-   |        ^^^^^^^^^ rename the parameter to call `zero_fn`
-
 error: missing argument `a` for `add`
   --> tests/fail/bare_calls_arity_and_shadowing.noon:35:8
    |
@@ -19,8 +13,8 @@ error: missing argument `b` for `add`
 error: mutation `ClearNotes` must be dispatched with `run`
   --> tests/fail/bare_calls_arity_and_shadowing.noon:36:8
    |
-36 |   _c = ClearNotes
-   |        ^^^^^^^^^^ write `run ClearNotes` inside an event handler
+36 |   _c = ClearNotes()
+   |        ^^^^^^^^^^^^ write `run ClearNotes(...)` inside an event handler
 
 error: cannot call local variable `local_x`
   --> tests/fail/bare_calls_arity_and_shadowing.noon:38:8
@@ -28,68 +22,62 @@ error: cannot call local variable `local_x`
 38 |   _d = local_x()
    |        ^^^^^^^^^ `local_x` is a value, not a function
 
-error: cannot call `has_notes` because loop variable `has_notes` shadows it
+error: cannot call loop variable `has_notes`
   --> tests/fail/bare_calls_arity_and_shadowing.noon:40:10
    |
 40 |     _e = has_notes()
-   |          ^^^^^^^^^^^ rename the loop variable to call `has_notes`
-
-error: cannot call `zero_fn` because local variable `zero_fn` shadows it
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:48:8
-   |
-48 |   _a = zero_fn()
-   |        ^^^^^^^^^ rename the local variable to call `zero_fn`
+   |          ^^^^^^^^^^^ `has_notes` is a value, not a function
 
 error: route path parameter `:x` is missing from parameter list
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:69:7
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:66:7
    |
-69 | route "/a/:x" -> Page()
-   |       ^^^^^^^ add `x: <Type>` after `-> Page`
+66 | route "/a/:x" to Page() {
+   |       ^^^^^^^ add `x: <Type>` after `to Page`
 
 error: route targets view `Page` with 0 parameters, expected 1
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:69:18
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:66:18
    |
-69 | route "/a/:x" -> Page()
+66 | route "/a/:x" to Page() {
    |                  ^^^^
 
 error: missing argument `needle` for `NotesFor`
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:79:8
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:73:8
    |
-79 |   _q = NotesFor()
+73 |   _q = NotesFor()
    |        ^^^^^^^^^^
 
 error: missing argument `note` for `NoteCard`
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:80:3
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:74:3
    |
-80 |   NoteCard()
-   |   ^^^^^^^^^^
+74 |   NoteCard()
+   |   ^^^^^^^^^^ pass `note: <Note>`
 
-error: `Link` requires a `to: Routes.<View>(...)` argument
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:81:3
+error: `Link` requires a `to: Routes::<View>(...)` argument
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:75:3
    |
-81 |   Link()
+75 |   Link()
    |   ^^^^
 
-error: `Input` requires a `label:` prop or an enclosing `Label` element
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:82:3
+error: `Input` requires an `aria_label:` prop or an enclosing `Label` element
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:76:3
    |
-82 |   Input()
-   |   ^^^^^ add `label: "..."` for accessibility
+76 |   Input()
+   |   ^^^^^ add `aria_label: "..."` for screen-reader accessibility or wrap in `Label { ... }`
 
-error: missing argument `note` for `Routes.NoteCard`
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:84:10
+error: missing argument `note` for `Routes::NoteCard`
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:78:10
    |
-84 |     _r = Routes.NoteCard()
-   |          ^^^^^^^^^^^^^^^^^
+78 |     _r = Routes::NoteCard()
+   |          ^^^^^^^^^^^^^^^^^^
 
 error: missing argument `note` for `RenameNote`
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:85:5
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:79:5
    |
-85 |     run RenameNote()
+79 |     run RenameNote()
    |     ^^^^^^^^^^^^^^^^
 
 error: missing argument `body` for `RenameNote`
-  --> tests/fail/bare_calls_arity_and_shadowing.noon:85:5
+  --> tests/fail/bare_calls_arity_and_shadowing.noon:79:5
    |
-85 |     run RenameNote()
+79 |     run RenameNote()
    |     ^^^^^^^^^^^^^^^^

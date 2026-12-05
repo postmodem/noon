@@ -447,7 +447,10 @@ pub fn load_and_verify_migrations(
                             ),
                             decl.name_span,
                         )
-                        .label(format!("expected `migration {} {:?}`", entry.version, entry.name)),
+                        .label(format!(
+                            "expected `migration {} {:?}`",
+                            entry.version, entry.name
+                        )),
                     );
                 }
                 decls.push((entry, decl));

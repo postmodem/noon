@@ -1,13 +1,13 @@
-synced entity Note
+synced entity Note {
   body: String
   created_at: Instant
-end
+}
 
-policy Note
-  allow Action::Read, Action::Insert, for: Public
-end
+policy Note {
+  allow [Action::Read, Action::Insert] for Public
+}
 
-mutation CreateNote(body: String)
-  new_id: Id<Note> = Id.new
-  spawn Note(id: new_id, body: body, created_at: Instant.now)
-end
+mutation CreateNote(body: String) {
+  new_id: Id<Note> = Id.new()
+  spawn Note(id: new_id, body: body, created_at: Instant.now())
+}

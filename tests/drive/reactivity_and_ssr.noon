@@ -1,77 +1,77 @@
-enum BlockKind
+enum BlockKind {
   SceneHeading
   Action
   Character
   Parenthetical
   Dialogue
   Transition
-end
+}
 
-enum BadgeTone
+enum BadgeTone {
   Warning
   Pending
   Saved
-end
+}
 
-scope Screenplay
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Screenplay {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   kind: BlockKind
   text: String
   stamped updated_at: Instant
 
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-client tag Selected, on: Block
+client tag Selected on Block
 
-derive OrderedBlocks(script: Screenplay)
+query OrderedBlocks(script: Screenplay) {
   Block.in(script)
-    .order do |b| b.order_key end
-    .then_order do |b| b.id end
-end
+    .order { b => b.order_key }
+    .then_order { b => b.id }
+}
 
-derive Scenes(script: Screenplay)
-  OrderedBlocks(script)
-    .where do |b| b.kind == BlockKind::SceneHeading end
-end
+query Scenes(script: Screenplay) {
+  OrderedBlocks(script: script)
+    .where { b => b.kind == BlockKind::SceneHeading }
+}
 
-derive ScriptMetrics(script: Screenplay)
-  blocks = OrderedBlocks(script)
-  scenes = Scenes(script)
-  (scenes: scenes.length, blocks: blocks.length)
-end
+derive ScriptMetrics(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  scenes = Scenes(script: script)
+  (scenes: scenes.length(), blocks: blocks.length())
+}
 
-def next_block_kind(kind: BlockKind) -> BlockKind
-  case kind
-  when BlockKind::SceneHeading then BlockKind::Action
-  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
-  when BlockKind::Transition then BlockKind::SceneHeading
-  else kind
-  end
-end
+function next_block_kind(kind: BlockKind) -> BlockKind {
+  match kind {
+    BlockKind::SceneHeading { BlockKind::Action }
+    BlockKind::Character, BlockKind::Parenthetical { BlockKind::Dialogue }
+    BlockKind::Transition { BlockKind::SceneHeading }
+    _ { kind }
+  }
+}
 
-mutation UpdateBlockText(block: Block, text: String)
-  block.update(text: text)
-end
+mutation UpdateBlockText(block: Block, text: String) {
+  block.update!(text: text)
+}
 
 mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
-)
+) {
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.length)
-  block.update(text: head)
+  tail = block.text.slice(offset, block.text.length())
+  block.update!(text: head)
   spawn Block(
     id: new_id,
     order_key: new_order_key,
@@ -79,88 +79,88 @@ mutation SplitBlock(
     text: tail,
     scope: block.scope,
   )
-end
+}
 
-client def select_only(target: Block)
-  Selected.clear
-  target.add(Selected)
-end
+client function select_only!(target: Block) {
+  Selected.clear!()
+  target.add!(Selected)
+}
 
-theme Parchment
-  color
+theme Parchment {
+  color {
     bg: Color.hex("#f6f4ef")
     surface: Color.hex("#ffffff")
     ink: Color.hex("#1c1917")
     muted: Color.hex("#6b6560")
     border: Color.hex("#e2ddd5")
-  end
-  space
+  }
+  space {
     xs: 4px
     sm: 8px
     md: 16px
-  end
-  radius
+  }
+  radius {
     sm: 4px
-  end
-end
+  }
+}
 
-style OutlineItem(selected: Bool)
-  bg: selected ? color.border : Color::Transparent
-  ink: selected ? color.ink : color.muted
-end
+style OutlineItem(selected: Bool) {
+  bg: selected ? Theme.color.border : Color::Transparent
+  ink: selected ? Theme.color.ink : Theme.color.muted
+}
 
-route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
-  loading
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view ScriptWorkspace(script: Screenplay)
-  Main(Layout::Column, width: Size::Fill) do
-    Header(Layout::Row, justify: Justify::Between, pad: space.md) do
+view ScriptWorkspace(script: Screenplay) {
+  Main(layout: Layout::Column, width: Size::Fill) {
+    Header(layout: Layout::Row, justify: Justify::Between, pad: Theme.space.md) {
       H1(script.title)
-      ScriptStats(script)
-    end
-    Row(width: Size::Fill) do
-      SceneOutline(script)
-      ScriptEditor(script)
-    end
-  end
-end
+      ScriptStats(script: script)
+    }
+    Row(width: Size::Fill) {
+      SceneOutline(script: script)
+      ScriptEditor(script: script)
+    }
+  }
+}
 
-view ScriptStats(script: Screenplay)
-  stats = ScriptMetrics(script)
+view ScriptStats(script: Screenplay) {
+  stats = ScriptMetrics(script: script)
   Span("#{stats.scenes} scenes, #{stats.blocks} blocks")
-end
+}
 
-view SceneOutline(script: Screenplay)
-  Aside(Layout::Column, gap: space.xs) do
+view SceneOutline(script: Screenplay) {
+  Aside(layout: Layout::Column, gap: Theme.space.xs) {
     H2("SCENES")
-    Scenes(script).each do |scene|
+    Scenes(script: script).each { scene =>
       Button(
         scene.text,
         style: OutlineItem(selected: scene.has?(Selected)),
-        on_click: select_only(scene),
+        on_click: { select_only!(scene) },
       )
-    end
-  end
-end
+    }
+  }
+}
 
-view ScriptEditor(script: Screenplay)
-  Section(Layout::Column) do
-    OrderedBlocks(script).each do |block|
-      Article(style: OutlineItem(selected: block.has?(Selected))) do
+view ScriptEditor(script: Screenplay) {
+  Section(layout: Layout::Column) {
+    OrderedBlocks(script: script).each { block =>
+      Article(style: OutlineItem(selected: block.has?(Selected))) {
         TextArea(
           value: block.text,
-          label: "Block #{block.id}",
-          on_input: do |val|
+          aria_label: "Block #{block.id}",
+          on_input: { val =>
             run UpdateBlockText(block: block, text: val)
-          end,
+          },
         )
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}

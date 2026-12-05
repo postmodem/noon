@@ -1,5 +1,5 @@
 error: cyclic `derive` dependency involving `Beta` and `Alpha`
  --> tests/fail/derive_cycle.noon:6:3
   |
-6 |   Alpha
+6 |   Alpha()
   |   ^^^^^ the `derive` graph must be a DAG

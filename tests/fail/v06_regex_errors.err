@@ -70,8 +70,8 @@ error: `Regex` does not support `==` or `!=`
 15 |   _eq = r1 == r2
    |         ^^^^^^^^ compare source strings or match results instead
 
-error: cannot call `.contains` on `[Regex]` because `Regex` does not support `==`
+error: cannot call `.contains?` on `[Regex]` because `Regex` does not support `==`
   --> tests/fail/v06_regex_errors.noon:16:15
    |
-16 |   _has = [r1].contains(r2)
-   |               ^^^^^^^^ compare source strings or match results instead
+16 |   _has = [r1].contains?(r2)
+   |               ^^^^^^^^^ compare source strings or match results instead

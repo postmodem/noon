@@ -1,0 +1,17 @@
+error: irrefutable pattern `_` in `if _ = ...`
+ --> tests/fail/v09_pattern_guard_errors.noon:2:6
+  |
+2 |   if _ = opt {
+  |      ^ `_` always matches; omit `if _ =`
+
+error: unexpected `=` after `x` in `if` condition
+ --> tests/fail/v09_pattern_guard_errors.noon:9:8
+  |
+9 |   if x = opt {
+  |        ^ use `x = expr` to bind a local, or `==` to compare
+
+error: `else` is not allowed on `if Pat = expr`
+  --> tests/fail/v09_pattern_guard_errors.noon:18:5
+   |
+18 |   } else {
+   |     ^^^^ use `match` for multi-branch pattern matching

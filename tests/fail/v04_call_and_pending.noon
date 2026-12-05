@@ -1,32 +1,32 @@
-enum AuthErr
+enum AuthErr {
   Bad
-end
+}
 
-mutation Touch
+mutation Touch() {
   Unit
-end
+}
 
-server action Login -> Result<Unit, AuthErr>
+server action Login() -> Result<Unit, AuthErr> {
   Ok(Unit)
-end
+}
 
-policy Login
-  allow Action::Call, for: Public
-end
+policy Login {
+  allow [Action::Call] for Public
+}
 
-def bad_pending -> Bool
-  Login.pending?
-end
+function bad_pending?() -> Bool {
+  Login.pending?()
+}
 
-view Home
-  _x = call Login
-  TextArea(value: "", label: "Bio", kind: InputKind::Password)
+view Home {
+  _x = call Login()
+  TextArea(value: "", aria_label: "Bio", kind: InputKind::Password)
   Button(
     "Go",
-    on_click: do
-      call Touch
-      run Login
-      call Login
-    end,
+    on_click: {
+      call Touch()
+      run Login()
+      call Login()
+    },
   )
-end
+}

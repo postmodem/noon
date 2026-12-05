@@ -1,23 +1,23 @@
-error: route cannot declare both `unauthenticated:` and `authenticated:`
-  --> tests/fail/v04_route_auth_gates.noon:41:3
+error: route cannot declare both `when Route::Unauthenticated` and `when Route::Authenticated`
+  --> tests/fail/v04_route_auth_gates.noon:29:3
    |
-41 |   authenticated: Routes.PageB
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep only one auth redirect clause per route
+29 |   when Route::Authenticated { goto Routes::PageB }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep only one auth redirect overlay per route
 
-error: route auth redirect target must be a zero-parameter `Routes.<View>`
-  --> tests/fail/v04_route_auth_gates.noon:51:20
+error: route auth redirect target must be a zero-parameter `Routes::<View>`
+  --> tests/fail/v04_route_auth_gates.noon:33:38
    |
-51 |   unauthenticated: Routes.ProjPage(proj)
-   |                    ^^^^^^^^^^^^^^^^^^^^^ use `Routes.<View>` targeting a route with no `:param` segments
+33 |   when Route::Unauthenticated { goto Routes::ProjPage(proj: proj) }
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `Routes::<View>` targeting a route with no `:param` segments
 
 error: redirect cycle detected on route `/a`
   --> tests/fail/v04_route_auth_gates.noon:20:3
    |
-20 |   unauthenticated: Routes.PageB
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+20 |   when Route::Unauthenticated { goto Routes::PageB }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
 
 error: redirect cycle detected on route `/b`
-  --> tests/fail/v04_route_auth_gates.noon:30:3
+  --> tests/fail/v04_route_auth_gates.noon:24:3
    |
-30 |   unauthenticated: Routes.PageA
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+24 |   when Route::Unauthenticated { goto Routes::PageA }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route

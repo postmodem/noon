@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v08_confinement_results.noon
--- schema_version 9ce9adde0d16dd4c, statements 28, stmt_table_sha256 5cce7a11dd6239707a57a6dbd9447860df5f05ea27d0fc8649886cea5cc6def2
+-- noon 0.9.0 certificate for v08_confinement_results.noon
+-- schema_version 8ca8363034a9d36f, statements 29, stmt_table_sha256 ed629e9d0a4854ab80f62479fd905876c4254b1b0031a10d943261bc3073917b
 import Noon
 open Noon
 
@@ -61,7 +61,7 @@ def ddl : Bytes := List.flatten [
 
 def rules : Rules := [
   ⟨4, [⟨.allow, [.read], .pub, (some (.and (.not (.truthy (.col 0 6))) (.not (.call [(.row 0)] (.any 3 (.cmp .eq (.col 1 4) (.col 0 0)))))))⟩]⟩,
-  ⟨9, [⟨.allow, [.read], .pub, (some (.and (.other 0) (.cmp .ne (.col 0 10) (.lit (.str [])))))⟩]⟩,
+  ⟨9, [⟨.allow, [.read], .pub, (some (.and (.call [] (.any 9 (.truthy (.col 0 11)))) (.cmp .ne (.col 0 10) (.lit (.str [])))))⟩]⟩,
   ⟨12, [⟨.allow, [.read], .pub, none⟩]⟩]
 
 def s0 : StmtEntry := {
@@ -113,15 +113,15 @@ def s5 : StmtEntry := {
   policyOf := [] }
 
 def s6 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s7 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
@@ -197,15 +197,17 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := []
+      wheres := [.policy (.and (.exist 9 (.truthy (.loc 0 11))) (.cmp (.subj 10) .ne (.lit (.str []))))]
       order := [⟨0, 10, true, false, none⟩, ⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
       wire := [0, 1] }
   text := List.flatten [
-    [83, 69, 76, 69, 67, 84, 32, 116, 46, 34, 105, 100, 34, 44, 32, 116, 46, 34, 116, 101, 120, 116, 34, 32, 70, 82, 79, 77, 32, 34, 116, 105, 112, 34, 32, 65, 83, 32, 116, 32, 79, 82, 68, 69, 82, 32, 66, 89, 32, 116, 46, 34, 116, 101, 120, 116, 34, 32, 67, 79, 76, 76, 65, 84],
-    [69, 32, 66, 73, 78, 65, 82, 89, 32, 65, 83, 67, 44, 32, 116, 46, 34, 105, 100, 34, 32, 67, 79, 76, 76, 65, 84, 69, 32, 66, 73, 78, 65, 82, 89, 32, 65, 83, 67]]
-  labels := []
+    [83, 69, 76, 69, 67, 84, 32, 116, 46, 34, 105, 100, 34, 44, 32, 116, 46, 34, 116, 101, 120, 116, 34, 32, 70, 82, 79, 77, 32, 34, 116, 105, 112, 34, 32, 65, 83, 32, 116, 32, 87, 72, 69, 82, 69, 32, 69, 88, 73, 83, 84, 83, 32, 40, 83, 69, 76, 69, 67, 84, 32, 49, 32, 70],
+    [82, 79, 77, 32, 34, 116, 105, 112, 34, 32, 65, 83, 32, 112, 49, 32, 87, 72, 69, 82, 69, 32, 112, 49, 46, 34, 102, 101, 97, 116, 117, 114, 101, 100, 34, 32, 61, 32, 49, 32, 76, 73, 77, 73, 84, 32, 49, 41, 32, 65, 78, 68, 32, 116, 46, 34, 116, 101, 120, 116, 34, 32, 33, 61],
+    [32, 39, 39, 32, 79, 82, 68, 69, 82, 32, 66, 89, 32, 116, 46, 34, 116, 101, 120, 116, 34, 32, 67, 79, 76, 76, 65, 84, 69, 32, 66, 73, 78, 65, 82, 89, 32, 65, 83, 67, 44, 32, 116, 46, 34, 105, 100, 34, 32, 67, 79, 76, 76, 65, 84, 69, 32, 66, 73, 78, 65, 82, 89, 32],
+    [65, 83, 67]]
+  labels := [.question ⟨9, .read, false⟩]
   join := none
   policyOf := [] }
 
@@ -300,7 +302,7 @@ def s21 : StmtEntry := {
   text := [83, 69, 76, 69, 67, 84, 32, 49, 32, 65, 83, 32, 111, 107, 32, 70, 82, 79, 77, 32, 34, 116, 105, 112, 34, 32, 65, 83, 32, 116, 32, 87, 72, 69, 82, 69, 32, 116, 46, 34, 102, 101, 97, 116, 117, 114, 101, 100, 34, 32, 61, 32, 49, 32, 76, 73, 77, 73, 84, 32, 49]
   labels := []
   join := none
-  policyOf := [⟨9, .read, false⟩] }
+  policyOf := [] }
 
 def s22 : StmtEntry := {
   stmt := .select {
@@ -410,16 +412,25 @@ def s27 : StmtEntry := {
   join := none
   policyOf := [] }
 
+def s28 : StmtEntry := {
+  stmt := .image 9 [((.and (.exist 9 (.truthy (.loc 0 11))) (.cmp (.subj 10) .ne (.lit (.str [])))), 22)]
+  text := List.flatten [
+    [83, 69, 76, 69, 67, 84, 32, 40, 69, 88, 73, 83, 84, 83, 32, 40, 83, 69, 76, 69, 67, 84, 32, 49, 32, 70, 82, 79, 77, 32, 34, 116, 105, 112, 34, 32, 65, 83, 32, 112, 49, 32, 87, 72, 69, 82, 69, 32, 112, 49, 46, 34, 102, 101, 97, 116, 117, 114, 101, 100, 34, 32, 61, 32],
+    [49, 32, 76, 73, 77, 73, 84, 32, 49, 41, 32, 65, 78, 68, 32, 63, 32, 33, 61, 32, 39, 39, 41, 32, 65, 83, 32, 111, 107]]
+  labels := [.question ⟨9, .read, false⟩]
+  join := none
+  policyOf := [] }
+
 def cert : Certificate := {
   names := names
   schema := schema
   ddl := ddl
   rules := rules
   stmts := [
-  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27]]
+  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28]]
   decisions := []
-  routes := [⟨[47], [0, 15, 6, 7, 16, 26, 21], ⟨[(9, 11)], []⟩⟩]
-  rowByRow := [⟨9, .read, false⟩] }
+  routes := [⟨[47], [0, 15, 7, 6, 16], ⟨[(9, 11)], []⟩⟩]
+  rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel
 theorem guarantees : Guarantees cert := certify_sound certified

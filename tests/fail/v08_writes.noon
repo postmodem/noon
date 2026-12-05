@@ -1,90 +1,91 @@
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
   server note: String = ""
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-synced entity Post
-  author: User
+synced entity Post {
+  author: Id<User>
   title: String
-end
+}
 
-policy Post
-  allow Action::Read, for: Public
-end
+policy Post {
+  allow [Action::Read] for Public
+}
 
-synced tag Flagged, on: Post
+synced tag Flagged on Post
 
-policy Flagged
-  allow Action::Read, for: Public
-end
+policy Flagged {
+  allow [Action::Read] for Public
+}
 
-synced component Pin, on: Post
+synced component Pin on Post {
   label: String
-end
+}
 
-policy Pin
-  allow Action::Read, for: Public
-end
+policy Pin {
+  allow [Action::Read] for Public
+}
 
-server action CopyNote(post: Post)
-  case Viewer.current
-  when Some(me) then post.update(title: me.note)
-  when None
-  end
-end
+server action CopyNote(post: Post) {
+  match Viewer.current() {
+    Some(me) { post.update!(title: me.note) }
+    None {}
+  }
+}
 
-policy CopyNote
-  allow Action::Call, for: Viewer
-end
+policy CopyNote {
+  allow [Action::Call] for Viewer
+}
 
-server action PostUnlessBanned(title: String)
-  case Viewer.current
-  when Some(me)
-    unless me.banned
-      spawn Post(id: Id.new, author: me, title: title)
-    end
-  when None
-  end
-end
+server action PostUnlessBanned(title: String) {
+  match Viewer.current() {
+    Some(me) {
+      if !me.banned {
+        spawn Post(id: Id.new(), author: me, title: title)
+      }
+    }
+    None {}
+  }
+}
 
-policy PostUnlessBanned
-  allow Action::Call, for: Viewer
-end
+policy PostUnlessBanned {
+  allow [Action::Call] for Viewer
+}
 
-server action Moderate(post: Post)
-  author = User.get!(post.author.id)
-  post.despawn if author.banned
-end
+server action Moderate(post: Post) {
+  author = User.must_get(post.author)
+  if author.banned { post.despawn!() }
+}
 
-policy Moderate
-  allow Action::Call, for: Public
-end
+policy Moderate {
+  allow [Action::Call] for Public
+}
 
-server action FlagIfBanned(post: Post)
-  author = User.get!(post.author.id)
-  if author.banned
-    post.add(Flagged)
-  end
-end
+server action FlagIfBanned(post: Post) {
+  author = User.must_get(post.author)
+  if author.banned {
+    post.add!(Flagged)
+  }
+}
 
-policy FlagIfBanned
-  allow Action::Call, for: Public
-end
+policy FlagIfBanned {
+  allow [Action::Call] for Public
+}
 
-server action Unpin(post: Post)
-  author = User.get!(post.author.id)
-  post.remove(Pin) if author.note == ""
-end
+server action Unpin(post: Post) {
+  author = User.must_get(post.author)
+  if author.note == "" { post.remove!(Pin) }
+}
 
-policy Unpin
-  allow Action::Call, for: Public
-end
+policy Unpin {
+  allow [Action::Call] for Public
+}

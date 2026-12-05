@@ -1,4 +1,4 @@
-schema_version: 407bb9d763b53761
+schema_version: 1d329ee1e5c8e624
 tables: 1 scopes, 2 entities, 0 components, 0 tags
 auth: User (noon_sessions)
 viewer wire: [id]
@@ -39,4 +39,4 @@ route /boards/:board -> BoardView
 derives (1):
   - OpenOrArchived: incremental (relational filter/sort)
 
-css: 1 atomic rules, 240 bytes
+css: 1 atomic rules, 251 bytes

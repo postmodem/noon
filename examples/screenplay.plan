@@ -1,4 +1,4 @@
-schema_version: 05cd4028eaaf7937
+schema_version: df5869ad4d9de24f
 tables: 1 scopes, 4 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 viewer wire: [id, email, display_name]
@@ -52,8 +52,8 @@ server actions (5):
     routes: none
 
 reveal points (2):
-  - server action ChangePassword: Password.verify hash (User.password_hash)
-  - server action Login: Password.verify hash (User.password_hash)
+  - server action ChangePassword: Password.verify? hash (User.password_hash)
+  - server action Login: Password.verify? hash (User.password_hash)
 
 mutations (3):
   mutation ArchiveScreenplay(script: Screenplay)
@@ -98,7 +98,7 @@ route / -> WorkspaceHome
     1. Screenplay
        sql: SELECT t."id", t."title" FROM "membership" AS p1 JOIN "screenplay" AS t ON t."id" = p1."screenplay" WHERE p1."user" = ? ORDER BY t."id" COLLATE BINARY ASC
        wire: [id, title]
-       index: INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)
+       index: INDEX idx_membership_user (seek) + PRIMARY KEY (screenplay.id)
        maintenance: keyed, policy point check; requery on write to Membership
   index warnings: 0
 
@@ -115,7 +115,7 @@ route /scripts/:script -> ScriptWorkspace
   auth gate: unauthenticated -> /login
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
-    - Screenplay.read (script) via is_member
+    - Screenplay.read (script) via is_member?
       sql: SELECT EXISTS (SELECT 1 FROM "screenplay" AS t WHERE t."id" = ? AND EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1)) AS ok
   read-revocation deps: Membership, Screenplay
   write-policy deps: Archived, Membership, Screenplay
@@ -129,7 +129,7 @@ route /scripts/:script -> ScriptWorkspace
     2. Block
        sql: SELECT t."id", t."order_key", t."kind", t."text" FROM "block" AS t WHERE t."_scope" = ? ORDER BY t."order_key" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
-       index: INDEX idx_block_by_script_order (seek + ordered)
+       index: INDEX idx_block_order_key__id (seek + ordered)
        maintenance: keyed (_scope)
   index warnings: 0
 
@@ -157,4 +157,4 @@ seeds:
     writes: user
     uses: Password.hash
 
-css: 91 atomic rules, 3277 bytes
+css: 92 atomic rules, 3343 bytes

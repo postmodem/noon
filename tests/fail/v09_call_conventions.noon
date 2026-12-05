@@ -1,0 +1,106 @@
+enum Tone {
+  Info
+}
+
+synced entity Note {
+  body: String
+}
+
+policy Note {
+  allow [Action::Read, Action::Update] for Public
+}
+
+synced tag Pinned on Note
+
+style Card {
+  pad: 8px
+}
+
+struct Pair {
+  a: Int = 0
+}
+
+MAX_ITEMS = 10
+
+function inc(a: Int) -> Int {
+  a + 1
+}
+
+function zero_val() -> Int {
+  1
+}
+
+query AllNotes() {
+  Note.all()
+}
+
+query NotesByBody(body: String) {
+  Note.all().where { n => n.body == body }
+}
+
+derive NoteCount(body: String) {
+  NotesByBody(body: body).length()
+}
+
+derive TotalNotes() {
+  AllNotes().length()
+}
+
+mutation EditNote(n: Note) {
+  n.update!(body: "edited")
+}
+
+server action Echo(text: String) -> String {
+  text
+}
+
+policy Echo {
+  allow [Action::Call] for Public
+}
+
+view Badge(text: String) {
+  Span(text)
+}
+
+view EmptyView {
+  P("empty")
+}
+
+function test_calls(s: String, xs: [Int], n: Note) -> Int {
+  # Named arg on snake_case function / method
+  _a = inc(a: 1)
+  _b = s.contains?(needle: "a")
+  # Positional arg on PascalCase struct
+  _p = Pair(1)
+  # Bare zero-arg function / method / built-in
+  _z = zero_val
+  _l = s.length
+  # Empty () on unit variant / constant / field
+  _u = Tone::Info()
+  _c = MAX_ITEMS()
+  _f = n.body()
+  # () before trailing block
+  xs.each() { _ => }
+  0
+}
+
+view CallView(n: Note) {
+  # Positional arg on query, derive, view
+  _q1 = NotesByBody("hi")
+  _d1 = NoteCount("hi")
+  # Bare zero-arg query, derive
+  _q0 = AllNotes
+  _d0 = TotalNotes
+  # Empty () on style, tag, zero-arg view
+  P("hi", style: Card())
+  _has = n.has?(Pinned())
+  EmptyView()
+  Badge("hi")
+  Button("go", on_click: {
+    # Positional arg on mutation and server action
+    run EditNote(n)
+    _r = call Echo("x")
+    # Bare built-in call
+    _id: Id<Note> = Id.new
+  })
+}

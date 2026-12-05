@@ -4,239 +4,245 @@
 # JavaScript, presence columns with and without a policy, a mixed question,
 # and a route slice decided row by row by a rule that reads `server` data.
 
-enum Kind
+enum Kind {
   A
   B
   C
-end
+}
 
-synced entity User
+synced entity User {
   handle: String
   level: Int = 0
   server banned: Bool = false
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-scope Board
+scope Board {
   title: String
-end
+}
 
-policy Board
-  allow Action::Read, Action::Update, for: Public
-end
+policy Board {
+  allow [Action::Read, Action::Update] for Public
+}
 
-synced tag Pinned, on: Board
+synced tag Pinned on Board
 
-policy Pinned
-  allow Action::Read, for: Viewer do |user, _b|
+policy Pinned {
+  allow [Action::Read] for Viewer { user, _b =>
     user.level >= 1
-  end
-  allow Action::Insert, Action::Delete, for: Public
-end
+  }
+  allow [Action::Insert, Action::Delete] for Public
+}
 
-synced entity Card, in: Board
+synced entity Card in Board {
   title: String
   rank: Int = 0
   note: Option<String>
-  owner: Option<User>
+  owner: Option<Id<User>>
   by: Option<String>
   kind: Kind = Kind::A
-end
+}
 
-policy Card
-  allow Action::Read, for: Public do |c|
+policy Card {
+  allow [Action::Read] for Public { c =>
     c.rank < 100 && c.note != None
-  end
-  allow Action::Read, for: Viewer do |user, c|
+  }
+  allow [Action::Read] for Viewer { user, c =>
     c.by == Some(user.handle)
-  end
-  forbid Action::Read do |c|
+  }
+  forbid [Action::Read] for Any { c =>
     c.rank > 1000
-  end
-  allow Action::Insert, for: Public do |c|
+  }
+  allow [Action::Insert] for Public { c =>
     (c.kind == Kind::A || c.kind == Kind::B) && c.note == None && c.by != None
-  end
-  allow Action::Update, for: Viewer do |user, c|
+  }
+  allow [Action::Update] for Viewer { user, c =>
     c.by != Some(user.handle) && c.rank <= 5 && c.rank >= 0
-  end
-  allow Action::Delete, for: Public do |_c|
+  }
+  allow [Action::Delete] for Public { _c =>
     false
-  end
-end
+  }
+}
 
-synced component Detail, on: Card
+synced component Detail on Card {
   body: String
-end
+}
 
-policy Detail
-  allow Action::Read, for: Viewer do |user, _d|
+policy Detail {
+  allow [Action::Read] for Viewer { user, _d =>
     user.level > 0
-  end
-  allow Action::Insert, Action::Update, for: Public
-end
+  }
+  allow [Action::Insert, Action::Update] for Public
+}
 
-synced entity Note
+synced entity Note {
   title: String
   done: Bool = false
-end
+}
 
-def shown(title: String) -> Bool
-  title.length > 2
-end
+function shown?(title: String) -> Bool {
+  title.length() > 2
+}
 
-policy Note
-  allow Action::Read, for: Public do |n|
-    shown(n.title) && !n.done
-  end
-end
+policy Note {
+  allow [Action::Read] for Public { n =>
+    shown?(n.title) && !n.done
+  }
+}
 
-synced entity Memo
+synced entity Memo {
   text: String
   server hidden: Bool = false
-end
+}
 
-server entity Flag
-  memo: Memo
+server entity Flag {
+  memo: Id<Memo>
   reason: String
-end
+}
 
-predicate flagged(m: Memo) -> Bool
-  Flag.all.any? do |f| f.memo == m.id && f.reason.starts_with("x") end
-end
+predicate flagged?(m: Memo) {
+  Flag.all().where { f => f.memo == m.id && f.reason.starts_with?("x") }.any?()
+}
 
-policy Memo
-  allow Action::Read, for: Public do |m|
-    !m.hidden && !flagged(m)
-  end
-end
+policy Memo {
+  allow [Action::Read] for Public { m =>
+    !m.hidden && !flagged?(m)
+  }
+}
 
-derive Cards(board: Board)
+query Cards(board: Board) {
   Card.in(board)
-    .order do |c| c.rank end
-end
+    .order { c => c.rank }
+}
 
-derive CardCount(board: Board)
-  Card.in(board).count
-end
+query CardsWithDetail(board: Board) {
+  Card.in(board, with: [Detail])
+}
 
-derive Notes
-  Note.all.order do |n| n.title end
-end
+query CardCount(board: Board) {
+  Card.in(board).count()
+}
 
-derive Memos
-  Memo.all.order do |m| m.text end
-end
+query Notes() {
+  Note.all().order { n => n.title }
+}
 
-mutation AddCard(board: Board, id: Id<Card>, title: String, kind: Kind)
-  spawn Card(id: id, title: title, kind: kind, by: Some(title), scope: board)
-end
+query Memos() {
+  Memo.all().order { m => m.text }
+}
 
-mutation AddNote(id: Id<Note>, title: String)
+mutation AddCard(board: Board, id: Id<Card>, title: String, kind: Kind) {
+  spawn Card(id: id, title: title, kind: kind, by: Some(title), scope: board.id)
+}
+
+mutation AddNote(id: Id<Note>, title: String) {
   spawn Note(id: id, title: title)
-end
+}
 
-mutation Rerank(card: Card, rank: Int)
-  card.update(rank: rank)
-end
+mutation Rerank(card: Card, rank: Int) {
+  card.update!(rank: rank)
+}
 
-mutation RemoveCard(card: Card)
-  card.despawn
-end
+mutation RemoveCard(card: Card) {
+  card.despawn!()
+}
 
-mutation Pin(board: Board)
-  board.add(Pinned)
-end
+mutation Pin(board: Board) {
+  board.add!(Pinned)
+}
 
-mutation SetDetail(card: Card, body: String)
-  card.add(Detail(body: body))
-end
+mutation SetDetail(card: Card, body: String) {
+  card.add!(Detail(body: body))
+}
 
-policy Untitled
-  allow Action::Call, for: Public
-end
+policy Untitled {
+  allow [Action::Call] for Public
+}
 
-server action Untitled(board: Board, skip: Int) -> [String]
+server action Untitled(board: Board, skip: Int) -> [String] {
   Card.in(board)
-    .where do |c| c.note == None || c.rank != 7 end
-    .order do |c| c.note end
+    .where { c => c.note == None || c.rank != 7 }
+    .order { c => c.note }
     .offset(skip)
     .limit(5)
-    .select do |c| (title: c.title) end
-    .map do |r| r.title end
-end
+    .select { c => (title: c.title) }
+    .map { r => r.title }
+}
 
-policy NoCards
-  allow Action::Call, for: Public
-end
+policy NoCards {
+  allow [Action::Call] for Public
+}
 
-server action NoCards(board: Board) -> Int
-  Card.in(board).where do |_c| false end.count
-end
+server action NoCards(board: Board) -> Int {
+  Card.in(board).where { _c => false }.count()
+}
 
-policy OwnerHandle
-  allow Action::Call, for: Public
-end
+policy OwnerHandle {
+  allow [Action::Call] for Public
+}
 
-server action OwnerHandle(card: Card) -> String
-  case card.owner
-  when Some(o) then User.get!(o.id).handle
-  when None then ""
-  end
-end
+server action OwnerHandle(card: Card) -> String {
+  match card.owner {
+    Some(o) { User.must_get(o).handle }
+    None { "" }
+  }
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  notes = Notes
-  memos = Memos
-  Main do
-    notes.each do |n|
+view Home {
+  notes = Notes()
+  memos = Memos()
+  Main {
+    notes.each { n =>
       P(n.title)
-    end
-    memos.each do |m|
+    }
+    memos.each { m =>
       P(m.text)
-    end
-  end
-end
+    }
+  }
+}
 
-route "/boards/:board" -> BoardView(board: Board)
-  loading
+route "/boards/:board" to BoardView(board: Board) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view BoardView(board: Board)
-  cards = Cards(board)
-  n = CardCount(board)
-  Main do
+view BoardView(board: Board) {
+  cards = Cards(board: board)
+  n = CardCount(board: board)
+  Main {
     H1(board.title)
     P(board.has?(Pinned) ? "pinned" : "not pinned")
     P("#{n} cards")
-    every Card, Detail, in: board do |c, d|
-      Row do
+    CardsWithDetail(board: board).each { c =>
+      if Some(d) = c.get(Detail) {
+        Row {
+          Span(c.title)
+          Span(d.body)
+        }
+      }
+    }
+    cards.each { c =>
+      Row {
         Span(c.title)
-        Span(d.body)
-      end
-    end
-    cards.each do |c|
-      Row do
-        Span(c.title)
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}

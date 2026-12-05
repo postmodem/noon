@@ -1,19 +1,19 @@
-synced entity Note
+synced entity Note {
   body: String
-end
+}
 
-policy Note
-  allow Action::Call, for: Public
-end
+policy Note {
+  allow [Action::Call] for Public
+}
 
-server action MissingPolicy
+server action MissingPolicy() {
   Unit
-end
+}
 
-server action WrongAction
+server action WrongAction() {
   Unit
-end
+}
 
-policy WrongAction
-  allow Action::Read, for: Public
-end
+policy WrongAction {
+  allow [Action::Read] for Public
+}

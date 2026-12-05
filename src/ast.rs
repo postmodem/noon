@@ -523,6 +523,7 @@ pub enum AssignOp {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum StmtKind {
     Assign {
         target: AssignTarget,
@@ -737,6 +738,7 @@ pub enum ExprKind {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
 pub enum StrPart {
     Lit(String),
     /// An interpolated expression and the span of the whole `#{...}`.

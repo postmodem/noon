@@ -1,36 +1,36 @@
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
   server flag: Bool = false
   server password_hash: String = ""
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-server action IsBanned -> Bool, reveals: [User.banned, User.flag]
-  case Viewer.current
-  when Some(me) then me.banned
-  when None then false
-  end
-end
+server action IsBanned() -> Bool reveals [User.banned, User.flag] {
+  match Viewer.current() {
+    Some(me) { me.banned }
+    None { false }
+  }
+}
 
-policy IsBanned
-  allow Action::Call, for: Viewer
-end
+policy IsBanned {
+  allow [Action::Call] for Viewer
+}
 
-server action Verify(password: String) -> Bool, reveals: [User.password_hash]
-  case Viewer.current
-  when Some(me) then Password.verify(password, Some(me.password_hash))
-  when None then false
-  end
-end
+server action Verify(password: String) -> Bool reveals [User.password_hash] {
+  match Viewer.current() {
+    Some(me) { Password.verify?(password, Some(me.password_hash)) }
+    None { false }
+  }
+}
 
-policy Verify
-  allow Action::Call, for: Viewer
-end
+policy Verify {
+  allow [Action::Call] for Viewer
+}

@@ -1,41 +1,42 @@
-synced entity Task
+synced entity Task {
   title: String
-end
+}
 
-policy Task
-  allow Action::Read, for: Public
-end
+policy Task {
+  allow [Action::Read] for Public
+}
 
-derive AllTasks
-  Task.all
-end
+query AllTasks() {
+  Task.all()
+}
 
-def bad_list_and_stdlib(xs: [Int], opts: [Option<Int>], units: [Unit], s: String) -> Unit
-  _f = opts.first
-  _l = units.last
+function bad_list_and_stdlib(xs: [Int], opts: [Option<Int>], units: [Unit], s: String) -> Unit {
+  _f = opts.first()
+  _l = units.last()
   _j = xs.join(",")
   _a = xs.any?
-  _m: Map<Regex, Int> = Map.empty
-  _u = s.to_upper()
-  _pi = s.parse_int()
-  _pf = s.parse_float()
-  _x1 = xs.first()
-  _x2 = xs.last()
-  _ab = 5.abs()
-  case Regex.compile("a").find("a")
-  when Some(m)
-    _t = m.text()
-    _st = m.start()
-    _en = m.end()
-  when None
-  end
-end
+  _m: Map<Regex, Int> = Map.empty()
+  _u = s.to_upper
+  _pi = s.parse_int
+  _pf = s.parse_float
+  _x1 = xs.first
+  _x2 = xs.last
+  _ab = 5.abs
+  match Regex.compile("a").find("a") {
+    Some(m) {
+      _t = m.text()
+      _st = m.start()
+      _en = m.end()
+    }
+    None {}
+  }
+}
 
-view BadViewNPlusOne
-  tasks = AllTasks
-  _f = tasks.filter do |t| Task.get(t.id) != None end
-  _m = tasks.map do |t| Task.get(t.id) end
-  _a = tasks.any? do |t| Task.get(t.id) != None end
-  _b = tasks.all? do |t| Task.get(t.id) != None end
+view BadViewNPlusOne {
+  tasks = AllTasks()
+  _f = tasks.filter { t => Task.get(t.id) != None }
+  _m = tasks.map { t => Task.get(t.id) }
+  _a = tasks.any? { t => Task.get(t.id) != None }
+  _b = tasks.all? { t => Task.get(t.id) != None }
   P("done")
-end
+}

@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v06_def_component_reads.noon
--- schema_version 408bc9573726bb54, statements 20, stmt_table_sha256 5b20b0e45b151fd08c45331fd77e1e00517702c6165183e8f1a2c97b002c0ee8
+-- noon 0.9.0 certificate for v06_def_component_reads.noon
+-- schema_version 408bc9573726bb54, statements 21, stmt_table_sha256 b98437665ad7304a052c7ee2612d7cfddfad7903513789e9ac82b0083e1a0cd2
 import Noon
 open Noon
 
@@ -67,15 +67,15 @@ def s3 : StmtEntry := {
   policyOf := [] }
 
 def s4 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s5 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
@@ -193,6 +193,25 @@ def s16 : StmtEntry := {
 
 def s17 : StmtEntry := {
   stmt := .select {
+      projs := [.col 0 0, .col 0 4]
+      source := (some ⟨3, (some .t)⟩)
+      joins := []
+      subj := 0
+      locals := []
+      wheres := []
+      order := [⟨0, 0, true, false, none⟩]
+      limit := none
+      offset := none
+      wire := [] }
+  text := List.flatten [
+    [83, 69, 76, 69, 67, 84, 32, 116, 46, 34, 105, 100, 34, 44, 32, 116, 46, 34, 116, 105, 116, 108, 101, 34, 32, 70, 82, 79, 77, 32, 34, 105, 116, 101, 109, 34, 32, 65, 83, 32, 116, 32, 79, 82, 68, 69, 82, 32, 66, 89, 32, 116, 46, 34, 105, 100, 34, 32, 67, 79, 76, 76, 65, 84],
+    [69, 32, 66, 73, 78, 65, 82, 89, 32, 65, 83, 67]]
+  labels := []
+  join := none
+  policyOf := [] }
+
+def s18 : StmtEntry := {
+  stmt := .select {
       projs := [.col 0 1, .col 0 6]
       source := (some ⟨5, (some .t)⟩)
       joins := []
@@ -210,7 +229,7 @@ def s17 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s18 : StmtEntry := {
+def s19 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 4]
       source := (some ⟨3, (some .t)⟩)
@@ -227,7 +246,7 @@ def s18 : StmtEntry := {
   join := none
   policyOf := [] }
 
-def s19 : StmtEntry := {
+def s20 : StmtEntry := {
   stmt := .select {
       projs := [.col 0 0, .col 0 4, .present 1 1 1 .tt 8, .colAs 1 6 9]
       source := (some ⟨3, (some .t)⟩)
@@ -254,9 +273,9 @@ def cert : Certificate := {
   ddl := ddl
   rules := rules
   stmts := [
-  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19]]
+  [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20]]
   decisions := []
-  routes := [⟨[47], [13, 4, 5, 14], ⟨[], []⟩⟩]
+  routes := [⟨[47], [13, 5, 4, 14], ⟨[], []⟩⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

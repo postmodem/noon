@@ -1,213 +1,223 @@
 # Spec 0003 end-to-end coverage:
-# - client tier (client tag, client resource, client def) + contextual `client` / `Client`
+# - client tier (client tag, client resource, client function) + contextual `client` / `Client`
 # - Stamped<T> construction and exhaustive matching + freed Pending / Confirmed / ServerField
 # - Color::Transparent / Color::Inherit, text_align:, font_size:, FontSize::Inherit, Paper::Letter
-# - bare zero-arg declarations/calls across def, client def, predicate, derive, mutation,
-#   style, view, route, Routes.<View>, Id.new, Instant.now, OrderKey.first, Tag.clear,
-#   entity.despawn, Entity.all, .length, .to_f, .to_i, .to_s, .to_ms, .floor, .ceil,
-#   .round, .first, .any?, xs.each do, Spacer, Column do
+# - zero-arg declarations/calls across function, client function, predicate, query, derive,
+#   mutation, style, view, route, Routes::View, Id.new(), Instant.now(), OrderKey.first(),
+#   Tag.clear!(), entity.despawn!(), Entity.all(), .length(), .to_f(), .to_i(), .to_s(),
+#   .to_ms(), .floor(), .ceil(), .round(), .first(), .any?(), xs.each {}, Spacer, Column {}
 # - zero-arg struct, component, and payload enum default constructors with ()
 
-enum Pending
+enum Pending {
   Queued
   Delayed(ms: Int = 250)
-end
+}
 
-struct ServerField
+struct ServerField {
   label: String = "default-field"
   count: Int = 7
-end
+}
 
-synced entity Client
+synced entity Client {
   client: String
   order_key: OrderKey
   draft: Bool = false
   stamped updated_at: Instant
-end
+}
 
-synced component Flag, on: Client
+synced component Flag on Client {
   active: Bool = true
-end
+}
 
-client tag Confirmed, on: Client
+client tag Confirmed on Client
 
-client resource UiState
+client resource UiState {
   note: String = "ready"
-end
+}
 
-predicate has_clients -> Bool
-  Client.all.where do |c| !c.draft end.any?
-end
+predicate has_clients?() {
+  Client.all().where { c => !c.draft }.any?()
+}
 
-policy Client
-  allow Action::Read, for: Public do |c|
-    has_clients && c.client != ""
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Client {
+  allow [Action::Read] for Public { c =>
+    has_clients?() && c.client != ""
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-policy Flag
-  allow Action::Read, Action::Insert, Action::Update, Action::Delete, for: Public
-end
+policy Flag {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
 
-derive AllClients
-  Client.all.order do |c| c.order_key end
-end
+query AllClients() {
+  Client.all().order { c => c.order_key }
+}
 
-derive NonDraftClients
-  AllClients.where do |c| !c.draft end
-end
+query NonDraftClients() {
+  AllClients().where { c => !c.draft }
+}
 
-derive FirstClient
-  AllClients.first
-end
+query FirstClient() {
+  AllClients().first()
+}
 
-def format_stamp(ts: Stamped<Instant>) -> String
-  case ts
-  when Stamped::Pending then "pending"
-  when Stamped::Confirmed(t) then t.to_ms.to_s
-  end
-end
+query FlaggedClients() {
+  Client.all(with: [Flag]).order { c => c.order_key }
+}
 
-def is_confirmed?(ts: Stamped<Instant>) -> Bool
-  case ts
-  when Stamped::Pending then false
-  when Stamped::Confirmed(_) then true
-  end
-end
+function format_stamp(ts: Stamped<Instant>) -> String {
+  match ts {
+    Stamped::Pending { "pending" }
+    Stamped::Confirmed(t) { t.to_ms().to_s() }
+  }
+}
 
-def make_pending -> Stamped<Instant>
+function is_confirmed?(ts: Stamped<Instant>) -> Bool {
+  match ts {
+    Stamped::Pending { false }
+    Stamped::Confirmed(_) { true }
+  }
+}
+
+function make_pending() -> Stamped<Instant> {
   Stamped::Pending
-end
+}
 
-def make_confirmed(t: Instant) -> Stamped<Instant>
+function make_confirmed(t: Instant) -> Stamped<Instant> {
   Stamped::Confirmed(t)
-end
+}
 
-def client_label(client: String) -> String
+function client_label(client: String) -> String {
   sf = ServerField()
   p = Pending::Delayed()
-  delay = case p
-  when Pending::Queued then 0
-  when Pending::Delayed(ms: ms) then ms
-  end
-  "#{client}|#{sf.label}:#{sf.count.to_s}|#{delay.to_s}"
-end
+  delay = match p {
+    Pending::Queued { 0 }
+    Pending::Delayed(ms: ms) { ms }
+  }
+  "#{client}|#{sf.label}:#{sf.count.to_s()}|#{delay.to_s()}"
+}
 
-def math_summary(n: Int) -> String
-  f = n.to_f + 1.5
-  "#{f.to_i.to_s}/#{f.floor.to_s}/#{f.ceil.to_s}/#{f.round.to_s}"
-end
+function math_summary(n: Int) -> String {
+  f = n.to_f() + 1.5
+  "#{f.to_i().to_s()}/#{f.floor().to_s()}/#{f.ceil().to_s()}/#{f.round().to_s()}"
+}
 
-derive ClientSummary -> String
-  all = AllClients
-  first_row = FirstClient
-  first_label = case first_row
-  when Some(c) then "#{client_label(c.client)}:#{format_stamp(c.updated_at)}:#{is_confirmed?(c.updated_at).to_s}"
-  when None then "empty"
-  end
-  pend_tag = format_stamp(make_pending)
-  conf_tag = case first_row
-  when Some(c) then case c.updated_at
-    when Stamped::Confirmed(t) then format_stamp(make_confirmed(t))
-    when Stamped::Pending then "p"
-    end
-  when None then "none"
-  end
-  active = NonDraftClients
-  count = all.length
-  active_count = active.length
-  "n=#{count.to_s} active=#{active_count.to_s} math=#{math_summary(count)} pend=#{pend_tag} conf=#{conf_tag} first=#{first_label}"
-end
+derive ClientSummary() -> String {
+  all = AllClients()
+  first_row = FirstClient()
+  first_label = match first_row {
+    Some(c) { "#{client_label(c.client)}:#{format_stamp(c.updated_at)}:#{is_confirmed?(c.updated_at).to_s()}" }
+    None { "empty" }
+  }
+  pend_tag = format_stamp(make_pending())
+  conf_tag = match first_row {
+    Some(c) {
+      match c.updated_at {
+        Stamped::Confirmed(t) { format_stamp(make_confirmed(t)) }
+        Stamped::Pending { "p" }
+      }
+    }
+    None { "none" }
+  }
+  active = NonDraftClients()
+  count = all.length()
+  active_count = active.length()
+  "n=#{count.to_s()} active=#{active_count.to_s()} math=#{math_summary(count)} pend=#{pend_tag} conf=#{conf_tag} first=#{first_label}"
+}
 
-client def clear_confirmed
-  Confirmed.clear
-  UiState.note = "cleared"
-end
+client function clear_confirmed!() {
+  Confirmed.clear!()
+  UiState.note <- "cleared"
+}
 
-mutation AddClient(id: Id<Client>, client: String, order_key: OrderKey, draft: Bool)
+mutation AddClient(id: Id<Client>, client: String, order_key: OrderKey, draft: Bool) {
   spawn Client(id: id, client: client, order_key: order_key, draft: draft)
-  c = Client.get!(id)
-  c.add(Flag())
-end
+  c = Client.must_get(id)
+  c.add!(Flag())
+}
 
-mutation RemoveClient(c: Client)
-  c.despawn
-end
+mutation RemoveClient(c: Client) {
+  c.despawn!()
+}
 
-mutation PingServer
+mutation PingServer() {
   xs = ["ok", "done"]
-  xs.each do |s|
-    _n = s.length
-  end
-end
+  xs.each { s =>
+    _n = s.length()
+  }
+}
 
-theme Studio
-  color
-    ink: Color(28, 25, 23)
-  end
-end
+theme Studio {
+  color {
+    ink: Color.rgb(28, 25, 23)
+  }
+}
 
-page PrintSheet
+page PrintSheet {
   size: Paper::Letter
-end
+}
 
-style GhostBtn
+style GhostBtn {
   bg: Color::Transparent
   ink: Color::Inherit
   text_align: TextAlign::Center
   font_size: FontSize::Inherit
   width: Size::Hug
   height: Size::Hug
-end
+}
 
-style Banner
+style Banner {
   font_size: 14px
   text_align: TextAlign::Right
   width: Size::Fill
-  ink: color.ink
-end
+  ink: Theme.color.ink
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
+  }
+}
 
-view SiteFooter
+view SiteFooter {
   P("footer:#{UiState.note}", style: Banner)
-end
+}
 
-view Home
-  summary = ClientSummary
-  Main do
-    Column do
+view Home {
+  summary = ClientSummary()
+  Main {
+    Column {
       H1("Clients", style: Banner)
       P(summary)
-      Link("Home", to: Routes.Home, style: GhostBtn)
-      Button("Add", style: GhostBtn, on_click: do
-        _now = Instant.now
-        run AddClient(id: Id.new, client: "beta", order_key: OrderKey.first, draft: true)
-      end)
-      Button("Ping", style: GhostBtn, on_click: do
-        run PingServer
-      end)
-      Button("Clear", style: GhostBtn, on_click: do
-        clear_confirmed
-      end)
+      Link("Home", to: Routes::Home, style: GhostBtn)
+      Button("Add", style: GhostBtn, on_click: {
+        _now = Instant.now()
+        run AddClient(id: Id.new(), client: "beta", order_key: OrderKey.first(), draft: true)
+      })
+      Button("Ping", style: GhostBtn, on_click: {
+        run PingServer()
+      })
+      Button("Clear", style: GhostBtn, on_click: {
+        clear_confirmed!()
+      })
       Spacer
-      every Client, Flag, order: |c| c.order_key do |c, fl|
-        Button("#{c.client}:#{fl.active.to_s}", on_click: do
-          c.add(Confirmed)
-        end)
-        Button("Drop #{c.client}", when: c.draft, on_click: do
-          run RemoveClient(c: c)
-        end)
-      end
+      FlaggedClients().each { c =>
+        if Some(fl) = c.get(Flag) {
+          Button("#{c.client}:#{fl.active.to_s()}", on_click: {
+            c.add!(Confirmed)
+          })
+          if c.draft {
+            Button("Drop #{c.client}", on_click: {
+              run RemoveClient(c: c)
+            })
+          }
+        }
+      }
       SiteFooter
-    end
-  end
-end
+    }
+  }
+}

@@ -286,10 +286,8 @@ pub fn element_args_to_layered_css_decls(
                         && enum_name.name == "Layout"
                     {
                         match variant.name.as_str() {
-                            "Row" => decls.push((
-                                CssLayer::Layout,
-                                "display:flex;flex-direction:row".into(),
-                            )),
+                            "Row" => decls
+                                .push((CssLayer::Layout, "display:flex;flex-direction:row".into())),
                             "Column" => decls.push((
                                 CssLayer::Layout,
                                 "display:flex;flex-direction:column".into(),
@@ -366,13 +364,6 @@ pub fn element_args_to_layered_css_decls(
         }
     }
     decls
-}
-
-pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String> {
-    element_args_to_layered_css_decls(el, args)
-        .into_iter()
-        .map(|(_, decl)| decl)
-        .collect()
 }
 
 pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {

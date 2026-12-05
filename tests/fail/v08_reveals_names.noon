@@ -1,59 +1,59 @@
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-synced entity Post
+synced entity Post {
   title: String
-end
+}
 
-policy Post
-  allow Action::Read, for: Public
-end
+policy Post {
+  allow [Action::Read] for Public
+}
 
-server entity Invite
+server entity Invite {
   code: String
-end
+}
 
-server action Unknown -> Bool, reveals: [Usr.banned, User.baned]
+server action Unknown() -> Bool reveals [Usr.banned, User.baned] {
   false
-end
+}
 
-policy Unknown
-  allow Action::Call, for: Public
-end
+policy Unknown {
+  allow [Action::Call] for Public
+}
 
-server action NotServer -> Bool, reveals: [Post.title, Post, User.handle]
+server action NotServer() -> Bool reveals [Post.title, Post, User.handle] {
   false
-end
+}
 
-policy NotServer
-  allow Action::Call, for: Public
-end
+policy NotServer {
+  allow [Action::Call] for Public
+}
 
-server action Duplicate(handle: String) -> Bool, reveals: [User.banned, User.banned]
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then u.banned
-  when None then false
-  end
-end
+server action Duplicate(handle: String) -> Bool reveals [User.banned, User.banned] {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { u.banned }
+    None { false }
+  }
+}
 
-policy Duplicate
-  allow Action::Call, for: Public
-end
+policy Duplicate {
+  allow [Action::Call] for Public
+}
 
-server action Overlap, reveals: [Invite, Invite.code]
-  Invite.all.each do |i|
-    spawn Post(id: Id.new, title: i.code)
-  end
-end
+server action Overlap() reveals [Invite, Invite.code] {
+  Invite.all().each { i =>
+    spawn Post(id: Id.new(), title: i.code)
+  }
+}
 
-policy Overlap
-  allow Action::Call, for: Public
-end
+policy Overlap {
+  allow [Action::Call] for Public
+}

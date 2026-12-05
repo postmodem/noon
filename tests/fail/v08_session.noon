@@ -1,44 +1,45 @@
-synced entity User
+synced entity User {
   handle: String
   server locked: Bool = false
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-synced entity Team
+synced entity Team {
   name: String
-  server owner: User
-end
+  server owner: Id<User>
+}
 
-policy Team
-  allow Action::Read, for: Public
-end
+policy Team {
+  allow [Action::Read] for Public
+}
 
-server action Enter(handle: String) -> Bool
-  case User.where do |u| u.handle == handle end.first
-  when Some(u)
-    if !u.locked
-      Session.create(u)
-    end
-    true
-  when None then false
-  end
-end
+server action Enter(handle: String) -> Bool {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) {
+      if !u.locked {
+        Session.create!(u)
+      }
+      true
+    }
+    None { false }
+  }
+}
 
-policy Enter
-  allow Action::Call, for: Public
-end
+policy Enter {
+  allow [Action::Call] for Public
+}
 
-server action EjectOwner(team: Team)
-  Session.revoke_all(team.owner)
-end
+server action EjectOwner(team: Team) {
+  Session.revoke_all!(team.owner)
+}
 
-policy EjectOwner
-  allow Action::Call, for: Public
-end
+policy EjectOwner {
+  allow [Action::Call] for Public
+}

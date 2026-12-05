@@ -1,11 +1,11 @@
 run_seed DemoWorkspace ok as demo
 connect a1 / -> redirect /login -> ok
 assert ssr_parity a1 -> ok
-action a1 Login -> ok (Err)
-action a1 SignUp -> ok (Err)
+action a1 Login -> ok
+action a1 SignUp -> ok
 action a1 SignUp -> ok (Ok)
-action a2 SignUp -> ok (Err)
-action a2 Login -> ok (Err)
+action a2 SignUp -> ok
+action a2 Login -> ok
 action a2 Login -> ok (Ok)
 connect a1 / -> ok
 assert ssr_parity a1 -> ok

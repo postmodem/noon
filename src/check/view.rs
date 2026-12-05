@@ -423,11 +423,13 @@ fn check_named_call_args(
         let got = checker.check_expr(&arg.value, Some(exp_ty));
         if !got.is_error() && !exp_ty.is_error() && got != *exp_ty {
             let hint = match (&got, exp_ty) {
-                (Ty::Id(tref), expected) if *expected == checker.tir.table_ty(*tref) => Some(format!(
-                    "pass a loaded `{}` row rather than `Id<{}>`",
-                    checker.tir.table_name(*tref),
-                    checker.tir.table_name(*tref)
-                )),
+                (Ty::Id(tref), expected) if *expected == checker.tir.table_ty(*tref) => {
+                    Some(format!(
+                        "pass a loaded `{}` row rather than `Id<{}>`",
+                        checker.tir.table_name(*tref),
+                        checker.tir.table_name(*tref)
+                    ))
+                }
                 _ => None,
             };
             checker.error(
@@ -632,7 +634,10 @@ fn check_element(
                                         ));
                                     } else if !v_args.is_empty() {
                                         checker.error(
-                                            format!("`Layout::{}` takes no arguments", variant.name),
+                                            format!(
+                                                "`Layout::{}` takes no arguments",
+                                                variant.name
+                                            ),
                                             arg.value.span,
                                             None,
                                         );
@@ -895,7 +900,9 @@ fn check_element(
                     checker.error(
                         "`label:` prop is not supported",
                         key.span,
-                        Some("use `aria_label:` for screen-reader labels or wrap in `Label { ... }`"),
+                        Some(
+                            "use `aria_label:` for screen-reader labels or wrap in `Label { ... }`",
+                        ),
                     );
                     let _ = checker.check_expr(&arg.value, Some(&Ty::String));
                 }
@@ -1062,10 +1069,11 @@ fn check_element(
             .clone();
         for (prop_name, prop_span, prop_val) in inline_sizing_props {
             let inline_css = style::style_prop_css_names(&prop_name, prop_val);
-            if let Some(conflict) = inline_css
-                .iter()
-                .find_map(|&ic| uncond.iter().find(|sc| style::css_props_overlap(ic, sc.as_str())))
-            {
+            if let Some(conflict) = inline_css.iter().find_map(|&ic| {
+                uncond
+                    .iter()
+                    .find(|sc| style::css_props_overlap(ic, sc.as_str()))
+            }) {
                 checker.error(
                     format!(
                         "inline `{prop_name}:` on `{el}` conflicts with `{conflict}` set unconditionally in style `{style_name}`"

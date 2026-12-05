@@ -13,7 +13,7 @@ use crate::ast::{self, AssignTarget, Block, CallArg, ExprKind as AK, StmtKind};
 use crate::nir::*;
 use crate::nir_lower::{Fragment, case_pattern, lower_fragment, nir_type, ty_of};
 use crate::tir::{TableRef, TirProgram, Ty};
-use crate::vir::{CssLayer, VirProgram, class_for, element_args_to_css_decls};
+use crate::vir::{VirProgram, class_for, element_args_to_layered_css_decls};
 
 /// The empty comment that ends a region or list and separates adjacent text.
 pub const MARKER: &str = "<!---->";
@@ -288,6 +288,36 @@ impl ViewLower<'_> {
                     marker: true,
                 });
             }
+            AK::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
+                let subject = self.frag(value);
+                let sty = subject.ret.clone();
+                let (pat, bindings) = case_pattern(self.tir, self.prog, pattern, &sty, true);
+                self.push();
+                for (n, t, _) in &bindings {
+                    self.bind(n, ty_of(t), false);
+                }
+                let nodes = self.block(&body.stmts);
+                self.pop();
+                let slot = self.slot(SlotKind::Region, &[&subject]);
+                out.push(TNode::Region {
+                    slot,
+                    region: Region::Case {
+                        subject,
+                        arms: vec![TArm {
+                            pats: vec![pat],
+                            bindings,
+                            nodes,
+                        }],
+                        default: None,
+                        exhaustive: false,
+                    },
+                    marker: true,
+                });
+            }
             AK::Case {
                 subject,
                 arms,
@@ -345,13 +375,9 @@ impl ViewLower<'_> {
                     unreachable!()
                 };
                 let v_idx = self.tir.view_by_name[vname];
-                let when = find_named_arg(args, "when").map(|w| self.frag(w));
                 let params = self.tir.views[v_idx].params.clone();
                 let mut slots: Vec<Option<Function>> = vec![None; params.len()];
                 for (i, arg) in args.iter().enumerate() {
-                    if arg.name.as_ref().is_some_and(|k| k.name == "when") {
-                        continue;
-                    }
                     let f = self.frag(&arg.value);
                     if let Some(k) = &arg.name {
                         if let Some(pos) = params.iter().position(|(n, _)| n == &k.name) {
@@ -363,27 +389,11 @@ impl ViewLower<'_> {
                 }
                 let fns: Vec<&Function> = slots.iter().flatten().collect();
                 let slot = self.slot(SlotKind::Child, &fns);
-                let child = TNode::Child {
+                out.push(TNode::Child {
                     slot,
                     view: vname.clone(),
                     args: slots,
-                };
-                match when {
-                    Some(cond) => {
-                        let rslot = self.slot(SlotKind::Region, &[&cond]);
-                        out.push(TNode::Region {
-                            slot: rslot,
-                            region: Region::If {
-                                cond,
-                                negate: false,
-                                then_nodes: vec![child],
-                                else_nodes: Vec::new(),
-                            },
-                            marker: true,
-                        });
-                    }
-                    None => out.push(child),
-                }
+                });
             }
             _ => {
                 let f = self.frag(e);
@@ -402,24 +412,7 @@ impl ViewLower<'_> {
     }
 
     fn element(&mut self, el: &str, args: &[CallArg], body: Option<&Block>, out: &mut Vec<TNode>) {
-        let when = find_named_arg(args, "when").map(|e| self.frag(e));
-        let node = self.element_node(el, args, body);
-        match when {
-            Some(cond) => {
-                let slot = self.slot(SlotKind::Region, &[&cond]);
-                out.push(TNode::Region {
-                    slot,
-                    region: Region::If {
-                        cond,
-                        negate: false,
-                        then_nodes: vec![node],
-                        else_nodes: Vec::new(),
-                    },
-                    marker: true,
-                });
-            }
-            None => out.push(node),
-        }
+        out.push(self.element_node(el, args, body));
     }
 
     fn element_node(&mut self, el: &str, args: &[CallArg], body: Option<&Block>) -> TNode {
@@ -448,7 +441,7 @@ impl ViewLower<'_> {
         {
             attrs.push(self.attr("href", SlotKind::Attr("href"), to));
         }
-        if let Some(l) = find_named_arg(args, "label") {
+        if let Some(l) = find_named_arg(args, "aria_label") {
             attrs.push(self.attr("aria-label", SlotKind::Attr("aria-label"), l));
         }
         if let Some(p) = find_named_arg(args, "placeholder") {
@@ -533,8 +526,8 @@ impl ViewLower<'_> {
 
     fn class(&mut self, el: &str, args: &[CallArg]) -> TClass {
         let mut statics: Vec<String> = Vec::new();
-        for decl in element_args_to_css_decls(el, args) {
-            if let Some(c) = class_for(self.vir, CssLayer::Base, "", &decl) {
+        for (layer, decl) in element_args_to_layered_css_decls(el, args) {
+            if let Some(c) = class_for(self.vir, layer, "", &decl) {
                 statics.push(c.to_string());
             }
         }
@@ -682,9 +675,11 @@ pub fn ssr_specialize(tir: &TirProgram, prog: &NirProgram, f: &Function) -> Func
                 Stmt::Decl(_) | Stmt::Break | Stmt::Next | Stmt::Trap(_) | Stmt::Return(None) => {
                     false
                 }
-                Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-                    expr(tir, e)
-                }
+                Stmt::Let(_, e)
+                | Stmt::Assign(_, e)
+                | Stmt::Expr(e)
+                | Stmt::Return(Some(e))
+                | Stmt::ReturnCommit(e) => expr(tir, e),
                 Stmt::If(c, t, e) => expr(tir, c) | stmts(tir, t) | stmts(tir, e),
                 Stmt::Switch { arms, default, .. } => {
                     let mut c = false;
@@ -783,9 +778,11 @@ impl DepWalk<'_> {
         for s in stmts {
             match s {
                 Stmt::Decl(_) | Stmt::Break | Stmt::Next | Stmt::Trap(_) | Stmt::Return(None) => {}
-                Stmt::Let(_, e) | Stmt::Assign(_, e) | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
-                    self.expr(e)
-                }
+                Stmt::Let(_, e)
+                | Stmt::Assign(_, e)
+                | Stmt::Expr(e)
+                | Stmt::Return(Some(e))
+                | Stmt::ReturnCommit(e) => self.expr(e),
                 Stmt::If(c, t, e) => {
                     self.expr(c);
                     self.stmts(t);
@@ -1161,9 +1158,6 @@ pub fn html_tag_for(el: &str) -> &'static str {
         "H6" => "h6",
         "P" => "p",
         "Span" => "span",
-        "Ul" => "ul",
-        "Ol" => "ol",
-        "Li" => "li",
         "Button" => "button",
         "Input" => "input",
         "TextArea" => "textarea",
@@ -1218,38 +1212,40 @@ mod tests {
     use super::*;
     use crate::source::FileId;
 
-    const SRC: &str = r##"client resource Ui
+    const SRC: &str = r##"client resource Ui {
   name: String = "x"
   open: Bool = true
-end
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    Span do
+view Home {
+  Main {
+    Span {
       "Name: "
       Ui.name
       Ui.name
-    end
-    if Ui.open
+    }
+    if Ui.open {
       P("open")
-    else
+    } else {
       P("closed")
-    end
-    P("shown", when: Ui.open)
-    [1, 2].each(key: |k| k) do |n|
+    }
+    if Ui.open {
+      P("shown")
+    }
+    [1, 2].each(key: { k => k }) { n =>
       P("#{n} of 2")
-    end
-  end
-end
+    }
+  }
+}
 "##;
 
     fn home() -> ViewTemplate {
@@ -1295,7 +1291,7 @@ end
                 _ => None,
             })
             .collect();
-        // `if`/`else` with one element per branch has no marker; `when:` has one.
+        // `if`/`else` with one element per branch has no marker; one-branch `if` has one.
         assert_eq!(markers, [false, true]);
 
         let list = main.iter().find_map(|n| match n {
@@ -1339,5 +1335,102 @@ end
         assert_eq!(escape_textarea("\nA&B"), "\n\nA&amp;B");
         assert_eq!(escape_textarea("a\r\nb"), "a&#13;\nb");
         assert_eq!(escape_textarea("plain"), "plain");
+    }
+
+    #[test]
+    fn lowers_if_let_layered_classes_aria_label_and_optional_route_blocks() {
+        const V09_SRC: &str = r##"client resource Ui {
+  note: Option<String> = None
+  label_text: String = "Query"
+}
+
+route "/" to Home {}
+
+view Home {
+  Column(gap: 8px, pad: 4px) {
+    if Some(msg) = Ui.note {
+      P(msg)
+    }
+    Input(aria_label: "Static", value: Ui.label_text, on_input: { v => Ui.label_text <- v })
+    Input(aria_label: Ui.label_text, value: Ui.label_text, on_input: { v => Ui.label_text <- v })
+  }
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), V09_SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(nir.not_found.is_empty());
+
+        let home = nir
+            .views
+            .into_iter()
+            .find(|v| v.name == "Home")
+            .expect("Home");
+        let TNode::Element(col) = &home.nodes[0] else {
+            panic!("expected Column element");
+        };
+        let expected_layout = class_for(
+            &vir,
+            crate::vir::CssLayer::Layout,
+            "",
+            "display:flex;flex-direction:column",
+        )
+        .expect("layout class");
+        let expected_gap =
+            class_for(&vir, crate::vir::CssLayer::Inline, "", "gap:8px").expect("gap class");
+        let expected_pad =
+            class_for(&vir, crate::vir::CssLayer::Inline, "", "padding:4px").expect("pad class");
+        let TClass::Static(cls) = &col.class else {
+            panic!("expected static class on Column");
+        };
+        assert_eq!(
+            cls,
+            &format!("{expected_layout} {expected_gap} {expected_pad}")
+        );
+
+        let TContent::Children(kids) = &col.content else {
+            panic!("expected children");
+        };
+        let TNode::Region {
+            region:
+                Region::Case {
+                    arms,
+                    default,
+                    exhaustive,
+                    ..
+                },
+            marker,
+            ..
+        } = &kids[0]
+        else {
+            panic!("expected Region::Case for if-let");
+        };
+        assert!(*marker);
+        assert!(default.is_none());
+        assert!(!*exhaustive);
+        assert_eq!(arms.len(), 1);
+        assert_eq!(arms[0].pats, vec![Pat::Some]);
+        assert_eq!(arms[0].bindings.len(), 1);
+        assert_eq!(arms[0].bindings[0].0, "msg");
+
+        let TNode::Element(inp1) = &kids[1] else {
+            panic!("expected first Input");
+        };
+        assert!(inp1.attrs.iter().any(|a| matches!(
+            a,
+            TAttr::Static("aria-label", v) if v == "Static"
+        )));
+
+        let TNode::Element(inp2) = &kids[2] else {
+            panic!("expected second Input");
+        };
+        assert!(inp2.attrs.iter().any(|a| matches!(
+            a,
+            TAttr::Dynamic {
+                name: "aria-label",
+                ..
+            }
+        )));
     }
 }

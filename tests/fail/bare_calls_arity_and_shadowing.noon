@@ -1,87 +1,81 @@
-synced entity Note
+synced entity Note {
   body: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-predicate has_notes -> Bool
-  Note.any? do |n| n.body != "" end
-end
+predicate has_notes?() {
+  Note.all().where { n => n.body != "" }.any?()
+}
 
-derive NotesFor(needle: String)
-  Note.where do |n| n.body == needle end
-end
+query NotesFor(needle: String) {
+  Note.all().where { n => n.body == needle }
+}
 
-mutation RenameNote(note: Note, body: String)
-  note.update(body: body)
-end
+mutation RenameNote(note: Note, body: String) {
+  note.update!(body: body)
+}
 
-mutation ClearNotes
+mutation ClearNotes() {
   _x = 1
-end
+}
 
-def zero_fn -> Int
+function zero_fn() -> Int {
   1
-end
+}
 
-def add(a: Int, b: Int) -> Int
+function add(a: Int, b: Int) -> Int {
   a + b
-end
+}
 
-def shadowing_and_arity(zero_fn: Int, xs: [Int]) -> Int
+function shadowing_and_arity(zero_fn: Int, xs: [Int]) -> Int {
   _a = zero_fn()
   _b = add()
-  _c = ClearNotes
+  _c = ClearNotes()
   local_x = 10
   _d = local_x()
-  xs.each do |has_notes|
+  xs.each { has_notes =>
     _e = has_notes()
-  end
+  }
   _f = local_x
   zero_fn
-end
+}
 
-def local_shadows_zero_fn -> Int
+function local_shadows_zero_fn() -> Int {
   zero_fn = 42
   _a = zero_fn()
   zero_fn
-end
+}
 
-view NoteCard(note: Note)
+view NoteCard(note: Note) {
   P(note.body)
-end
+}
 
-route "/notes/:note" -> NoteCard(note: Note)
-  loading
-    P("...")
-  end
-  not_found
+route "/notes/:note" to NoteCard(note: Note) {
+  when Route::NotFound {
     P("404")
-  end
-end
+  }
+}
 
-view Page(x: Int)
+view Page(x: Int) {
   P("#{x}")
-end
+}
 
-route "/a/:x" -> Page()
-  loading
-    P("...")
-  end
-  not_found
+route "/a/:x" to Page() {
+  when Route::NotFound {
     P("404")
-  end
-end
+  }
+}
 
-view BadCalls
+view BadCalls {
   _q = NotesFor()
   NoteCard()
   Link()
   Input()
-  Button("go", on_click: do
-    _r = Routes.NoteCard()
+  Button("go", on_click: {
+    _r = Routes::NoteCard()
     run RenameNote()
-  end)
-end
+  })
+}

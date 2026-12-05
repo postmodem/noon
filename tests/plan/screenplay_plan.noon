@@ -1,223 +1,239 @@
-enum Role
+enum Role {
   Owner
   Writer
   Reader
-end
+}
 
-enum BlockKind
+enum BlockKind {
   SceneHeading
   Action
   Character
   Parenthetical
   Dialogue
   Transition
-end
+}
 
-enum BadgeTone
+enum BadgeTone {
   Warning
   Pending
   Saved
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Screenplay
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read, for: Viewer do |user, s|
-    is_member(user, s)
-  end
-  allow Action::Insert, for: Viewer
-  allow Action::Update, for: Viewer do |user, s|
-    can_edit(user, s)
-  end
-  allow Action::Delete, for: Viewer do |user, s|
-    is_owner(user, s)
-  end
-  forbid Action::Update, Action::Delete do |s|
+policy Screenplay {
+  allow [Action::Read] for Viewer { user, s =>
+    is_member?(user, s.id)
+  }
+  allow [Action::Insert] for Viewer
+  allow [Action::Update] for Viewer { user, s =>
+    can_edit?(user, s.id)
+  }
+  allow [Action::Delete] for Viewer { user, s =>
+    is_owner?(user, s.id)
+  }
+  forbid [Action::Update, Action::Delete] for Any { s =>
     s.has?(Archived)
-  end
-end
+  }
+}
 
-synced entity Membership
-  screenplay: Screenplay
-  user: User
+synced entity Membership {
+  screenplay: Id<Screenplay>
+  user: Id<User>
   role: Role
 
-  unique index by_script_user(screenplay, user)
-end
+  unique index [screenplay, user]
+}
 
-policy Membership
-  allow Action::Read, for: Viewer do |user, m|
-    m.user == user.id || is_member(user, m.screenplay)
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
-    is_owner(user, m.screenplay)
-  end
-end
+policy Membership {
+  allow [Action::Read] for Viewer { user, m =>
+    m.user == user.id || is_member?(user, m.screenplay)
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Viewer { user, m =>
+    is_owner?(user, m.screenplay)
+  }
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   kind: BlockKind
   text: String
   stamped updated_at: Instant
 
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-synced tag Archived, on: Screenplay
+synced tag Archived on Screenplay
 
-synced component BeatNote, on: Block
+synced component BeatNote on Block {
   summary: String
-end
+}
 
-server component Moderation, on: Block
+server component Moderation on Block {
   flag: Bool = false
-end
+}
 
-client tag Selected, on: Block
+client tag Selected on Block
 
-predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .any?()
+}
 
-predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner || m.role == Role::Writer end
-    .any?
-end
+predicate can_edit?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner || m.role == Role::Writer }
+    .any?()
+}
 
-predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner end
-    .any?
-end
+predicate is_owner?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner }
+    .any?()
+}
 
-derive OrderedBlocks(script: Screenplay)
+query OrderedBlocks(script: Screenplay) {
   Block.in(script)
-    .order do |b| b.order_key end
-    .then_order do |b| b.id end
-end
+    .order { b => b.order_key }
+    .then_order { b => b.id }
+}
 
-derive Scenes(script: Screenplay)
-  OrderedBlocks(script)
-    .where do |b| b.kind == BlockKind::SceneHeading end
-end
+query Scenes(script: Screenplay) {
+  OrderedBlocks(script: script)
+    .where { b => b.kind == BlockKind::SceneHeading }
+}
 
-derive ScriptMetrics(script: Screenplay)
-  blocks = OrderedBlocks(script)
-  scenes = Scenes(script)
-  (scenes: scenes.length, blocks: blocks.length)
-end
+derive ScriptMetrics(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  scenes = Scenes(script: script)
+  (scenes: scenes.length(), blocks: blocks.length())
+}
 
-theme Parchment
-  color
+theme Parchment {
+  color {
     bg: Color.hex("#f6f4ef")
     surface: Color.hex("#ffffff")
     ink: Color.hex("#1c1917")
     muted: Color.hex("#6b6560")
     border: Color.hex("#e2ddd5")
     accent: Color.hex("#b45309")
-  end
-  space
+  }
+  space {
     sm: 8px
     md: 16px
     lg: 24px
-  end
-  radius
+  }
+  radius {
     sm: 4px
-  end
-  font
-    ui: "Inter", Font::SystemSans
-    script: "Courier Prime", Font::Monospace
-  end
-end
+  }
+  font {
+    ui: ["Inter", Font::SystemSans]
+    script: ["Courier Prime", Font::Monospace]
+  }
+  when Media::Dark {
+    color {
+      bg: Color.hex("#141312")
+      ink: Color.hex("#f5f2eb")
+    }
+  }
+}
 
-theme Parchment, when: Media::Dark
-  color
-    bg: Color.hex("#141312")
-    ink: Color.hex("#f5f2eb")
-  end
-end
-
-page ScriptPrint
+page ScriptPrint {
   size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
-end
+}
 
-style Badge(tone: BadgeTone)
+style TopBarTitle {
+  font_size: 18px
+  weight: Weight::Semibold
+}
+
+style MetaText {
   font_size: 12px
-  radius: radius.sm
-  pad: (y: 2px, x: space.sm)
-  case tone
-  when BadgeTone::Warning
-    bg: color.accent
-    ink: color.surface
-  when BadgeTone::Pending
-    bg: color.border
-    ink: color.muted
-  when BadgeTone::Saved
-    bg: color.surface
-    ink: color.ink
-  end
-end
+  ink: Theme.color.muted
+}
 
-route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
-  loading
-    P("Loading...", pad: space.lg)
-  end
-  not_found
-    P("Not found.", pad: space.lg)
-  end
-end
+style Badge(tone: BadgeTone) {
+  font_size: 12px
+  radius: Theme.radius.sm
+  pad: (y: 2px, x: Theme.space.sm)
+  match tone {
+    BadgeTone::Warning {
+      bg: Theme.color.accent
+      ink: Theme.color.surface
+    }
+    BadgeTone::Pending {
+      bg: Theme.color.border
+      ink: Theme.color.muted
+    }
+    BadgeTone::Saved {
+      bg: Theme.color.surface
+      ink: Theme.color.ink
+    }
+  }
+}
 
-view ScriptWorkspace(script: Screenplay)
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Loading {
+    P("Loading...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Not found.", pad: Theme.space.lg)
+  }
+}
+
+view ScriptWorkspace(script: Screenplay) {
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh) {
     Header(
-      Layout::Row,
+      layout: Layout::Row,
       width: Size::Fill,
       align: Align::Center,
       justify: Justify::Between,
-      pad: (y: space.md, x: space.lg),
-    ) do
-      H1(script.title, font_size: 18px, weight: Weight::Semibold)
-      ScriptStats(script)
-      Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
-      case script.updated_at
-      when Stamped::Pending
-        Span("Saving...", style: Badge(BadgeTone::Pending))
-      when Stamped::Confirmed(_)
-        Span("Saved", style: Badge(BadgeTone::Saved))
-      end
-    end
-    Section(Layout::Column, grow: 1) do
-      OrderedBlocks(script).each do |block|
+      pad: (y: Theme.space.md, x: Theme.space.lg),
+    ) {
+      H1(script.title, style: TopBarTitle)
+      ScriptStats(script: script)
+      if script.has?(Archived) {
+        Span("Archived", style: Badge(tone: BadgeTone::Warning))
+      }
+      match script.updated_at {
+        Stamped::Pending {
+          Span("Saving...", style: Badge(tone: BadgeTone::Pending))
+        }
+        Stamped::Confirmed(_) {
+          Span("Saved", style: Badge(tone: BadgeTone::Saved))
+        }
+      }
+    }
+    Section(layout: Layout::Column, grow: 1) {
+      OrderedBlocks(script: script).each { block =>
         P(block.text)
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}
 
-view ScriptStats(script: Screenplay)
-  stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
-end
+view ScriptStats(script: Screenplay) {
+  stats = ScriptMetrics(script: script)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", style: MetaText)
+}
