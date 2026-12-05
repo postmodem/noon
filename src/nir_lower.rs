@@ -16,7 +16,10 @@ use crate::nir::*;
 
 use crate::ast::ColumnModifier;
 use crate::tir::{DeriveKind, EntityOp, MapMutOp, PolicyTarget, TableRef, TirProgram, Ty};
-use crate::vir::{CssLayer, VirProgram, class_for, prop_to_css_decls, style_state_layer_pseudo};
+use crate::vir::{
+    CssLayer, VirProgram, class_for, lift_tuple_ternaries, prop_to_css_decls,
+    style_state_layer_pseudo,
+};
 
 /// Converts a checked type to its NIR type.
 pub fn nir_type(ty: &Ty) -> Type {
@@ -764,6 +767,14 @@ impl StyleLower<'_> {
                 let mut f = Vec::new();
                 self.prop(name, else_expr, layer, pseudo, cls, &mut f);
                 out.push(Stmt::If(c, t, f));
+            }
+            AK::NamedTuple(fields)
+                if fields
+                    .iter()
+                    .any(|(_, v)| matches!(v.kind, AK::Ternary { .. })) =>
+            {
+                let lifted = lift_tuple_ternaries(value);
+                self.prop(name, &lifted, layer, pseudo, cls, out);
             }
             _ => match name {
                 "uppercase" if !matches!(value.kind, AK::Bool(_)) => {

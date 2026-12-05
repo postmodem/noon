@@ -1,0 +1,402 @@
+connect alice / -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>idle</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" src="https://cdn.example/a.png" />
+      <pre>
+fn main() {}
+</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n4 n1 n10 n12 n14 n9">
+      <span>Active: false</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>
+mutate alice SetPhotoUrl -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>idle</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" />
+      <pre>
+fn main() {}
+</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n4 n1 n10 n12 n14 n9">
+      <span>Active: false</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>
+mutate alice SetPhotoUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetPhotoUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetPhotoUrl -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>idle</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" src="/img/ok.png" />
+      <pre>
+fn main() {}
+</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n4 n1 n10 n12 n14 n9">
+      <span>Active: false</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>
+mutate alice SetSnippet -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>idle</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" src="/img/ok.png" />
+      <pre>
+updated
+lines</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n4 n1 n10 n12 n14 n9">
+      <span>Active: false</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>busy</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" src="/img/ok.png" />
+      <pre>
+updated
+lines</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n3 n2 n11 n13 n14 n9">
+      <span>Active: true</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>
+dom alice:
+  <main>
+    <h1>Elements and Style</h1>
+    <p>
+      "Status: "
+      <strong>idle</strong>
+      " | "
+      <code>Save</code>
+      " via "
+      <kbd>Ctrl+S</kbd>
+    </p>
+    <section>
+      <img alt="Banner" class="n16 n0 n6 n8" loading="eager" src="https://cdn.example/banner.png" />
+      <img alt="" class="n7 n0" loading="lazy" src="/img/x.png" />
+      <img alt="Plain" src="https://cdn.example/plain.png" />
+    </section>
+    <article>
+      <img alt="Alpha" class="n16 n0 n6 n8" loading="lazy" src="/img/ok.png" />
+      <pre>
+updated
+lines</pre>
+    </article>
+    <pre>
+line 1
+line 2</pre>
+    <pre>
+      <code>let x = 1</code>
+    </pre>
+    <table class="n19">
+      <thead class="n5">
+        <tr class="n5">
+          <th class="n18">Name</th>
+          <th class="n18">
+            <strong>Shortcut</strong>
+          </th>
+        </tr>
+      </thead>
+      <tbody class="n5">
+        <tr>
+          <td class="n18 n15 n8">Alpha</td>
+          <td class="n18">
+            <kbd>j</kbd>
+            " / "
+            <code>Alpha</code>
+          </td>
+        </tr>
+      </tbody>
+    </table>
+    <ul class="n17">
+      <li>First bullet</li>
+      <li>
+        <strong>Bold bullet</strong>
+        " with "
+        <code>inline()</code>
+      </li>
+    </ul>
+    <ol class="n17">
+      <li>Step one</li>
+      <li>Step two</li>
+    </ol>
+    <div class="n4 n1 n10 n12 n14 n9">
+      <span>Active: false</span>
+      <button type="button">Toggle style</button>
+    </div>
+  </main>

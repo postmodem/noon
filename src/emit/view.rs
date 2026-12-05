@@ -1160,6 +1160,9 @@ fn static_element(el: &TElement, out: &mut String) -> bool {
             out.push_str("</textarea>");
         }
         TContent::Children(c) => {
+            if el.tag == "pre" {
+                out.push('\n');
+            }
             for k in c {
                 match static_markup(k) {
                     Some((h, _)) => out.push_str(&h),
@@ -1240,5 +1243,88 @@ fn list_fns(l: &TList) -> Vec<&Function> {
             }
             v
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_fn() -> Function {
+        Function {
+            name: "f".into(),
+            origin: FnOrigin::Fragment,
+            params: Vec::new(),
+            locals: Vec::new(),
+            ret: Type::String,
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn static_element_handles_void_img_and_pre_leading_lf() {
+        let img = TElement {
+            tag: "img",
+            class: TClass::Static("c0".into()),
+            attrs: vec![
+                TAttr::Static("src", "/a.png".into()),
+                TAttr::Static("alt", String::new()),
+                TAttr::Static("loading", "lazy".into()),
+            ],
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            content: TContent::Void,
+        };
+        let mut out = String::new();
+        assert!(static_element(&img, &mut out));
+        assert_eq!(
+            out,
+            r#"<img class="c0" src="/a.png" alt="" loading="lazy">"#
+        );
+
+        let dyn_img = TElement {
+            tag: "img",
+            class: TClass::None,
+            attrs: vec![
+                TAttr::SafeImgSrc {
+                    slot: 0,
+                    value: dummy_fn(),
+                },
+                TAttr::Static("alt", "Pic".into()),
+            ],
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            content: TContent::Void,
+        };
+        let mut dyn_out = String::new();
+        assert!(!static_element(&dyn_img, &mut dyn_out));
+
+        let pre_leading = TElement {
+            tag: "pre",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            content: TContent::Children(vec![TNode::Static("\nhello".into())]),
+        };
+        let mut pre_out = String::new();
+        assert!(static_element(&pre_leading, &mut pre_out));
+        assert_eq!(pre_out, "<pre>\n\nhello</pre>");
+
+        let pre_empty = TElement {
+            tag: "pre",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            content: TContent::Children(Vec::new()),
+        };
+        let mut empty_out = String::new();
+        assert!(static_element(&pre_empty, &mut empty_out));
+        assert_eq!(empty_out, "<pre>\n</pre>");
     }
 }

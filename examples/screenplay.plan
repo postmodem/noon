@@ -157,4 +157,4 @@ seeds:
     writes: user
     uses: Password.hash
 
-css: 92 atomic rules, 3343 bytes
+css: 92 atomic rules, 3562 bytes

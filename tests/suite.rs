@@ -1012,6 +1012,23 @@ view Home {
         2,
         "expected exactly 1 deduped base rule + 1 print rule:\n{sa}"
     );
+    assert!(sa.contains("pre{margin:0}"), "missing pre reset:\n{sa}");
+    assert!(
+        sa.contains("table{border-collapse:collapse}"),
+        "missing table reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("select{font:inherit;color:inherit}"),
+        "missing select reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("dialog{border:0;padding:0;color:inherit;background:transparent;max-width:100vw;max-height:100vh}"),
+        "missing dialog reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("dialog::backdrop{background:rgb(0 0 0 / 0.5)}"),
+        "missing dialog::backdrop reset:\n{sa}"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -9200,6 +9217,7 @@ assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
 assert.equal(htmlRes.headers["x-frame-options"], "DENY");
 assert.equal(htmlRes.headers["referrer-policy"], "same-origin");
 assert.ok(htmlRes.headers["content-security-policy"]?.includes("script-src 'self'"));
+assert.ok(htmlRes.headers["content-security-policy"]?.includes("img-src 'self' https: http:"));
 
 const cssRes = await server.handleRequest({ method: "GET", url: app.assetPaths.css, headers: {} });
 assert.equal(cssRes.status, 200);

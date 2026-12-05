@@ -346,10 +346,18 @@ impl<'a> Parser<'a> {
 
     /// Returns true if the current `{` begins a parameterized closure `{ Ident (, Ident)* => ... }`.
     fn looks_like_closure_block(&self) -> bool {
-        if !self.at(&TokenKind::LBrace) {
+        self.looks_like_closure_at(self.pos)
+    }
+
+    /// Returns true if the `{` at `pos` begins a parameterized closure `{ Ident (, Ident)* => ... }`.
+    fn looks_like_closure_at(&self, pos: usize) -> bool {
+        if !matches!(
+            self.tokens.get(pos).map(|t| &t.kind),
+            Some(TokenKind::LBrace)
+        ) {
             return false;
         }
-        let mut i = self.pos + 1;
+        let mut i = pos + 1;
         while i < self.tokens.len() && self.tokens[i].kind == TokenKind::Newline {
             i += 1;
         }
@@ -2847,7 +2855,36 @@ impl<'a> Parser<'a> {
             return false;
         };
         if !is_view_element_name(name) {
-            return false;
+            return match &self.peek_raw_at(1).kind {
+                TokenKind::LBrace => !self.looks_like_closure_at(self.pos + 1),
+                TokenKind::LParen => {
+                    let mut i = self.pos + 1;
+                    let mut depth = 0usize;
+                    while i < self.tokens.len() {
+                        match self.tokens[i].kind {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            TokenKind::Eof => return false,
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if depth != 0 {
+                        return false;
+                    }
+                    let after = i + 1;
+                    matches!(
+                        self.tokens.get(after).map(|t| &t.kind),
+                        Some(TokenKind::LBrace)
+                    ) && !self.looks_like_closure_at(after)
+                }
+                _ => false,
+            };
         }
         match &self.peek_raw_at(1).kind {
             // (a) immediately followed by `{` (or legacy `do` for teaching hint)
@@ -4308,6 +4345,20 @@ pub fn is_view_element_name(name: &str) -> bool {
             | "Input"
             | "TextArea"
             | "Spacer"
+            | "Img"
+            | "Table"
+            | "Thead"
+            | "Tbody"
+            | "Tr"
+            | "Th"
+            | "Td"
+            | "Ul"
+            | "Ol"
+            | "Li"
+            | "Pre"
+            | "Kbd"
+            | "Strong"
+            | "Code"
     )
 }
 

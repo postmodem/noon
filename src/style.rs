@@ -124,6 +124,18 @@ pub fn style_prop_css_names(name: &str, value: &Expr) -> BTreeSet<&'static str> 
         "keep_with_next" => {
             out.insert("break-after");
         }
+        "object_fit" => {
+            out.insert("object-fit");
+        }
+        "aspect_ratio" => {
+            out.insert("aspect-ratio");
+        }
+        "overflow" => {
+            out.insert("overflow");
+        }
+        "white_space" => {
+            out.insert("white-space");
+        }
         "pad" => match &value.kind {
             ExprKind::Ternary {
                 then_expr,
@@ -1518,7 +1530,7 @@ pub fn check_style_prop(
         return;
     }
 
-    validate_prop_value(tir, name, prop.name.span, &prop.value, errors);
+    validate_prop_value_inner(tir, Some(params), name, prop.name.span, &prop.value, errors);
 }
 
 fn check_style_bool_cond(
@@ -1694,6 +1706,17 @@ pub fn validate_prop_value(
     value: &Expr,
     errors: &mut Vec<Diagnostic>,
 ) {
+    validate_prop_value_inner(tir, None, name, name_span, value, errors);
+}
+
+fn validate_prop_value_inner(
+    tir: &TirProgram,
+    params: Option<&HashMap<String, Ty>>,
+    name: &str,
+    name_span: Span,
+    value: &Expr,
+    errors: &mut Vec<Diagnostic>,
+) {
     let is_size_inherit = matches!(
         &value.kind,
         ExprKind::EnumVariant {
@@ -1853,10 +1876,10 @@ pub fn validate_prop_value(
             ),
         },
         "border" | "border_top" | "border_right" | "border_bottom" | "border_left" | "outline" => {
-            validate_border_value(tir, name, value, errors);
+            validate_border_value(tir, params, name, value, errors);
         }
         "radius" => validate_radius_value(tir, value, errors),
-        "pad" => validate_pad_value(tir, value, errors),
+        "pad" => validate_pad_value(tir, params, value, errors),
         "width" | "height" => {
             if let Some((sec, tok)) = extract_theme_token(value) {
                 if sec == "space" {
@@ -1954,6 +1977,158 @@ pub fn validate_prop_value(
             _ => errors.push(
                 Diagnostic::new("invalid `opacity` value", value.span)
                     .label("use a float between `0.0` and `1.0`"),
+            ),
+        },
+        "object_fit" => match &value.kind {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+                empty_parens,
+            } if enum_name.name == "ObjectFit"
+                && matches!(
+                    variant.name.as_str(),
+                    "Cover" | "Contain" | "Fill" | "ScaleDown" | "None"
+                ) =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("ObjectFit::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`ObjectFit::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
+            ExprKind::Var(v) => {
+                let hint = match v.as_str() {
+                    "cover" => "use `ObjectFit::Cover` instead",
+                    "contain" => "use `ObjectFit::Contain` instead",
+                    "fill" => "use `ObjectFit::Fill` instead",
+                    "scale_down" => "use `ObjectFit::ScaleDown` instead",
+                    "none" => "use `ObjectFit::None` instead",
+                    _ => {
+                        "use `ObjectFit::Cover`, `ObjectFit::Contain`, `ObjectFit::Fill`, `ObjectFit::ScaleDown`, or `ObjectFit::None`"
+                    }
+                };
+                errors.push(Diagnostic::new("invalid `object_fit` value", value.span).label(hint));
+            }
+            _ => errors.push(
+                Diagnostic::new("invalid `object_fit` value", value.span).label(
+                    "use `ObjectFit::Cover`, `ObjectFit::Contain`, `ObjectFit::Fill`, `ObjectFit::ScaleDown`, or `ObjectFit::None`",
+                ),
+            ),
+        },
+        "aspect_ratio" => {
+            let valid = matches!(
+                &value.kind,
+                ExprKind::NamedTuple(fields)
+                    if fields.len() == 2
+                        && matches!(
+                            (
+                                fields.iter().find(|(k, _)| k.name == "width"),
+                                fields.iter().find(|(k, _)| k.name == "height"),
+                            ),
+                            (Some((_, w)), Some((_, h)))
+                                if matches!(w.kind, ExprKind::Int(wn) if wn > 0)
+                                    && matches!(h.kind, ExprKind::Int(hn) if hn > 0)
+                        )
+            );
+            if !valid {
+                errors.push(
+                    Diagnostic::new(
+                        "`aspect_ratio` must be `(width: <Int>, height: <Int>)` with positive `Int` literals",
+                        value.span,
+                    )
+                    .label("e.g. `aspect_ratio: (width: 16, height: 9)`"),
+                );
+            }
+        }
+        "overflow" => match &value.kind {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+                empty_parens,
+            } if enum_name.name == "Overflow"
+                && matches!(
+                    variant.name.as_str(),
+                    "Visible" | "Hidden" | "Auto" | "Scroll"
+                ) =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("Overflow::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`Overflow::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
+            ExprKind::Var(v) => {
+                let hint = match v.as_str() {
+                    "visible" => "use `Overflow::Visible` instead",
+                    "hidden" => "use `Overflow::Hidden` instead",
+                    "auto" => "use `Overflow::Auto` instead",
+                    "scroll" => "use `Overflow::Scroll` instead",
+                    _ => {
+                        "use `Overflow::Visible`, `Overflow::Hidden`, `Overflow::Auto`, or `Overflow::Scroll`"
+                    }
+                };
+                errors.push(Diagnostic::new("invalid `overflow` value", value.span).label(hint));
+            }
+            _ => errors.push(
+                Diagnostic::new("invalid `overflow` value", value.span).label(
+                    "use `Overflow::Visible`, `Overflow::Hidden`, `Overflow::Auto`, or `Overflow::Scroll`",
+                ),
+            ),
+        },
+        "white_space" => match &value.kind {
+            ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+                empty_parens,
+            } if enum_name.name == "WhiteSpace"
+                && matches!(
+                    variant.name.as_str(),
+                    "Normal" | "NoWrap" | "Pre" | "PreWrap"
+                ) =>
+            {
+                if let Some(ep) = empty_parens {
+                    errors.push(empty_parens_variant_diag(
+                        &format!("WhiteSpace::{}", variant.name),
+                        *ep,
+                    ));
+                } else if !args.is_empty() {
+                    errors.push(Diagnostic::new(
+                        format!("`WhiteSpace::{}` takes no arguments", variant.name),
+                        value.span,
+                    ));
+                }
+            }
+            ExprKind::Var(v) => {
+                let hint = match v.as_str() {
+                    "normal" => "use `WhiteSpace::Normal` instead",
+                    "nowrap" | "no_wrap" => "use `WhiteSpace::NoWrap` instead",
+                    "pre" => "use `WhiteSpace::Pre` instead",
+                    "pre_wrap" => "use `WhiteSpace::PreWrap` instead",
+                    _ => {
+                        "use `WhiteSpace::Normal`, `WhiteSpace::NoWrap`, `WhiteSpace::Pre`, or `WhiteSpace::PreWrap`"
+                    }
+                };
+                errors.push(Diagnostic::new("invalid `white_space` value", value.span).label(hint));
+            }
+            _ => errors.push(
+                Diagnostic::new("invalid `white_space` value", value.span).label(
+                    "use `WhiteSpace::Normal`, `WhiteSpace::NoWrap`, `WhiteSpace::Pre`, or `WhiteSpace::PreWrap`",
+                ),
             ),
         },
         other => {
@@ -2337,7 +2512,46 @@ fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnost
     }
 }
 
-fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mut Vec<Diagnostic>) {
+fn check_style_field_expr(
+    tir: &TirProgram,
+    params: Option<&HashMap<String, Ty>>,
+    expr: &Expr,
+    errors: &mut Vec<Diagnostic>,
+    validate_leaf: &impl Fn(&Expr, &mut Vec<Diagnostic>),
+) {
+    if let Some(params) = params {
+        if let ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } = &expr.kind
+        {
+            check_style_bool_cond(tir, params, cond, errors);
+            check_style_field_expr(tir, Some(params), then_expr, errors, validate_leaf);
+            check_style_field_expr(tir, Some(params), else_expr, errors, validate_leaf);
+            return;
+        }
+        if matches!(expr.kind, ExprKind::If { .. }) {
+            errors.push(
+                Diagnostic::new(
+                    "inline `if` expression is not allowed as a style property value",
+                    expr.span,
+                )
+                .label("use `cond ? a : b` or block `if cond { ... } else { ... }`"),
+            );
+            return;
+        }
+    }
+    validate_leaf(expr, errors);
+}
+
+fn validate_border_value(
+    tir: &TirProgram,
+    params: Option<&HashMap<String, Ty>>,
+    name: &str,
+    value: &Expr,
+    errors: &mut Vec<Diagnostic>,
+) {
     if let ExprKind::EnumVariant {
         enum_name,
         variant,
@@ -2372,52 +2586,62 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
             fields.iter().find(|(k, _)| k.name == "color"),
         )
     {
-        if !matches!(width.kind, ExprKind::Dim(_)) {
-            errors.push(
-                Diagnostic::new(format!("invalid `{name}` width"), width.span)
-                    .label("`width` must be a dimension such as `1px`"),
-            );
-        }
-        match &line.kind {
-            ExprKind::EnumVariant {
-                enum_name,
-                variant,
-                args,
-                empty_parens,
-            } if enum_name.name == "Line"
-                && matches!(variant.name.as_str(), "Solid" | "Dashed" | "Dotted") =>
-            {
-                if let Some(ep) = empty_parens {
-                    errors.push(empty_parens_variant_diag(
-                        &format!("Line::{}", variant.name),
-                        *ep,
-                    ));
-                } else if !args.is_empty() {
-                    errors.push(Diagnostic::new(
-                        format!("`Line::{}` takes no arguments", variant.name),
-                        line.span,
-                    ));
+        check_style_field_expr(tir, params, width, errors, &|expr, errors| {
+            if !matches!(expr.kind, ExprKind::Dim(_)) {
+                errors.push(
+                    Diagnostic::new(format!("invalid `{name}` width"), expr.span)
+                        .label("`width` must be a dimension such as `1px`"),
+                );
+            }
+        });
+        check_style_field_expr(
+            tir,
+            params,
+            line,
+            errors,
+            &|expr, errors| match &expr.kind {
+                ExprKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    empty_parens,
+                } if enum_name.name == "Line"
+                    && matches!(variant.name.as_str(), "Solid" | "Dashed" | "Dotted") =>
+                {
+                    if let Some(ep) = empty_parens {
+                        errors.push(empty_parens_variant_diag(
+                            &format!("Line::{}", variant.name),
+                            *ep,
+                        ));
+                    } else if !args.is_empty() {
+                        errors.push(Diagnostic::new(
+                            format!("`Line::{}` takes no arguments", variant.name),
+                            expr.span,
+                        ));
+                    }
                 }
-            }
-            ExprKind::Var(s) if matches!(s.as_str(), "solid" | "dashed" | "dotted") => {
-                let v = match s.as_str() {
-                    "solid" => "Line::Solid",
-                    "dashed" => "Line::Dashed",
-                    _ => "Line::Dotted",
-                };
-                errors.push(
-                    Diagnostic::new(format!("bare `{s}` is not supported"), line.span)
-                        .label(format!("use `{v}` instead")),
-                );
-            }
-            _ => {
-                errors.push(
-                    Diagnostic::new(format!("invalid `{name}` line style"), line.span)
-                        .label("use `Line::Solid`, `Line::Dashed`, or `Line::Dotted`"),
-                );
-            }
-        }
-        let _ = eval_color_expr(tir, color, true, true, errors);
+                ExprKind::Var(s) if matches!(s.as_str(), "solid" | "dashed" | "dotted") => {
+                    let v = match s.as_str() {
+                        "solid" => "Line::Solid",
+                        "dashed" => "Line::Dashed",
+                        _ => "Line::Dotted",
+                    };
+                    errors.push(
+                        Diagnostic::new(format!("bare `{s}` is not supported"), expr.span)
+                            .label(format!("use `{v}` instead")),
+                    );
+                }
+                _ => {
+                    errors.push(
+                        Diagnostic::new(format!("invalid `{name}` line style"), expr.span)
+                            .label("use `Line::Solid`, `Line::Dashed`, or `Line::Dotted`"),
+                    );
+                }
+            },
+        );
+        check_style_field_expr(tir, params, color, errors, &|expr, errors| {
+            let _ = eval_color_expr(tir, expr, true, true, errors);
+        });
         return;
     }
     errors.push(
@@ -2501,7 +2725,12 @@ pub fn validate_space_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Dia
     }
 }
 
-pub fn validate_pad_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnostic>) {
+fn validate_pad_value(
+    tir: &TirProgram,
+    params: Option<&HashMap<String, Ty>>,
+    value: &Expr,
+    errors: &mut Vec<Diagnostic>,
+) {
     if let Some((sec, tok)) = extract_theme_token(value) {
         if sec == "space" {
             check_theme_token(tir, "space", &tok.name, tok.span, errors);
@@ -2552,7 +2781,9 @@ pub fn validate_pad_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagn
                         continue;
                     }
                 }
-                validate_space_value(tir, v, errors);
+                check_style_field_expr(tir, params, v, errors, &|expr, errors| {
+                    validate_space_value(tir, expr, errors);
+                });
             }
             let modes = usize::from(has_all) + usize::from(has_xy) + usize::from(has_trbl);
             if modes > 1 {
@@ -2611,5 +2842,266 @@ pub fn check_theme_token(
             ));
         }
         errors.push(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nir::StyleClasses;
+    use crate::source::FileId;
+    use crate::vir::{CssLayer, class_for};
+
+    fn compile_styles(
+        src: &str,
+    ) -> Result<(crate::vir::VirProgram, crate::nir::NirProgram), Vec<crate::diag::Diagnostic>>
+    {
+        let prog = crate::parser::parse(FileId(0), src).expect("parse");
+        let tir = crate::check::check(prog)?;
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir)?;
+        Ok((vir, nir))
+    }
+
+    #[test]
+    fn v10_style_additions_and_reset() {
+        let src = r#"
+style Photo {
+  object_fit: ObjectFit::ScaleDown
+  aspect_ratio: (width: 16, height: 9)
+  overflow: Overflow::Hidden
+  white_space: WhiteSpace::NoWrap
+}
+
+style Other(wide: Bool) {
+  object_fit: wide ? ObjectFit::Cover : ObjectFit::None
+  aspect_ratio: wide ? (height: 9, width: 16) : (width: 4, height: 3)
+  overflow: wide ? Overflow::Auto : Overflow::Scroll
+  white_space: wide ? WhiteSpace::PreWrap : WhiteSpace::Pre
+}
+"#;
+        let (vir, nir) = compile_styles(src).expect("should compile");
+        assert!(vir.css.contains("object-fit:scale-down"));
+        assert!(vir.css.contains("object-fit:cover"));
+        assert!(vir.css.contains("object-fit:none"));
+        assert!(vir.css.contains("aspect-ratio:16/9"));
+        assert!(vir.css.contains("aspect-ratio:4/3"));
+        assert!(vir.css.contains("overflow:hidden"));
+        assert!(vir.css.contains("overflow:auto"));
+        assert!(vir.css.contains("overflow:scroll"));
+        assert!(vir.css.contains("white-space:nowrap"));
+        assert!(vir.css.contains("white-space:pre-wrap"));
+        assert!(vir.css.contains("white-space:pre"));
+
+        // Verify @layer reset additions alongside existing reset rules.
+        assert!(vir.css.contains(
+            "@layer reset{\
+             *,*::before,*::after{box-sizing:border-box}\
+             body{margin:0}\
+             button,input,textarea{font:inherit;color:inherit;background:none;border:0}\
+             pre{margin:0}\
+             table{border-collapse:collapse}\
+             select{font:inherit;color:inherit}\
+             dialog{border:0;padding:0;color:inherit;background:transparent;max-width:100vw;max-height:100vh}\
+             dialog::backdrop{background:rgb(0 0 0 / 0.5)}\
+             }"
+        ));
+
+        let other = &nir.styles[nir.style_by_name["Other"]];
+        let StyleClasses::Table(table) = &other.classes else {
+            panic!("expected folded style table for Other");
+        };
+        assert_eq!(table.len(), 2);
+        let c_false: Vec<&str> = table[0].split_whitespace().collect();
+        let c_true: Vec<&str> = table[1].split_whitespace().collect();
+        assert!(c_false.contains(&class_for(&vir, CssLayer::Base, "", "object-fit:none").unwrap()));
+        assert!(
+            c_false.contains(&class_for(&vir, CssLayer::Base, "", "aspect-ratio:4/3").unwrap())
+        );
+        assert!(c_false.contains(&class_for(&vir, CssLayer::Base, "", "overflow:scroll").unwrap()));
+        assert!(c_false.contains(&class_for(&vir, CssLayer::Base, "", "white-space:pre").unwrap()));
+        assert!(c_true.contains(&class_for(&vir, CssLayer::Base, "", "object-fit:cover").unwrap()));
+        assert!(
+            c_true.contains(&class_for(&vir, CssLayer::Base, "", "aspect-ratio:16/9").unwrap())
+        );
+        assert!(c_true.contains(&class_for(&vir, CssLayer::Base, "", "overflow:auto").unwrap()));
+        assert!(
+            c_true.contains(&class_for(&vir, CssLayer::Base, "", "white-space:pre-wrap").unwrap())
+        );
+    }
+
+    #[test]
+    fn v10_style_additions_diagnostics() {
+        for bad_ratio in [
+            "(width: 0, height: 1)",
+            "(width: 4.0, height: 3)",
+            "(width: -4, height: 3)",
+            "(width: 16)",
+        ] {
+            let src = format!("style S {{\n  aspect_ratio: {bad_ratio}\n}}\n");
+            let errs = compile_styles(&src).err().expect("should fail");
+            assert_eq!(errs.len(), 1, "expected 1 error for {bad_ratio}: {errs:?}");
+            assert_eq!(
+                errs[0].message,
+                "`aspect_ratio` must be `(width: <Int>, height: <Int>)` with positive `Int` literals"
+            );
+            assert_eq!(
+                errs[0].label.as_deref(),
+                Some("e.g. `aspect_ratio: (width: 16, height: 9)`")
+            );
+        }
+
+        // Invalid enum values for object_fit, overflow, white_space.
+        let bad_enums = r#"
+style BadEnums {
+  object_fit: ObjectFit::Bogus
+  overflow: Overflow::Clip
+  white_space: WhiteSpace::Nowrap
+}
+"#;
+        let errs = compile_styles(bad_enums).err().expect("should fail");
+        assert_eq!(errs.len(), 3, "expected 3 enum errors: {errs:?}");
+        assert_eq!(errs[0].message, "invalid `object_fit` value");
+        assert_eq!(errs[1].message, "invalid `overflow` value");
+        assert_eq!(errs[2].message, "invalid `white_space` value");
+
+        // Duplicate-path check covers all 4 new properties.
+        let dup_src = r#"
+style Dup {
+  object_fit: ObjectFit::Cover
+  object_fit: ObjectFit::Contain
+  aspect_ratio: (width: 16, height: 9)
+  aspect_ratio: (width: 4, height: 3)
+  overflow: Overflow::Hidden
+  overflow: Overflow::Auto
+  white_space: WhiteSpace::Normal
+  white_space: WhiteSpace::NoWrap
+}
+"#;
+        let errs = compile_styles(dup_src).err().expect("should fail");
+        assert_eq!(errs.len(), 4, "expected 4 duplicate errors: {errs:?}");
+    }
+
+    #[test]
+    fn v10_tuple_ternary_lifting_and_single_diagnostic() {
+        let src = r##"
+theme T {
+  color {
+    accent: Color.hex("#112233")
+    border: Color.hex("#445566")
+  }
+  space {
+    xs: 4px
+    sm: 8px
+    md: 16px
+  }
+}
+
+style Card(f: Bool, g: Bool) {
+  border: (width: f ? 2px : 1px, line: g ? Line::Solid : Line::Dashed, color: f ? Theme.color.accent : Theme.color.border)
+  pad: (x: f ? Theme.space.xs : Theme.space.md, y: Theme.space.sm)
+  when State::Hover {
+    outline: (width: f ? (g ? 3px : 2px) : 1px, line: Line::Solid, color: Theme.color.accent)
+  }
+}
+"##;
+        let (vir, nir) = compile_styles(src).expect("should compile");
+        for decl in [
+            "border:2px solid var(--c-accent)",
+            "border:2px dashed var(--c-accent)",
+            "border:1px solid var(--c-border)",
+            "border:1px dashed var(--c-border)",
+            "padding-left:var(--s-xs)",
+            "padding-right:var(--s-xs)",
+            "padding-left:var(--s-md)",
+            "padding-right:var(--s-md)",
+            "padding-top:var(--s-sm)",
+            "padding-bottom:var(--s-sm)",
+        ] {
+            assert!(
+                class_for(&vir, CssLayer::Base, "", decl).is_some(),
+                "missing base rule {decl}"
+            );
+        }
+        for decl in [
+            "outline:3px solid var(--c-accent)",
+            "outline:2px solid var(--c-accent)",
+            "outline:1px solid var(--c-accent)",
+        ] {
+            assert!(
+                class_for(&vir, CssLayer::State, ":hover", decl).is_some(),
+                "missing hover rule {decl}"
+            );
+        }
+
+        let card = &nir.styles[nir.style_by_name["Card"]];
+        let StyleClasses::Table(table) = &card.classes else {
+            panic!("expected folded style table for Card");
+        };
+        assert_eq!(table.len(), 4);
+        // (f=false, g=false) -> idx 0
+        let ff: Vec<&str> = table[0].split_whitespace().collect();
+        assert!(
+            ff.contains(
+                &class_for(
+                    &vir,
+                    CssLayer::Base,
+                    "",
+                    "border:1px dashed var(--c-border)"
+                )
+                .unwrap()
+            )
+        );
+        assert!(
+            ff.contains(&class_for(&vir, CssLayer::Base, "", "padding-left:var(--s-md)").unwrap())
+        );
+        assert!(
+            ff.contains(
+                &class_for(
+                    &vir,
+                    CssLayer::State,
+                    ":hover",
+                    "outline:1px solid var(--c-accent)"
+                )
+                .unwrap()
+            )
+        );
+        // (f=true, g=true) -> idx 3
+        let tt: Vec<&str> = table[3].split_whitespace().collect();
+        assert!(tt.contains(
+            &class_for(&vir, CssLayer::Base, "", "border:2px solid var(--c-accent)").unwrap()
+        ));
+        assert!(
+            tt.contains(&class_for(&vir, CssLayer::Base, "", "padding-left:var(--s-xs)").unwrap())
+        );
+        assert!(
+            tt.contains(
+                &class_for(
+                    &vir,
+                    CssLayer::State,
+                    ":hover",
+                    "outline:3px solid var(--c-accent)"
+                )
+                .unwrap()
+            )
+        );
+
+        // Invalid sibling field must emit exactly ONE diagnostic, not duplicated across ternary branches.
+        let bad_border = r#"
+style Bad(a: Bool, b: Bool) {
+  border: (width: a ? (b ? 3px : 2px) : 1px, line: Line::Solid, color: bogus)
+}
+"#;
+        let errs = compile_styles(bad_border).err().expect("should fail");
+        assert_eq!(errs.len(), 1, "expected exactly 1 diagnostic: {errs:?}");
+        assert_eq!(errs[0].message, "invalid color value");
+
+        let bad_pad = r#"
+style BadPad(a: Bool) {
+  pad: (x: a ? 4px : 8px, y: bogus)
+}
+"#;
+        let errs = compile_styles(bad_pad).err().expect("should fail");
+        assert_eq!(errs.len(), 1, "expected exactly 1 diagnostic: {errs:?}");
+        assert_eq!(errs[0].message, "invalid spacing value");
     }
 }

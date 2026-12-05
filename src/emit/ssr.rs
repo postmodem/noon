@@ -601,6 +601,9 @@ impl<'e, 'a> Ssr<'e, 'a> {
                 self.markup("</textarea>");
             }
             TContent::Children(nodes) => {
+                if el.tag == "pre" {
+                    self.markup("\n");
+                }
                 self.nodes(nodes);
                 self.markup(&format!("</{}>", el.tag));
             }
@@ -734,5 +737,81 @@ impl<'e, 'a> Ssr<'e, 'a> {
             format!("const {name} = {{ {} }};\n", entries.join(", ")),
         );
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::js::EmitSide;
+    use crate::source::FileId;
+
+    #[test]
+    fn ssr_emits_void_img_order_and_pre_leading_lf() {
+        const SRC: &str = r##"client resource Ui {
+  src: String = "/a.png"
+  code: String = "\nhello"
+}
+
+route "/" to Home {}
+
+view Home {
+  P(Ui.src)
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let rir = crate::rir::build(&tir);
+        let mut nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+
+        let dyn_src = match &nir.views[0].nodes[0] {
+            TNode::Element(p) => match &p.content {
+                TContent::Children(kids) => match &kids[0] {
+                    TNode::Text { value, .. } => value.clone(),
+                    _ => panic!("expected text node"),
+                },
+                _ => panic!("expected children"),
+            },
+            _ => panic!("expected P element"),
+        };
+
+        nir.views[0].nodes = vec![
+            TNode::Element(Box::new(TElement {
+                tag: "img",
+                class: TClass::Static("c0".into()),
+                attrs: vec![
+                    TAttr::SafeImgSrc {
+                        slot: 0,
+                        value: dyn_src,
+                    },
+                    TAttr::Static("alt", String::new()),
+                    TAttr::Static("loading", "eager".into()),
+                ],
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                content: TContent::Void,
+            })),
+            TNode::Element(Box::new(TElement {
+                tag: "pre",
+                class: TClass::None,
+                attrs: Vec::new(),
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                content: TContent::Children(vec![TNode::Static("\nhello".into())]),
+            })),
+        ];
+
+        let mut js = JsEmitter::new(&tir, &rir, &nir, EmitSide::Server);
+        let out = emit_ssr_views(&mut js);
+        assert!(out.contains(r#"import { safeUrl as __safeUrl } from "./core.mjs";"#));
+        assert!(out.contains(r#"__out += "<img class=\"c0\"";"#));
+        assert!(
+            out.contains(r#"if (__safeUrl(__s1, "image")) __out += ` src="${escapeHtml(__s1)}"`;"#)
+        );
+        assert!(out.contains(r#"__out += " alt=\"\" loading=\"eager\"><pre>\n\nhello</pre>";"#));
+        assert!(!out.contains("</img>"));
     }
 }

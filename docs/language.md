@@ -80,7 +80,7 @@ first-party authentication, compiler-owned styling, and compiled reactive views.
 | **Contextual tier words** | `synced`, `server`, `client` |
 | **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill` |
 | **Contextual prepositions & theme sections** | `in`, `on`, `for`, `by`, `reveals`, `to`, `map_to`, `fill`, `using`, `color`, `space`, `radius`, `font`, plus migration operator names (§8) |
-| **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder` |
+| **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder`, `src`, `alt`, `loading`, `href`, `new_tab` |
 
 Contextual keywords remain valid as `snake_case` local, parameter, and column
 names.
@@ -154,8 +154,9 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
    - Single-payload built-in wrappers/variants: `Some(v)`, `Ok(v)`, `Error(e)`,
      `Stamped::Confirmed(v)`.
    - Text-bearing built-in HTML elements (`H1`..`H6`, `P`, `Span`, `Button`,
-     `Link`), which take an optional single positional `String` before named
-     props (mutually exclusive with `{ ... }`).
+     `Link`, `Th`, `Td`, `Li`, `Pre`, `Kbd`, `Strong`, `Code`), which take an
+     optional single positional `String` before named props (mutually exclusive
+     with `{ ... }`).
 
 ### Built-in types
 
@@ -248,10 +249,10 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
 
 ### Reserved `PascalCase` names
 
-- **Compile-time built-in names (19):** `Color`, `Public`, `Any`, `Route`,
+- **Compile-time built-in names (23):** `Color`, `Public`, `Any`, `Route`,
   `Action`, `State`, `Media`, `Nulls`, `Layout`, `Align`, `Justify`,
   `TextAlign`, `Weight`, `Size`, `FontSize`, `Line`, `Paper`, `Font`,
-  `InputKind`.
+  `InputKind`, `ImgLoading`, `ObjectFit`, `Overflow`, `WhiteSpace`.
 - **Built-in types, constructors & namespaces (23):** `Int`, `Float`, `Bool`,
   `String`, `Instant`, `OrderKey`, `Unit`, `Viewer`, `Id`, `Map`, `Regex`,
   `RegexMatch`, `Option`, `Result`, `Stamped`, `Routes`, `Theme`, `Password`,
@@ -577,7 +578,8 @@ style OutlineItem(selected: Bool) {
 
 - Parameterized over `Bool` and unit `enum` types only. Supports block
   `if / else if / else` (`else` optional), exhaustive `match` over unit enums,
-  ternary `cond ? a : b`, and conditions using `&&`, `||`, `!`, `==`, `!=`.
+  ternary `cond ? a : b` (including inside `border*`/`outline` and `pad:`
+  named-tuple fields), and conditions using `&&`, `||`, `!`, `==`, `!=`.
 - Setting the same CSS property (including `pad` shorthand/side overlaps) more
   than once along any execution path within a `style` base body or a `when`
   overlay is a compile error.
@@ -594,7 +596,7 @@ style OutlineItem(selected: Bool) {
   `@layer inline`; `State::*` overlays emit into `@layer state`; `Media::Print`
   emits into `@layer print`.
 
-#### Style properties (23)
+#### Style properties (27)
 
 | Property | Accepted values |
 |---|---|
@@ -605,12 +607,16 @@ style OutlineItem(selected: Bool) {
 | `line_height` | positive `Int` or `Float` |
 | `text_align` | `TextAlign::Left`, `TextAlign::Center`, `TextAlign::Right` |
 | `uppercase`, `hide`, `keep_with_next` | any style `Bool` expression (`uppercase` emits `uppercase`/`none`; `hide` emits `display:none` when `true`; `keep_with_next` emits `break-after:avoid` when `true`) |
-| `border`, `border_top`, `border_right`, `border_bottom`, `border_left`, `outline` | `Line::None` or `(width: <dim>, line: Line::Solid \| Line::Dashed \| Line::Dotted, color: <color>)` |
+| `border`, `border_top`, `border_right`, `border_bottom`, `border_left`, `outline` | `Line::None` or `(width: <dim>, line: Line::Solid \| Line::Dashed \| Line::Dotted, color: <color>)` (each tuple field also accepts ternary `cond ? a : b`) |
 | `radius` | `<dim>`, `Theme.radius.<tok>` |
 | `width`, `height` | `Size::Fill`, `Size::Hug`, `<dim>`, `Theme.space.<tok>` |
 | `min_height`, `max_width` | `<dim>`, `Theme.space.<tok>` |
-| `pad` | `<dim>`, `Theme.space.<tok>`, `(all:)`, `(x:, y:)`, `(top:, right:, bottom:, left:)` |
+| `pad` | `<dim>`, `Theme.space.<tok>`, `(all:)`, `(x:, y:)`, `(top:, right:, bottom:, left:)` (each tuple field also accepts ternary `cond ? a : b`) |
 | `opacity` | `0`, `1`, or `Float` in `0.0..=1.0` |
+| `object_fit` | `ObjectFit::Cover`, `ObjectFit::Contain`, `ObjectFit::Fill`, `ObjectFit::ScaleDown`, `ObjectFit::None` |
+| `aspect_ratio` | `(width: <pos Int lit>, height: <pos Int lit>)` |
+| `overflow` | `Overflow::Visible`, `Overflow::Hidden`, `Overflow::Auto`, `Overflow::Scroll` |
+| `white_space` | `WhiteSpace::Normal`, `WhiteSpace::NoWrap`, `WhiteSpace::Pre`, `WhiteSpace::PreWrap` |
 
 #### Built-in styling, layout & clause enums
 
@@ -626,10 +632,14 @@ style OutlineItem(selected: Bool) {
 | `Line` | `None`, `Solid`, `Dashed`, `Dotted` |
 | `Paper` | `Letter`, `A4` |
 | `Font` | `SystemSans`, `SansSerif`, `Serif`, `Monospace`, `Inherit` (`Inherit` in `style` only) |
+| `ObjectFit` | `Cover`, `Contain`, `Fill`, `ScaleDown`, `None` |
+| `Overflow` | `Visible`, `Hidden`, `Auto`, `Scroll` |
+| `WhiteSpace` | `Normal`, `NoWrap`, `Pre`, `PreWrap` |
 | `State` | `Hover`, `Focus`, `Active`, `Disabled` |
 | `Media` | `Dark` (`theme` only), `Print` (`style` only) |
 | `Route` | `Authenticated`, `Unauthenticated`, `Loading`, `NotFound` |
 | `InputKind` | `Text`, `Email`, `Password` |
+| `ImgLoading` | `Lazy`, `Eager` |
 | `Action` | `Read`, `Insert`, `Update`, `Delete`, `Call` |
 | `Nulls` | `First`, `Last` |
 
@@ -661,41 +671,49 @@ route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
 ### `view` & built-in HTML elements
 
 - `view Name[(params...)] { ... }`: Transitively read-only UI component.
-- **Dedicated view-element namespace:** The 27 built-in HTML elements collide
+- **Dedicated view-element namespace:** The 41 built-in HTML elements collide
   only with `view` declarations; `entity`, `scope`, `struct`, `enum`, `query`,
   `derive`, `style`, etc. may freely use names such as `Article`, `Section`,
-  `Form`, `Link`, `Box`, or `Table`.
+  `Form`, `Link`, `Box`, `Table`, or `Code`.
 
-#### Built-in HTML view elements (27)
+#### Built-in HTML view elements (41)
 
 | Kind | Elements |
 |---|---|
-| **Containers (16)** | `Main`, `Header`, `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`, `Link`, `Column`, `Row`, `Wrap`, `Grid`, `Box` |
-| **Text (8)** | `H1`, `H2`, `H3`, `H4`, `H5`, `H6`, `P`, `Span` |
-| **Void (3)** | `Input`, `TextArea`, `Spacer` |
+| **Containers (19)** | `Main`, `Header`, `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`, `Link`, `Column`, `Row`, `Wrap`, `Grid`, `Box`, `Ul`, `Ol`, `Li` |
+| **Tables (6)** | `Table`, `Thead`, `Tbody`, `Tr`, `Th`, `Td` |
+| **Text (12)** | `H1`, `H2`, `H3`, `H4`, `H5`, `H6`, `P`, `Span`, `Pre`, `Kbd`, `Strong`, `Code` |
+| **Void (4)** | `Input`, `TextArea`, `Spacer`, `Img` |
 
 - Zero-arg elements and zero-param child views are written bare (`Spacer`,
   `Column { ... }`, `LoginPage`).
-- `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either one positional
-  `String` argument or a `{ ... }` body, never both. Bare expressions inside an
-  element `{ ... }` body must have type `String`.
+- `H1`..`H6`, `P`, `Span`, `Button`, `Link`, `Th`, `Td`, `Li`, `Pre`, `Kbd`,
+  `Strong`, and `Code` accept either one positional `String` argument or a
+  `{ ... }` body, never both. Bare expressions inside an element `{ ... }` body
+  must have type `String` (structural parents `Table`, `Thead`, `Tbody`, `Tr`,
+  `Ul`, and `Ol` reject bare text and direct child-view calls).
 - **HTML5 content-model nesting:** Forbids `P` inside `P`, block/layout elements
-  inside `P` or `Span`, `Form` inside `Form`, `Label` inside `Label`, and
+  inside phrasing positions (`P`, `Span`, `H1`..`H6`, `Pre`, `Kbd`, `Strong`,
+  `Code`, `Button`, `Link`), `Form` inside `Form`, `Label` inside `Label`, and
   interactive elements (`Button`, `Link`, `Input`, `TextArea`) inside `Button`
-  or `Link` (checked transitively across child views).
+  or `Link` (checked transitively across child views). Structural table
+  (`Table` → `Thead`/`Tbody` → `Tr` → `Th`/`Td`) and list (`Ul`/`Ol` → `Li`)
+  elements must appear directly inside their required parent (including through
+  `if`, `if Pat =`, `match`, and `.each`).
 
 #### View element properties
 
 | Scope | Properties |
 |---|---|
-| **Container layout only** | `layout: Layout::Row \| Column \| Wrap \| Grid` (forbidden on `Column`, `Row`, `Wrap`, `Grid`), `columns:` (positive `Int`, `Grid` / `Layout::Grid` only), `gap:` (`<dim>` or `Theme.space.<tok>`), `align: Align::*`, `justify: Justify::*` |
-| **All elements (layout & style)** | `align_self: Align::*`, `grow:` (non-negative `Int`), `width:`, `height:`, `min_height:`, `max_width:`, `pad:`, `style:` (`StyleName` or `StyleName(param: val, ...)`) |
-| **Interactive & semantic props** | `Button`: `submit: true \| false` (`true` requires enclosing `Form`), `disabled: Bool`; `Input`: `kind: InputKind::Text \| Email \| Password` (`Password` never serializes `value` in SSR HTML), `value: String`, `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `TextArea`: `value: String` (preserves leading LF and CRs in SSR), `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `Link`: required `to: Routes::...`; `Form`: `on_submit: { ... }`; all elements: `on_click: { ... }`, `on_focus: { ... }` |
+| **Container layout only** | `layout: Layout::Row \| Column \| Wrap \| Grid` (forbidden on `Column`, `Row`, `Wrap`, `Grid`), `columns:` (positive `Int`, `Grid` / `Layout::Grid` only), `gap:` (`<dim>` or `Theme.space.<tok>`), `align: Align::*`, `justify: Justify::*` (container elements only; rejected on table elements) |
+| **All elements (layout & style)** | `align_self: Align::*`, `grow:` (non-negative `Int`), `width:`, `height:`, `min_height:`, `max_width:`, `pad:` (rejected on `Thead`, `Tbody`, `Tr`), `style:` (`StyleName` or `StyleName(param: val, ...)`) |
+| **Interactive & semantic props** | `Button`: `submit: true \| false` (`true` requires enclosing `Form`), `disabled: Bool`; `Input`: `kind: InputKind::Text \| Email \| Password` (`Password` never serializes `value` in SSR HTML), `value: String`, `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `TextArea`: `value: String` (preserves leading LF and CRs in SSR), `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `Link`: required `to: Routes::...` or `href: String` (safe-URL `"link"` grammar; mutually exclusive), optional static `new_tab: Bool` (default `false`; forbidden on `mailto:`); `Img`: required `src: String` (safe-URL `"image"` grammar), required `alt: String` (`""` for decorative), optional `loading: ImgLoading::Lazy \| Eager`; `Form`: `on_submit: { ... }`; `on_click: { ... }`: `Button` and `Link` only (on `Link(href:)` requires `new_tab: true`); `on_focus: { ... }`: focusable elements only (`Button`, `Link`, `Input`, `TextArea`, `Select`) |
 
 - **Strict inline layout boundary:** Visual and typography properties (`bg`,
   `ink`, `font`, `font_size`, `weight`, `line_height`, `text_align`,
   `uppercase`, `border*`, `outline`, `radius`, `opacity`, `hide`,
-  `keep_with_next`) are forbidden inline and must live in a `style` block.
+  `keep_with_next`, `object_fit`, `aspect_ratio`, `overflow`, `white_space`)
+  are forbidden inline and must live in a `style` block.
 - Inline `width`, `height`, `min_height`, `max_width`, or `pad` cannot collide
   with the same CSS property (including `padding` shorthand/side overlap) set
   unconditionally in the element's attached `style:`.

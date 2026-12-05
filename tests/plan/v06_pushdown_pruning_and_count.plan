@@ -58,4 +58,4 @@ derives (5):
   - ProjectTasks: incremental (relational filter/sort)
   - VisibleProjectTasks: incremental (compute over derives) [deps: ProjectTasks]
 
-css: 1 atomic rules, 251 bytes
+css: 1 atomic rules, 470 bytes

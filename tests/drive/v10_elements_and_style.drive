@@ -1,0 +1,38 @@
+seed 10
+clock 1700000000000
+
+sql INSERT INTO "table"(id, name, photo_url, snippet) VALUES ('t1', 'Alpha', 'https://cdn.example/a.png', char(10) || 'fn main() {}' || char(10))
+
+client alice as public
+
+# Initial render: Img attribute order, Pre leading-LF preservation, table/list/text markup, and SSR parity.
+connect alice /
+assert ssr_parity alice
+dom alice
+
+# Dynamic Img(src:) transitions: valid -> invalid -> invalid -> invalid -> valid.
+mutate alice SetPhotoUrl {"row":"t1","url":"javascript:alert(1)"}
+assert ssr_parity alice
+dom alice
+
+mutate alice SetPhotoUrl {"row":"t1","url":"photo.png"}
+assert ssr_parity alice
+
+mutate alice SetPhotoUrl {"row":"t1","url":"mailto:a@b.example"}
+assert ssr_parity alice
+
+mutate alice SetPhotoUrl {"row":"t1","url":"/img/ok.png"}
+assert ssr_parity alice
+dom alice
+
+# Dynamic Pre update with leading LF preserves SSR parity.
+mutate alice SetSnippet {"row":"t1","snippet":"\nupdated\nlines"}
+assert ssr_parity alice
+dom alice
+
+# Clicking toggle button switches tuple-ternary style classes live.
+click alice button
+dom alice
+click alice button
+dom alice
+quit

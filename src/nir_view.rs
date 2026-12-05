@@ -436,6 +436,25 @@ impl ViewLower<'_> {
         if el == "Input" {
             attrs.push(TAttr::Static("type", input_kind_type(args).into()));
         }
+        if el == "Img" {
+            if let Some(src) = find_named_arg(args, "src") {
+                let f = self.frag(src);
+                if let Some(s) = folded_str(&f) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Image) {
+                        attrs.push(TAttr::Static("src", s.to_string()));
+                    }
+                } else {
+                    let slot = self.slot(SlotKind::Attr("src"), &[&f]);
+                    attrs.push(TAttr::SafeImgSrc { slot, value: f });
+                }
+            }
+            if let Some(alt) = find_named_arg(args, "alt") {
+                attrs.push(self.attr("alt", SlotKind::Attr("alt"), alt));
+            }
+            if let Some(loading) = img_loading_attr(args) {
+                attrs.push(TAttr::Static("loading", loading.into()));
+            }
+        }
         let mut link_kind = None;
         let mut link_new_tab = false;
         if el == "Link" {
@@ -528,7 +547,7 @@ impl ViewLower<'_> {
             events.push("click");
         }
 
-        let content = if tag == "input" {
+        let content = if is_void_tag(tag) {
             TContent::Void
         } else if tag == "textarea" {
             let value = find_named_arg(args, "value").map(|e| self.frag(e));
@@ -1183,6 +1202,10 @@ fn finish_nodes(nodes: &mut Vec<TNode>, sums: &HashMap<String, Summary>) {
 
 // ---- element helpers shared with the client emitter ----
 
+pub fn is_void_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "img")
+}
+
 pub fn html_tag_for(el: &str) -> &'static str {
     match el {
         "Column" | "Row" | "Wrap" | "Grid" | "Box" | "Spacer" => "div",
@@ -1207,6 +1230,20 @@ pub fn html_tag_for(el: &str) -> &'static str {
         "TextArea" => "textarea",
         "Form" => "form",
         "Label" => "label",
+        "Img" => "img",
+        "Table" => "table",
+        "Thead" => "thead",
+        "Tbody" => "tbody",
+        "Tr" => "tr",
+        "Th" => "th",
+        "Td" => "td",
+        "Ul" => "ul",
+        "Ol" => "ol",
+        "Li" => "li",
+        "Pre" => "pre",
+        "Kbd" => "kbd",
+        "Strong" => "strong",
+        "Code" => "code",
         _ => "div",
     }
 }
@@ -1220,7 +1257,22 @@ pub fn find_named_arg<'a>(args: &'a [CallArg], name: &str) -> Option<&'a ast::Ex
 pub fn find_positional_text_arg<'a>(el: &str, args: &'a [CallArg]) -> Option<&'a ast::Expr> {
     if !matches!(
         el,
-        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" | "Button" | "Link"
+        "H1" | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "P"
+            | "Span"
+            | "Button"
+            | "Link"
+            | "Th"
+            | "Td"
+            | "Li"
+            | "Pre"
+            | "Kbd"
+            | "Strong"
+            | "Code"
     ) {
         return None;
     }
@@ -1248,6 +1300,22 @@ pub fn input_kind_type(args: &[CallArg]) -> &'static str {
             _ => "text",
         },
         _ => "text",
+    }
+}
+
+pub fn img_loading_attr(args: &[CallArg]) -> Option<&'static str> {
+    match find_named_arg(args, "loading") {
+        Some(ast::Expr {
+            kind: AK::EnumVariant {
+                enum_name, variant, ..
+            },
+            ..
+        }) if enum_name.name == "ImgLoading" => match variant.name.as_str() {
+            "Lazy" => Some("lazy"),
+            "Eager" => Some("eager"),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1562,5 +1630,82 @@ view Home {
         };
         assert_eq!(l4.link_kind, Some(LinkKind::External));
         assert!(l4.attrs.is_empty());
+    }
+
+    #[test]
+    fn slice2_tags_void_loading_and_positional_text() {
+        for (el, tag) in [
+            ("Img", "img"),
+            ("Table", "table"),
+            ("Thead", "thead"),
+            ("Tbody", "tbody"),
+            ("Tr", "tr"),
+            ("Th", "th"),
+            ("Td", "td"),
+            ("Ul", "ul"),
+            ("Ol", "ol"),
+            ("Li", "li"),
+            ("Pre", "pre"),
+            ("Kbd", "kbd"),
+            ("Strong", "strong"),
+            ("Code", "code"),
+        ] {
+            assert_eq!(html_tag_for(el), tag);
+        }
+
+        assert!(is_void_tag("input"));
+        assert!(is_void_tag("img"));
+        assert!(!is_void_tag("pre"));
+        assert!(!is_void_tag("table"));
+
+        let span = crate::source::Span::new(FileId(0), 0, 0);
+        let make_loading = |variant: &str| {
+            vec![CallArg {
+                name: Some(ast::Ident {
+                    name: "loading".into(),
+                    span,
+                }),
+                value: ast::Expr {
+                    kind: AK::EnumVariant {
+                        enum_name: ast::Ident {
+                            name: "ImgLoading".into(),
+                            span,
+                        },
+                        variant: ast::Ident {
+                            name: variant.into(),
+                            span,
+                        },
+                        args: Vec::new(),
+                        empty_parens: None,
+                    },
+                    span,
+                },
+                span,
+            }]
+        };
+        assert_eq!(img_loading_attr(&make_loading("Lazy")), Some("lazy"));
+        assert_eq!(img_loading_attr(&make_loading("Eager")), Some("eager"));
+        assert_eq!(img_loading_attr(&[]), None);
+
+        let pos_arg = vec![CallArg {
+            name: None,
+            value: ast::Expr {
+                kind: AK::Str(vec![ast::StrPart::Lit("x".into())]),
+                span,
+            },
+            span,
+        }];
+        for el in ["Th", "Td", "Li", "Pre", "Kbd", "Strong", "Code"] {
+            assert!(
+                find_positional_text_arg(el, &pos_arg).is_some(),
+                "{el} should accept positional text"
+            );
+        }
+        for el in ["Table", "Thead", "Tbody", "Tr", "Ul", "Ol", "Img"] {
+            assert!(
+                find_positional_text_arg(el, &pos_arg).is_none(),
+                "{el} should not accept positional text"
+            );
+        }
     }
 }

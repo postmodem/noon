@@ -151,6 +151,59 @@ fn collect_style_entries(
     }
 }
 
+/// Lifts `cond ? a : b` inside `NamedTuple` fields outward into nested ternaries over whole tuples.
+pub fn lift_tuple_ternaries(expr: &Expr) -> Expr {
+    match &expr.kind {
+        ExprKind::NamedTuple(fields) => {
+            for (idx, (_, val)) in fields.iter().enumerate() {
+                if let ExprKind::Ternary {
+                    cond,
+                    then_expr,
+                    else_expr,
+                } = &val.kind
+                {
+                    let mut then_fields = fields.clone();
+                    then_fields[idx].1 = (**then_expr).clone();
+                    let then_tuple = Expr {
+                        kind: ExprKind::NamedTuple(then_fields),
+                        span: expr.span,
+                    };
+
+                    let mut else_fields = fields.clone();
+                    else_fields[idx].1 = (**else_expr).clone();
+                    let else_tuple = Expr {
+                        kind: ExprKind::NamedTuple(else_fields),
+                        span: expr.span,
+                    };
+
+                    return Expr {
+                        kind: ExprKind::Ternary {
+                            cond: cond.clone(),
+                            then_expr: Box::new(lift_tuple_ternaries(&then_tuple)),
+                            else_expr: Box::new(lift_tuple_ternaries(&else_tuple)),
+                        },
+                        span: expr.span,
+                    };
+                }
+            }
+            expr.clone()
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => Expr {
+            kind: ExprKind::Ternary {
+                cond: cond.clone(),
+                then_expr: Box::new(lift_tuple_ternaries(then_expr)),
+                else_expr: Box::new(lift_tuple_ternaries(else_expr)),
+            },
+            span: expr.span,
+        },
+        _ => expr.clone(),
+    }
+}
+
 fn collect_prop_rules(
     prop_name: &str,
     value: &Expr,
@@ -187,6 +240,14 @@ fn collect_prop_rules(
         } => {
             collect_prop_rules(prop_name, then_expr, layer, pseudo, keys);
             collect_prop_rules(prop_name, else_expr, layer, pseudo, keys);
+        }
+        ExprKind::NamedTuple(fields)
+            if fields
+                .iter()
+                .any(|(_, v)| matches!(v.kind, ExprKind::Ternary { .. })) =>
+        {
+            let lifted = lift_tuple_ternaries(value);
+            collect_prop_rules(prop_name, &lifted, layer, pseudo, keys);
         }
         _ => match prop_name {
             "uppercase" if !matches!(value.kind, ExprKind::Bool(_)) => {
@@ -545,6 +606,69 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 out.push("break-after:avoid".into());
             }
         }
+        "object_fit" => {
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "ObjectFit"
+            {
+                let css_v = match variant.name.as_str() {
+                    "Cover" => "cover",
+                    "Contain" => "contain",
+                    "Fill" => "fill",
+                    "ScaleDown" => "scale-down",
+                    "None" => "none",
+                    _ => return out,
+                };
+                out.push(format!("object-fit:{css_v}"));
+            }
+        }
+        "aspect_ratio" => {
+            if let ExprKind::NamedTuple(fields) = &value.kind
+                && fields.len() == 2
+                && let (Some((_, w)), Some((_, h))) = (
+                    fields.iter().find(|(k, _)| k.name == "width"),
+                    fields.iter().find(|(k, _)| k.name == "height"),
+                )
+                && let (ExprKind::Int(wv), ExprKind::Int(hv)) = (&w.kind, &h.kind)
+                && *wv > 0
+                && *hv > 0
+            {
+                out.push(format!("aspect-ratio:{wv}/{hv}"));
+            }
+        }
+        "overflow" => {
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "Overflow"
+            {
+                let css_v = match variant.name.as_str() {
+                    "Visible" => "visible",
+                    "Hidden" => "hidden",
+                    "Auto" => "auto",
+                    "Scroll" => "scroll",
+                    _ => return out,
+                };
+                out.push(format!("overflow:{css_v}"));
+            }
+        }
+        "white_space" => {
+            if let ExprKind::EnumVariant {
+                enum_name, variant, ..
+            } = &value.kind
+                && enum_name.name == "WhiteSpace"
+            {
+                let css_v = match variant.name.as_str() {
+                    "Normal" => "normal",
+                    "NoWrap" => "nowrap",
+                    "Pre" => "pre",
+                    "PreWrap" => "pre-wrap",
+                    _ => return out,
+                };
+                out.push(format!("white-space:{css_v}"));
+            }
+        }
         _ => {}
     }
     out
@@ -599,7 +723,18 @@ fn insert_rule(
 fn render_css(tir: &TirProgram, rules: &BTreeMap<AtomicRuleKey, String>) -> String {
     let mut out = String::new();
     out.push_str("@layer reset, layout, base, inline, state, print;\n");
-    out.push_str("@layer reset{*,*::before,*::after{box-sizing:border-box}body{margin:0}button,input,textarea{font:inherit;color:inherit;background:none;border:0}}\n");
+    out.push_str(
+        "@layer reset{\
+         *,*::before,*::after{box-sizing:border-box}\
+         body{margin:0}\
+         button,input,textarea{font:inherit;color:inherit;background:none;border:0}\
+         pre{margin:0}\
+         table{border-collapse:collapse}\
+         select{font:inherit;color:inherit}\
+         dialog{border:0;padding:0;color:inherit;background:transparent;max-width:100vw;max-height:100vh}\
+         dialog::backdrop{background:rgb(0 0 0 / 0.5)}\
+         }\n",
+    );
 
     if let Some(theme) = &tir.styles.theme {
         let mut vars = Vec::new();

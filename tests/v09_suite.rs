@@ -1705,6 +1705,8 @@ fn v09_doc_surface_parity() {
     let language_doc = std::fs::read_to_string("docs/language.md").expect("read docs/language.md");
     let lexer_src = std::fs::read_to_string("src/lexer.rs").expect("read src/lexer.rs");
     let view_src = std::fs::read_to_string("src/check/view.rs").expect("read src/check/view.rs");
+    let style_src = std::fs::read_to_string("src/style.rs").expect("read src/style.rs");
+    let tir_src = std::fs::read_to_string("src/tir.rs").expect("read src/tir.rs");
     let fold_src =
         std::fs::read_to_string("src/migrate/fold.rs").expect("read src/migrate/fold.rs");
 
@@ -1759,7 +1761,7 @@ fn v09_doc_surface_parity() {
         );
     }
 
-    // 3. All 27 built-in HTML view elements extracted from `src/check/view.rs` (`elem_kind`) appear in `docs/language.md`.
+    // 3. All 41 built-in HTML view elements extracted from `src/check/view.rs` (`elem_kind`) appear in `docs/language.md`.
     let elem_start = view_src
         .find("fn elem_kind(")
         .expect("elem_kind in src/check/view.rs");
@@ -1778,14 +1780,76 @@ fn v09_doc_surface_parity() {
     }
     assert_eq!(
         elements.len(),
-        27,
-        "expected exactly 27 built-in view elements in src/check/view.rs, found {elements:?}"
+        41,
+        "expected exactly 41 built-in view elements in src/check/view.rs, found {elements:?}"
     );
     for elem in &elements {
         let token = format!("`{elem}`");
         assert!(
             language_doc.contains(&token),
             "docs/language.md is missing built-in view element {token}"
+        );
+    }
+
+    // 3b. All 23 compile-time built-in names extracted from `src/tir.rs` (`is_compile_time_builtin`) appear in `docs/language.md`.
+    let builtin_start = tir_src
+        .find("pub fn is_compile_time_builtin(")
+        .expect("is_compile_time_builtin in src/tir.rs");
+    let builtin_end = tir_src[builtin_start..]
+        .find("\n}\n")
+        .expect("end of is_compile_time_builtin")
+        + builtin_start;
+    let builtin_body = &tir_src[builtin_start..builtin_end];
+    let mut builtins = Vec::new();
+    let mut rest = builtin_body;
+    while let Some(open) = rest.find('"') {
+        rest = &rest[open + 1..];
+        let close = rest
+            .find('"')
+            .expect("closing quote in is_compile_time_builtin");
+        builtins.push(rest[..close].to_string());
+        rest = &rest[close + 1..];
+    }
+    assert_eq!(
+        builtins.len(),
+        23,
+        "expected exactly 23 compile-time built-in names in src/tir.rs, found {builtins:?}"
+    );
+    for name in &builtins {
+        let token = format!("`{name}`");
+        assert!(
+            language_doc.contains(&token),
+            "docs/language.md is missing compile-time built-in {token}"
+        );
+    }
+
+    // 3c. All 27 style properties extracted from `src/style.rs` (`style_prop_css_names`) appear in `docs/language.md`.
+    let prop_start = style_src
+        .find("pub fn style_prop_css_names(")
+        .expect("style_prop_css_names in src/style.rs");
+    let prop_end = style_src[prop_start..]
+        .find("\n}\n")
+        .expect("end of style_prop_css_names")
+        + prop_start;
+    let prop_body = &style_src[prop_start..prop_end];
+    let mut style_props = Vec::new();
+    for line in prop_body.lines() {
+        if let Some(rest) = line.strip_prefix("        \"")
+            && let Some((prop, _)) = rest.split_once("\" =>")
+        {
+            style_props.push(prop.to_string());
+        }
+    }
+    assert_eq!(
+        style_props.len(),
+        27,
+        "expected exactly 27 style properties in src/style.rs, found {style_props:?}"
+    );
+    for prop in &style_props {
+        let token = format!("`{prop}`");
+        assert!(
+            language_doc.contains(&token),
+            "docs/language.md is missing style property {token}"
         );
     }
 
@@ -1833,9 +1897,6 @@ fn v09_doc_surface_parity() {
 
     // 5. No phantom elements, phantom migration ops, or 0.8 syntax remnants in `docs/language.md`.
     let forbidden = [
-        "`Ul`",
-        "`Ol`",
-        "`Li`",
         "drop_table",
         "elsif",
         "unless",
