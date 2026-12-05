@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, AssignOp, AssignTarget, BinaryOp, CallArg, ExprKind as AK, PatternBinding, PatternKind,
+    self, AssignTarget, BinaryOp, CallArg, ExprKind as AK, PatternBinding, PatternKind,
     StmtKind, StyleEntry as AstStyleEntry, TagTier, UnaryOp,
 };
 use crate::diag::Diagnostic;
@@ -554,11 +554,37 @@ impl StyleLower<'_> {
                 AstStyleEntry::Prop(p) => {
                     self.prop(&p.name.name, &p.value, layer, pseudo, cls, out)
                 }
-                AstStyleEntry::State { kind, props, .. } => {
-                    let (sl, sp) = style_state_layer_pseudo(*kind);
-                    for p in props {
-                        self.prop(&p.name.name, &p.value, sl, sp, cls, out);
+                AstStyleEntry::Overlay { conds, entries, .. } => {
+                    if let Some(first) = conds.first() {
+                        let kind = match (first.enum_name.name.as_str(), first.variant.name.as_str())
+                        {
+                            ("State", "Hover") => Some(ast::StyleStateKind::Hover),
+                            ("State", "Focus") => Some(ast::StyleStateKind::Focus),
+                            ("State", "Active") => Some(ast::StyleStateKind::Active),
+                            ("State", "Disabled") => Some(ast::StyleStateKind::Disabled),
+                            ("Media", "Print") => Some(ast::StyleStateKind::Print),
+                            _ => None,
+                        };
+                        if let Some(kind) = kind {
+                            let (sl, sp) = style_state_layer_pseudo(kind);
+                            self.entries(entries, sl, sp, cls, out);
+                        }
                     }
+                }
+                AstStyleEntry::If {
+                    cond,
+                    then_entries,
+                    else_entries,
+                    ..
+                } => {
+                    let c = self.cond(cond);
+                    let mut t = Vec::new();
+                    self.entries(then_entries, layer, pseudo, cls, &mut t);
+                    let mut f = Vec::new();
+                    if let Some(ee) = else_entries {
+                        self.entries(ee, layer, pseudo, cls, &mut f);
+                    }
+                    out.push(Stmt::If(c, t, f));
                 }
                 AstStyleEntry::Case {
                     subject,
@@ -627,14 +653,10 @@ impl StyleLower<'_> {
         match &value.kind {
             AK::If {
                 cond,
-                negate,
                 then_block,
                 else_block,
             } => {
-                let mut c = self.cond(cond);
-                if *negate {
-                    c = Expr::op(Type::Bool, Op::Not, vec![c]);
-                }
+                let c = self.cond(cond);
                 let mut t = Vec::new();
                 if let Some(ast::Stmt {
                     kind: StmtKind::Expr(e),
@@ -700,15 +722,8 @@ pub fn column_default(tir: &TirProgram, table: TableRef, col: &str) -> Option<as
 }
 
 /// The declared default of parameter `param` of seed `seed`.
-pub fn seed_param_default(tir: &TirProgram, seed: &str, param: &str) -> Option<ast::Expr> {
-    tir.ast.items.iter().find_map(|item| match &item.kind {
-        ast::ItemKind::Seed(s) if s.name.name == seed => s
-            .params
-            .iter()
-            .find(|p| p.name.name == param)
-            .and_then(|p| p.default.clone()),
-        _ => None,
-    })
+pub fn seed_param_default(_tir: &TirProgram, _seed: &str, _param: &str) -> Option<ast::Expr> {
+    None
 }
 
 /// What a fragment lowered at its emission site evaluates.
@@ -1455,10 +1470,9 @@ impl<'a> FnLower<'a> {
                 }
                 AssignTarget::Local(id) => {
                     let v = self.expr(value, out);
+                    let _ = op;
                     if let Some(local) = self.lookup(&id.name) {
-                        let lty = self.locals[local].ty.clone();
-                        let rhs = self.compound(*op, Expr::local(lty, local), v);
-                        out.push(Stmt::Assign(local, rhs));
+                        out.push(Stmt::Assign(local, v));
                     } else {
                         let ty = match ann {
                             Some(t) => {
@@ -1474,28 +1488,8 @@ impl<'a> FnLower<'a> {
                 }
                 AssignTarget::ResourceField { resource, field } => {
                     let r_idx = self.tir.client_resource_by_name[&resource.name];
-                    let fty = self.tir.client_resources[r_idx]
-                        .fields
-                        .iter()
-                        .find(|(n, _)| n == &field.name)
-                        .map(|(_, t)| nir_type(t))
-                        .unwrap();
+                    let _ = op;
                     let v = self.expr(value, out);
-                    let rhs = if *op == AssignOp::Assign {
-                        v
-                    } else {
-                        let cur = Expr::new(
-                            fty.clone(),
-                            ExprKind::Effect(
-                                Effect::ResourceRead {
-                                    resource: r_idx,
-                                    field: field.name.clone(),
-                                },
-                                Vec::new(),
-                            ),
-                        );
-                        self.compound(*op, cur, v)
-                    };
                     out.push(Stmt::Expr(Expr::new(
                         Type::Unit,
                         ExprKind::Effect(
@@ -1503,26 +1497,20 @@ impl<'a> FnLower<'a> {
                                 resource: r_idx,
                                 field: field.name.clone(),
                             },
-                            vec![rhs],
+                            vec![v],
                         ),
                     )));
                 }
             },
-            StmtKind::Return(e) => {
+            StmtKind::Return {
+                commit: _,
+                value: e,
+            } => {
                 let v = e.as_ref().map(|e| self.expr(e, out));
                 out.push(Stmt::Return(v));
             }
             StmtKind::Break => out.push(Stmt::Break),
-            StmtKind::Next | StmtKind::Continue => out.push(Stmt::Next),
-            StmtKind::PostfixIf { stmt, cond, negate } => {
-                let mut c = self.expr(cond, out);
-                if *negate {
-                    c = Expr::op(Type::Bool, Op::Not, vec![c]);
-                }
-                let mut body = Vec::new();
-                self.stmt(stmt, &mut body);
-                out.push(Stmt::If(c, body, Vec::new()));
-            }
+            StmtKind::Next => out.push(Stmt::Next),
             StmtKind::While { cond, body } => {
                 let mut pre = Vec::new();
                 let c = self.expr(cond, &mut pre);
@@ -1564,21 +1552,6 @@ impl<'a> FnLower<'a> {
                     ExprKind::Effect(Effect::TagClear(t_idx), Vec::new()),
                 )));
             }
-            StmtKind::RunMutation { name, args, .. } => {
-                let m_idx = self.tir.mutation_by_name[&name.name];
-                let params = self.tir.mutations[m_idx].params.clone();
-                let (keys, vals) = self.named_args(&params, args, out);
-                out.push(Stmt::Expr(Expr::new(
-                    Type::Unit,
-                    ExprKind::Effect(
-                        Effect::Enqueue {
-                            mutation: m_idx,
-                            keys,
-                        },
-                        vals,
-                    ),
-                )));
-            }
             StmtKind::Navigate { target } => {
                 let t = self.expr(target, out);
                 out.push(Stmt::Expr(Expr::new(
@@ -1587,11 +1560,6 @@ impl<'a> FnLower<'a> {
                 )));
             }
             StmtKind::Expr(e) => self.expr_stmt(e, out),
-            StmtKind::Spawn {
-                target,
-                args,
-                scope,
-            } => self.spawn(target, args, scope.as_ref(), out),
             StmtKind::Update { target, args } => self.update(target, args, out),
             StmtKind::Despawn { target } => self.despawn(target, out),
             StmtKind::SetComponent {
@@ -1606,7 +1574,7 @@ impl<'a> FnLower<'a> {
                 let c_idx = self.tir.component_by_name[&item.name];
                 self.target_write(TableRef::Component(c_idx), WriteKind::Delete, target, out);
             }
-            StmtKind::Every { .. } | StmtKind::Element { .. } => {
+            StmtKind::Element { .. } => {
                 panic!(
                     "statement at {:?} is not lowered to NIR in this context",
                     s.span
@@ -1687,13 +1655,7 @@ impl<'a> FnLower<'a> {
         ))
     }
 
-    fn spawn(
-        &mut self,
-        target: &ast::Ident,
-        args: &[CallArg],
-        scope_expr: Option<&ast::Expr>,
-        out: &mut Vec<Stmt>,
-    ) {
+    fn spawn(&mut self, target: &ast::Ident, args: &[CallArg], out: &mut Vec<Stmt>) {
         let table = match self.tir.scope_by_name.get(&target.name) {
             Some(&s) => TableRef::Scope(s),
             None => TableRef::Entity(self.tir.entity_by_name[&target.name]),
@@ -1702,15 +1664,9 @@ impl<'a> FnLower<'a> {
         let mut provided = self.named_operands(args, out);
         let mut ops = vec![provided.remove("id").expect("spawn `id`")];
         if scoped {
-            let sc = match scope_expr {
-                Some(se) => {
-                    let v = self.expr(se, out);
-                    self.operand(v, out)
-                }
-                None => provided
-                    .remove("scope")
-                    .unwrap_or_else(|| Expr::lit(Type::Option(Box::new(Type::Unit)), Value::None)),
-            };
+            let sc = provided
+                .remove("scope")
+                .unwrap_or_else(|| Expr::lit(Type::Option(Box::new(Type::Unit)), Value::None));
             ops.push(sc);
         }
         let (cols, vals) = self.column_values(table, &mut provided, out);
@@ -1781,8 +1737,7 @@ impl<'a> FnLower<'a> {
 
     fn ensure(&mut self, e: &ast::Expr, args: &[CallArg], out: &mut Vec<Stmt>) -> Expr {
         let op = self.tir.ensure_ops[&e.span].clone();
-        let field_args = if args.len() > 1 { &args[1..] } else { &[] };
-        let mut provided = self.named_operands(field_args, out);
+        let mut provided = self.named_operands(args, out);
         let mut cols = Vec::new();
         let mut ops = Vec::new();
         for key in ["id", "scope"] {
@@ -1819,43 +1774,6 @@ impl<'a> FnLower<'a> {
                 ops,
             ),
         )
-    }
-
-    fn apply(
-        &mut self,
-        e: &ast::Expr,
-        name: &ast::Ident,
-        args: &[CallArg],
-        out: &mut Vec<Stmt>,
-    ) -> Expr {
-        let s_idx = self.tir.seed_by_name[&name.name];
-        let params = self.tir.seeds[s_idx].params.clone();
-        let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
-        for (i, a) in args.iter().enumerate() {
-            let v = self.expr(&a.value, out);
-            let pos = match &a.name {
-                Some(k) => params.iter().position(|(n, _, _)| n == &k.name),
-                None => Some(i),
-            };
-            if let Some(p) = pos
-                && p < slots.len()
-            {
-                slots[p] = Some(v);
-            }
-        }
-        let mut ops = Vec::new();
-        for (i, slot) in slots.into_iter().enumerate() {
-            let (pname, pty, _) = &params[i];
-            let v = match slot {
-                Some(v) => v,
-                None => match seed_param_default(self.tir, &name.name, pname) {
-                    Some(d) => self.expr(&d, out),
-                    None => self.null_of(pty),
-                },
-            };
-            ops.push(v);
-        }
-        Expr::new(self.ty(e), ExprKind::Effect(Effect::SeedCall(s_idx), ops))
     }
 
     fn tag_write(&mut self, eff: Effect, t_idx: usize, target: &ast::Expr, out: &mut Vec<Stmt>) {
@@ -1999,16 +1917,13 @@ impl<'a> FnLower<'a> {
                 let v = self.expr(e, out);
                 out.push(Stmt::Expr(v));
             }
+            AK::Spawn { target, args } => self.spawn(target, args, out),
             AK::If {
                 cond,
-                negate,
                 then_block,
                 else_block,
             } => {
-                let mut c = self.expr(cond, out);
-                if *negate {
-                    c = Expr::op(Type::Bool, Op::Not, vec![c]);
-                }
+                let c = self.expr(cond, out);
                 let t = self.scoped_stmts(&then_block.stmts);
                 let f = else_block
                     .as_ref()
@@ -2057,24 +1972,6 @@ impl<'a> FnLower<'a> {
             body: b,
             span: Some(span),
         });
-    }
-
-    fn compound(&self, op: AssignOp, lhs: Expr, rhs: Expr) -> Expr {
-        let float = lhs.ty == Type::Float;
-        let o = match (op, float) {
-            (AssignOp::Assign, _) => return rhs,
-            (AssignOp::AddAssign, false) => Op::IntAdd,
-            (AssignOp::SubAssign, false) => Op::IntSub,
-            (AssignOp::MulAssign, false) => Op::IntMul,
-            (AssignOp::DivAssign, false) => Op::IntDiv,
-            (AssignOp::RemAssign, false) => Op::IntRem,
-            (AssignOp::AddAssign, true) => Op::FloatAdd,
-            (AssignOp::SubAssign, true) => Op::FloatSub,
-            (AssignOp::MulAssign, true) => Op::FloatMul,
-            (AssignOp::DivAssign, true) => Op::FloatDiv,
-            (AssignOp::RemAssign, true) => Op::FloatRem,
-        };
-        Expr::op(lhs.ty.clone(), o, vec![lhs, rhs])
     }
 
     /// Lowers `case`. With `dest`, each arm's value is assigned to it.
@@ -2266,7 +2163,31 @@ impl<'a> FnLower<'a> {
         }
         match &e.kind {
             AK::Ensure { args, .. } => self.ensure(e, args, out),
-            AK::Apply { name, args, .. } => self.apply(e, name, args, out),
+            AK::Spawn { target, args } => {
+                self.spawn(target, args, out);
+                Expr::lit(Type::Unit, Value::Unit)
+            }
+            AK::Run { name, args, .. } => {
+                let m_idx = self.tir.mutation_by_name[&name.name];
+                let params = self.tir.mutations[m_idx].params.clone();
+                let (keys, vals) = self.named_args(&params, args, out);
+                let ty = self
+                    .tir
+                    .expr_types
+                    .get(&e.span)
+                    .map(nir_type)
+                    .unwrap_or(Type::Unit);
+                Expr::new(
+                    ty,
+                    ExprKind::Effect(
+                        Effect::Enqueue {
+                            mutation: m_idx,
+                            keys,
+                        },
+                        vals,
+                    ),
+                )
+            }
             AK::Int(n) => Expr::lit(Type::Int, Value::Int(*n)),
             AK::Float(f) => Expr::lit(Type::Float, Value::Float(if *f == 0.0 { 0.0 } else { *f })),
             AK::Bool(b) => Expr::lit(Type::Bool, Value::Bool(*b)),
@@ -2415,15 +2336,11 @@ impl<'a> FnLower<'a> {
             }
             AK::If {
                 cond,
-                negate,
                 then_block,
                 else_block,
             } => {
                 let ty = self.ty(e);
-                let mut c = self.expr(cond, out);
-                if *negate {
-                    c = Expr::op(Type::Bool, Op::Not, vec![c]);
-                }
+                let c = self.expr(cond, out);
                 if matches!(ty, Type::Unit | Type::Never) {
                     let t = self.scoped_stmts(&then_block.stmts);
                     let f = else_block

@@ -139,6 +139,15 @@ pub struct IndexDecl {
     pub span: Span,
 }
 
+/// Derives a canonical deterministic index identifier from its ordered column list.
+pub fn derive_index_name(columns: &[Ident]) -> String {
+    columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join("__")
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ScopeDecl {
     pub name: Ident,
@@ -223,7 +232,7 @@ pub struct PolicyRule {
     pub action_spans: Vec<Span>,
     pub action_empty_parens: Vec<Option<Span>>,
     pub audience: PolicyAudience,
-    pub has_do: bool,
+    pub has_block: bool,
     pub params: Vec<Ident>,
     pub condition: Option<Expr>,
     pub span: Span,
@@ -241,7 +250,7 @@ pub struct PredicateDecl {
     pub name: Ident,
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
-    pub ret: TypeExpr,
+    pub ret: Option<TypeExpr>,
     pub body: Block,
 }
 
@@ -264,9 +273,16 @@ pub struct QueryDecl {
     pub body: Block,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DefTier {
+    Shared,
+    Client,
+    Server,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct DefDecl {
-    pub client: bool,
+    pub tier: DefTier,
     pub name: Ident,
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
@@ -319,21 +335,20 @@ impl RevealEntry {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SeedParam {
-    pub name: Ident,
-    pub ty: TypeExpr,
-    pub default: Option<Expr>,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug, PartialEq)]
 pub struct SeedDecl {
     pub is_bootstrap: bool,
     pub name: Ident,
-    pub params: Vec<SeedParam>,
+    pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
     pub ret: Option<TypeExpr>,
     pub body: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThemeOverlay {
+    pub when: Vec<EnumVariantRef>,
+    pub sections: Vec<ThemeSection>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -341,6 +356,7 @@ pub struct ThemeDecl {
     pub name: Ident,
     pub when: Vec<EnumVariantRef>,
     pub sections: Vec<ThemeSection>,
+    pub overlays: Vec<ThemeOverlay>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -399,9 +415,15 @@ pub struct StyleDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub enum StyleEntry {
     Prop(StyleProp),
-    State {
-        kind: StyleStateKind,
-        props: Vec<StyleProp>,
+    Overlay {
+        conds: Vec<EnumVariantRef>,
+        entries: Vec<StyleEntry>,
+        span: Span,
+    },
+    If {
+        cond: Expr,
+        then_entries: Vec<StyleEntry>,
+        else_entries: Option<Vec<StyleEntry>>,
         span: Span,
     },
     Case {
@@ -456,8 +478,8 @@ pub struct RouteDecl {
     pub params: Vec<Param>,
     pub empty_parens: Option<Span>,
     pub auth_gates: Vec<RouteAuthGate>,
-    pub loading: Block,
-    pub not_found: Block,
+    pub loading: Option<Block>,
+    pub not_found: Option<Block>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -497,11 +519,7 @@ pub struct Stmt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AssignOp {
     Assign,
-    AddAssign,
-    SubAssign,
-    MulAssign,
-    DivAssign,
-    RemAssign,
+    MutAssign,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -512,9 +530,11 @@ pub enum StmtKind {
         op: AssignOp,
         value: Expr,
     },
-    Return(Option<Expr>),
+    Return {
+        commit: bool,
+        value: Option<Expr>,
+    },
     Break,
-    Continue,
     Next,
     While {
         cond: Expr,
@@ -526,26 +546,6 @@ pub enum StmtKind {
         empty_parens: Option<Span>,
         binding: Ident,
         body: Block,
-    },
-    Every {
-        entity: Ident,
-        components: Vec<Ident>,
-        scope: Option<Expr>,
-        with_filters: Vec<Ident>,
-        without_filters: Vec<Ident>,
-        order: Option<EachKey>,
-        bindings: Vec<Ident>,
-        body: Block,
-    },
-    PostfixIf {
-        stmt: Box<Stmt>,
-        cond: Expr,
-        negate: bool,
-    },
-    Spawn {
-        target: Ident,
-        args: Vec<CallArg>,
-        scope: Option<Expr>,
     },
     Update {
         target: Expr,
@@ -569,11 +569,6 @@ pub enum StmtKind {
     },
     ClearTag {
         tag: Ident,
-    },
-    RunMutation {
-        name: Ident,
-        args: Vec<CallArg>,
-        empty_parens: Option<Span>,
     },
     Navigate {
         target: Expr,
@@ -613,7 +608,10 @@ pub enum DimUnit {
     Pt,
     In,
     Rem,
+    Em,
+    Ch,
     Vh,
+    Vw,
     Percent,
 }
 
@@ -639,7 +637,6 @@ pub enum ExprKind {
     Dim(DimLit),
     Color(String),
     List(Vec<Expr>),
-    Tuple(Vec<Expr>),
     NamedTuple(Vec<(Ident, Expr)>),
     Var(String),
     Const(String),
@@ -699,31 +696,34 @@ pub enum ExprKind {
         args: Vec<CallArg>,
         empty_parens: Option<Span>,
     },
-    Ensure {
-        target: Ident,
-        args: Vec<CallArg>,
-    },
-    Apply {
+    Run {
         name: Ident,
         args: Vec<CallArg>,
         empty_parens: Option<Span>,
+    },
+    Spawn {
+        target: Ident,
+        args: Vec<CallArg>,
+    },
+    Ensure {
+        target: Ident,
+        by: Vec<Ident>,
+        by_span: Span,
+        args: Vec<CallArg>,
     },
     Index {
         target: Box<Expr>,
         index: Box<Expr>,
     },
-    Get {
-        bang: bool,
-        entity: Ident,
-        id: Box<Expr>,
-    },
-    Exists(Box<QueryExpr>),
-    Query(Box<QueryExpr>),
     If {
         cond: Box<Expr>,
-        negate: bool,
         then_block: Block,
         else_block: Option<Block>,
+    },
+    IfLet {
+        pattern: Pattern,
+        value: Box<Expr>,
+        body: Block,
     },
     Case {
         subject: Box<Expr>,
@@ -734,7 +734,6 @@ pub enum ExprKind {
         param: Option<Ident>,
         body: Block,
     },
-    HandlerStmt(Box<Stmt>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -767,53 +766,6 @@ pub enum BinaryOp {
     Or,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct QueryExpr {
-    pub source: QuerySource,
-    pub stages: Vec<QueryStage>,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct QuerySource {
-    pub target: Ident,
-    pub target_args: Option<Vec<CallArg>>,
-    pub alias: Ident,
-    pub scope: Option<Expr>,
-    pub with_filters: Vec<Ident>,
-    pub without_filters: Vec<Ident>,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum QueryStage {
-    Where {
-        cond: Expr,
-        span: Span,
-    },
-    Join {
-        target: Ident,
-        alias: Ident,
-        on: Expr,
-        span: Span,
-    },
-    OrderBy {
-        keys: Vec<OrderKeyExpr>,
-        span: Span,
-    },
-    Limit {
-        count: Expr,
-        span: Span,
-    },
-    Select {
-        fields: Vec<(Ident, Expr)>,
-        span: Span,
-    },
-    First {
-        span: Span,
-    },
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortDir {
     Asc,
@@ -824,14 +776,6 @@ pub enum SortDir {
 pub enum NullsOrder {
     First,
     Last,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct OrderKeyExpr {
-    pub expr: Expr,
-    pub dir: SortDir,
-    pub nulls: Option<NullsOrder>,
-    pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]

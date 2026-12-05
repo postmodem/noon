@@ -55,8 +55,12 @@ pub fn build(tir: &TirProgram) -> VirProgram {
         match &item.kind {
             ast::ItemKind::View(v) => collect_view_block_css(&v.body, &mut keys),
             ast::ItemKind::Route(r) => {
-                collect_view_block_css(&r.loading, &mut keys);
-                collect_view_block_css(&r.not_found, &mut keys);
+                if let Some(loading) = &r.loading {
+                    collect_view_block_css(loading, &mut keys);
+                }
+                if let Some(not_found) = &r.not_found {
+                    collect_view_block_css(not_found, &mut keys);
+                }
             }
             _ => {}
         }
@@ -105,10 +109,30 @@ fn collect_style_entries(
             StyleEntry::Prop(p) => {
                 collect_prop_rules(&p.name.name, &p.value, layer, pseudo, keys);
             }
-            StyleEntry::State { kind, props, .. } => {
-                let (sl, sp) = style_state_layer_pseudo(*kind);
-                for p in props {
-                    collect_prop_rules(&p.name.name, &p.value, sl, sp, keys);
+            StyleEntry::Overlay { conds, entries, .. } => {
+                for cond in conds {
+                    let kind = match (cond.enum_name.name.as_str(), cond.variant.name.as_str()) {
+                        ("State", "Hover") => Some(StyleStateKind::Hover),
+                        ("State", "Focus") => Some(StyleStateKind::Focus),
+                        ("State", "Active") => Some(StyleStateKind::Active),
+                        ("State", "Disabled") => Some(StyleStateKind::Disabled),
+                        ("Media", "Print") => Some(StyleStateKind::Print),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        let (sl, sp) = style_state_layer_pseudo(k);
+                        collect_style_entries(entries, sl, sp, keys);
+                    }
+                }
+            }
+            StyleEntry::If {
+                then_entries,
+                else_entries,
+                ..
+            } => {
+                collect_style_entries(then_entries, layer, pseudo, keys);
+                if let Some(es) = else_entries {
+                    collect_style_entries(es, layer, pseudo, keys);
                 }
             }
             StyleEntry::Case {
@@ -188,11 +212,8 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
                 collect_view_block_css(b, keys);
             }
         }
-        ast::StmtKind::Each { body, .. } | ast::StmtKind::Every { body, .. } => {
+        ast::StmtKind::Each { body, .. } => {
             collect_view_block_css(body, keys);
-        }
-        ast::StmtKind::PostfixIf { stmt: inner, .. } => {
-            collect_view_stmt_css(inner, keys);
         }
         ast::StmtKind::Expr(expr) => match &expr.kind {
             ExprKind::If {
@@ -204,6 +225,9 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
                 if let Some(eb) = else_block {
                     collect_view_block_css(eb, keys);
                 }
+            }
+            ExprKind::IfLet { body, .. } => {
+                collect_view_block_css(body, keys);
             }
             ExprKind::Case {
                 arms, else_block, ..
@@ -384,15 +408,20 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 && variant.name == "None"
             {
                 out.push(format!("{css_prop}:none"));
-            } else if let ExprKind::Tuple(items) = &value.kind
-                && items.len() == 3
+            } else if let ExprKind::NamedTuple(fields) = &value.kind
+                && fields.len() == 3
+                && let (Some((_, w)), Some((_, l)), Some((_, c))) = (
+                    fields.iter().find(|(k, _)| k.name == "width"),
+                    fields.iter().find(|(k, _)| k.name == "line"),
+                    fields.iter().find(|(k, _)| k.name == "color"),
+                )
                 && let (
                     ExprKind::Dim(d),
                     ExprKind::EnumVariant {
                         enum_name, variant, ..
                     },
                     Some(col),
-                ) = (&items[0].kind, &items[1].kind, resolve_color_css(&items[2]))
+                ) = (&w.kind, &l.kind, resolve_color_css(c))
                 && enum_name.name == "Line"
             {
                 out.push(format!(

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, AssignOp, AssignTarget, BinaryOp, CallArg, Expr, ExprKind, Pattern, PatternBinding,
-    PatternKind, QueryExpr, Stmt, StmtKind, UnaryOp,
+    PatternKind, Stmt, StmtKind, UnaryOp,
 };
 use crate::diag::{Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_variant_diag};
 use crate::source::Span;
@@ -571,7 +571,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.check_assign(target, ty.as_ref(), *op, value, stmt.span);
                 Ty::Unit
             }
-            StmtKind::Return(opt) => {
+            StmtKind::Return {
+                commit: _,
+                value: opt,
+            } => {
                 if matches!(
                     self.kind,
                     ContextKind::View | ContextKind::StaticRouteView | ContextKind::Policy
@@ -602,7 +605,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 }
                 Ty::Never
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Next => {
+            StmtKind::Break | StmtKind::Next => {
                 if !self.in_loop {
                     self.error("`break`/`next` outside loop", stmt.span, None);
                 }
@@ -677,14 +680,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.in_loop = prev;
                 Ty::Unit
             }
-            StmtKind::Spawn {
-                target,
-                args,
-                scope,
-            } => {
-                self.check_spawn(target, args, scope.as_ref(), stmt.span);
-                Ty::Unit
-            }
             StmtKind::Update { target, args } => {
                 self.check_update(target, args, stmt.span);
                 Ty::Unit
@@ -711,14 +706,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
             StmtKind::ClearTag { tag } => {
                 self.check_clear_tag(tag, stmt.span);
-                Ty::Unit
-            }
-            StmtKind::RunMutation {
-                name,
-                args,
-                empty_parens,
-            } => {
-                self.check_run_mutation(name, args, *empty_parens, stmt.span);
                 Ty::Unit
             }
             StmtKind::Navigate { target } => {
@@ -750,62 +737,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Unit
             }
-            StmtKind::Every { .. } => {
-                self.error(
-                    "`every` is only valid inside a `view`",
-                    stmt.span,
-                    Some("use `.each` over a list or `derive` outside views"),
-                );
-                Ty::Unit
-            }
-            StmtKind::PostfixIf {
-                stmt: inner, cond, ..
-            } => {
-                let cty = self.check_expr(cond, Some(&Ty::Bool));
-                if !cty.is_error() && cty != Ty::Bool {
-                    self.error(
-                        format!(
-                            "postfix condition has type `{}`, expected `Bool`",
-                            cty.display(self.tir)
-                        ),
-                        cond.span,
-                        None,
-                    );
-                }
-                if let Some(exp) = expected
-                    && *exp != Ty::Unit
-                    && !exp.is_error()
-                {
-                    self.error(
-                        "postfix `if`/`unless` statement always has type `Unit`",
-                        stmt.span,
-                        Some(
-                            "use `cond ? a : b` or `if cond then a else b end` to produce a value",
-                        ),
-                    );
-                }
-                if let StmtKind::Assign {
-                    target: AssignTarget::Local(ident),
-                    ty,
-                    value,
-                    ..
-                } = &inner.kind
-                    && (ty.is_some() || self.lookup_any(&ident.name).is_none())
-                {
-                    self.error(
-                        format!(
-                            "cannot declare new local variable `{}` with postfix `if`/`unless`",
-                            ident.name
-                        ),
-                        ident.span,
-                        Some("initialize the variable before conditionally reassigning it"),
-                    );
-                    let _ = self.check_expr(value, None);
-                    return Ty::Unit;
-                }
-                self.check_stmt(inner);
-                Ty::Unit
-            }
             StmtKind::Expr(e) => {
                 if self.try_check_entity_op_stmt(e) {
                     Ty::Unit
@@ -831,21 +762,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         &mut self,
         target: &AssignTarget,
         ann: Option<&ast::TypeExpr>,
-        op: AssignOp,
+        _op: AssignOp,
         value: &Expr,
         span: Span,
     ) {
         match target {
             AssignTarget::Local(ident) if ident.name == "_" => {
-                if op != AssignOp::Assign {
-                    self.error(
-                        "cannot use compound assignment on discard `_`",
-                        ident.span,
-                        Some("use `_ = <expr>` to discard a value"),
-                    );
-                    let _ = self.check_expr(value, None);
-                    return;
-                }
                 let expected = ann.map(|t| super::resolve_type(self.tir, t, self.errors));
                 let val_ty = self.check_expr(value, expected.as_ref());
                 if let Some(exp) = expected
@@ -867,10 +789,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             AssignTarget::Local(ident) => {
                 let existing = self
                     .lookup_any(&ident.name)
-                    .map(|(depth, b)| (depth, b.ty.clone(), b.read_only));
-                let current_depth = self.scopes.len() - 1;
+                    .map(|(_, b)| (b.ty.clone(), b.read_only));
 
-                if let Some((depth, existing_ty, read_only)) = existing {
+                if let Some((existing_ty, read_only)) = existing {
                     if ann.is_some() {
                         self.error(
                             format!("cannot shadow `{}`", ident.name),
@@ -887,15 +808,9 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         );
                         return;
                     }
-                    if depth < current_depth && op == AssignOp::Assign {
-                        // Reassigning an outer mutable local is allowed; mark mutated.
-                    }
                     let val_ty = self.check_expr(value, Some(&existing_ty));
                     let value_handle = self.is_handle(value);
-                    if op != AssignOp::Assign {
-                        self.check_compound_op(op, &existing_ty, &val_ty, span);
-                    } else if !val_ty.is_error() && !existing_ty.is_error() && val_ty != existing_ty
-                    {
+                    if !val_ty.is_error() && !existing_ty.is_error() && val_ty != existing_ty {
                         self.error(
                             format!(
                                 "cannot assign `{}` to `{}` of type `{}`",
@@ -913,18 +828,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         b.handle |= value_handle;
                     }
                 } else {
-                    if op != AssignOp::Assign {
-                        self.error(
-                            format!(
-                                "cannot use compound assignment on undeclared variable `{}`",
-                                ident.name
-                            ),
-                            ident.span,
-                            Some("initialize it first with `=`"),
-                        );
-                        let _ = self.check_expr(value, None);
-                        return;
-                    }
                     let expected = ann.map(|t| super::resolve_type(self.tir, t, self.errors));
                     let val_ty = self.check_expr(value, expected.as_ref());
                     let value_handle = self.is_handle(value);
@@ -995,9 +898,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     return;
                 };
                 let val_ty = self.check_expr(value, Some(&fty));
-                if op != AssignOp::Assign {
-                    self.check_compound_op(op, &fty, &val_ty, span);
-                } else if !val_ty.is_error() && !fty.is_error() && val_ty != fty {
+                if !val_ty.is_error() && !fty.is_error() && val_ty != fty {
                     self.error(
                         format!(
                             "cannot assign `{}` to `{}.{}` of type `{}`",
@@ -1011,23 +912,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     );
                 }
             }
-        }
-    }
-
-    fn check_compound_op(&mut self, _op: AssignOp, lhs: &Ty, rhs: &Ty, span: Span) {
-        if lhs.is_error() || rhs.is_error() {
-            return;
-        }
-        if !matches!(lhs, Ty::Int | Ty::Float) || lhs != rhs {
-            self.error(
-                format!(
-                    "compound arithmetic requires matching `Int` or `Float` operands, found `{}` and `{}`",
-                    lhs.display(self.tir),
-                    rhs.display(self.tir)
-                ),
-                span,
-                None,
-            );
         }
     }
 
@@ -2274,7 +2158,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         ret
     }
 
-    fn check_ensure(&mut self, target: &ast::Ident, args: &[CallArg], span: Span) -> Ty {
+    fn check_ensure(
+        &mut self,
+        target: &ast::Ident,
+        by: &[ast::Ident],
+        by_span: Span,
+        args: &[CallArg],
+        span: Span,
+    ) -> Ty {
         if !self.kind.allows_ensure_and_named_id() {
             self.error(
                 "`ensure` is only allowed inside `seed`, `bootstrap seed`, or migration `backfill`",
@@ -2324,41 +2215,38 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 return Ty::Error;
             };
 
-        // First named argument MUST be `by: id` or `by: <unique_index>` (consumed before column checks).
-        let Some(first_arg) = args.first() else {
+        if by.is_empty() {
             self.error(
                 format!(
-                    "`ensure {}` requires `by: id` or `by: <unique_index>` as its first argument",
+                    "`ensure {}` requires `by: id` or `by: <unique_index>`",
                     target.name
                 ),
-                span,
+                by_span,
                 None,
             );
             return self.tir.table_ty(table_ref);
-        };
-        let by_ident = match (&first_arg.name, &first_arg.value.kind) {
-            (Some(k), ExprKind::Var(v)) if k.name == "by" => {
-                Some((v.as_str(), first_arg.value.span))
-            }
-            _ => None,
-        };
-        let Some((by_name, by_span)) = by_ident else {
-            self.error(
-                format!(
-                    "`ensure {}` requires `by: id` or `by: <unique_index>` as its first argument",
-                    target.name
-                ),
-                first_arg.span,
-                Some("pass `by: id` or `by: <unique_index_name>` first"),
-            );
-            return self.tir.table_ty(table_ref);
-        };
+        }
+        let by_name = by
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
 
-        let lookup = if by_name == "id" {
+        let lookup = if by.len() == 1 && by[0].name == "id" {
             Some(EnsureLookup::Id)
         } else {
-            match indexes.iter().find(|idx| idx.name == by_name) {
-                Some(idx) if idx.unique => {
+            let matched = indexes.iter().find(|idx| {
+                idx.unique
+                    && ((by.len() == 1 && idx.name == by[0].name)
+                        || (idx.columns.len() == by.len()
+                            && idx
+                                .columns
+                                .iter()
+                                .zip(by.iter())
+                                .all(|(c, b)| c == &b.name)))
+            });
+            match matched {
+                Some(idx) => {
                     let mut key_cols = Vec::new();
                     let mut has_scope = false;
                     if let Some(sc_idx) = expected_scope
@@ -2427,7 +2315,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
         };
 
-        let field_args = &args[1..];
+        let field_args = args;
         let mut provided = HashSet::new();
         let expected_id_ty = Ty::Id(table_ref);
         let mut provided_scope = false;
@@ -2828,7 +2716,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let ty = self.check_expr_kind(expr, expected);
         self.tir.expr_types.insert(expr.span, ty.clone());
         let propagated_handle = match &expr.kind {
-            ExprKind::List(xs) | ExprKind::Tuple(xs) => xs.iter().any(|x| self.is_handle(x)),
+            ExprKind::List(xs) => xs.iter().any(|x| self.is_handle(x)),
             ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| self.is_handle(x)),
             ExprKind::EnumVariant { args, .. } => args.iter().any(|a| self.is_handle(&a.value)),
             ExprKind::Call { callee, args, .. } => {
@@ -2928,14 +2816,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                 }
                 Ty::List(Box::new(first_ty))
-            }
-            ExprKind::Tuple(_) => {
-                self.error(
-                    "positional tuples are only valid for `border`/`outline` style properties",
-                    expr.span,
-                    Some("use a named tuple `(a: ..., b: ...)` for values"),
-                );
-                Ty::Error
             }
             ExprKind::NamedTuple(fields) => {
                 if fields.len() < 2 {
@@ -3285,12 +3165,28 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 args,
                 empty_parens,
             } => self.check_call_action(name, args, *empty_parens, expr.span),
-            ExprKind::Ensure { target, args } => self.check_ensure(target, args, expr.span),
-            ExprKind::Apply {
+            ExprKind::Ensure {
+                target,
+                by,
+                by_span,
+                args,
+            } => self.check_ensure(target, by, *by_span, args, expr.span),
+            ExprKind::Run {
                 name,
                 args,
                 empty_parens,
-            } => self.check_apply(name, args, *empty_parens, expr.span),
+            } => {
+                if self.kind.is_seed() {
+                    self.check_apply(name, args, *empty_parens, expr.span)
+                } else {
+                    self.check_run_mutation(name, args, *empty_parens, expr.span);
+                    Ty::Unit
+                }
+            }
+            ExprKind::Spawn { target, args } => {
+                self.check_spawn(target, args, None, expr.span);
+                Ty::Unit
+            }
             ExprKind::Index { target, index } => {
                 let t_ty = self.check_expr(target, None);
                 let i_ty = self.check_expr(index, Some(&Ty::Int));
@@ -3317,37 +3213,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                 }
             }
-            ExprKind::Get { bang, entity, id } => self.check_get(*bang, entity, id, expr.span),
-            ExprKind::Exists(q) => {
-                if !matches!(
-                    self.kind,
-                    ContextKind::Policy
-                        | ContextKind::Predicate
-                        | ContextKind::DeriveRelational
-                        | ContextKind::Query
-                ) {
-                    self.error(
-                        "`exists(...)` is only valid in `policy`, `predicate`, and query `where` clauses",
-                        expr.span,
-                        None,
-                    );
-                }
-                let _ = self.check_query(q);
-                Ty::Bool
-            }
-            ExprKind::Query(q) => self.check_query(q),
             ExprKind::If {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => self.check_if(cond, then_block, else_block.as_ref(), expr.span, expected),
+            ExprKind::IfLet { .. } => Ty::Error,
             ExprKind::Case {
                 subject,
                 arms,
                 else_block,
             } => self.check_case(subject, arms, else_block.as_ref(), expr.span, expected),
-            ExprKind::HandlerBlock { .. } | ExprKind::HandlerStmt(_) => {
+            ExprKind::HandlerBlock { .. } => {
                 self.error(
                     "event handler is only valid on view `on_*` props",
                     expr.span,
@@ -7286,10 +7163,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         }
     }
 
-    fn check_query(&mut self, _q: &QueryExpr) -> Ty {
-        Ty::Error
-    }
-
     fn check_if(
         &mut self,
         cond: &Expr,
@@ -8008,12 +7881,6 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.check_block(body, None);
                 self.pop_scope();
             }
-            ExprKind::HandlerStmt(stmt) => {
-                if event_name == "on_input" {
-                    self.error("`on_input` requires `do |value| ... end`", expr.span, None);
-                }
-                self.check_stmt(stmt);
-            }
             _ => {
                 if event_name == "on_input" {
                     self.error("`on_input` requires `do |value| ... end`", expr.span, None);
@@ -8135,6 +8002,7 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
 
 pub(crate) fn is_entity_mutation_expr(expr: &Expr, tir: &TirProgram) -> bool {
     match &expr.kind {
+        ExprKind::Spawn { .. } | ExprKind::Run { .. } => true,
         ExprKind::MethodCall { target, method, .. } => match method.name.as_str() {
             "update" | "add" | "remove" | "despawn" => true,
             "clear" => matches!(

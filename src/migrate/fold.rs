@@ -2034,7 +2034,7 @@ pub fn fold_migrations(
                     tbl.indexes.push(idx);
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(create_sql)]));
                 }
-                MigrationStepKind::DropIndex { table, name } => {
+                MigrationStepKind::DropIndex { table, name, .. } => {
                     let Some(tbl) = state.tables.get_mut(&table.name) else {
                         errors.push(Diagnostic::new(
                             format!("unknown table `{}` in `drop_index`", table.name),
@@ -3139,7 +3139,6 @@ fn lower_sql_expr(
         }
         ExprKind::If {
             cond,
-            negate,
             then_block,
             else_block,
         } => {
@@ -3158,7 +3157,7 @@ fn lower_sql_expr(
             if ct != ColTy::Bool {
                 return cannot_lower(errors, cond.span);
             }
-            let cond_sql = if *negate { format!("(NOT ({cs}))") } else { cs };
+            let cond_sql = cs;
             let Some(then_e) = single_block_expr(then_block) else {
                 return cannot_lower(errors, then_block.span);
             };
@@ -3504,7 +3503,7 @@ fn partition_schema_independent(app_tir: &TirProgram) -> SchemaIndepPartition {
                     }
                 }
             }
-            ast::ItemKind::Def(d) if !d.client => {
+            ast::ItemKind::Def(d) if d.tier != ast::DefTier::Client => {
                 if let Some(&idx) = app_tir.def_by_name.get(&d.name.name) {
                     let info = &app_tir.defs[idx];
                     let sig_dep = info
@@ -3529,7 +3528,7 @@ fn partition_schema_independent(app_tir: &TirProgram) -> SchemaIndepPartition {
         changed = false;
         for item in &app_tir.ast.items {
             if let ast::ItemKind::Def(d) = &item.kind
-                && !d.client
+                && d.tier != ast::DefTier::Client
                 && indep_defs.contains(&d.name.name)
                 && block_refs_any_name(&d.body, &schema_dep_names)
             {
@@ -3597,7 +3596,7 @@ fn block_refs_schema(block: &ast::Block, schema_types: &HashSet<String>) -> bool
 fn stmt_refs_schema(stmt: &ast::Stmt, schema_types: &HashSet<String>) -> bool {
     match &stmt.kind {
         ast::StmtKind::Assign { value, .. } => expr_refs_schema(value, schema_types),
-        ast::StmtKind::Return(Some(e)) | ast::StmtKind::Expr(e) => {
+        ast::StmtKind::Return { value: Some(e), .. } | ast::StmtKind::Expr(e) => {
             expr_refs_schema(e, schema_types)
         }
         ast::StmtKind::While { cond, body } => {
@@ -3606,11 +3605,7 @@ fn stmt_refs_schema(stmt: &ast::Stmt, schema_types: &HashSet<String>) -> bool {
         ast::StmtKind::Each {
             collection, body, ..
         } => expr_refs_schema(collection, schema_types) || block_refs_schema(body, schema_types),
-        ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-            expr_refs_schema(cond, schema_types) || stmt_refs_schema(stmt, schema_types)
-        }
-        ast::StmtKind::Spawn { .. }
-        | ast::StmtKind::Update { .. }
+        ast::StmtKind::Update { .. }
         | ast::StmtKind::Despawn { .. }
         | ast::StmtKind::SetComponent { .. }
         | ast::StmtKind::Remove { .. }
@@ -3669,9 +3664,7 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
         ExprKind::Index { target, index } => {
             expr_refs_schema(target, schema_types) || expr_refs_schema(index, schema_types)
         }
-        ExprKind::List(xs) | ExprKind::Tuple(xs) => {
-            xs.iter().any(|x| expr_refs_schema(x, schema_types))
-        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_refs_schema(x, schema_types)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_schema(x, schema_types)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
             StrPart::Expr(e, _) => expr_refs_schema(e, schema_types),
@@ -3681,13 +3674,15 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
             cond,
             then_block,
             else_block,
-            ..
         } => {
             expr_refs_schema(cond, schema_types)
                 || block_refs_schema(then_block, schema_types)
                 || else_block
                     .as_ref()
                     .is_some_and(|eb| block_refs_schema(eb, schema_types))
+        }
+        ExprKind::IfLet { value, body, .. } => {
+            expr_refs_schema(value, schema_types) || block_refs_schema(body, schema_types)
         }
         ExprKind::Case {
             subject,
@@ -3702,7 +3697,10 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
                     .as_ref()
                     .is_some_and(|eb| block_refs_schema(eb, schema_types))
         }
-        ExprKind::Get { .. } | ExprKind::Ensure { .. } => true,
+        ExprKind::Run { args, .. } => args
+            .iter()
+            .any(|a| expr_refs_schema(&a.value, schema_types)),
+        ExprKind::Spawn { .. } | ExprKind::Ensure { .. } => true,
         _ => false,
     }
 }
@@ -3714,16 +3712,15 @@ fn block_refs_any_name(block: &ast::Block, names: &HashSet<String>) -> bool {
 fn stmt_refs_any_name(stmt: &ast::Stmt, names: &HashSet<String>) -> bool {
     match &stmt.kind {
         ast::StmtKind::Assign { value, .. } => expr_refs_any_name(value, names),
-        ast::StmtKind::Return(Some(e)) | ast::StmtKind::Expr(e) => expr_refs_any_name(e, names),
+        ast::StmtKind::Return { value: Some(e), .. } | ast::StmtKind::Expr(e) => {
+            expr_refs_any_name(e, names)
+        }
         ast::StmtKind::While { cond, body } => {
             expr_refs_any_name(cond, names) || block_refs_any_name(body, names)
         }
         ast::StmtKind::Each {
             collection, body, ..
         } => expr_refs_any_name(collection, names) || block_refs_any_name(body, names),
-        ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-            expr_refs_any_name(cond, names) || stmt_refs_any_name(stmt, names)
-        }
         _ => false,
     }
 }
@@ -3754,7 +3751,10 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
             expr_refs_any_name(callee, names)
                 || args.iter().any(|a| expr_refs_any_name(&a.value, names))
         }
-        ExprKind::List(xs) | ExprKind::Tuple(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
+        ExprKind::Run { args, .. } | ExprKind::Spawn { args, .. } => {
+            args.iter().any(|a| expr_refs_any_name(&a.value, names))
+        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_any_name(x, names)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
             StrPart::Expr(e, _) => expr_refs_any_name(e, names),
@@ -3764,13 +3764,15 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
             cond,
             then_block,
             else_block,
-            ..
         } => {
             expr_refs_any_name(cond, names)
                 || block_refs_any_name(then_block, names)
                 || else_block
                     .as_ref()
                     .is_some_and(|eb| block_refs_any_name(eb, names))
+        }
+        ExprKind::IfLet { value, body, .. } => {
+            expr_refs_any_name(value, names) || block_refs_any_name(body, names)
         }
         ExprKind::Case {
             subject,

@@ -231,7 +231,7 @@ impl<'a> JsEmitter<'a> {
             .items
             .iter()
             .filter_map(|item| match &item.kind {
-                ast::ItemKind::Def(d) if !d.client => Some(d),
+                ast::ItemKind::Def(d) if d.tier != ast::DefTier::Client => Some(d),
                 _ => None,
             })
             .collect();
@@ -328,7 +328,7 @@ impl<'a> JsEmitter<'a> {
             .items
             .iter()
             .filter_map(|item| match &item.kind {
-                ast::ItemKind::Def(d) if d.client => Some(d),
+                ast::ItemKind::Def(d) if d.tier == ast::DefTier::Client => Some(d),
                 _ => None,
             })
             .collect();
@@ -377,8 +377,9 @@ impl<'a> JsEmitter<'a> {
     pub(super) fn emit_def(&mut self, d: &ast::DefDecl, host: bool) -> String {
         let idx = self.tir.def_by_name[&d.name.name];
         let f = self.nir.def_fns[&idx];
+        let is_client = d.tier == ast::DefTier::Client;
         let mut params = Vec::new();
-        if d.client {
+        if is_client {
             params.push("__ctx".to_string());
         }
         if host {
@@ -388,7 +389,7 @@ impl<'a> JsEmitter<'a> {
         for p in &func.params {
             params.push(js_var(&func.locals[*p].name));
         }
-        let ctx = if d.client {
+        let ctx = if is_client {
             FxCtx::Client
         } else if host {
             FxCtx::Host
@@ -396,8 +397,8 @@ impl<'a> JsEmitter<'a> {
             FxCtx::Store
         };
         let body = self.nir_body(f, ctx, 2);
-        let async_kw = if d.client { "async " } else { "" };
-        let store_bind = if d.client {
+        let async_kw = if is_client { "async " } else { "" };
+        let store_bind = if is_client {
             "  const __store = __ctx.store;\n"
         } else {
             ""
@@ -2767,16 +2768,12 @@ impl<'a> JsEmitter<'a> {
             self.pop_vars();
 
             let mut param_descs = Vec::new();
-            for (p_ast, (pname, pty, has_def)) in s.params.iter().zip(info.params.iter()) {
+            for (pname, pty, has_def) in &info.params {
                 let pspec = self.emit_ty_spec(pty);
-                let def_fn = if let Some(def_e) = &p_ast.default {
-                    format!("() => ({})", self.emit_expr(def_e))
-                } else {
-                    "null".to_string()
-                };
+                let def_fn = "null";
                 param_descs.push(format!(
-                        "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
-                    ));
+                    "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
+                ));
             }
             let ret_spec = self.emit_ty_spec(&info.ret);
             seed_entries.push(format!(

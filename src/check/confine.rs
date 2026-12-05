@@ -341,22 +341,18 @@ impl<'t> Flow<'t> {
 
     fn stmt(&mut self, s: &Stmt) -> Label {
         match &s.kind {
-            StmtKind::Assign {
-                target, op, value, ..
-            } => {
+            StmtKind::Assign { target, value, .. } => {
                 let mut v = self.expr(value);
                 v.join(&self.pc_eff().implicit());
                 if let ast::AssignTarget::Local(id) = target {
-                    if *op != ast::AssignOp::Assign
-                        && let Some(old) = self.lookup(&id.name)
-                    {
-                        v.join(&old.clone());
-                    }
                     self.assign(&id.name, v);
                 }
                 Label::default()
             }
-            StmtKind::Return(opt) => {
+            StmtKind::Return {
+                commit: _,
+                value: opt,
+            } => {
                 let mut v = match opt {
                     Some(e) => self.expr(e),
                     None => Label::default(),
@@ -373,7 +369,7 @@ impl<'t> Flow<'t> {
                 }
                 Label::default()
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Next => {
+            StmtKind::Break | StmtKind::Next => {
                 let pc = self.pc_eff();
                 if !pc.is_empty()
                     && let Some(t) = self.loop_taints.last_mut()
@@ -398,77 +394,6 @@ impl<'t> Flow<'t> {
                 ..
             } => {
                 self.each(collection, &[binding.name.as_str()], body);
-                Label::default()
-            }
-            StmtKind::Every {
-                entity,
-                components,
-                scope,
-                with_filters,
-                without_filters,
-                bindings,
-                body,
-                ..
-            } => {
-                let mut rows = Label::default();
-                for name in std::iter::once(entity)
-                    .chain(components)
-                    .chain(with_filters)
-                    .chain(without_filters)
-                {
-                    if let Some(t) = self.table_by_name(&name.name)
-                        && self.tir.table_visibility(t) == Visibility::ServerOnly
-                    {
-                        rows.join(&Label::source(SecretSource::Table(t), s.span, false));
-                    }
-                }
-                if let Some(sc) = scope {
-                    let l = self.expr(sc);
-                    rows.join(&l);
-                }
-                let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
-                self.run_loop(
-                    |_| rows.clone(),
-                    |f, c| {
-                        f.env.push(HashMap::new());
-                        for n in &names {
-                            f.bind(n, c.clone());
-                        }
-                        f.block(body);
-                        f.env.pop();
-                    },
-                );
-                Label::default()
-            }
-            StmtKind::PostfixIf { stmt, cond, .. } => {
-                let c = self.expr(cond);
-                let (_, env) = self.branch(&c, |f| f.stmt(stmt));
-                join_env(&mut self.env, &env);
-                Label::default()
-            }
-            StmtKind::Spawn {
-                target,
-                args,
-                scope,
-            } => {
-                let t = self.table_by_name(&target.name);
-                let mut values = Label::default();
-                for a in args {
-                    let l = self.expr(&a.value);
-                    if let (Some(t), Some(n)) = (t, &a.name)
-                        && self.is_server_column(t, &n.name)
-                    {
-                        continue;
-                    }
-                    values.join(&l);
-                }
-                if let Some(sc) = scope {
-                    let l = self.expr(sc);
-                    values.join(&l);
-                }
-                if let Some(t) = t {
-                    self.write_sink(s.span, t, values, true);
-                }
                 Label::default()
             }
             StmtKind::Update { target, args } => {
@@ -498,7 +423,7 @@ impl<'t> Flow<'t> {
                 Label::default()
             }
             StmtKind::ClearTag { .. } | StmtKind::Navigate { .. } => Label::default(),
-            StmtKind::RunMutation { args, .. } | StmtKind::Element { args, .. } => {
+            StmtKind::Element { args, .. } => {
                 for a in args {
                     self.expr(&a.value);
                 }
@@ -616,7 +541,7 @@ impl<'t> Flow<'t> {
                 }
                 l
             }
-            ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            ExprKind::List(xs) => {
                 let mut l = Label::default();
                 for x in xs {
                     let v = self.expr(x);
@@ -715,8 +640,25 @@ impl<'t> Flow<'t> {
             }
             ExprKind::EnumVariant { args, .. }
             | ExprKind::CallAction { args, .. }
-            | ExprKind::Ensure { args, .. }
-            | ExprKind::Apply { args, .. } => self.args(args),
+            | ExprKind::Run { args, .. }
+            | ExprKind::Ensure { args, .. } => self.args(args),
+            ExprKind::Spawn { target, args } => {
+                let t = self.table_by_name(&target.name);
+                let mut values = Label::default();
+                for a in args {
+                    let l = self.expr(&a.value);
+                    if let (Some(t), Some(n)) = (t, &a.name)
+                        && self.is_server_column(t, &n.name)
+                    {
+                        continue;
+                    }
+                    values.join(&l);
+                }
+                if let Some(t) = t {
+                    self.write_sink(e.span, t, values, true);
+                }
+                Label::default()
+            }
             ExprKind::Ternary {
                 cond,
                 then_expr,
@@ -755,30 +697,10 @@ impl<'t> Flow<'t> {
                 let t = self.expr(target);
                 t.joined(&self.expr(index))
             }
-            ExprKind::Get { bang, entity, id } => {
-                let mut l = self.expr(id);
-                if let Some(t) = self.table_by_name(&entity.name)
-                    && !*bang
-                    && self.tir.table_visibility(t) == Visibility::ServerOnly
-                {
-                    l.join(&Label::source(SecretSource::Table(t), e.span, false));
-                }
-                l
-            }
-            ExprKind::Exists(q) | ExprKind::Query(q) => {
-                let mut l = Label::default();
-                if let Some(t) = self.table_by_name(&q.source.target.name)
-                    && self.tir.table_visibility(t) == Visibility::ServerOnly
-                {
-                    l.join(&Label::source(SecretSource::Table(t), e.span, false));
-                }
-                l
-            }
             ExprKind::If {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
                 let c = self.expr(cond);
                 let (vt, et) = self.branch(&c, |f| f.block(then_block));
@@ -789,6 +711,24 @@ impl<'t> Flow<'t> {
                 join_env(&mut self.env, &et);
                 join_env(&mut self.env, &ee);
                 c.implicit().joined(&vt).joined(&ve)
+            }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
+                let v = self.expr(value);
+                let (vt, et) = self.branch(&v, |f| {
+                    f.env.push(HashMap::new());
+                    for n in pattern_names(pattern) {
+                        f.bind(&n, v.clone());
+                    }
+                    let out = f.block(body);
+                    f.env.pop();
+                    out
+                });
+                join_env(&mut self.env, &et);
+                v.implicit().joined(&vt)
             }
             ExprKind::Case {
                 subject,
@@ -823,7 +763,7 @@ impl<'t> Flow<'t> {
                 }
                 value
             }
-            ExprKind::HandlerBlock { .. } | ExprKind::HandlerStmt(_) => Label::default(),
+            ExprKind::HandlerBlock { .. } => Label::default(),
         }
     }
 
@@ -1587,13 +1527,9 @@ impl PolicyReader<'_> {
 
     fn stmt(&mut self, s: &Stmt, out: &mut PolicyReads) {
         match &s.kind {
-            StmtKind::Expr(e) | StmtKind::Assign { value: e, .. } | StmtKind::Return(Some(e)) => {
-                self.expr(e, out)
-            }
-            StmtKind::PostfixIf { stmt, cond, .. } => {
-                self.expr(cond, out);
-                self.stmt(stmt, out);
-            }
+            StmtKind::Expr(e)
+            | StmtKind::Assign { value: e, .. }
+            | StmtKind::Return { value: Some(e), .. } => self.expr(e, out),
             StmtKind::While { cond, body } => {
                 self.expr(cond, out);
                 self.block(body, out);
@@ -1602,31 +1538,6 @@ impl PolicyReader<'_> {
                 collection, body, ..
             } => {
                 self.expr(collection, out);
-                self.block(body, out);
-            }
-            StmtKind::Every {
-                entity,
-                components,
-                scope,
-                with_filters,
-                without_filters,
-                body,
-                ..
-            } => {
-                for name in std::iter::once(entity)
-                    .chain(components)
-                    .chain(with_filters)
-                    .chain(without_filters)
-                {
-                    if let Some(&i) = self.tir.entity_by_name.get(&name.name) {
-                        self.table(TableRef::Entity(i), out);
-                    } else if let Some(&i) = self.tir.component_by_name.get(&name.name) {
-                        self.table(TableRef::Component(i), out);
-                    }
-                }
-                if let Some(sc) = scope {
-                    self.expr(sc, out);
-                }
                 self.block(body, out);
             }
             _ => {}
@@ -1761,12 +1672,6 @@ impl PolicyReader<'_> {
                 }
                 self.expr(body, out);
             }
-            ExprKind::Get { entity, id, .. } => {
-                if let Some(&i) = tir.entity_by_name.get(&entity.name) {
-                    self.table(TableRef::Entity(i), out);
-                }
-                self.expr(id, out);
-            }
             ExprKind::Unary { expr, .. } => self.expr(expr, out),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index {
@@ -1785,7 +1690,7 @@ impl PolicyReader<'_> {
                 self.expr(then_expr, out);
                 self.expr(else_expr, out);
             }
-            ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            ExprKind::List(xs) => {
                 for x in xs {
                     self.expr(x, out);
                 }
@@ -1811,13 +1716,16 @@ impl PolicyReader<'_> {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
                 self.expr(cond, out);
                 self.block(then_block, out);
                 if let Some(b) = else_block {
                     self.block(b, out);
                 }
+            }
+            ExprKind::IfLet { value, body, .. } => {
+                self.expr(value, out);
+                self.block(body, out);
             }
             ExprKind::Case {
                 subject,

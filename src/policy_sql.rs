@@ -634,7 +634,7 @@ impl<'a> Translator<'a> {
                     && self.residual_ok(then_expr, env, cols)
                     && self.residual_ok(else_expr, env, cols)
             }
-            K::List(xs) | K::Tuple(xs) => xs.iter().all(|x| self.residual_ok(x, env, cols)),
+            K::List(xs) => xs.iter().all(|x| self.residual_ok(x, env, cols)),
             K::NamedTuple(xs) => xs.iter().all(|(_, x)| self.residual_ok(x, env, cols)),
             K::Index { target, index } => {
                 self.residual_ok(target, env, cols) && self.residual_ok(index, env, cols)

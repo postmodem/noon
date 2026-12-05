@@ -45,11 +45,13 @@ pub fn lower_views(
                 ));
             }
             ast::ItemKind::Route(r) => {
-                let v_idx = tir.view_by_name[&r.view.name];
-                let r_idx = tir.route_by_view[&v_idx];
-                not_found
-                    .entry(r_idx)
-                    .or_insert_with(|| lower_template(tir, vir, prog, "", &[], &r.not_found));
+                if let Some(nf) = &r.not_found {
+                    let v_idx = tir.view_by_name[&r.view.name];
+                    let r_idx = tir.route_by_view[&v_idx];
+                    not_found
+                        .entry(r_idx)
+                        .or_insert_with(|| lower_template(tir, vir, prog, "", &[], nf));
+                }
             }
             _ => {}
         }
@@ -256,130 +258,6 @@ impl ViewLower<'_> {
                     }),
                 });
             }
-            StmtKind::Every {
-                entity,
-                components,
-                scope,
-                with_filters,
-                without_filters,
-                order,
-                bindings,
-                body,
-            } => {
-                let e_idx = self.tir.entity_by_name[&entity.name];
-                let comps: Vec<usize> = components
-                    .iter()
-                    .map(|c| self.tir.component_by_name[&c.name])
-                    .collect();
-                let scope_fn = scope.as_ref().map(|e| self.frag(e));
-                let filter = |id: &ast::Ident| -> Option<TableRef> {
-                    if let Some(&t) = self.tir.tag_by_name.get(&id.name) {
-                        Some(TableRef::Tag(t))
-                    } else {
-                        self.tir
-                            .component_by_name
-                            .get(&id.name)
-                            .map(|&c| TableRef::Component(c))
-                    }
-                };
-                let with: Vec<TableRef> = with_filters.iter().filter_map(filter).collect();
-                let without: Vec<TableRef> = without_filters.iter().filter_map(filter).collect();
-                let order = order.as_ref().map(|k| {
-                    self.push();
-                    self.bind(&k.param.name, Ty::Entity(e_idx), false);
-                    let f = self.frag(&k.expr);
-                    self.pop();
-                    (k.param.name.clone(), f)
-                });
-                self.push();
-                let mut names = Vec::new();
-                for (i, b) in bindings.iter().enumerate() {
-                    if b.name == "_" {
-                        names.push(None);
-                        continue;
-                    }
-                    let ty = if i == 0 {
-                        Ty::Entity(e_idx)
-                    } else if let Some(&c) = comps.get(i - 1) {
-                        Ty::Component(c)
-                    } else {
-                        names.push(None);
-                        continue;
-                    };
-                    self.bind(&b.name, ty, false);
-                    names.push(Some(b.name.clone()));
-                }
-                let body = self.block(&body.stmts);
-                self.pop();
-                let mut fns: Vec<&Function> = Vec::new();
-                if let Some(f) = &scope_fn {
-                    fns.push(f);
-                }
-                if let Some((_, f)) = &order {
-                    fns.push(f);
-                }
-                let slot = self.slot(SlotKind::List, &fns);
-                let dep = &mut self.slots[slot].deps;
-                let mut extra = vec![DepSource::Table(TableRef::Entity(e_idx))];
-                for t in with.iter().chain(&without).chain(
-                    comps
-                        .iter()
-                        .map(|c| TableRef::Component(*c))
-                        .collect::<Vec<_>>()
-                        .iter(),
-                ) {
-                    extra.push(match t {
-                        TableRef::Tag(i)
-                            if self.tir.tags[*i].tier == crate::ast::TagTier::Client =>
-                        {
-                            DepSource::ClientTag(*i)
-                        }
-                        other => DepSource::Table(*other),
-                    });
-                }
-                for src in extra {
-                    if !dep.iter().any(|d| d.source == src) {
-                        dep.push(Dep {
-                            source: src,
-                            cols: Vec::new(),
-                            whole: true,
-                        });
-                    }
-                }
-                dep.sort_by(|a, b| a.source.cmp(&b.source));
-                out.push(TNode::List {
-                    slot,
-                    list: Box::new(TList::Every {
-                        entity: e_idx,
-                        components: comps,
-                        scope: scope_fn,
-                        with,
-                        without,
-                        order,
-                        bindings: names,
-                        body,
-                    }),
-                });
-            }
-            StmtKind::PostfixIf {
-                stmt: inner,
-                cond,
-                negate,
-            } => {
-                let cond = self.frag(cond);
-                let then_nodes = self.scoped_block(std::slice::from_ref(inner.as_ref()));
-                let slot = self.slot(SlotKind::Region, &[&cond]);
-                out.push(TNode::Region {
-                    slot,
-                    region: Region::If {
-                        cond,
-                        negate: *negate,
-                        then_nodes,
-                        else_nodes: Vec::new(),
-                    },
-                    marker: true,
-                });
-            }
             StmtKind::Expr(e) => self.expr_stmt(e, out),
             _ => {}
         }
@@ -389,7 +267,6 @@ impl ViewLower<'_> {
         match &e.kind {
             AK::If {
                 cond,
-                negate,
                 then_block,
                 else_block,
             } => {
@@ -404,7 +281,7 @@ impl ViewLower<'_> {
                     slot,
                     region: Region::If {
                         cond,
-                        negate: *negate,
+                        negate: false,
                         then_nodes,
                         else_nodes,
                     },

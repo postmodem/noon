@@ -872,9 +872,19 @@ fn check_style_entries(
             StyleEntry::Prop(prop) => {
                 check_style_prop(tir, params, prop, errors);
             }
-            StyleEntry::State { props, .. } => {
-                for prop in props {
-                    check_style_prop(tir, params, prop, errors);
+            StyleEntry::Overlay { entries, .. } => {
+                check_style_entries(tir, params, entries, errors);
+            }
+            StyleEntry::If {
+                cond,
+                then_entries,
+                else_entries,
+                ..
+            } => {
+                check_style_bool_cond(params, cond, errors);
+                check_style_entries(tir, params, then_entries, errors);
+                if let Some(es) = else_entries {
+                    check_style_entries(tir, params, es, errors);
                 }
             }
             StyleEntry::Case {
@@ -1084,7 +1094,6 @@ pub fn check_style_prop(
         cond,
         then_block,
         else_block,
-        ..
     } = &prop.value.kind
     {
         check_style_bool_cond(params, cond, errors);
@@ -1700,16 +1709,21 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
         );
         return;
     }
-    if let ExprKind::Tuple(items) = &value.kind
-        && items.len() == 3
+    if let ExprKind::NamedTuple(fields) = &value.kind
+        && fields.len() == 3
+        && let (Some((_, width)), Some((_, line)), Some((_, color))) = (
+            fields.iter().find(|(k, _)| k.name == "width"),
+            fields.iter().find(|(k, _)| k.name == "line"),
+            fields.iter().find(|(k, _)| k.name == "color"),
+        )
     {
-        if !matches!(items[0].kind, ExprKind::Dim(_)) {
+        if !matches!(width.kind, ExprKind::Dim(_)) {
             errors.push(
-                Diagnostic::new(format!("invalid `{name}` width"), items[0].span)
-                    .label("first element must be a dimension such as `1px`"),
+                Diagnostic::new(format!("invalid `{name}` width"), width.span)
+                    .label("`width` must be a dimension such as `1px`"),
             );
         }
-        match &items[1].kind {
+        match &line.kind {
             ExprKind::EnumVariant {
                 enum_name,
                 variant,
@@ -1726,7 +1740,7 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
                 } else if !args.is_empty() {
                     errors.push(Diagnostic::new(
                         format!("`Line::{}` takes no arguments", variant.name),
-                        items[1].span,
+                        line.span,
                     ));
                 }
             }
@@ -1737,18 +1751,18 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
                     _ => "Line::Dotted",
                 };
                 errors.push(
-                    Diagnostic::new(format!("bare `{s}` is not supported"), items[1].span)
+                    Diagnostic::new(format!("bare `{s}` is not supported"), line.span)
                         .label(format!("use `{v}` instead")),
                 );
             }
             _ => {
                 errors.push(
-                    Diagnostic::new(format!("invalid `{name}` line style"), items[1].span)
+                    Diagnostic::new(format!("invalid `{name}` line style"), line.span)
                         .label("use `Line::Solid`, `Line::Dashed`, or `Line::Dotted`"),
                 );
             }
         }
-        let _ = eval_color_expr(tir, &items[2], true, true, errors);
+        let _ = eval_color_expr(tir, color, true, true, errors);
         return;
     }
     errors.push(

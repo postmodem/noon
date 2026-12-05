@@ -884,7 +884,7 @@ pub fn build_harness(
         let idx = tir.def_by_name[&d.name.name];
         code.push_str(&js.emit_def(d, false));
         code.push('\n');
-        if !d.client {
+        if d.tier == ast::DefTier::Shared {
             code.push_str(&js.emit_def(d, true));
             code.push('\n');
         }

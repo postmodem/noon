@@ -117,6 +117,7 @@ pub enum MigrationStepKind {
     DropIndex {
         table: Ident,
         name: Ident,
+        columns: Vec<Ident>,
     },
     SetAuth(Ident),
     DropAuth,
@@ -446,7 +447,7 @@ pub fn load_and_verify_migrations(
                             ),
                             decl.name_span,
                         )
-                        .label(format!("expected `name: {:?}`", entry.name)),
+                        .label(format!("expected `migration {} {:?}`", entry.version, entry.name)),
                     );
                 }
                 decls.push((entry, decl));

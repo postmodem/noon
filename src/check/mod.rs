@@ -287,7 +287,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                     let idx = tir.defs.len();
                     tir.defs.push(DefInfo {
                         name: d.name.name.clone(),
-                        client: d.client,
+                        client: d.tier == ast::DefTier::Client,
                         params: Vec::new(),
                         ret: Ty::Unit,
                         read_tables: HashSet::new(),
@@ -595,12 +595,14 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
                 if let Some(&idx) = tir.predicate_by_name.get(&p.name.name) {
                     let params = resolve_params(tir, &p.params, errors);
-                    let ret = resolve_type(tir, &p.ret, errors);
-                    if !ret.is_error() && ret != Ty::Bool {
-                        errors.push(
-                            Diagnostic::new("predicate must return `Bool`", p.ret.span)
-                                .label("change return type to `-> Bool`"),
-                        );
+                    if let Some(ret_ty) = &p.ret {
+                        let ret = resolve_type(tir, ret_ty, errors);
+                        if !ret.is_error() && ret != Ty::Bool {
+                            errors.push(
+                                Diagnostic::new("predicate must return `Bool`", ret_ty.span)
+                                    .label("change return type to `-> Bool`"),
+                            );
+                        }
                     }
                     tir.predicates[idx].params = params;
                 }
@@ -645,7 +647,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
             }
             ast::ItemKind::Def(d) => {
                 if let Some(ep) = d.empty_parens {
-                    let kind = if d.client {
+                    let kind = if d.tier == ast::DefTier::Client {
                         "zero-parameter `client def`"
                     } else {
                         "zero-parameter `def`"
@@ -721,7 +723,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                             ));
                         }
                         let ty = resolve_type(tir, &p.ty, errors);
-                        params.push((p.name.name.clone(), ty, p.default.is_some()));
+                        params.push((p.name.name.clone(), ty, false));
                     }
                     let ret = s
                         .ret
@@ -1686,7 +1688,7 @@ fn collect_const_refs_in_expr(
             collect_const_refs_in_expr(target, map, out);
             collect_const_refs_in_expr(index, map, out);
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             for x in xs {
                 collect_const_refs_in_expr(x, map, out);
             }
@@ -1700,13 +1702,16 @@ fn collect_const_refs_in_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             collect_const_refs_in_expr(cond, map, out);
             collect_const_refs_in_block(then_block, map, out);
             if let Some(eb) = else_block {
                 collect_const_refs_in_block(eb, map, out);
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            collect_const_refs_in_expr(value, map, out);
+            collect_const_refs_in_block(body, map, out);
         }
         ast::ExprKind::Case {
             subject,
@@ -1738,19 +1743,8 @@ fn collect_const_refs_in_block(
             ast::StmtKind::Assign { value, .. } => {
                 collect_const_refs_in_expr(value, map, out);
             }
-            ast::StmtKind::Return(Some(e)) => collect_const_refs_in_expr(e, map, out),
-            ast::StmtKind::PostfixIf {
-                stmt: inner, cond, ..
-            } => {
-                collect_const_refs_in_expr(cond, map, out);
-                collect_const_refs_in_block(
-                    &ast::Block {
-                        stmts: vec![inner.as_ref().clone()],
-                        span: inner.span,
-                    },
-                    map,
-                    out,
-                );
+            ast::StmtKind::Return { value: Some(e), .. } => {
+                collect_const_refs_in_expr(e, map, out)
             }
             _ => {}
         }
@@ -1934,7 +1928,7 @@ fn check_policy_decl(
                         .label("use `forbid Action::* do ... end` or `forbid Action::*, for: Viewer do ... end`"),
                 );
             }
-            (PolicyEffect::Forbid, _) if !rule.has_do => {
+            (PolicyEffect::Forbid, _) if !rule.has_block => {
                 errors.push(
                     Diagnostic::new("`forbid` rule requires a `do ... end` condition", rule.span)
                         .label("add `do |row| <Bool> end` or `do |user, row| <Bool> end`"),
@@ -1953,7 +1947,7 @@ fn check_policy_decl(
             );
         }
 
-        if rule.has_do {
+        if rule.has_block {
             // Check duplicate parameter names in `do |a, b|`.
             let mut seen_p = HashSet::new();
             for p in &rule.params {
@@ -2107,7 +2101,11 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
         {
             let params = tir.defs[idx].params.clone();
             let ret = tir.defs[idx].ret.clone();
-            let def_kind = if d.client { "client def" } else { "def" };
+            let def_kind = if d.tier == ast::DefTier::Client {
+                "client def"
+            } else {
+                "def"
+            };
             for ((pname, pty), ast_p) in params.iter().zip(d.params.iter()) {
                 if !pty.is_error() && is_server_only_type(tir, pty) {
                     errors.push(
@@ -2155,7 +2153,7 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
                     .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings"),
                 );
             }
-            let ctx_kind = if d.client {
+            let ctx_kind = if d.tier == ast::DefTier::Client {
                 expr::ContextKind::LocalDef
             } else {
                 expr::ContextKind::Def
@@ -2403,7 +2401,9 @@ fn collect_derive_refs_in_block(
     for stmt in &block.stmts {
         match &stmt.kind {
             ast::StmtKind::Assign { value, .. } => collect_derive_refs_in_expr(value, map, out),
-            ast::StmtKind::Return(Some(e)) => collect_derive_refs_in_expr(e, map, out),
+            ast::StmtKind::Return { value: Some(e), .. } => {
+                collect_derive_refs_in_expr(e, map, out)
+            }
             ast::StmtKind::While { cond, body } => {
                 collect_derive_refs_in_expr(cond, map, out);
                 collect_derive_refs_in_block(body, map, out);
@@ -2420,14 +2420,6 @@ fn collect_derive_refs_in_block(
                 }
                 collect_derive_refs_in_block(body, map, out);
             }
-            ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-                collect_derive_refs_in_expr(cond, map, out);
-                let blk = ast::Block {
-                    stmts: vec![(**stmt).clone()],
-                    span: stmt.span,
-                };
-                collect_derive_refs_in_block(&blk, map, out);
-            }
             ast::StmtKind::Expr(e) => collect_derive_refs_in_expr(e, map, out),
             _ => {}
         }
@@ -2443,43 +2435,6 @@ fn collect_derive_refs_in_expr(
         ast::ExprKind::TypeRef(name) => {
             if let Some(&idx) = map.get(name) {
                 out.push((idx, expr.span));
-            }
-        }
-        ast::ExprKind::Query(q) => {
-            if let Some(&idx) = map.get(&q.source.target.name) {
-                out.push((idx, q.source.target.span));
-            }
-            if let Some(args) = &q.source.target_args {
-                for a in args {
-                    collect_derive_refs_in_expr(&a.value, map, out);
-                }
-            }
-            if let Some(sc) = &q.source.scope {
-                collect_derive_refs_in_expr(sc, map, out);
-            }
-            for st in &q.stages {
-                match st {
-                    ast::QueryStage::Where { cond, .. } => {
-                        collect_derive_refs_in_expr(cond, map, out);
-                    }
-                    ast::QueryStage::Join { on, .. } => {
-                        collect_derive_refs_in_expr(on, map, out);
-                    }
-                    ast::QueryStage::OrderBy { keys, .. } => {
-                        for k in keys {
-                            collect_derive_refs_in_expr(&k.expr, map, out);
-                        }
-                    }
-                    ast::QueryStage::Limit { count, .. } => {
-                        collect_derive_refs_in_expr(count, map, out);
-                    }
-                    ast::QueryStage::Select { fields, .. } => {
-                        for (_, e) in fields {
-                            collect_derive_refs_in_expr(e, map, out);
-                        }
-                    }
-                    ast::QueryStage::First { .. } => {}
-                }
             }
         }
         ast::ExprKind::Call { callee, args, .. } => {
@@ -2527,7 +2482,7 @@ fn collect_derive_refs_in_expr(
             collect_derive_refs_in_expr(left, map, out);
             collect_derive_refs_in_expr(right, map, out);
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             for x in xs {
                 collect_derive_refs_in_expr(x, map, out);
             }
@@ -2541,13 +2496,16 @@ fn collect_derive_refs_in_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             collect_derive_refs_in_expr(cond, map, out);
             collect_derive_refs_in_block(then_block, map, out);
             if let Some(eb) = else_block {
                 collect_derive_refs_in_block(eb, map, out);
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            collect_derive_refs_in_expr(value, map, out);
+            collect_derive_refs_in_block(body, map, out);
         }
         ast::ExprKind::Case {
             subject,
@@ -2868,21 +2826,6 @@ fn check_seeds(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagn
                         .label("seed parameters must be scalars, handles, `Id<T>`, records, enums, `Option`, or lists"),
                     );
                 }
-                if let Some(def_expr) = &p_ast.default {
-                    let mut c = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
-                    let got = c.check_expr(def_expr, Some(pty));
-                    if !got.is_error() && !pty.is_error() && got != *pty {
-                        c.error(
-                            format!(
-                                "default for seed parameter `{pname}` has type `{}`, expected `{}`",
-                                got.display(c.tir),
-                                pty.display(c.tir)
-                            ),
-                            def_expr.span,
-                            None,
-                        );
-                    }
-                }
             }
 
             if let Some(bad) = forbidden_seed_type(tir, &ret, true) {
@@ -3106,7 +3049,7 @@ fn check_crypto_before_write_stmt(
             let (w, d) = check_crypto_before_write_expr(tir, value, wrote, is_seed, errors);
             (w, d)
         }
-        ast::StmtKind::Return(opt) => {
+        ast::StmtKind::Return { value: opt, .. } => {
             let w = if let Some(e) = opt {
                 check_crypto_before_write_expr(tir, e, wrote, is_seed, errors).0
             } else {
@@ -3114,7 +3057,7 @@ fn check_crypto_before_write_stmt(
             };
             (w, true)
         }
-        ast::StmtKind::Break | ast::StmtKind::Continue | ast::StmtKind::Next => (wrote, false),
+        ast::StmtKind::Break | ast::StmtKind::Next => (wrote, false),
         ast::StmtKind::While { cond, body } => {
             let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
             let (body_w, body_div) =
@@ -3139,24 +3082,6 @@ fn check_crypto_before_write_stmt(
                 let _ = check_crypto_before_write_block(tir, body, true, is_seed, errors);
             }
             (w1 || (body_w && !body_div), false)
-        }
-        ast::StmtKind::PostfixIf {
-            stmt: inner, cond, ..
-        } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
-            let (w2, d2) = check_crypto_before_write_stmt(tir, inner, w1, is_seed, errors);
-            (w1 || (w2 && !d2), false)
-        }
-        ast::StmtKind::Spawn { args, scope, .. } => {
-            let mut w = wrote;
-            for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
-            }
-            if let Some(sc) = scope {
-                w = check_crypto_before_write_expr(tir, sc, w, is_seed, errors).0;
-            }
-            let _ = w;
-            (true, false)
         }
         ast::StmtKind::Update { target, args } => {
             let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
@@ -3214,15 +3139,23 @@ fn check_crypto_before_write_expr(
     }
 
     match &expr.kind {
-        ast::ExprKind::Ensure { args, .. } => {
+        ast::ExprKind::Spawn { args, .. } => {
             let mut w = wrote;
-            for a in args.iter().skip(1) {
+            for a in args {
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             let _ = w;
             (true, false)
         }
-        ast::ExprKind::Apply { name, args, .. } => {
+        ast::ExprKind::Ensure { args, .. } => {
+            let mut w = wrote;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::ExprKind::Run { name, args, .. } => {
             let mut w = wrote;
             for a in args {
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
@@ -3356,7 +3289,7 @@ fn check_crypto_before_write_expr(
             let (w2, _) = check_crypto_before_write_expr(tir, index, w1, is_seed, errors);
             (w2, false)
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             let mut w = wrote;
             for x in xs {
                 w = check_crypto_before_write_expr(tir, x, w, is_seed, errors).0;
@@ -3383,7 +3316,6 @@ fn check_crypto_before_write_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
             let (wt, dt) = check_crypto_before_write_block(tir, then_block, w0, is_seed, errors);
@@ -3393,6 +3325,11 @@ fn check_crypto_before_write_expr(
             } else {
                 (w0 || (wt && !dt), false)
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            let (w0, _) = check_crypto_before_write_expr(tir, value, wrote, is_seed, errors);
+            let (wt, dt) = check_crypto_before_write_block(tir, body, w0, is_seed, errors);
+            (w0 || (wt && !dt), false)
         }
         ast::ExprKind::Case {
             subject,
@@ -3886,8 +3823,12 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
     // Check `loading` and `not_found` static view blocks on every route.
     for item in items {
         if let ast::ItemKind::Route(r) = &item.kind {
-            view::check_static_route_block(tir, &r.loading, errors);
-            view::check_static_route_block(tir, &r.not_found, errors);
+            if let Some(b) = &r.loading {
+                view::check_static_route_block(tir, b, errors);
+            }
+            if let Some(b) = &r.not_found {
+                view::check_static_route_block(tir, b, errors);
+            }
         }
     }
 

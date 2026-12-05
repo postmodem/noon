@@ -804,10 +804,6 @@ impl ClientViews<'_, '_> {
                 }
                 self.js.emit_stmts_in(&body.stmts, FxCtx::Client, ind + 4)
             }
-            AK::HandlerStmt(stmt) => {
-                self.js
-                    .emit_stmts_in(std::slice::from_ref(stmt.as_ref()), FxCtx::Client, ind + 4)
-            }
             _ => {
                 let s = AStmt {
                     kind: StmtKind::Expr(h.expr.clone()),

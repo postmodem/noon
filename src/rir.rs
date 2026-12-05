@@ -1348,102 +1348,13 @@ impl<'a> RouteCollector<'a> {
                 }
                 self.visit_block(body, &mut child);
             }
-            ast::StmtKind::Every {
-                entity,
-                scope,
-                with_filters,
-                without_filters,
-                order,
-                bindings,
-                body,
-                ..
-            } => {
-                if let Some(sc_expr) = scope {
-                    self.visit_expr(sc_expr, env);
-                }
-                if let Some(&e_idx) = self.tir.entity_by_name.get(&entity.name) {
-                    let tref = TableRef::Entity(e_idx);
-                    let sb = self.tir.entities[e_idx].scope.and_then(|sc_idx| {
-                        let sc_expr = scope.as_ref()?;
-                        let sv = eval_sql_val(self.tir, env, sc_expr)?;
-                        Some(sql_val_to_scope_binding(sv, sc_idx))
-                    });
-                    let mut preds = Vec::new();
-                    for wf in with_filters {
-                        if let Some(&t_idx) = self.tir.tag_by_name.get(&wf.name)
-                            && self.tir.tags[t_idx].tier == TagTier::Synced
-                        {
-                            preds.push(SqlPred::HasTag(t_idx));
-                        } else if let Some(&c_idx) = self.tir.component_by_name.get(&wf.name)
-                            && self.tir.components[c_idx].tier == StorageTier::Synced
-                        {
-                            preds.push(SqlPred::HasComp(c_idx));
-                        }
-                    }
-                    for wof in without_filters {
-                        if let Some(&t_idx) = self.tir.tag_by_name.get(&wof.name)
-                            && self.tir.tags[t_idx].tier == TagTier::Synced
-                            && !self.tir.tags[t_idx].has_policy
-                        {
-                            preds.push(SqlPred::WithoutTag(t_idx));
-                        } else if let Some(&c_idx) = self.tir.component_by_name.get(&wof.name)
-                            && self.tir.components[c_idx].tier == StorageTier::Synced
-                            && !self.tir.components[c_idx].has_policy
-                        {
-                            preds.push(SqlPred::WithoutComp(c_idx));
-                        }
-                    }
-                    let order_by = order.as_ref().and_then(|ord| {
-                        if let ast::ExprKind::Field { target, field } = &ord.expr.kind
-                            && let ast::ExprKind::Var(p) = &target.kind
-                            && p == &ord.param.name
-                        {
-                            let nullable = self.tir.entities[e_idx]
-                                .columns
-                                .iter()
-                                .find(|c| c.name == field.name)
-                                .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
-                            let nulls = if nullable {
-                                Some(NullsOrder::Last)
-                            } else {
-                                None
-                            };
-                            Some(vec![(field.name.clone(), SortDir::Asc, nulls)])
-                        } else {
-                            None
-                        }
-                    });
-                    self.record_row_consumer(
-                        tref,
-                        sb,
-                        simplify_pred(SqlPred::And(preds)),
-                        order_by,
-                    );
-                }
-                let mut child = env.clone();
-                for b in bindings {
-                    child.insert(b.name.clone(), SubstVal::Dynamic);
-                }
-                self.visit_block(body, &mut child);
-            }
             ast::StmtKind::While { cond, body } => {
                 self.visit_expr(cond, env);
                 let mut child = env.clone();
                 self.visit_block(body, &mut child);
             }
-            ast::StmtKind::PostfixIf {
-                stmt: inner, cond, ..
-            } => {
-                self.visit_expr(cond, env);
-                self.visit_stmt(inner, env);
-            }
             ast::StmtKind::Expr(e) => self.visit_expr(e, env),
-            ast::StmtKind::Return(Some(e)) => self.visit_expr(e, env),
-            ast::StmtKind::RunMutation { args, .. } => {
-                for a in args {
-                    self.visit_expr(&a.value, env);
-                }
-            }
+            ast::StmtKind::Return { value: Some(e), .. } => self.visit_expr(e, env),
             ast::StmtKind::Navigate { target } => self.visit_expr(target, env),
             _ => {}
         }
@@ -1539,7 +1450,7 @@ impl<'a> RouteCollector<'a> {
                 self.visit_expr(target, env);
                 self.visit_expr(index, env);
             }
-            ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+            ast::ExprKind::List(xs) => {
                 for x in xs {
                     self.visit_expr(x, env);
                 }
@@ -1569,7 +1480,6 @@ impl<'a> RouteCollector<'a> {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
                 self.visit_expr(cond, env);
                 let mut tenv = env.clone();
@@ -1578,6 +1488,11 @@ impl<'a> RouteCollector<'a> {
                     let mut eenv = env.clone();
                     self.visit_block(eb, &mut eenv);
                 }
+            }
+            ast::ExprKind::IfLet { value, body, .. } => {
+                self.visit_expr(value, env);
+                let mut child = env.clone();
+                self.visit_block(body, &mut child);
             }
             ast::ExprKind::Case {
                 subject,
@@ -1616,16 +1531,17 @@ impl<'a> RouteCollector<'a> {
                     self.visit_expr(&a.value, env);
                 }
             }
+            ast::ExprKind::Run { args, .. } | ast::ExprKind::Spawn { args, .. } => {
+                for a in args {
+                    self.visit_expr(&a.value, env);
+                }
+            }
             ast::ExprKind::HandlerBlock { param, body } => {
                 let mut child = env.clone();
                 if let Some(p) = param {
                     child.insert(p.name.clone(), SubstVal::Dynamic);
                 }
                 self.visit_block(body, &mut child);
-            }
-            ast::ExprKind::HandlerStmt(stmt) => {
-                let mut child = env.clone();
-                self.visit_stmt(stmt, &mut child);
             }
             _ => {}
         }
@@ -3553,7 +3469,6 @@ fn collect_policy_expr_refs(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             collect_policy_expr_refs(tir, cond, preds, deps);
             for s in &then_block.stmts {
@@ -3566,6 +3481,14 @@ fn collect_policy_expr_refs(
                     if let ast::StmtKind::Expr(e) = &s.kind {
                         collect_policy_expr_refs(tir, e, preds, deps);
                     }
+                }
+            }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            collect_policy_expr_refs(tir, value, preds, deps);
+            for s in &body.stmts {
+                if let ast::StmtKind::Expr(e) = &s.kind {
+                    collect_policy_expr_refs(tir, e, preds, deps);
                 }
             }
         }

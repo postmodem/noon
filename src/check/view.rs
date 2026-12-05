@@ -6,7 +6,7 @@ use crate::ast::{self, CallArg, Expr, ExprKind, Stmt, StmtKind};
 use crate::diag::{Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::style;
-use crate::tir::{TableRef, TirProgram, Ty};
+use crate::tir::{TirProgram, Ty};
 
 use super::expr::{ContextKind, ExprChecker, is_entity_mutation_expr};
 
@@ -193,37 +193,6 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             checker.in_view_each_depth -= 1;
             checker.pop_scope();
         }
-        StmtKind::Every {
-            entity,
-            components,
-            scope,
-            with_filters,
-            without_filters,
-            order,
-            bindings,
-            body,
-        } => {
-            check_every_stmt(
-                checker,
-                entity,
-                components,
-                scope.as_ref(),
-                with_filters,
-                without_filters,
-                order.as_ref(),
-                bindings,
-                body,
-                stmt.span,
-                ancestors,
-            );
-        }
-        StmtKind::PostfixIf { .. } => {
-            checker.error(
-                "postfix `if`/`unless` is not allowed in `view` bodies",
-                stmt.span,
-                Some("use the `when: <Bool>` guard prop on elements and child views"),
-            );
-        }
         StmtKind::Expr(expr) => {
             if is_entity_mutation_expr(expr, checker.tir) {
                 checker.error(
@@ -238,7 +207,6 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                     cond,
                     then_block,
                     else_block,
-                    ..
                 } => {
                     let cty = checker.check_expr(cond, Some(&Ty::Bool));
                     if !cty.is_error() && cty != Ty::Bool {
@@ -313,14 +281,12 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                 Some("use `.each` or `every` to render repeated elements"),
             );
         }
-        StmtKind::Spawn { .. }
-        | StmtKind::Update { .. }
+        StmtKind::Update { .. }
         | StmtKind::Despawn { .. }
         | StmtKind::SetComponent { .. }
         | StmtKind::Remove { .. }
         | StmtKind::AddTag { .. }
         | StmtKind::ClearTag { .. }
-        | StmtKind::RunMutation { .. }
         | StmtKind::Navigate { .. } => {
             checker.error(
                 "state mutations are not allowed directly in a `view` body",
@@ -331,309 +297,6 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
         _ => {
             checker.check_stmt(stmt);
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn check_every_stmt(
-    checker: &mut ExprChecker<'_, '_>,
-    entity: &ast::Ident,
-    components: &[ast::Ident],
-    scope: Option<&Expr>,
-    with_filters: &[ast::Ident],
-    without_filters: &[ast::Ident],
-    order: Option<&ast::EachKey>,
-    bindings: &[ast::Ident],
-    body: &ast::Block,
-    span: Span,
-    ancestors: &ViewAncestors,
-) {
-    if checker.kind == ContextKind::StaticRouteView {
-        checker.error(
-            "`every` is not allowed in route `loading` or `not_found` blocks",
-            span,
-            Some("keep `loading` and `not_found` static"),
-        );
-    }
-    if ancestors.each_depth > 0 {
-        checker.error(
-            "`every` cannot be nested inside `.each` or another `every`",
-            span,
-            Some("hoist the query or flatten the iteration to prevent N+1 queries"),
-        );
-    }
-
-    // 1. Resolve entity/scope target.
-    let (entity_ty, target_ref, expected_scope) =
-        if let Some(&s_idx) = checker.tir.scope_by_name.get(&entity.name) {
-            checker.record_direct_table_read(TableRef::Scope(s_idx));
-            (Ty::Scope(s_idx), Some(TableRef::Scope(s_idx)), None)
-        } else if let Some(&e_idx) = checker.tir.entity_by_name.get(&entity.name) {
-            let tier = checker.tir.entities[e_idx].tier;
-            let sc = checker.tir.entities[e_idx].scope;
-            if tier == ast::StorageTier::Server {
-                checker.error(
-                    format!("cannot iterate `server entity {}` in a `view`", entity.name),
-                    entity.span,
-                    Some("server entities are restricted to server-side `policy` and `predicate`"),
-                );
-            }
-            checker.record_direct_table_read(TableRef::Entity(e_idx));
-            (Ty::Entity(e_idx), Some(TableRef::Entity(e_idx)), sc)
-        } else {
-            checker.error(
-                format!(
-                    "`every` first type `{}` must be a `scope` or `synced entity`",
-                    entity.name
-                ),
-                entity.span,
-                None,
-            );
-            (Ty::Error, None, None)
-        };
-
-    // 2. Validate `in: scope_expr`.
-    match (expected_scope, scope) {
-        (Some(sc_idx), Some(sc_expr)) => {
-            if !is_valid_every_scope_expr(sc_expr, &ancestors.view_params) {
-                checker.error(
-                    "`every` `in:` expression must reference a view parameter, parameter field, or top-level constant",
-                    sc_expr.span,
-                    Some("pass the view's `Scope` parameter or a constant so queries stay statically shreddable"),
-                );
-            }
-            let sc_ty = checker.check_expr(sc_expr, Some(&Ty::Scope(sc_idx)));
-            let ok = sc_ty == Ty::Scope(sc_idx) || sc_ty == Ty::Id(TableRef::Scope(sc_idx));
-            if !sc_ty.is_error() && !ok {
-                let sc_name = checker.tir.scopes[sc_idx].name.clone();
-                checker.error(
-                    format!(
-                        "`every` `in:` has type `{}`, expected `{sc_name}`",
-                        sc_ty.display(checker.tir)
-                    ),
-                    sc_expr.span,
-                    None,
-                );
-            }
-        }
-        (Some(sc_idx), None) => {
-            let sc_name = checker.tir.scopes[sc_idx].name.clone();
-            checker.error(
-                format!(
-                    "scoped entity `{}` in `every` requires `in: <{sc_name}>`",
-                    entity.name
-                ),
-                span,
-                Some(&format!("add `, in: <{sc_name}>` to the `every` header")),
-            );
-        }
-        (None, Some(sc_expr)) if target_ref.is_some() => {
-            checker.error(
-                format!(
-                    "`{}` is not a scoped entity and cannot take `in:` in `every`",
-                    entity.name
-                ),
-                sc_expr.span,
-                None,
-            );
-        }
-        _ => {}
-    }
-
-    // 3. Validate positional components.
-    let mut comp_tys = Vec::new();
-    let mut seen_comps = HashSet::new();
-    for c in components {
-        let Some(&c_idx) = checker.tir.component_by_name.get(&c.name) else {
-            checker.error(
-                format!(
-                    "`every` positional type `{}` must be a `synced component`",
-                    c.name
-                ),
-                c.span,
-                Some("use `with:` / `without:` for tags"),
-            );
-            comp_tys.push(Ty::Error);
-            continue;
-        };
-        if !seen_comps.insert(c_idx) {
-            checker.error(
-                format!("duplicate component `{}` in `every`", c.name),
-                c.span,
-                None,
-            );
-        }
-        let (comp_tier, comp_target) = (
-            checker.tir.components[c_idx].tier,
-            checker.tir.components[c_idx].target,
-        );
-        if comp_tier == ast::StorageTier::Server {
-            checker.error(
-                format!("cannot read `server component {}` in `every`", c.name),
-                c.span,
-                Some("server components cannot cross into client views"),
-            );
-        }
-        if let Some(tref) = target_ref
-            && comp_target != tref
-        {
-            let msg = format!(
-                "component `{}` targets `{}`, not `{}`",
-                c.name,
-                checker.tir.table_name(comp_target),
-                checker.tir.table_name(tref)
-            );
-            checker.error(msg, c.span, None);
-        }
-        checker.record_direct_table_read(TableRef::Component(c_idx));
-        comp_tys.push(Ty::Component(c_idx));
-    }
-
-    // 4. Validate `with:` and `without:` filters.
-    let mut with_refs = HashSet::new();
-    let mut without_refs = HashSet::new();
-    for (is_with, filters) in [(true, with_filters), (false, without_filters)] {
-        let clause = if is_with { "with" } else { "without" };
-        for f in filters {
-            let fref = if let Some(&c_idx) = checker.tir.component_by_name.get(&f.name) {
-                let (comp_tier, comp_target) = (
-                    checker.tir.components[c_idx].tier,
-                    checker.tir.components[c_idx].target,
-                );
-                if comp_tier == ast::StorageTier::Server {
-                    checker.error(
-                        format!("cannot filter by `server component {}` in `every`", f.name),
-                        f.span,
-                        Some("server components cannot cross into client views"),
-                    );
-                }
-                if let Some(tref) = target_ref
-                    && comp_target != tref
-                {
-                    let msg = format!(
-                        "component `{}` targets `{}`, not `{}`",
-                        f.name,
-                        checker.tir.table_name(comp_target),
-                        checker.tir.table_name(tref)
-                    );
-                    checker.error(msg, f.span, None);
-                }
-                if seen_comps.contains(&c_idx) {
-                    checker.error(
-                        format!(
-                            "positional component `{}` cannot also appear in `{clause}:`",
-                            f.name
-                        ),
-                        f.span,
-                        None,
-                    );
-                }
-                checker.record_direct_table_read(TableRef::Component(c_idx));
-                Some(TableRef::Component(c_idx))
-            } else if let Some(&t_idx) = checker.tir.tag_by_name.get(&f.name) {
-                let tag_target = checker.tir.tags[t_idx].target;
-                if let Some(tref) = target_ref
-                    && tag_target != tref
-                {
-                    let msg = format!(
-                        "tag `{}` targets `{}`, not `{}`",
-                        f.name,
-                        checker.tir.table_name(tag_target),
-                        checker.tir.table_name(tref)
-                    );
-                    checker.error(msg, f.span, None);
-                }
-                checker.record_direct_table_read(TableRef::Tag(t_idx));
-                Some(TableRef::Tag(t_idx))
-            } else {
-                checker.error(
-                    format!("unknown tag or component `{}` in `{clause}:`", f.name),
-                    f.span,
-                    None,
-                );
-                None
-            };
-
-            if let Some(r) = fref {
-                let set = if is_with {
-                    &mut with_refs
-                } else {
-                    &mut without_refs
-                };
-                if !set.insert(r) {
-                    checker.error(
-                        format!("duplicate `{}` in `{clause}:`", f.name),
-                        f.span,
-                        None,
-                    );
-                }
-                let other = if is_with { &without_refs } else { &with_refs };
-                if other.contains(&r) {
-                    checker.error(
-                        format!(
-                            "contradictory `with:` and `without:` filter on `{}`",
-                            f.name
-                        ),
-                        f.span,
-                        None,
-                    );
-                }
-            }
-        }
-    }
-
-    // 5. Validate `order: |e| key_expr` in its own scope (popped before `do |e, ...|`).
-    if let Some(ord) = order {
-        checker.push_scope();
-        checker.bind_loop_var(ord.param.name.clone(), entity_ty.clone(), ord.param.span);
-        let kty = checker.check_expr(&ord.expr, None);
-        checker.pop_scope();
-        if !kty.is_sortable_type(checker.tir) {
-            checker.error(
-                format!(
-                    "cannot order `every` by expression of type `{}`",
-                    kty.display(checker.tir)
-                ),
-                ord.expr.span,
-                None,
-            );
-        }
-    }
-
-    // 6. Validate binding count and check body.
-    let expected_bindings = 1 + components.len();
-    if bindings.len() != expected_bindings {
-        checker.error(
-            format!(
-                "`every` expects {expected_bindings} block parameter(s), found {}",
-                bindings.len()
-            ),
-            span,
-            Some("bind the entity followed by one parameter per positional component"),
-        );
-    }
-
-    let mut next_anc = ancestors.clone();
-    next_anc.each_depth += 1;
-    checker.push_scope();
-    checker.in_view_each_depth += 1;
-    if let Some(first) = bindings.first() {
-        checker.bind_loop_var(first.name.clone(), entity_ty, first.span);
-    }
-    for (b, cty) in bindings.iter().skip(1).zip(comp_tys) {
-        checker.bind_loop_var(b.name.clone(), cty, b.span);
-    }
-    check_view_block(checker, body, &next_anc);
-    checker.in_view_each_depth -= 1;
-    checker.pop_scope();
-}
-
-fn is_valid_every_scope_expr(expr: &Expr, view_params: &HashSet<String>) -> bool {
-    match &expr.kind {
-        ExprKind::Var(name) => view_params.contains(name),
-        ExprKind::Const(_) => true,
-        ExprKind::Field { target, .. } => is_valid_every_scope_expr(target, view_params),
-        _ => false,
     }
 }
 
@@ -1469,12 +1132,6 @@ fn scan_view_block(
                 next.each_depth += 1;
                 scan_view_block(tir, body, &next, summary, calls);
             }
-            StmtKind::Every { body, .. } => {
-                summary.has_n_plus_one = true;
-                let mut next = anc.clone();
-                next.each_depth += 1;
-                scan_view_block(tir, body, &next, summary, calls);
-            }
             StmtKind::Expr(expr) => match &expr.kind {
                 ExprKind::If {
                     then_block,
@@ -1485,6 +1142,9 @@ fn scan_view_block(
                     if let Some(eb) = else_block {
                         scan_view_block(tir, eb, anc, summary, calls);
                     }
+                }
+                ExprKind::IfLet { body, .. } => {
+                    scan_view_block(tir, body, anc, summary, calls);
                 }
                 ExprKind::Case {
                     arms, else_block, ..
