@@ -178,7 +178,7 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
 
     for (idx, d) in &def_decls {
         let info = &tir.defs[*idx];
-        let origin = if info.client {
+        let origin = if info.tier == ast::DefTier::Client {
             FnOrigin::ClientDef(*idx)
         } else {
             FnOrigin::Def(*idx)
@@ -219,7 +219,7 @@ pub fn lower(tir: &TirProgram, vir: &VirProgram) -> Result<NirProgram, Vec<Diagn
             .collect();
         let f = Function {
             name: info.name.clone(),
-            origin: if info.client {
+            origin: if info.tier == ast::DefTier::Client {
                 FnOrigin::ClientDef(idx)
             } else {
                 FnOrigin::Def(idx)

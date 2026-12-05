@@ -1,6 +1,6 @@
 //! Compiler-owned styling (`theme`, `page`, `style`) validation and canonical CSS helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::ast::{
     self, Expr, ExprKind, FontItem, PatternKind, StyleEntry, StyleProp, StyleStateKind, ThemeValue,
@@ -20,6 +20,183 @@ pub fn style_state_order(kind: StyleStateKind) -> u8 {
         StyleStateKind::Disabled => 3,
         StyleStateKind::Print => 4,
     }
+}
+
+/// Extracts `(section, token_ident)` from `Theme.<section>.<token>`.
+pub fn extract_theme_token(expr: &Expr) -> Option<(&str, &ast::Ident)> {
+    if let ExprKind::Field { target, field } = &expr.kind
+        && let ExprKind::Field {
+            target: root,
+            field: section,
+        } = &target.kind
+        && matches!(&root.kind, ExprKind::TypeRef(n) if n == "Theme")
+    {
+        return Some((section.name.as_str(), field));
+    }
+    None
+}
+
+/// Detects removed 0.8 bare theme token forms (`color.x`, `space.x`, `radius.x`, `font.x`).
+fn extract_legacy_bare_theme_token(expr: &Expr) -> Option<(&str, &ast::Ident)> {
+    if let ExprKind::Field { target, field } = &expr.kind
+        && let ExprKind::Var(ns) = &target.kind
+        && matches!(ns.as_str(), "color" | "space" | "radius" | "font")
+    {
+        return Some((ns.as_str(), field));
+    }
+    None
+}
+
+/// Returns whether two CSS property names collide (including `padding` shorthand vs `padding-*` sides).
+pub fn css_props_overlap(a: &str, b: &str) -> bool {
+    a == b
+        || (a == "padding" && b.starts_with("padding-"))
+        || (b == "padding" && a.starts_with("padding-"))
+}
+
+/// Returns every CSS property name that `name: value` may set.
+pub fn style_prop_css_names(name: &str, value: &Expr) -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    match name {
+        "bg" => {
+            out.insert("background-color");
+        }
+        "ink" => {
+            out.insert("color");
+        }
+        "font" => {
+            out.insert("font-family");
+        }
+        "font_size" => {
+            out.insert("font-size");
+        }
+        "weight" => {
+            out.insert("font-weight");
+        }
+        "line_height" => {
+            out.insert("line-height");
+        }
+        "uppercase" => {
+            out.insert("text-transform");
+        }
+        "text_align" => {
+            out.insert("text-align");
+        }
+        "border" => {
+            out.insert("border");
+        }
+        "border_top" => {
+            out.insert("border-top");
+        }
+        "border_right" => {
+            out.insert("border-right");
+        }
+        "border_bottom" => {
+            out.insert("border-bottom");
+        }
+        "border_left" => {
+            out.insert("border-left");
+        }
+        "outline" => {
+            out.insert("outline");
+        }
+        "radius" => {
+            out.insert("border-radius");
+        }
+        "width" => {
+            out.insert("width");
+        }
+        "height" => {
+            out.insert("height");
+        }
+        "min_height" => {
+            out.insert("min-height");
+        }
+        "max_width" => {
+            out.insert("max-width");
+        }
+        "opacity" => {
+            out.insert("opacity");
+        }
+        "hide" => {
+            out.insert("display");
+        }
+        "keep_with_next" => {
+            out.insert("break-after");
+        }
+        "pad" => match &value.kind {
+            ExprKind::Ternary {
+                then_expr,
+                else_expr,
+                ..
+            } => {
+                out.extend(style_prop_css_names("pad", then_expr));
+                out.extend(style_prop_css_names("pad", else_expr));
+            }
+            ExprKind::NamedTuple(fields) => {
+                for (k, _) in fields {
+                    match k.name.as_str() {
+                        "all" => {
+                            out.insert("padding");
+                        }
+                        "x" => {
+                            out.insert("padding-left");
+                            out.insert("padding-right");
+                        }
+                        "y" => {
+                            out.insert("padding-top");
+                            out.insert("padding-bottom");
+                        }
+                        "top" => {
+                            out.insert("padding-top");
+                        }
+                        "right" => {
+                            out.insert("padding-right");
+                        }
+                        "bottom" => {
+                            out.insert("padding-bottom");
+                        }
+                        "left" => {
+                            out.insert("padding-left");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                out.insert("padding");
+            }
+        },
+        _ => {}
+    }
+    out
+}
+
+/// Returns CSS property names set unconditionally by a single `StyleProp` (intersection across ternary arms).
+fn unconditional_prop_css_names(name: &str, value: &Expr) -> BTreeSet<&'static str> {
+    if let ExprKind::Ternary {
+        then_expr,
+        else_expr,
+        ..
+    } = &value.kind
+    {
+        let left = unconditional_prop_css_names(name, then_expr);
+        let right = unconditional_prop_css_names(name, else_expr);
+        return left.intersection(&right).copied().collect();
+    }
+    style_prop_css_names(name, value)
+}
+
+fn collect_unconditional_css_props(entries: &[StyleEntry]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for entry in entries {
+        if let StyleEntry::Prop(prop) = entry {
+            for css_prop in unconditional_prop_css_names(&prop.name.name, &prop.value) {
+                out.insert(css_prop.to_string());
+            }
+        }
+    }
+    out
 }
 
 pub fn format_rgba(r: u8, g: u8, b: u8, a: u8) -> String {
@@ -62,6 +239,9 @@ pub fn parse_hex_color(raw: &str) -> Result<String, &'static str> {
 
 /// Evaluates a validated color expression directly to its canonical CSS representation.
 pub fn resolve_color_css(expr: &Expr) -> Option<String> {
+    if let Some(("color", tok)) = extract_theme_token(expr) {
+        return Some(format!("var(--c-{})", tok.name));
+    }
     match &expr.kind {
         ExprKind::Color(c) => Some(c.clone()),
         ExprKind::EnumVariant {
@@ -76,58 +256,64 @@ pub fn resolve_color_css(expr: &Expr) -> Option<String> {
                 _ => None,
             }
         }
-        ExprKind::Field { target, field } => match &target.kind {
-            ExprKind::Var(ns) if ns == "color" => Some(format!("var(--c-{})", field.name)),
-            _ => None,
-        },
-        ExprKind::Call { callee, args, .. } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
-        {
-            if (args.len() == 3 || args.len() == 4) && args.iter().all(|a| a.name.is_none()) {
-                let mut ch = [255u8; 4];
-                for (i, arg) in args.iter().enumerate() {
-                    if let ExprKind::Int(v) = arg.value.kind
-                        && (0..=255).contains(&v)
-                    {
-                        ch[i] = v as u8;
-                    } else {
-                        return None;
-                    }
-                }
-                return Some(format_rgba(ch[0], ch[1], ch[2], ch[3]));
-            }
-            None
-        }
         ExprKind::MethodCall {
             target,
             method,
             args,
             ..
-        } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color")
-            && method.name == "hex" =>
-        {
-            if args.len() == 1
-                && args[0].name.is_none()
-                && let ExprKind::Str(parts) = &args[0].value.kind
-            {
-                let mut s = String::new();
-                for p in parts {
-                    match p {
-                        ast::StrPart::Lit(l) => s.push_str(l),
-                        ast::StrPart::Expr(..) => return None,
+        } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color") => {
+            match method.name.as_str() {
+                "rgb" if args.len() == 3 && args.iter().all(|a| a.name.is_none()) => {
+                    let mut ch = [0u8; 3];
+                    for (i, arg) in args.iter().enumerate() {
+                        if let ExprKind::Int(v) = arg.value.kind
+                            && (0..=255).contains(&v)
+                        {
+                            ch[i] = v as u8;
+                        } else {
+                            return None;
+                        }
                     }
+                    Some(format_rgba(ch[0], ch[1], ch[2], 255))
                 }
-                return parse_hex_color(&s).ok();
+                "rgba" if args.len() == 4 && args.iter().all(|a| a.name.is_none()) => {
+                    let mut ch = [0u8; 4];
+                    for (i, arg) in args.iter().enumerate() {
+                        if let ExprKind::Int(v) = arg.value.kind
+                            && (0..=255).contains(&v)
+                        {
+                            ch[i] = v as u8;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(format_rgba(ch[0], ch[1], ch[2], ch[3]))
+                }
+                "hex"
+                    if args.len() == 1
+                        && args[0].name.is_none()
+                        && let ExprKind::Str(parts) = &args[0].value.kind =>
+                {
+                    let mut s = String::new();
+                    for p in parts {
+                        match p {
+                            ast::StrPart::Lit(l) => s.push_str(l),
+                            ast::StrPart::Expr(..) => return None,
+                        }
+                    }
+                    parse_hex_color(&s).ok()
+                }
+                _ => None,
             }
-            None
         }
         _ => None,
     }
 }
 
 pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
-    // 1. Check base `theme` and `theme Name, when: Media::Dark` overlay (order-independent).
+    // 1. Check base `theme` and its nested `when Media::Dark` overlays.
     let mut base_theme: Option<(&ast::ThemeDecl, Span)> = None;
-    let mut dark_overlays: Vec<(&ast::ThemeDecl, Span)> = Vec::new();
+    let mut flat_dark_overlays: Vec<(&ast::ThemeDecl, Span)> = Vec::new();
     for item in items {
         if let ast::ItemKind::Theme(theme) = &item.kind {
             if is_reserved_pascal_name(&theme.name.name) {
@@ -150,7 +336,7 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     base_theme = Some((theme, item.span));
                 }
             } else {
-                dark_overlays.push((theme, item.span));
+                flat_dark_overlays.push((theme, item.span));
             }
         }
     }
@@ -161,7 +347,24 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
             checked.colors.iter().map(|(k, _)| k.clone()).collect();
         let mut seen_dark_overlay: Option<Span> = None;
 
-        for (overlay, o_span) in &dark_overlays {
+        for overlay in &theme.overlays {
+            if !validate_theme_overlay_conds(&overlay.when, overlay.span, errors) {
+                continue;
+            }
+            if let Some(prev_span) = seen_dark_overlay {
+                errors.push(
+                    Diagnostic::new("duplicate `when Media::Dark` overlay in `theme`", overlay.span)
+                        .label("at most one `when Media::Dark` overlay is allowed")
+                        .note("first dark overlay declared here", prev_span),
+                );
+                continue;
+            }
+            seen_dark_overlay = Some(overlay.span);
+            checked.dark =
+                check_dark_theme_overlay_sections(tir, &overlay.sections, &base_color_set, errors);
+        }
+
+        for (overlay, o_span) in &flat_dark_overlays {
             if overlay.name.name != theme.name.name {
                 errors.push(
                     Diagnostic::new(
@@ -171,10 +374,7 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                         ),
                         overlay.name.span,
                     )
-                    .label(format!(
-                        "write `theme {}, when: Media::Dark`",
-                        theme.name.name
-                    )),
+                    .label("nest `when Media::Dark { color { ... } }` inside the `theme` block"),
                 );
                 continue;
             }
@@ -183,19 +383,20 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
             }
             if let Some(prev_span) = seen_dark_overlay {
                 errors.push(
-                    Diagnostic::new("duplicate dark `theme` overlay", *o_span)
-                        .label("at most one `theme Name, when: Media::Dark` is allowed")
+                    Diagnostic::new("duplicate `when Media::Dark` overlay in `theme`", *o_span)
+                        .label("at most one `when Media::Dark` overlay is allowed")
                         .note("first dark overlay declared here", prev_span),
                 );
                 continue;
             }
             seen_dark_overlay = Some(*o_span);
-            checked.dark = check_dark_theme_overlay(tir, overlay, &base_color_set, errors);
+            checked.dark =
+                check_dark_theme_overlay_sections(tir, &overlay.sections, &base_color_set, errors);
         }
 
         tir.styles.theme = Some(checked);
     } else {
-        for (overlay, o_span) in &dark_overlays {
+        for (overlay, o_span) in &flat_dark_overlays {
             let _ = validate_theme_overlay_conds(&overlay.when, *o_span, errors);
             errors.push(
                 Diagnostic::new(
@@ -205,10 +406,7 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     ),
                     *o_span,
                 )
-                .label(format!(
-                    "declare `theme {} ... end` first",
-                    overlay.name.name
-                )),
+                .label(format!("declare `theme {} {{ ... }}` first", overlay.name.name)),
             );
         }
     }
@@ -237,7 +435,13 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
         }
     }
 
-    // 3. Collect base `style` signatures first (order-independent from overlays).
+    // 3. Collect base `style` signatures and separate top-level `when` overlays.
+    struct PendingStyleOverlay {
+        conds: Vec<ast::EnumVariantRef>,
+        entries: Vec<StyleEntry>,
+        span: Span,
+    }
+    let mut nested_style_overlays: Vec<(usize, Vec<PendingStyleOverlay>)> = Vec::new();
     for item in items {
         if let ast::ItemKind::Style(style) = &item.kind
             && style.when.is_empty()
@@ -280,29 +484,95 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                 let ty = resolve_style_param_type(tir, &p.ty, errors);
                 params.push((p.name.name.clone(), ty));
             }
+
+            let mut base_entries = Vec::new();
+            let mut top_overlays = Vec::new();
+            for entry in &style.entries {
+                if let StyleEntry::Overlay {
+                    conds,
+                    entries,
+                    span,
+                } = entry
+                {
+                    top_overlays.push(PendingStyleOverlay {
+                        conds: conds.clone(),
+                        entries: entries.clone(),
+                        span: *span,
+                    });
+                } else {
+                    base_entries.push(entry.clone());
+                }
+            }
+
+            let unconditional_css_props = collect_unconditional_css_props(&base_entries);
             let idx = tir.styles.styles.len();
             tir.styles.styles.push(CheckedStyle {
                 name: style.name.name.clone(),
                 params,
-                base_entries: style.entries.clone(),
+                base_entries,
                 overlays: Vec::new(),
+                unconditional_css_props,
                 span: item.span,
             });
             tir.styles
                 .style_by_name
                 .insert(style.name.name.clone(), idx);
+            nested_style_overlays.push((idx, top_overlays));
         }
     }
 
-    // 4. Validate base `style` bodies.
+    // 4. Validate base `style` bodies and within-style duplicate property paths.
     for idx in 0..tir.styles.styles.len() {
         let params: HashMap<String, Ty> = tir.styles.styles[idx].params.iter().cloned().collect();
         let entries = tir.styles.styles[idx].base_entries.clone();
         check_style_entries(tir, &params, &entries, errors);
+        check_style_dup_paths(&entries, &HashMap::new(), errors);
     }
 
-    // 5. Validate `style Name, when: ...` overlays and attach in canonical order.
+    // 5. Validate nested `when State::*` / `when Media::Print` overlays (and any legacy flat overlays).
     let mut seen_overlay_conds: HashMap<(usize, u8), Span> = HashMap::new();
+    for (idx, top_overlays) in nested_style_overlays {
+        let style_name = tir.styles.styles[idx].name.clone();
+        let params: HashMap<String, Ty> = tir.styles.styles[idx].params.iter().cloned().collect();
+        for PendingStyleOverlay {
+            conds,
+            entries,
+            span: o_span,
+        } in top_overlays
+        {
+            let mut resolved_conds = Vec::new();
+            for cond in &conds {
+                if let Some(kind) = resolve_style_overlay_cond(cond, errors) {
+                    let key = (idx, style_state_order(kind));
+                    if let Some(&prev_span) = seen_overlay_conds.get(&key) {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "duplicate overlay condition `{}::{}` on style `{style_name}`",
+                                    cond.enum_name.name, cond.variant.name
+                                ),
+                                cond.span,
+                            )
+                            .note("first declared here", prev_span),
+                        );
+                    } else {
+                        seen_overlay_conds.insert(key, cond.span);
+                        resolved_conds.push(kind);
+                    }
+                }
+            }
+            check_style_entries(tir, &params, &entries, errors);
+            check_style_dup_paths(&entries, &HashMap::new(), errors);
+            for kind in resolved_conds {
+                tir.styles.styles[idx].overlays.push(CheckedStyleOverlay {
+                    cond: kind,
+                    entries: entries.clone(),
+                    span: o_span,
+                });
+            }
+        }
+    }
+
     for item in items {
         if let ast::ItemKind::Style(style) = &item.kind
             && !style.when.is_empty()
@@ -338,7 +608,10 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                         ),
                         style.name.span,
                     )
-                    .label(format!("declare `style {} ... end` first", style.name.name)),
+                    .label(format!(
+                        "declare `style {} {{ ... }}` first",
+                        style.name.name
+                    )),
                 );
                 continue;
             };
@@ -368,6 +641,7 @@ pub fn check_styles(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
             let params: HashMap<String, Ty> =
                 tir.styles.styles[idx].params.iter().cloned().collect();
             check_style_entries(tir, &params, &style.entries, errors);
+            check_style_dup_paths(&style.entries, &HashMap::new(), errors);
 
             for kind in resolved_conds {
                 tir.styles.styles[idx].overlays.push(CheckedStyleOverlay {
@@ -392,10 +666,10 @@ fn validate_theme_overlay_conds(
     if conds.len() != 1 {
         errors.push(
             Diagnostic::new(
-                "`theme ... when:` accepts only a single `Media::Dark` condition",
+                "`theme` overlay accepts only a single `Media::Dark` condition",
                 conds.first().map(|c| c.span).unwrap_or(fallback_span),
             )
-            .label("write `theme Name, when: Media::Dark`"),
+            .label("write `when Media::Dark { color { ... } }`"),
         );
         return false;
     }
@@ -414,7 +688,7 @@ fn validate_theme_overlay_conds(
                 ),
                 c.span,
             )
-            .label("only `Media::Dark` is valid on `theme Name, when: ...`"),
+            .label("only `Media::Dark` is valid in a `theme` `when` overlay"),
         );
         false
     }
@@ -433,7 +707,7 @@ fn resolve_style_overlay_cond(
         ("Media", "Dark") => {
             errors.push(
                 Diagnostic::new("`Media::Dark` is not valid on `style`", cond.span)
-                    .label("use `theme Name, when: Media::Dark` to override dark mode colors"),
+                    .label("use `when Media::Dark { color { ... } }` inside `theme` to override dark mode colors"),
             );
             None
         }
@@ -624,9 +898,9 @@ fn check_base_theme(
     }
 }
 
-fn check_dark_theme_overlay(
+fn check_dark_theme_overlay_sections(
     tir: &TirProgram,
-    overlay: &ast::ThemeDecl,
+    sections: &[ast::ThemeSection],
     base_colors: &HashSet<String>,
     errors: &mut Vec<Diagnostic>,
 ) -> Vec<(String, String)> {
@@ -634,7 +908,7 @@ fn check_dark_theme_overlay(
     let mut dark_set = HashSet::new();
     let mut seen_color = false;
 
-    for section in &overlay.sections {
+    for section in sections {
         if section.kind != ast::ThemeSectionKind::Color {
             errors.push(
                 Diagnostic::new(
@@ -695,60 +969,72 @@ fn check_page(page: &ast::PageDecl, span: Span, errors: &mut Vec<Diagnostic>) ->
 
     for prop in &page.props {
         match prop.name.name.as_str() {
-            "size" => match &prop.value.kind {
-                ExprKind::EnumVariant {
-                    enum_name,
-                    variant,
-                    args,
-                    empty_parens,
-                } if enum_name.name == "Paper" => match variant.name.as_str() {
-                    "Letter" | "A4" => {
-                        if let Some(ep) = empty_parens {
-                            errors.push(empty_parens_variant_diag(
-                                &format!("Paper::{}", variant.name),
-                                *ep,
-                            ));
-                        } else if !args.is_empty() {
-                            errors.push(Diagnostic::new(
-                                format!("`Paper::{}` takes no arguments", variant.name),
-                                prop.value.span,
-                            ));
+            "size" => {
+                if let Some((sec, tok)) = extract_theme_token(&prop.value) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("theme token `Theme.{sec}.{}` is not allowed in `page`", tok.name),
+                            prop.value.span,
+                        )
+                        .label("CSS `@page` cannot resolve `:root` custom properties; use `Paper::Letter` or `Paper::A4`"),
+                    );
+                    continue;
+                }
+                match &prop.value.kind {
+                    ExprKind::EnumVariant {
+                        enum_name,
+                        variant,
+                        args,
+                        empty_parens,
+                    } if enum_name.name == "Paper" => match variant.name.as_str() {
+                        "Letter" | "A4" => {
+                            if let Some(ep) = empty_parens {
+                                errors.push(empty_parens_variant_diag(
+                                    &format!("Paper::{}", variant.name),
+                                    *ep,
+                                ));
+                            } else if !args.is_empty() {
+                                errors.push(Diagnostic::new(
+                                    format!("`Paper::{}` takes no arguments", variant.name),
+                                    prop.value.span,
+                                ));
+                            }
+                            size = if variant.name == "Letter" {
+                                "letter".into()
+                            } else {
+                                "A4".into()
+                            };
                         }
-                        size = if variant.name == "Letter" {
-                            "letter".into()
-                        } else {
-                            "A4".into()
-                        };
-                    }
-                    other => {
+                        other => {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!("unknown paper size `Paper::{other}`"),
+                                    prop.value.span,
+                                )
+                                .label("use `Paper::Letter` or `Paper::A4`"),
+                            );
+                        }
+                    },
+                    ExprKind::Var(v) if v == "letter" => {
                         errors.push(
-                            Diagnostic::new(
-                                format!("unknown paper size `Paper::{other}`"),
-                                prop.value.span,
-                            )
-                            .label("use `Paper::Letter` or `Paper::A4`"),
+                            Diagnostic::new("bare `letter` is not supported", prop.value.span)
+                                .label("use `Paper::Letter` instead"),
                         );
                     }
-                },
-                ExprKind::Var(v) if v == "letter" => {
-                    errors.push(
-                        Diagnostic::new("bare `letter` is not supported", prop.value.span)
-                            .label("use `Paper::Letter` instead"),
-                    );
+                    ExprKind::Var(v) if v == "a4" => {
+                        errors.push(
+                            Diagnostic::new("bare `a4` is not supported", prop.value.span)
+                                .label("use `Paper::A4` instead"),
+                        );
+                    }
+                    _ => {
+                        errors.push(
+                            Diagnostic::new("invalid `page` size", prop.value.span)
+                                .label("use `Paper::Letter` or `Paper::A4`"),
+                        );
+                    }
                 }
-                ExprKind::Var(v) if v == "a4" => {
-                    errors.push(
-                        Diagnostic::new("bare `a4` is not supported", prop.value.span)
-                            .label("use `Paper::A4` instead"),
-                    );
-                }
-                _ => {
-                    errors.push(
-                        Diagnostic::new("invalid `page` size", prop.value.span)
-                            .label("use `Paper::Letter` or `Paper::A4`"),
-                    );
-                }
-            },
+            }
             "pad" => {
                 if let Some(p) = parse_page_pad(&prop.value, errors) {
                     pad = p;
@@ -778,6 +1064,16 @@ fn check_page(page: &ast::PageDecl, span: Span, errors: &mut Vec<Diagnostic>) ->
 }
 
 fn parse_page_pad(expr: &Expr, errors: &mut Vec<Diagnostic>) -> Option<[String; 4]> {
+    if let Some((sec, tok)) = extract_theme_token(expr) {
+        errors.push(
+            Diagnostic::new(
+                format!("theme token `Theme.{sec}.{}` is not allowed in `page`", tok.name),
+                expr.span,
+            )
+            .label("CSS `@page` cannot resolve `:root` custom properties; use a dimension literal such as `1in` or `12pt`"),
+        );
+        return None;
+    }
     match &expr.kind {
         ExprKind::Dim(d) => Some([d.raw.clone(), d.raw.clone(), d.raw.clone(), d.raw.clone()]),
         ExprKind::NamedTuple(fields) => {
@@ -801,7 +1097,15 @@ fn parse_page_pad(expr: &Expr, errors: &mut Vec<Diagnostic>) -> Option<[String; 
                         continue;
                     }
                 };
-                if let ExprKind::Dim(d) = &v.kind {
+                if let Some((sec, tok)) = extract_theme_token(v) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("theme token `Theme.{sec}.{}` is not allowed in `page`", tok.name),
+                            v.span,
+                        )
+                        .label("CSS `@page` cannot resolve `:root` custom properties; use a dimension literal such as `1in` or `12pt`"),
+                    );
+                } else if let ExprKind::Dim(d) = &v.kind {
                     sides[idx] = d.raw.clone();
                 } else {
                     errors.push(
@@ -872,8 +1176,14 @@ fn check_style_entries(
             StyleEntry::Prop(prop) => {
                 check_style_prop(tir, params, prop, errors);
             }
-            StyleEntry::Overlay { entries, .. } => {
-                check_style_entries(tir, params, entries, errors);
+            StyleEntry::Overlay { span, .. } => {
+                errors.push(
+                    Diagnostic::new(
+                        "`when` overlays are only allowed at the top level of a `style` block",
+                        *span,
+                    )
+                    .label("move `when ... { ... }` out of nested `if`, `match`, or `when` blocks"),
+                );
             }
             StyleEntry::If {
                 cond,
@@ -881,7 +1191,7 @@ fn check_style_entries(
                 else_entries,
                 ..
             } => {
-                check_style_bool_cond(params, cond, errors);
+                check_style_bool_cond(tir, params, cond, errors);
                 check_style_entries(tir, params, then_entries, errors);
                 if let Some(es) = else_entries {
                     check_style_entries(tir, params, es, errors);
@@ -897,6 +1207,87 @@ fn check_style_entries(
             }
         }
     }
+}
+
+/// Rejects setting the same CSS property (including `padding` shorthand vs `padding-*` sides)
+/// more than once along any possible execution path within a `style` base body or `when` overlay.
+fn check_style_dup_paths(
+    entries: &[StyleEntry],
+    prior: &HashMap<&'static str, (Span, String)>,
+    errors: &mut Vec<Diagnostic>,
+) -> HashMap<&'static str, (Span, String)> {
+    let mut may_set = prior.clone();
+    for entry in entries {
+        match entry {
+            StyleEntry::Prop(prop) => {
+                let css_props = style_prop_css_names(&prop.name.name, &prop.value);
+                let mut reported = false;
+                for &p in &css_props {
+                    if !reported
+                        && let Some((_, (prev_span, prev_name))) =
+                            may_set.iter().find(|entry| css_props_overlap(p, *entry.0))
+                    {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "style property `{}` sets `{p}` more than once along an execution path",
+                                    prop.name.name
+                                ),
+                                prop.name.span,
+                            )
+                            .label(format!(
+                                "use `if cond {{ ... }} else {{ ... }}` or `match` for mutually exclusive values of `{}`",
+                                prop.name.name
+                            ))
+                            .note(format!("previous `{prev_name}` set here"), *prev_span),
+                        );
+                        reported = true;
+                    }
+                }
+                for p in css_props {
+                    may_set
+                        .entry(p)
+                        .or_insert_with(|| (prop.name.span, prop.name.name.clone()));
+                }
+            }
+            StyleEntry::If {
+                then_entries,
+                else_entries,
+                ..
+            } => {
+                let then_set = check_style_dup_paths(then_entries, &may_set, errors);
+                let else_set = match else_entries {
+                    Some(es) => check_style_dup_paths(es, &may_set, errors),
+                    None => may_set.clone(),
+                };
+                let mut merged = then_set;
+                for (k, v) in else_set {
+                    merged.entry(k).or_insert(v);
+                }
+                may_set = merged;
+            }
+            StyleEntry::Case {
+                arms, else_entries, ..
+            } => {
+                let mut merged = may_set.clone();
+                for arm in arms {
+                    let arm_set = check_style_dup_paths(&arm.entries, &may_set, errors);
+                    for (k, v) in arm_set {
+                        merged.entry(k).or_insert(v);
+                    }
+                }
+                if let Some(es) = else_entries {
+                    let else_set = check_style_dup_paths(es, &may_set, errors);
+                    for (k, v) in else_set {
+                        merged.entry(k).or_insert(v);
+                    }
+                }
+                may_set = merged;
+            }
+            StyleEntry::Overlay { .. } => {}
+        }
+    }
+    may_set
 }
 
 fn check_style_case(
@@ -915,10 +1306,10 @@ fn check_style_case(
             Some(_) => {
                 errors.push(
                     Diagnostic::new(
-                        format!("style `case` subject `{name}` must be a unit enum parameter"),
+                        format!("style `match` subject `{name}` must be a unit enum parameter"),
                         subject.span,
                     )
-                    .label("use `cond ? a : b` or `if cond then a else b end` for `Bool` style parameters"),
+                    .label("use `if cond { ... } else { ... }` or `cond ? a : b` for `Bool` style parameters"),
                 );
                 return;
             }
@@ -933,7 +1324,7 @@ fn check_style_case(
         _ => {
             errors.push(
                 Diagnostic::new(
-                    "style `case` subject must be a style parameter",
+                    "style `match` subject must be a style parameter",
                     subject.span,
                 )
                 .label("pass a unit `enum` parameter name"),
@@ -944,10 +1335,20 @@ fn check_style_case(
 
     let info = &tir.enums[enum_idx];
     let mut covered = HashSet::new();
+    let mut has_wildcard = false;
 
     for arm in arms {
         for pat in &arm.patterns {
             match &pat.kind {
+                PatternKind::Wildcard => {
+                    if has_wildcard || covered.len() == info.variants.len() {
+                        errors.push(Diagnostic::new(
+                            "unreachable `_` arm in style `match`",
+                            pat.span,
+                        ));
+                    }
+                    has_wildcard = true;
+                }
                 PatternKind::EnumVariant {
                     enum_name,
                     variant,
@@ -985,9 +1386,12 @@ fn check_style_case(
                             format!("unknown variant `{}::{}`", info.name, variant.name),
                             variant.span,
                         ));
-                    } else if !covered.insert(variant.name.clone()) {
+                    } else if has_wildcard || !covered.insert(variant.name.clone()) {
                         errors.push(Diagnostic::new(
-                            format!("duplicate `when` variant `{}::{}`", info.name, variant.name),
+                            format!(
+                                "duplicate or unreachable variant `{}::{}`",
+                                info.name, variant.name
+                            ),
                             pat.span,
                         ));
                     }
@@ -995,10 +1399,10 @@ fn check_style_case(
                 _ => {
                     errors.push(
                         Diagnostic::new(
-                            "expected qualified enum variant in style `case`",
+                            "expected qualified enum variant or `_` in style `match`",
                             pat.span,
                         )
-                        .label(format!("write `{}::Variant`", info.name)),
+                        .label(format!("write `{}::Variant` or `_`", info.name)),
                     );
                 }
             }
@@ -1007,14 +1411,14 @@ fn check_style_case(
     }
 
     if let Some(else_e) = else_entries {
-        if covered.len() == info.variants.len() {
+        if has_wildcard || covered.len() == info.variants.len() {
             errors.push(Diagnostic::new(
-                "unreachable `else` arm in style `case`",
+                "unreachable `else` arm in style `match`",
                 span,
             ));
         }
         check_style_entries(tir, params, else_e, errors);
-    } else {
+    } else if !has_wildcard {
         let missing: Vec<&str> = info
             .variants
             .iter()
@@ -1025,7 +1429,7 @@ fn check_style_case(
             errors.push(
                 Diagnostic::new(
                     format!(
-                        "non-exhaustive `case` on `{}`: missing {}",
+                        "non-exhaustive `match` on `{}`: missing {}",
                         info.name,
                         missing
                             .iter()
@@ -1035,7 +1439,7 @@ fn check_style_case(
                     ),
                     span,
                 )
-                .label("add the missing `when` arms or an `else` arm"),
+                .label("add the missing arms or a `_ { ... }` arm"),
             );
         }
     }
@@ -1073,7 +1477,7 @@ pub fn check_style_prop(
         else_expr,
     } = &prop.value.kind
     {
-        check_style_bool_cond(params, cond, errors);
+        check_style_bool_cond(tir, params, cond, errors);
         let then_prop = StyleProp {
             name: prop.name.clone(),
             value: (**then_expr).clone(),
@@ -1089,58 +1493,34 @@ pub fn check_style_prop(
         return;
     }
 
-    // Inline `if cond then a else b end` / `unless cond then a else b end`.
-    if let ExprKind::If {
-        cond,
-        then_block,
-        else_block,
-    } = &prop.value.kind
-    {
-        check_style_bool_cond(params, cond, errors);
-        let Some(else_blk) = else_block else {
-            errors.push(
-                Diagnostic::new(
-                    "conditional style property requires an `else` branch",
-                    prop.value.span,
-                )
-                .label("write `cond ? a : b` or `if cond then a else b end`"),
-            );
-            return;
-        };
-        for (branch_name, blk) in [("then", then_block), ("else", else_blk)] {
-            if let [
-                ast::Stmt {
-                    kind: ast::StmtKind::Expr(e),
-                    ..
-                },
-            ] = blk.stmts.as_slice()
-            {
-                let sub = StyleProp {
-                    name: prop.name.clone(),
-                    value: e.clone(),
-                    span: prop.span,
-                };
-                check_style_prop(tir, params, &sub, errors);
-            } else {
-                errors.push(
-                    Diagnostic::new(
-                        format!(
-                            "conditional style property `{branch_name}` branch must be a single value expression"
-                        ),
-                        blk.span,
-                    )
-                    .label("provide a single style value in each branch"),
-                );
-            }
-        }
+    if matches!(prop.value.kind, ExprKind::If { .. }) {
+        errors.push(
+            Diagnostic::new(
+                "inline `if` expression is not allowed as a style property value",
+                prop.value.span,
+            )
+            .label("use `cond ? a : b` or block `if cond { ... } else { ... }`"),
+        );
+        return;
+    }
+
+    // Boolean style properties accept any style `Bool` expression (including params, `!`, `&&`, `||`, `==`, `!=`).
+    if matches!(name, "uppercase" | "hide" | "keep_with_next") {
+        check_style_bool_cond(tir, params, &prop.value, errors);
         return;
     }
 
     validate_prop_value(tir, name, prop.name.span, &prop.value, errors);
 }
 
-fn check_style_bool_cond(params: &HashMap<String, Ty>, cond: &Expr, errors: &mut Vec<Diagnostic>) {
+fn check_style_bool_cond(
+    tir: &TirProgram,
+    params: &HashMap<String, Ty>,
+    cond: &Expr,
+    errors: &mut Vec<Diagnostic>,
+) {
     match &cond.kind {
+        ExprKind::Bool(_) => {}
         ExprKind::Var(name) => match params.get(name) {
             Some(Ty::Bool) | Some(Ty::Error) => {}
             Some(_) => {
@@ -1149,7 +1529,7 @@ fn check_style_bool_cond(params: &HashMap<String, Ty>, cond: &Expr, errors: &mut
                         format!("style condition `{name}` must be `Bool`"),
                         cond.span,
                     )
-                    .label("use a `Bool` style parameter"),
+                    .label("use a `Bool` style parameter or compare an enum parameter with `==`/`!=`"),
                 );
             }
             None => {
@@ -1162,12 +1542,133 @@ fn check_style_bool_cond(params: &HashMap<String, Ty>, cond: &Expr, errors: &mut
         ExprKind::Unary {
             op: ast::UnaryOp::Not,
             expr,
-        } => check_style_bool_cond(params, expr, errors),
+        } => check_style_bool_cond(tir, params, expr, errors),
+        ExprKind::Binary {
+            op: ast::BinaryOp::And | ast::BinaryOp::Or,
+            left,
+            right,
+        } => {
+            check_style_bool_cond(tir, params, left, errors);
+            check_style_bool_cond(tir, params, right, errors);
+        }
+        ExprKind::Binary {
+            op: ast::BinaryOp::Eq | ast::BinaryOp::Ne,
+            left,
+            right,
+        } => {
+            let lt = infer_style_cond_operand(tir, params, left, errors);
+            let rt = infer_style_cond_operand(tir, params, right, errors);
+            if let (Some(l), Some(r)) = (lt, rt)
+                && !l.is_error()
+                && !r.is_error()
+                && l != r
+            {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "cannot compare `{}` with `{}` in style condition",
+                            l.display(tir),
+                            r.display(tir)
+                        ),
+                        cond.span,
+                    )
+                    .label("both sides of `==`/`!=` must have the same type"),
+                );
+            }
+        }
         _ => {
             errors.push(
-                Diagnostic::new("style condition must be a `Bool` parameter", cond.span)
-                    .label("use a `Bool` parameter name (optionally negated with `!`)"),
+                Diagnostic::new("invalid style condition", cond.span).label(
+                    "use `Bool` or unit-`enum` style parameters with `&&`, `||`, `!`, `==`, or `!=`",
+                ),
             );
+        }
+    }
+}
+
+fn infer_style_cond_operand(
+    tir: &TirProgram,
+    params: &HashMap<String, Ty>,
+    expr: &Expr,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Ty> {
+    match &expr.kind {
+        ExprKind::Bool(_) => Some(Ty::Bool),
+        ExprKind::Var(name) => match params.get(name) {
+            Some(ty) => Some(ty.clone()),
+            None => {
+                errors.push(Diagnostic::new(
+                    format!("unknown style parameter `{name}`"),
+                    expr.span,
+                ));
+                None
+            }
+        },
+        ExprKind::Unary {
+            op: ast::UnaryOp::Not,
+            ..
+        }
+        | ExprKind::Binary {
+            op: ast::BinaryOp::And | ast::BinaryOp::Or | ast::BinaryOp::Eq | ast::BinaryOp::Ne,
+            ..
+        } => {
+            check_style_bool_cond(tir, params, expr, errors);
+            Some(Ty::Bool)
+        }
+        ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            empty_parens,
+        } => {
+            let Some(&idx) = tir.enum_by_name.get(&enum_name.name) else {
+                errors.push(
+                    Diagnostic::new(
+                        format!("unknown enum `{}` in style condition", enum_name.name),
+                        enum_name.span,
+                    )
+                    .label("use a declared unit `enum` type"),
+                );
+                return None;
+            };
+            let info = &tir.enums[idx];
+            if !info.is_unit {
+                errors.push(
+                    Diagnostic::new(
+                        format!("enum `{}` carries payloads and cannot be used in style conditions", info.name),
+                        enum_name.span,
+                    )
+                    .label("only unit `enum` types are supported in styles"),
+                );
+                return None;
+            }
+            let known = info.variants.iter().any(|v| v.name == variant.name);
+            if !known {
+                errors.push(Diagnostic::new(
+                    format!("unknown variant `{}::{}`", info.name, variant.name),
+                    variant.span,
+                ));
+                return Some(Ty::Enum(idx));
+            }
+            if let Some(ep) = empty_parens {
+                errors.push(empty_parens_variant_diag(
+                    &format!("{}::{}", info.name, variant.name),
+                    *ep,
+                ));
+            } else if !args.is_empty() {
+                errors.push(Diagnostic::new(
+                    format!("unit variant `{}::{}` takes no arguments", info.name, variant.name),
+                    expr.span,
+                ));
+            }
+            Some(Ty::Enum(idx))
+        }
+        _ => {
+            errors.push(
+                Diagnostic::new("invalid operand in style condition", expr.span)
+                    .label("use a style parameter, `Bool` literal, or unit `Enum::Variant`"),
+            );
+            None
         }
     }
 }
@@ -1342,44 +1843,94 @@ pub fn validate_prop_value(
         }
         "radius" => validate_radius_value(tir, value, errors),
         "pad" => validate_pad_value(tir, value, errors),
-        "width" | "height" => match &value.kind {
-            ExprKind::Dim(_) => {}
-            ExprKind::EnumVariant {
-                enum_name,
-                variant,
-                args,
-                empty_parens,
-            } if enum_name.name == "Size" && matches!(variant.name.as_str(), "Fill" | "Hug") => {
-                if let Some(ep) = empty_parens {
-                    errors.push(empty_parens_variant_diag(
-                        &format!("Size::{}", variant.name),
-                        *ep,
-                    ));
-                } else if !args.is_empty() {
-                    errors.push(Diagnostic::new(
-                        format!("`Size::{}` takes no arguments", variant.name),
-                        value.span,
-                    ));
+        "width" | "height" => {
+            if let Some((sec, tok)) = extract_theme_token(value) {
+                if sec == "space" {
+                    check_theme_token(tir, "space", &tok.name, tok.span, errors);
+                } else {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("theme token `Theme.{sec}.{}` is not valid on `{name}`", tok.name),
+                            value.span,
+                        )
+                        .label("use `Size::Fill`, `Size::Hug`, a dimension literal, or `Theme.space.<token>`"),
+                    );
                 }
+                return;
             }
-            ExprKind::Var(v) if v == "fill" => errors.push(
-                Diagnostic::new(format!("bare `fill` is not supported on `{name}`"), value.span)
-                    .label("use `Size::Fill` instead"),
-            ),
-            ExprKind::Var(v) if v == "hug" => errors.push(
-                Diagnostic::new(format!("bare `hug` is not supported on `{name}`"), value.span)
-                    .label("use `Size::Hug` instead"),
-            ),
-            _ => errors.push(
-                Diagnostic::new(format!("invalid `{name}` value"), value.span)
-                    .label("use `Size::Fill`, `Size::Hug`, or a dimension literal"),
-            ),
-        },
+            if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                        value.span,
+                    )
+                    .label(format!("use `Theme.{ns}.{}`", tok.name)),
+                );
+                return;
+            }
+            match &value.kind {
+                ExprKind::Dim(_) => {}
+                ExprKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    empty_parens,
+                } if enum_name.name == "Size" && matches!(variant.name.as_str(), "Fill" | "Hug") => {
+                    if let Some(ep) = empty_parens {
+                        errors.push(empty_parens_variant_diag(
+                            &format!("Size::{}", variant.name),
+                            *ep,
+                        ));
+                    } else if !args.is_empty() {
+                        errors.push(Diagnostic::new(
+                            format!("`Size::{}` takes no arguments", variant.name),
+                            value.span,
+                        ));
+                    }
+                }
+                ExprKind::Var(v) if v == "fill" => errors.push(
+                    Diagnostic::new(format!("bare `fill` is not supported on `{name}`"), value.span)
+                        .label("use `Size::Fill` instead"),
+                ),
+                ExprKind::Var(v) if v == "hug" => errors.push(
+                    Diagnostic::new(format!("bare `hug` is not supported on `{name}`"), value.span)
+                        .label("use `Size::Hug` instead"),
+                ),
+                _ => errors.push(
+                    Diagnostic::new(format!("invalid `{name}` value"), value.span)
+                        .label("use `Size::Fill`, `Size::Hug`, a dimension literal, or `Theme.space.<token>`"),
+                ),
+            }
+        }
         "min_height" | "max_width" => {
+            if let Some((sec, tok)) = extract_theme_token(value) {
+                if sec == "space" {
+                    check_theme_token(tir, "space", &tok.name, tok.span, errors);
+                } else {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("theme token `Theme.{sec}.{}` is not valid on `{name}`", tok.name),
+                            value.span,
+                        )
+                        .label("use a dimension literal or `Theme.space.<token>`"),
+                    );
+                }
+                return;
+            }
+            if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                        value.span,
+                    )
+                    .label(format!("use `Theme.{ns}.{}`", tok.name)),
+                );
+                return;
+            }
             if !matches!(value.kind, ExprKind::Dim(_)) {
                 errors.push(
                     Diagnostic::new(format!("`{name}` requires a dimension literal"), value.span)
-                        .label("use a dimension such as `100vh` or `4.5in`"),
+                        .label("use a dimension such as `100vh`, `4.5in`, or `Theme.space.<token>`"),
                 );
             }
         }
@@ -1407,54 +1958,55 @@ pub fn eval_color_expr(
     allow_tokens: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<String> {
-    match &value.kind {
-        ExprKind::Call { callee, args, .. } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
-        {
-            if args.len() != 3 && args.len() != 4 {
-                errors.push(
-                    Diagnostic::new(
-                        "`Color(...)` expects 3 or 4 integer channel arguments",
-                        value.span,
-                    )
-                    .label(
-                        "use `Color(r, g, b)` or `Color(r, g, b, a)` with integers in `0..=255`",
+    if let Some((sec, tok)) = extract_theme_token(value) {
+        if !allow_tokens {
+            errors.push(
+                Diagnostic::new(
+                    format!(
+                        "theme token `Theme.{sec}.{}` is not allowed inside `theme`",
+                        tok.name
                     ),
-                );
-                return None;
-            }
-            let mut ch = [255u8; 4];
-            let mut ok = true;
-            for (i, arg) in args.iter().enumerate() {
-                if arg.name.is_some() {
-                    errors.push(
-                        Diagnostic::new(
-                            "`Color(...)` takes positional integer arguments",
-                            arg.span,
-                        )
-                        .label("write `Color(r, g, b)` without field names"),
-                    );
-                    ok = false;
-                    continue;
-                }
-                match arg.value.kind {
-                    ExprKind::Int(v) if (0..=255).contains(&v) => ch[i] = v as u8,
-                    _ => {
-                        errors.push(
-                            Diagnostic::new(
-                                "color channel must be an integer literal in `0..=255`",
-                                arg.value.span,
-                            )
-                            .label("valid channel values are integers `0` through `255`"),
-                        );
-                        ok = false;
-                    }
-                }
-            }
-            if ok {
-                Some(format_rgba(ch[0], ch[1], ch[2], ch[3]))
-            } else {
-                None
-            }
+                    value.span,
+                )
+                .label("use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, or `Color.hex(\"#rrggbb\")`"),
+            );
+            return None;
+        }
+        if sec != "color" {
+            errors.push(
+                Diagnostic::new(
+                    format!(
+                        "theme token `Theme.{sec}.{}` is not a color token",
+                        tok.name
+                    ),
+                    value.span,
+                )
+                .label("use `Theme.color.<token>`"),
+            );
+            return None;
+        }
+        check_theme_token(tir, "color", &tok.name, tok.span, errors);
+        return Some(format!("var(--c-{})", tok.name));
+    }
+    if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+        errors.push(
+            Diagnostic::new(
+                format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                value.span,
+            )
+            .label(format!("use `Theme.{ns}.{}`", tok.name)),
+        );
+        return None;
+    }
+
+    match &value.kind {
+        ExprKind::Call { callee, .. } if matches!(&callee.kind, ExprKind::TypeRef(n) if n == "Color") =>
+        {
+            errors.push(
+                Diagnostic::new("positional `Color(...)` is not supported", value.span)
+                    .label("use `Color.rgb(r, g, b)` or `Color.rgba(r, g, b, a)`"),
+            );
+            None
         }
         ExprKind::EnumVariant {
             enum_name,
@@ -1485,7 +2037,7 @@ pub fn eval_color_expr(
                             ),
                             value.span,
                         )
-                        .label("use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")` in `theme`"),
+                        .label("use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, or `Color.hex(\"#rrggbb\")` in `theme`"),
                     );
                     None
                 }
@@ -1507,77 +2059,149 @@ pub fn eval_color_expr(
             args,
             ..
         } if matches!(&target.kind, ExprKind::TypeRef(n) if n == "Color") => {
-            if matches!(method.name.as_str(), "transparent" | "inherit") {
-                let replacement = if method.name == "transparent" {
-                    "Color::Transparent"
-                } else {
-                    "Color::Inherit"
-                };
-                let label = if allow_keywords {
-                    format!("use `{replacement}` instead")
-                } else {
-                    format!(
-                        "`{replacement}` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")`"
-                    )
-                };
-                errors.push(
-                    Diagnostic::new(
-                        format!("`Color.{}` is not supported", method.name),
-                        value.span,
-                    )
-                    .label(label),
-                );
-                return None;
-            }
-            if method.name != "hex" {
-                errors.push(
-                    Diagnostic::new(format!("unknown `Color` method `{}`", method.name), method.span)
-                        .label("use `Color(r, g, b[, a])`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
-                );
-                return None;
-            }
-            if args.len() != 1 || args[0].name.is_some() {
-                errors.push(
-                    Diagnostic::new(
-                        "`Color.hex(...)` expects 1 positional string literal",
-                        value.span,
-                    )
-                    .label("write `Color.hex(\"#f6f4ef\")`"),
-                );
-                return None;
-            }
-            let ExprKind::Str(parts) = &args[0].value.kind else {
-                errors.push(
-                    Diagnostic::new(
-                        "`Color.hex(...)` requires a static string literal",
-                        args[0].value.span,
-                    )
-                    .label("write `Color.hex(\"#rrggbb\")`"),
-                );
-                return None;
-            };
-            let mut raw = String::new();
-            for p in parts {
-                match p {
-                    ast::StrPart::Lit(s) => raw.push_str(s),
-                    ast::StrPart::Expr(..) => {
+            match method.name.as_str() {
+                "rgb" | "rgba" => {
+                    let expected = if method.name == "rgb" { 3 } else { 4 };
+                    let mut ok = true;
+                    for arg in args {
+                        if arg.name.is_some() {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!("`Color.{}(...)` takes positional arguments", method.name),
+                                    arg.span,
+                                )
+                                .label("pass arguments positionally"),
+                            );
+                            ok = false;
+                        }
+                    }
+                    if args.len() != expected {
+                        let sig = if expected == 3 {
+                            "Color.rgb(r, g, b)"
+                        } else {
+                            "Color.rgba(r, g, b, a)"
+                        };
                         errors.push(
                             Diagnostic::new(
-                                "interpolation is not allowed inside `Color.hex(...)`",
-                                args[0].value.span,
+                                format!(
+                                    "`Color.{}(...)` expects {expected} integer channel arguments",
+                                    method.name
+                                ),
+                                value.span,
                             )
-                            .label("use a static hex string literal"),
+                            .label(format!("use `{sig}` with integers in `0..=255`")),
                         );
                         return None;
                     }
+                    let mut ch = [255u8; 4];
+                    for (i, arg) in args.iter().enumerate() {
+                        match arg.value.kind {
+                            ExprKind::Int(v) if (0..=255).contains(&v) => ch[i] = v as u8,
+                            _ => {
+                                errors.push(
+                                    Diagnostic::new(
+                                        "color channel must be an integer literal in `0..=255`",
+                                        arg.value.span,
+                                    )
+                                    .label("valid channel values are integers `0` through `255`"),
+                                );
+                                ok = false;
+                            }
+                        }
+                    }
+                    if ok {
+                        Some(format_rgba(ch[0], ch[1], ch[2], ch[3]))
+                    } else {
+                        None
+                    }
                 }
-            }
-            match parse_hex_color(&raw) {
-                Ok(css) => Some(css),
-                Err(hint) => {
+                "hex" => {
+                    if let Some(named) = args.iter().find(|a| a.name.is_some()) {
+                        errors.push(
+                            Diagnostic::new(
+                                "`Color.hex(...)` takes a positional string argument",
+                                named.span,
+                            )
+                            .label("pass arguments positionally"),
+                        );
+                        return None;
+                    }
+                    if args.len() != 1 {
+                        errors.push(
+                            Diagnostic::new(
+                                "`Color.hex(...)` expects 1 positional string literal",
+                                value.span,
+                            )
+                            .label("write `Color.hex(\"#f6f4ef\")`"),
+                        );
+                        return None;
+                    }
+                    let ExprKind::Str(parts) = &args[0].value.kind else {
+                        errors.push(
+                            Diagnostic::new(
+                                "`Color.hex(...)` requires a static string literal",
+                                args[0].value.span,
+                            )
+                            .label("write `Color.hex(\"#rrggbb\")`"),
+                        );
+                        return None;
+                    };
+                    let mut raw = String::new();
+                    for p in parts {
+                        match p {
+                            ast::StrPart::Lit(s) => raw.push_str(s),
+                            ast::StrPart::Expr(..) => {
+                                errors.push(
+                                    Diagnostic::new(
+                                        "interpolation is not allowed inside `Color.hex(...)`",
+                                        args[0].value.span,
+                                    )
+                                    .label("use a static hex string literal"),
+                                );
+                                return None;
+                            }
+                        }
+                    }
+                    match parse_hex_color(&raw) {
+                        Ok(css) => Some(css),
+                        Err(hint) => {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!("invalid hex color `{raw}`"),
+                                    args[0].value.span,
+                                )
+                                .label(hint),
+                            );
+                            None
+                        }
+                    }
+                }
+                "transparent" | "inherit" => {
+                    let replacement = if method.name == "transparent" {
+                        "Color::Transparent"
+                    } else {
+                        "Color::Inherit"
+                    };
+                    let label = if allow_keywords {
+                        format!("use `{replacement}` instead")
+                    } else {
+                        format!(
+                            "`{replacement}` is not valid in `theme`; use `Color.rgb(r, g, b)` or `Color.hex(\"#rrggbb\")`"
+                        )
+                    };
                     errors.push(
-                        Diagnostic::new(format!("invalid hex color `{raw}`"), args[0].value.span)
-                            .label(hint),
+                        Diagnostic::new(
+                            format!("`Color.{}` is not supported", method.name),
+                            value.span,
+                        )
+                        .label(label),
+                    );
+                    None
+                }
+                other => {
+                    errors.push(
+                        Diagnostic::new(format!("unknown `Color` method `{other}`"), method.span)
+                            .label("use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
                     );
                     None
                 }
@@ -1595,7 +2219,7 @@ pub fn eval_color_expr(
                         format!("use `{replacement}` instead")
                     } else {
                         format!(
-                            "`{replacement}` is not valid in `theme`; use `Color(r, g, b)` or `Color.hex(\"#rrggbb\")`"
+                            "`{replacement}` is not valid in `theme`; use `Color.rgb(r, g, b)` or `Color.hex(\"#rrggbb\")`"
                         )
                     };
                     errors.push(
@@ -1610,17 +2234,11 @@ pub fn eval_color_expr(
                 other => {
                     errors.push(
                         Diagnostic::new(format!("unknown `Color` member `{other}`"), field.span)
-                            .label("use `Color(r, g, b)`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
+                            .label("use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, `Color.hex(\"...\")`, `Color::Transparent`, or `Color::Inherit`"),
                     );
                     None
                 }
             }
-        }
-        ExprKind::Field { target, field }
-            if allow_tokens && matches!(&target.kind, ExprKind::Var(ns) if ns == "color") =>
-        {
-            check_theme_token(tir, "color", &field.name, field.span, errors);
-            Some(format!("var(--c-{})", field.name))
         }
         ExprKind::Var(v) if v == "transparent" => {
             errors.push(
@@ -1638,9 +2256,9 @@ pub fn eval_color_expr(
         }
         _ => {
             let label = if allow_tokens {
-                "use `Color(r, g, b)`, `Color.hex(\"...\")`, `color.<token>`, `Color::Transparent`, or `Color::Inherit`"
+                "use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, `Color.hex(\"...\")`, `Theme.color.<token>`, `Color::Transparent`, or `Color::Inherit`"
             } else {
-                "use `Color(r, g, b[, a])` or `Color.hex(\"#rrggbb\")`"
+                "use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, or `Color.hex(\"#rrggbb\")`"
             };
             errors.push(Diagnostic::new("invalid color value", value.span).label(label));
             None
@@ -1649,6 +2267,30 @@ pub fn eval_color_expr(
 }
 
 fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnostic>) {
+    if let Some((sec, tok)) = extract_theme_token(value) {
+        if sec == "font" {
+            check_theme_token(tir, "font", &tok.name, tok.span, errors);
+        } else {
+            errors.push(
+                Diagnostic::new(
+                    format!("theme token `Theme.{sec}.{}` is not a font token", tok.name),
+                    value.span,
+                )
+                .label("use `Theme.font.<token>` or `Font::Inherit`"),
+            );
+        }
+        return;
+    }
+    if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+        errors.push(
+            Diagnostic::new(
+                format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                value.span,
+            )
+            .label(format!("use `Theme.{ns}.{}`", tok.name)),
+        );
+        return;
+    }
     match &value.kind {
         ExprKind::EnumVariant {
             enum_name,
@@ -1665,10 +2307,6 @@ fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnost
                 ));
             }
         }
-        ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::Var(ns) if ns == "font") =>
-        {
-            check_theme_token(tir, "font", &field.name, field.span, errors);
-        }
         ExprKind::Var(v) if v == "inherit" => {
             errors.push(
                 Diagnostic::new("bare `inherit` is not supported", value.span)
@@ -1677,7 +2315,7 @@ fn validate_font_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnost
         }
         _ => errors.push(
             Diagnostic::new("invalid `font` value", value.span)
-                .label("use `font.<token>` or `Font::Inherit`"),
+                .label("use `Theme.font.<token>` or `Font::Inherit`"),
         ),
     }
 }
@@ -1767,47 +2405,108 @@ fn validate_border_value(tir: &TirProgram, name: &str, value: &Expr, errors: &mu
     }
     errors.push(
         Diagnostic::new(format!("invalid `{name}` value"), value.span).label(
-            "use `Line::None` or `(<dim>, Line::Solid | Line::Dashed | Line::Dotted, <color>)`",
+            "use `Line::None` or `(width: <dim>, line: Line::Solid | Line::Dashed | Line::Dotted, color: <color>)`",
         ),
     );
 }
 
 fn validate_radius_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnostic>) {
+    if let Some((sec, tok)) = extract_theme_token(value) {
+        if sec == "radius" {
+            check_theme_token(tir, "radius", &tok.name, tok.span, errors);
+        } else {
+            errors.push(
+                Diagnostic::new(
+                    format!("theme token `Theme.{sec}.{}` is not a radius token", tok.name),
+                    value.span,
+                )
+                .label("use a dimension literal or `Theme.radius.<token>`"),
+            );
+        }
+        return;
+    }
+    if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+        errors.push(
+            Diagnostic::new(
+                format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                value.span,
+            )
+            .label(format!("use `Theme.{ns}.{}`", tok.name)),
+        );
+        return;
+    }
     match &value.kind {
         ExprKind::Dim(_) => {}
-        ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::Var(ns) if ns == "radius") =>
-        {
-            check_theme_token(tir, "radius", &field.name, field.span, errors);
-        }
         _ => errors.push(
             Diagnostic::new("invalid `radius` value", value.span)
-                .label("use a dimension literal or `radius.<token>`"),
+                .label("use a dimension literal or `Theme.radius.<token>`"),
         ),
     }
 }
 
 pub fn validate_space_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnostic>) {
+    if let Some((sec, tok)) = extract_theme_token(value) {
+        if sec == "space" {
+            check_theme_token(tir, "space", &tok.name, tok.span, errors);
+        } else {
+            errors.push(
+                Diagnostic::new(
+                    format!("theme token `Theme.{sec}.{}` is not a space token", tok.name),
+                    value.span,
+                )
+                .label("use a dimension literal or `Theme.space.<token>`"),
+            );
+        }
+        return;
+    }
+    if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+        errors.push(
+            Diagnostic::new(
+                format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                value.span,
+            )
+            .label(format!("use `Theme.{ns}.{}`", tok.name)),
+        );
+        return;
+    }
     match &value.kind {
         ExprKind::Dim(_) => {}
-        ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::Var(ns) if ns == "space") =>
-        {
-            check_theme_token(tir, "space", &field.name, field.span, errors);
-        }
         _ => errors.push(
             Diagnostic::new("invalid spacing value", value.span)
-                .label("use a dimension literal or `space.<token>`"),
+                .label("use a dimension literal or `Theme.space.<token>`"),
         ),
     }
 }
 
 pub fn validate_pad_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagnostic>) {
+    if let Some((sec, tok)) = extract_theme_token(value) {
+        if sec == "space" {
+            check_theme_token(tir, "space", &tok.name, tok.span, errors);
+        } else {
+            errors.push(
+                Diagnostic::new(
+                    format!("theme token `Theme.{sec}.{}` is not a space token", tok.name),
+                    value.span,
+                )
+                .label("use a dimension, `Theme.space.<token>`, `(all:)`, `(x:, y:)`, or `(top:, right:, bottom:, left:)`"),
+            );
+        }
+        return;
+    }
+    if let Some((ns, tok)) = extract_legacy_bare_theme_token(value) {
+        errors.push(
+            Diagnostic::new(
+                format!("bare theme token `{ns}.{}` is not supported", tok.name),
+                value.span,
+            )
+            .label(format!("use `Theme.{ns}.{}`", tok.name)),
+        );
+        return;
+    }
     match &value.kind {
         ExprKind::Dim(_) => {}
-        ExprKind::Field { target, field } if matches!(&target.kind, ExprKind::Var(ns) if ns == "space") =>
-        {
-            check_theme_token(tir, "space", &field.name, field.span, errors);
-        }
         ExprKind::NamedTuple(fields) if !fields.is_empty() => {
+            let mut has_all = false;
             let mut has_xy = false;
             let mut has_trbl = false;
             let mut seen = HashSet::new();
@@ -1819,30 +2518,32 @@ pub fn validate_pad_value(tir: &TirProgram, value: &Expr, errors: &mut Vec<Diagn
                     ));
                 }
                 match k.name.as_str() {
+                    "all" => has_all = true,
                     "x" | "y" => has_xy = true,
                     "top" | "right" | "bottom" | "left" => has_trbl = true,
                     other => {
                         errors.push(
                             Diagnostic::new(format!("unknown `pad` side `{other}`"), k.span)
-                                .label("use `x`/`y` or `top`/`right`/`bottom`/`left`"),
+                                .label("use `all`, `x`/`y`, or `top`/`right`/`bottom`/`left`"),
                         );
                         continue;
                     }
                 }
                 validate_space_value(tir, v, errors);
             }
-            if has_xy && has_trbl {
+            let modes = usize::from(has_all) + usize::from(has_xy) + usize::from(has_trbl);
+            if modes > 1 {
                 errors.push(
                     Diagnostic::new(
-                        "cannot mix `x`/`y` and `top`/`right`/`bottom`/`left` in `pad`",
+                        "cannot mix `all`, `x`/`y`, and `top`/`right`/`bottom`/`left` in `pad`",
                         value.span,
                     )
-                    .label("use either `(x:, y:)` or `(top:, right:, bottom:, left:)`"),
+                    .label("use `(all:)`, `(x:, y:)`, or `(top:, right:, bottom:, left:)`"),
                 );
             }
         }
         _ => errors.push(Diagnostic::new("invalid `pad` value", value.span).label(
-            "use a dimension, `space.<token>`, `(x:, y:)`, or `(top:, right:, bottom:, left:)`",
+            "use a dimension, `Theme.space.<token>`, `(all:)`, `(x:, y:)`, or `(top:, right:, bottom:, left:)`",
         )),
     }
 }
@@ -1857,10 +2558,10 @@ pub fn check_theme_token(
     let Some(theme) = &tir.styles.theme else {
         errors.push(
             Diagnostic::new(
-                format!("theme token `{namespace}.{token}` used without a `theme` declaration"),
+                format!("theme token `Theme.{namespace}.{token}` used without a `theme` declaration"),
                 span,
             )
-            .label("declare `theme Name ... end` to define design tokens"),
+            .label("declare `theme Name { ... }` to define design tokens"),
         );
         return;
     };
@@ -1872,9 +2573,12 @@ pub fn check_theme_token(
         _ => Vec::new(),
     };
     if !names.contains(&token) {
-        let mut d = Diagnostic::new(format!("unknown theme token `{namespace}.{token}`"), span);
+        let mut d = Diagnostic::new(
+            format!("unknown theme token `Theme.{namespace}.{token}`"),
+            span,
+        );
         if let Some(sugg) = did_you_mean(token, names, 2) {
-            d = d.label(format!("did you mean `{namespace}.{sugg}`?"));
+            d = d.label(format!("did you mean `Theme.{namespace}.{sugg}`?"));
         } else {
             d = d.label(format!(
                 "define `{token}` in `theme {}`'s `{namespace}` section",

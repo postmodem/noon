@@ -107,6 +107,7 @@ pub fn format_plan(
             write_entry_details(
                 &mut out,
                 tir,
+                nir,
                 server,
                 &total,
                 &parts,
@@ -115,7 +116,7 @@ pub fn format_plan(
                 &action.params,
                 func,
             );
-            write_routes(&mut out, tir, rir, func);
+            write_routes(&mut out, tir, rir, nir, func);
         }
     }
 
@@ -148,6 +149,7 @@ pub fn format_plan(
             write_entry_details(
                 &mut out,
                 tir,
+                nir,
                 server,
                 &sum(&parts),
                 &parts,
@@ -156,7 +158,7 @@ pub fn format_plan(
                 &m.params,
                 &nir.functions[nir.mutation_fns[&idx]],
             );
-            write_routes(&mut out, tir, rir, &nir.functions[nir.mutation_fns[&idx]]);
+            write_routes(&mut out, tir, rir, nir, &nir.functions[nir.mutation_fns[&idx]]);
         }
     }
 
@@ -411,14 +413,14 @@ pub fn format_plan(
     out
 }
 
-/// A server action's `reveals:` entries in the order written.
+/// A server action's `reveals` entries in the order written.
 fn reveal_list(tir: &TirProgram, action: &crate::tir::ServerActionInfo) -> String {
     let names: Vec<String> = action.reveals.iter().map(|s| s.display(tir)).collect();
     names.join(", ")
 }
 
 /// The `reveal points` section: server actions by name (each one's
-/// `reveals:` entries, then its `Password.verify` call sites in source
+/// `reveals` entries, then its `Password.verify?` call sites in source
 /// order), then the policy questions that read `server` data, by table and
 /// action.
 fn format_reveal_points(tir: &TirProgram) -> String {
@@ -436,8 +438,8 @@ fn format_reveal_points(tir: &TirProgram) -> String {
     out
 }
 
-/// The server actions' reveal points: each action's `reveals:` entry, then
-/// its `Password.verify` call sites, actions by name.
+/// The server actions' reveal points: each action's `reveals` entry, then
+/// its `Password.verify?` call sites, actions by name.
 pub(crate) fn action_reveal_points(tir: &TirProgram) -> Vec<String> {
     let mut lines = Vec::new();
     let mut idxs: Vec<usize> = (0..tir.server_actions.len()).collect();
@@ -459,7 +461,7 @@ pub(crate) fn action_reveal_points(tir: &TirProgram) -> Vec<String> {
             let mut names: Vec<String> = site.iter().map(|s| s.display(tir)).collect();
             names.sort();
             lines.push(format!(
-                "server action {}: Password.verify hash ({})",
+                "server action {}: Password.verify? hash ({})",
                 action.name,
                 names.join(", ")
             ));
@@ -549,10 +551,49 @@ pub(crate) fn node_statements(server: &ServerPlan, n: &CountNode) -> Vec<usize> 
     out
 }
 
+/// Collects all writes of `func` and, transitively, every NIR function it
+/// calls (such as `server function` helpers), guarding against cycles.
+fn collect_writes(
+    tir: &TirProgram,
+    nir: &NirProgram,
+    func: &Function,
+) -> Vec<crate::routing::Write> {
+    let mut writes = crate::routing::writes_of(tir, func);
+    let mut visited = BTreeSet::new();
+    let mut stack = Vec::new();
+    visit_exprs(&func.body, &mut |e| {
+        if let ExprKind::Call(fid, _) = &e.kind
+            && visited.insert(*fid)
+        {
+            stack.push(*fid);
+        }
+    });
+    while let Some(fid) = stack.pop() {
+        if let Some(callee) = nir.functions.get(fid) {
+            writes.extend(crate::routing::writes_of(tir, callee));
+            visit_exprs(&callee.body, &mut |e| {
+                if let ExprKind::Call(next, _) = &e.kind
+                    && visited.insert(*next)
+                {
+                    stack.push(*next);
+                }
+            });
+        }
+    }
+    writes
+}
+
 /// The `routes:` lines of a mutation or server action: each route slice its
-/// writes route to, with the slice's class and the columns its frames carry.
-fn write_routes(out: &mut String, tir: &TirProgram, rir: &RirProgram, func: &Function) {
-    let writes = crate::routing::writes_of(tir, func);
+/// writes (including those inside called `server function`s) route to, with
+/// the slice's class and the columns its frames carry.
+fn write_routes(
+    out: &mut String,
+    tir: &TirProgram,
+    rir: &RirProgram,
+    nir: &NirProgram,
+    func: &Function,
+) {
+    let writes = collect_writes(tir, nir, func);
     let routes = crate::routing::planned_routes(tir, &rir.routes, &writes);
     if routes.is_empty() {
         out.push_str("    routes: none\n");
@@ -582,6 +623,7 @@ fn write_routes(out: &mut String, tir: &TirProgram, rir: &RirProgram, func: &Fun
 fn write_entry_details(
     out: &mut String,
     tir: &TirProgram,
+    nir: &NirProgram,
     server: &ServerPlan,
     total: &CountForm,
     parts: &[(&str, CountForm)],
@@ -626,7 +668,7 @@ fn write_entry_details(
         .map(|(n, ty)| format!("{n}: {}", wire_ty(tir, ty)))
         .collect();
     out.push_str(&format!("    args wire: [{}]\n", args.join(", ")));
-    out.push_str(&format!("    writes: {}\n", format_writes(tir, func)));
+    out.push_str(&format!("    writes: {}\n", format_writes(tir, nir, func)));
 }
 
 /// The type a value of `ty` has on the wire: entity and scope rows travel as
@@ -709,10 +751,30 @@ pub(crate) fn visit_exprs(stmts: &[Stmt], fx: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// The tables a body writes, sorted by name: each operation with the
-/// columns it assigns (`stamped` columns included), and the tables a delete
-/// cascades to: `Block (insert: order_key, kind, text, updated_at; update: text, updated_at)`.
-fn format_writes(tir: &TirProgram, func: &Function) -> String {
+/// Calls `fx` on every expression of `func` and, transitively, every NIR
+/// function it calls (such as `server function` helpers), guarding against
+/// cycles.
+fn visit_transitive_exprs(nir: &NirProgram, func: &Function, fx: &mut dyn FnMut(&Expr)) {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<&[Stmt]> = vec![&func.body];
+    while let Some(stmts) = stack.pop() {
+        visit_exprs(stmts, &mut |e| {
+            fx(e);
+            if let ExprKind::Call(fid, _) = &e.kind
+                && visited.insert(*fid)
+                && let Some(callee) = nir.functions.get(*fid)
+            {
+                stack.push(&callee.body);
+            }
+        });
+    }
+}
+
+/// The tables a body (and any called `server function`s) writes, sorted by
+/// name: each operation with the columns it assigns (`stamped` columns
+/// included), and the tables a delete cascades to:
+/// `Block (insert: order_key, kind, text, updated_at; update: text, updated_at)`.
+fn format_writes(tir: &TirProgram, nir: &NirProgram, func: &Function) -> String {
     const OPS: [&str; 6] = [
         "insert",
         "upsert",
@@ -737,7 +799,7 @@ fn format_writes(tir: &TirProgram, func: &Function) -> String {
             }
         }
     };
-    visit_exprs(&func.body, &mut |e| match &e.kind {
+    visit_transitive_exprs(nir, func, &mut |e| match &e.kind {
         ExprKind::Effect(Effect::RowWrite { table, kind, cols }, _) => match kind {
             WriteKind::Insert if matches!(table, TableRef::Component(_)) => add(*table, 1, cols),
             WriteKind::Insert => add(*table, 0, cols),

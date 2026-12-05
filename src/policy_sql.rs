@@ -271,7 +271,10 @@ fn def_reads_nothing(tir: &TirProgram, d: usize) -> bool {
             continue;
         }
         let info = &tir.defs[d];
-        if info.client || !info.read_tables.is_empty() || !info.called_queries.is_empty() {
+        if info.tier != crate::ast::DefTier::Shared
+            || !info.read_tables.is_empty()
+            || !info.called_queries.is_empty()
+        {
             return false;
         }
         stack.extend(info.called_defs.iter().copied());

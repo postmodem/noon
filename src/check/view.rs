@@ -1,4 +1,4 @@
-//! View checking: HTML5 nesting, display modes, accessibility, keying, `every`, and handlers.
+//! View checking: HTML5 nesting, display modes, accessibility, keying, and handlers.
 
 use std::collections::HashSet;
 
@@ -25,7 +25,6 @@ pub(crate) struct ViewAncestors {
     pub in_label: bool,
     pub in_interactive: bool,
     pub each_depth: usize,
-    pub view_params: HashSet<String>,
 }
 
 pub(crate) fn check_static_route_block(
@@ -46,9 +45,7 @@ pub(crate) fn check_view_decl(
     errors: &mut Vec<Diagnostic>,
 ) {
     let params = tir.views[view_idx].params.clone();
-    let mut view_param_names = HashSet::new();
     for (pname, pty) in &params {
-        view_param_names.insert(pname.clone());
         if super::is_server_only_type(tir, pty) {
             errors.push(
                 Diagnostic::new(
@@ -67,10 +64,7 @@ pub(crate) fn check_view_decl(
     for (name, ty) in params {
         checker.bind_param(name, ty, decl.name.span);
     }
-    let ancestors = ViewAncestors {
-        view_params: view_param_names,
-        ..ViewAncestors::default()
-    };
+    let ancestors = ViewAncestors::default();
     check_view_block(&mut checker, &decl.body, &ancestors);
     checker.finish_scope_checks();
 
@@ -135,9 +129,9 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             }
             if checker.kind == ContextKind::StaticRouteView {
                 checker.error(
-                    "`.each` is not allowed in route `loading` or `not_found` blocks",
+                    "`.each` is not allowed in route `Route::Loading` or `Route::NotFound` blocks",
                     stmt.span,
-                    Some("keep `loading` and `not_found` static"),
+                    Some("keep `when Route::Loading` and `when Route::NotFound` static"),
                 );
             }
             let coll_ty = checker.check_expr(collection, None);
@@ -160,7 +154,9 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             let auto_keyed = matches!(elem_ty, Ty::Scope(_) | Ty::Entity(_) | Ty::Error);
             if let Some(k) = key {
                 checker.push_scope();
-                checker.bind_loop_var(k.param.name.clone(), elem_ty.clone(), k.param.span);
+                if k.param.name != "_" {
+                    checker.bind_loop_var(k.param.name.clone(), elem_ty.clone(), k.param.span);
+                }
                 let key_ty = checker.check_expr(&k.expr, None);
                 checker.pop_scope();
                 if !key_ty.is_error() && !key_ty.is_valid_key_type(checker.tir) {
@@ -180,7 +176,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         elem_ty.display(checker.tir)
                     ),
                     stmt.span,
-                    Some("write `collection.each(key: |item| item.<field>) do |item| ... end`"),
+                    Some("write `collection.each(key: { item => item.<field> }) { item => ... }`"),
                 );
             }
 
@@ -188,7 +184,9 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             next_anc.each_depth += 1;
             checker.push_scope();
             checker.in_view_each_depth += 1;
-            checker.bind_loop_var(binding.name.clone(), elem_ty, binding.span);
+            if binding.name != "_" {
+                checker.bind_loop_var(binding.name.clone(), elem_ty, binding.span);
+            }
             check_view_block(checker, body, &next_anc);
             checker.in_view_each_depth -= 1;
             checker.pop_scope();
@@ -228,6 +226,43 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         checker.pop_scope();
                     }
                 }
+                ExprKind::IfLet {
+                    pattern,
+                    value,
+                    body,
+                } => {
+                    if matches!(pattern.kind, ast::PatternKind::Wildcard) {
+                        checker.error(
+                            "irrefutable `_` pattern in `if ... =`",
+                            pattern.span,
+                            Some("`_` always matches; omit `if _ =`"),
+                        );
+                        let _ = checker.check_expr(value, None);
+                        checker.push_scope();
+                        check_view_block(checker, body, ancestors);
+                        checker.pop_scope();
+                    } else {
+                        let arms = [
+                            ast::CaseArm {
+                                patterns: vec![pattern.clone()],
+                                body: body.clone(),
+                                span: expr.span,
+                            },
+                            ast::CaseArm {
+                                patterns: vec![ast::Pattern {
+                                    kind: ast::PatternKind::Wildcard,
+                                    span: expr.span,
+                                }],
+                                body: ast::Block {
+                                    stmts: Vec::new(),
+                                    span: expr.span,
+                                },
+                                span: expr.span,
+                            },
+                        ];
+                        checker.check_view_case(value, &arms, None, expr.span, ancestors);
+                    }
+                }
                 ExprKind::Case {
                     subject,
                     arms,
@@ -254,7 +289,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         }
                         return;
                     }
-                    let _ = checker.check_expr(expr, None);
+                    check_bare_view_expr(checker, expr);
                 }
                 ExprKind::Call {
                     callee,
@@ -267,10 +302,10 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
                         check_child_view_call(checker, target_idx, args, *empty_parens, expr.span);
                         return;
                     }
-                    let _ = checker.check_expr(expr, None);
+                    check_bare_view_expr(checker, expr);
                 }
                 _ => {
-                    let _ = checker.check_expr(expr, None);
+                    check_bare_view_expr(checker, expr);
                 }
             }
         }
@@ -278,7 +313,7 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
             checker.error(
                 "`while` loops are not allowed in `view` bodies",
                 stmt.span,
-                Some("use `.each` or `every` to render repeated elements"),
+                Some("use `.each { item => ... }` to render repeated elements"),
             );
         }
         StmtKind::Update { .. }
@@ -300,6 +335,129 @@ fn check_view_stmt(checker: &mut ExprChecker<'_, '_>, stmt: &Stmt, ancestors: &V
     }
 }
 
+fn check_bare_view_expr(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
+    let ty = checker.check_expr(expr, None);
+    if !ty.is_error() && ty != Ty::String {
+        checker.error(
+            format!(
+                "view body expression has type `{}`, expected `String`",
+                ty.display(checker.tir)
+            ),
+            expr.span,
+            Some("use string interpolation `\"#{val}\"` or `.to_s()`"),
+        );
+    }
+}
+
+fn check_named_call_args(
+    checker: &mut ExprChecker<'_, '_>,
+    callee_name: &str,
+    params: &[(String, Ty)],
+    args: &[CallArg],
+    span: Span,
+) {
+    if params.is_empty() && !args.is_empty() {
+        checker.error(
+            format!("`{callee_name}` takes no arguments"),
+            span,
+            Some(&format!("write `{callee_name}` without `(...)`")),
+        );
+        for arg in args {
+            let _ = checker.check_expr(&arg.value, None);
+        }
+        return;
+    }
+
+    let mut assigned: Vec<Option<Span>> = vec![None; params.len()];
+
+    for (i, arg) in args.iter().enumerate() {
+        let p_idx = if let Some(key) = &arg.name {
+            match params.iter().position(|(n, _)| n == &key.name) {
+                Some(idx) => idx,
+                None => {
+                    let hint = did_you_mean(&key.name, params.iter().map(|(n, _)| n.as_str()), 2)
+                        .map(|s| format!("did you mean `{s}`?"));
+                    checker.error(
+                        format!("unknown argument `{}` for `{callee_name}`", key.name),
+                        key.span,
+                        hint.as_deref(),
+                    );
+                    let _ = checker.check_expr(&arg.value, None);
+                    continue;
+                }
+            }
+        } else {
+            let hint = if i < params.len() {
+                format!("pass `{}:` by name", params[i].0)
+            } else {
+                "pass arguments by name".to_string()
+            };
+            checker.error(
+                format!("positional argument is not allowed on `{callee_name}`"),
+                arg.span,
+                Some(&hint),
+            );
+            if i < params.len() && assigned[i].is_none() {
+                assigned[i] = Some(arg.span);
+                let _ = checker.check_expr(&arg.value, Some(&params[i].1));
+            } else {
+                let _ = checker.check_expr(&arg.value, None);
+            }
+            continue;
+        };
+
+        if assigned[p_idx].is_some() {
+            checker.error(
+                format!(
+                    "duplicate argument `{}` for `{callee_name}`",
+                    params[p_idx].0
+                ),
+                arg.span,
+                None,
+            );
+            let _ = checker.check_expr(&arg.value, None);
+            continue;
+        }
+        assigned[p_idx] = Some(arg.span);
+        let exp_ty = &params[p_idx].1;
+        let got = checker.check_expr(&arg.value, Some(exp_ty));
+        if !got.is_error() && !exp_ty.is_error() && got != *exp_ty {
+            let hint = match (&got, exp_ty) {
+                (Ty::Id(tref), expected) if *expected == checker.tir.table_ty(*tref) => Some(format!(
+                    "pass a loaded `{}` row rather than `Id<{}>`",
+                    checker.tir.table_name(*tref),
+                    checker.tir.table_name(*tref)
+                )),
+                _ => None,
+            };
+            checker.error(
+                format!(
+                    "argument `{}` has type `{}`, expected `{}`",
+                    params[p_idx].0,
+                    got.display(checker.tir),
+                    exp_ty.display(checker.tir)
+                ),
+                arg.value.span,
+                hint.as_deref(),
+            );
+        }
+    }
+
+    for (idx, slot) in assigned.iter().enumerate() {
+        if slot.is_none() {
+            checker.error(
+                format!("missing argument `{}` for `{callee_name}`", params[idx].0),
+                span,
+                Some(&format!(
+                    "pass `{}: <{}>`",
+                    params[idx].0,
+                    params[idx].1.display(checker.tir)
+                )),
+            );
+        }
+    }
+}
+
 fn check_child_view_call(
     checker: &mut ExprChecker<'_, '_>,
     target_idx: usize,
@@ -309,7 +467,7 @@ fn check_child_view_call(
 ) {
     if checker.kind == ContextKind::StaticRouteView {
         checker.error(
-            "child view calls are not allowed in `loading` or `not_found` blocks",
+            "child view calls are not allowed in `Route::Loading` or `Route::NotFound` blocks",
             span,
             Some("use inline HTML5/layout elements in route boundary blocks"),
         );
@@ -321,17 +479,12 @@ fn check_child_view_call(
         if let Some(k) = &arg.name
             && k.name == "when"
         {
-            let ty = checker.check_expr(&arg.value, Some(&Ty::Bool));
-            if !ty.is_error() && ty != Ty::Bool {
-                checker.error(
-                    format!(
-                        "`when:` guard has type `{}`, expected `Bool`",
-                        ty.display(checker.tir)
-                    ),
-                    arg.value.span,
-                    None,
-                );
-            }
+            checker.error(
+                "`when:` prop is not supported on view calls",
+                k.span,
+                Some("wrap the element in `if cond { ... }`"),
+            );
+            let _ = checker.check_expr(&arg.value, Some(&Ty::Bool));
             continue;
         }
         regular_args.push(arg.clone());
@@ -344,8 +497,7 @@ fn check_child_view_call(
         checker.errors.push(empty_parens_call_diag(&vname, ep));
         return;
     }
-    checker.check_call_args_against(&vname, &expected, &regular_args, span);
-    checker.check_no_handle_args(&vname, &regular_args);
+    check_named_call_args(checker, &vname, &expected, &regular_args, span);
 }
 
 fn check_element(
@@ -407,7 +559,7 @@ fn check_element(
     // 2. Void element body check.
     if kind == ElemKind::Void && body.is_some() {
         checker.error(
-            format!("void element `{el}` cannot have a `do ... end` body"),
+            format!("void element `{el}` cannot have a `{{ ... }}` body"),
             name.span,
             Some("pass props in `(...)` instead"),
         );
@@ -415,14 +567,18 @@ fn check_element(
 
     // 3. Validate arguments & display-mode props.
     let mut has_positional_text = false;
+    let mut seen_named_prop = false;
     let mut has_grid = el == "Grid";
     let mut has_columns_prop = None;
-    let mut has_label_prop = false;
+    let mut has_aria_label_prop = false;
     let mut has_to_prop = false;
+    let mut attached_style: Option<usize> = None;
+    let mut inline_sizing_props: Vec<(String, Span, &Expr)> = Vec::new();
     let mut seen_named = HashSet::new();
 
     for arg in args {
         if let Some(key) = &arg.name {
+            seen_named_prop = true;
             if !seen_named.insert(key.name.clone()) {
                 checker.error(
                     format!("duplicate argument `{}` on `{el}`", key.name),
@@ -437,6 +593,79 @@ fn check_element(
                         key.span,
                         Some("use parent `gap:` and container `pad:` instead"),
                     );
+                }
+                "layout" => {
+                    if matches!(el, "Column" | "Row" | "Wrap" | "Grid") {
+                        checker.error(
+                            format!("`{el}` already sets `Layout::{el}`; remove `layout:`"),
+                            key.span,
+                            None,
+                        );
+                    } else if kind != ElemKind::Container {
+                        checker.error(
+                            format!("layout prop `layout` is not valid on `{el}`"),
+                            key.span,
+                            Some("only container elements support `layout:`"),
+                        );
+                    } else {
+                        match &arg.value.kind {
+                            ExprKind::EnumVariant {
+                                enum_name,
+                                variant,
+                                args: v_args,
+                                empty_parens: v_ep,
+                            } if enum_name.name == "Layout" => {
+                                if !matches!(
+                                    variant.name.as_str(),
+                                    "Row" | "Column" | "Wrap" | "Grid"
+                                ) {
+                                    checker.error(
+                                        format!("unknown layout mode `Layout::{}`", variant.name),
+                                        arg.value.span,
+                                        Some("use `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                                    );
+                                } else {
+                                    if let Some(ep) = v_ep {
+                                        checker.errors.push(empty_parens_variant_diag(
+                                            &format!("Layout::{}", variant.name),
+                                            *ep,
+                                        ));
+                                    } else if !v_args.is_empty() {
+                                        checker.error(
+                                            format!("`Layout::{}` takes no arguments", variant.name),
+                                            arg.value.span,
+                                            None,
+                                        );
+                                    }
+                                    if variant.name == "Grid" {
+                                        has_grid = true;
+                                    }
+                                }
+                            }
+                            ExprKind::Var(v)
+                                if matches!(v.as_str(), "row" | "column" | "wrap" | "grid") =>
+                            {
+                                let variant = match v.as_str() {
+                                    "row" => "Layout::Row",
+                                    "column" => "Layout::Column",
+                                    "wrap" => "Layout::Wrap",
+                                    _ => "Layout::Grid",
+                                };
+                                checker.error(
+                                    format!("bare layout mode `{v}` is not supported"),
+                                    arg.value.span,
+                                    Some(&format!("use `{variant}` instead")),
+                                );
+                            }
+                            _ => {
+                                checker.error(
+                                    "invalid `layout` value",
+                                    arg.value.span,
+                                    Some("use `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                                );
+                            }
+                        }
+                    }
                 }
                 "columns" => {
                     has_columns_prop = Some(key.span);
@@ -500,8 +729,7 @@ fn check_element(
                         None,
                     ),
                 },
-                "width" | "height" | "min_height" | "max_width" | "pad" | "font_size" | "size"
-                | "weight" | "ink" | "text_align" | "align_text" => {
+                "width" | "height" | "min_height" | "max_width" | "pad" => {
                     style::validate_prop_value(
                         checker.tir,
                         &key.name,
@@ -509,22 +737,46 @@ fn check_element(
                         &arg.value,
                         checker.errors,
                     );
+                    inline_sizing_props.push((key.name.clone(), key.span, &arg.value));
+                }
+                "bg" | "ink" | "font" | "font_size" | "weight" | "line_height" | "text_align"
+                | "uppercase" | "border" | "border_top" | "border_right" | "border_bottom"
+                | "border_left" | "outline" | "radius" | "opacity" | "hide" | "keep_with_next" => {
+                    checker.error(
+                        format!(
+                            "visual style property `{}` is not allowed inline on `{el}`",
+                            key.name
+                        ),
+                        key.span,
+                        Some(&format!("move `{}:` into a `style` block", key.name)),
+                    );
+                }
+                "size" => {
+                    checker.error(
+                        format!("visual style property `size` is not allowed inline on `{el}`"),
+                        key.span,
+                        Some("move `font_size:` into a `style` block"),
+                    );
+                }
+                "align_text" => {
+                    checker.error(
+                        format!(
+                            "visual style property `align_text` is not allowed inline on `{el}`"
+                        ),
+                        key.span,
+                        Some("move `text_align:` into a `style` block"),
+                    );
                 }
                 "style" => {
-                    check_style_arg(checker, &arg.value);
+                    attached_style = check_style_arg(checker, &arg.value);
                 }
                 "when" => {
-                    let ty = checker.check_expr(&arg.value, Some(&Ty::Bool));
-                    if !ty.is_error() && ty != Ty::Bool {
-                        checker.error(
-                            format!(
-                                "`when:` guard has type `{}`, expected `Bool`",
-                                ty.display(checker.tir)
-                            ),
-                            arg.value.span,
-                            None,
-                        );
-                    }
+                    checker.error(
+                        "`when:` prop is not supported on view elements",
+                        key.span,
+                        Some("wrap the element in `if cond { ... }`"),
+                    );
+                    let _ = checker.check_expr(&arg.value, Some(&Ty::Bool));
                 }
                 "submit" => {
                     if el != "Button" {
@@ -615,13 +867,22 @@ fn check_element(
                         );
                     }
                 }
-                "label" => {
-                    has_label_prop = true;
+                "aria_label" => {
+                    if !matches!(el, "Input" | "TextArea") {
+                        checker.error(
+                            format!(
+                                "`aria_label:` is only valid on `Input` and `TextArea`, not `{el}`"
+                            ),
+                            key.span,
+                            None,
+                        );
+                    }
+                    has_aria_label_prop = true;
                     let ty = checker.check_expr(&arg.value, Some(&Ty::String));
                     if !ty.is_error() && ty != Ty::String {
                         checker.error(
                             format!(
-                                "`label` expects `String`, found `{}`",
+                                "`aria_label` expects `String`, found `{}`",
                                 ty.display(checker.tir)
                             ),
                             arg.value.span,
@@ -629,7 +890,25 @@ fn check_element(
                         );
                     }
                 }
+                "label" => {
+                    has_aria_label_prop = true;
+                    checker.error(
+                        "`label:` prop is not supported",
+                        key.span,
+                        Some("use `aria_label:` for screen-reader labels or wrap in `Label { ... }`"),
+                    );
+                    let _ = checker.check_expr(&arg.value, Some(&Ty::String));
+                }
                 "disabled" => {
+                    if !matches!(el, "Button" | "Input" | "TextArea") {
+                        checker.error(
+                            format!(
+                                "`disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `{el}`"
+                            ),
+                            key.span,
+                            None,
+                        );
+                    }
                     let ty = checker.check_expr(&arg.value, Some(&Ty::Bool));
                     if !ty.is_error() && ty != Ty::Bool {
                         checker.error(
@@ -651,11 +930,11 @@ fn check_element(
                     if !ty.is_error() && ty != Ty::RouteTarget {
                         checker.error(
                             format!(
-                                "`Link` `to:` expects `Routes.<View>(...)`, found `{}`",
+                                "`Link` `to:` expects `Routes::<View>(...)`, found `{}`",
                                 ty.display(checker.tir)
                             ),
                             arg.value.span,
-                            Some("pass a typed `Routes.<ViewName>(...)` value"),
+                            Some("pass a typed `Routes::<ViewName>(...)` value"),
                         );
                     }
                 }
@@ -681,48 +960,35 @@ fn check_element(
                 }
             }
         } else {
-            // Positional `Layout::*` enum or direct text argument.
+            // Positional `Layout::*` is removed in 0.9; emit a targeted teaching hint.
             if let ExprKind::EnumVariant {
-                enum_name,
-                variant,
-                args: v_args,
-                empty_parens: v_ep,
+                enum_name, variant, ..
             } = &arg.value.kind
                 && enum_name.name == "Layout"
             {
-                if !matches!(variant.name.as_str(), "Row" | "Column" | "Wrap" | "Grid") {
+                if matches!(el, "Column" | "Row" | "Wrap" | "Grid") {
                     checker.error(
-                        format!("unknown layout mode `Layout::{}`", variant.name),
+                        format!("`{el}` already sets `Layout::{el}`; remove `layout:`"),
                         arg.value.span,
-                        Some("use `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
+                        None,
                     );
                 } else {
-                    if let Some(ep) = v_ep {
-                        checker.errors.push(empty_parens_variant_diag(
-                            &format!("Layout::{}", variant.name),
-                            *ep,
-                        ));
-                    } else if !v_args.is_empty() {
-                        checker.error(
-                            format!("`Layout::{}` takes no arguments", variant.name),
-                            arg.value.span,
-                            None,
-                        );
-                    }
-                    if kind != ElemKind::Container {
-                        checker.error(
-                            format!("layout mode `Layout::{}` is not valid on `{el}`", variant.name),
-                            arg.value.span,
-                            Some("only container elements support `Layout::Row`, `Layout::Column`, `Layout::Wrap`, or `Layout::Grid`"),
-                        );
-                    } else if variant.name == "Grid" {
+                    if variant.name == "Grid" {
                         has_grid = true;
                     }
+                    checker.error(
+                        "positional `Layout::*` is not supported",
+                        arg.value.span,
+                        Some(&format!(
+                            "pass `layout:` by name: `layout: Layout::{}`",
+                            variant.name
+                        )),
+                    );
                 }
                 continue;
             }
 
-            // Teaching hints for removed 0.1 bareword flags when not referring to a local variable.
+            // Teaching hints for removed bareword flags when not referring to a local variable.
             if let ExprKind::Var(flag) = &arg.value.kind {
                 let is_local = checker.has_local(flag);
                 if matches!(flag.as_str(), "row" | "column" | "wrap" | "grid")
@@ -737,7 +1003,7 @@ fn check_element(
                     checker.error(
                         format!("bare layout mode `{flag}` is not supported"),
                         arg.value.span,
-                        Some(&format!("use `{variant}` instead")),
+                        Some(&format!("use `layout: {variant}` instead")),
                     );
                     continue;
                 }
@@ -752,6 +1018,13 @@ fn check_element(
             }
 
             if accepts_direct_text(el) {
+                if seen_named_prop {
+                    checker.error(
+                        format!("positional text argument on `{el}` must precede named properties"),
+                        arg.value.span,
+                        None,
+                    );
+                }
                 if has_positional_text {
                     checker.error(
                         format!("`{el}` accepts at most one direct text argument"),
@@ -768,14 +1041,39 @@ fn check_element(
                             ty.display(checker.tir)
                         ),
                         arg.value.span,
-                        Some("use string interpolation `\"#{val}\"` or `.to_s`"),
+                        Some("use string interpolation `\"#{val}\"` or `.to_s()`"),
                     );
                 }
             } else {
                 checker.error(
                     format!("unexpected positional argument on `{el}`"),
                     arg.value.span,
-                    None,
+                    Some("pass properties by name"),
+                );
+            }
+        }
+    }
+
+    // Inline-vs-style collision check for unconditional sizing/`pad` properties.
+    if let Some(style_idx) = attached_style {
+        let style_name = checker.tir.styles.styles[style_idx].name.clone();
+        let uncond = checker.tir.styles.styles[style_idx]
+            .unconditional_css_props
+            .clone();
+        for (prop_name, prop_span, prop_val) in inline_sizing_props {
+            let inline_css = style::style_prop_css_names(&prop_name, prop_val);
+            if let Some(conflict) = inline_css
+                .iter()
+                .find_map(|&ic| uncond.iter().find(|sc| style::css_props_overlap(ic, sc.as_str())))
+            {
+                checker.error(
+                    format!(
+                        "inline `{prop_name}:` on `{el}` conflicts with `{conflict}` set unconditionally in style `{style_name}`"
+                    ),
+                    prop_span,
+                    Some(&format!(
+                        "remove inline `{prop_name}:` or remove `{conflict}` from style `{style_name}`"
+                    )),
                 );
             }
         }
@@ -787,29 +1085,29 @@ fn check_element(
         checker.error(
             "`columns` is only valid with `Layout::Grid`",
             cols_span,
-            Some("add `Layout::Grid` or use `Grid(columns: ...)`"),
+            Some("add `layout: Layout::Grid` or use `Grid(columns: ...)`"),
         );
     }
     if has_positional_text && body.is_some() {
         checker.error(
-            format!("`{el}` cannot have both a direct text argument and a `do ... end` body"),
+            format!("`{el}` cannot have both a direct text argument and a `{{ ... }}` body"),
             span,
-            Some("keep either the direct text argument or the `do ... end` body"),
+            Some("keep either the direct text argument or the `{ ... }` body"),
         );
     }
     let missing_label =
-        matches!(el, "Input" | "TextArea") && !has_label_prop && !ancestors.in_label;
+        matches!(el, "Input" | "TextArea") && !has_aria_label_prop && !ancestors.in_label;
     let missing_to = el == "Link" && !has_to_prop;
     if missing_label {
         checker.error(
-            format!("`{el}` requires a `label:` prop or an enclosing `Label` element"),
+            format!("`{el}` requires an `aria_label:` prop or an enclosing `Label` element"),
             name.span,
-            Some("add `label: \"...\"` for accessibility"),
+            Some("add `aria_label: \"...\"` for screen-reader accessibility or wrap in `Label { ... }`"),
         );
     }
     if missing_to {
         checker.error(
-            "`Link` requires a `to: Routes.<View>(...)` argument",
+            "`Link` requires a `to: Routes::<View>(...)` argument",
             name.span,
             None,
         );
@@ -939,7 +1237,7 @@ fn validate_justify_value(checker: &mut ExprChecker<'_, '_>, value: &Expr) {
     }
 }
 
-fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
+fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) -> Option<usize> {
     match &expr.kind {
         ExprKind::TypeRef(name) => {
             let Some(&idx) = checker.tir.styles.style_by_name.get(name) else {
@@ -951,16 +1249,18 @@ fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
                     expr.span,
                     hint.as_deref(),
                 );
-                return;
+                return None;
             };
             let params = &checker.tir.styles.styles[idx].params;
             if !params.is_empty() {
+                let first = &params[0].0;
                 checker.error(
                     format!("style `{name}` expects {} argument(s)", params.len()),
                     expr.span,
-                    Some(&format!("call `{name}(...)` with its parameters")),
+                    Some(&format!("call `{name}({first}: ...)` with named arguments")),
                 );
             }
+            Some(idx)
         }
         ExprKind::Call {
             callee,
@@ -969,23 +1269,36 @@ fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
         } => {
             if let ExprKind::TypeRef(name) = &callee.kind {
                 let Some(&idx) = checker.tir.styles.style_by_name.get(name) else {
-                    checker.error(format!("unknown style `{name}`"), callee.span, None);
-                    return;
+                    let candidates = checker.tir.styles.style_by_name.keys().map(String::as_str);
+                    let hint =
+                        did_you_mean(name, candidates, 2).map(|s| format!("did you mean `{s}`?"));
+                    checker.error(
+                        format!("unknown style `{name}`"),
+                        callee.span,
+                        hint.as_deref(),
+                    );
+                    return None;
                 };
                 let params = checker.tir.styles.styles[idx].params.clone();
                 if params.is_empty()
                     && let Some(ep) = empty_parens
                 {
-                    checker.errors.push(empty_parens_call_diag(name, *ep));
-                    return;
+                    checker.error(
+                        format!("empty `()` is not allowed on zero-parameter style `{name}`"),
+                        *ep,
+                        Some(&format!("remove `()` from zero-parameter style `{name}`")),
+                    );
+                    return Some(idx);
                 }
-                checker.check_call_args_against(name, &params, args, expr.span);
+                check_named_call_args(checker, name, &params, args, expr.span);
+                Some(idx)
             } else {
                 checker.error(
                     "invalid `style:` argument",
                     expr.span,
                     Some("pass a declared `StyleName` or `StyleName(...)`"),
                 );
+                None
             }
         }
         _ => {
@@ -994,6 +1307,7 @@ fn check_style_arg(checker: &mut ExprChecker<'_, '_>, expr: &Expr) {
                 expr.span,
                 Some("pass a declared `StyleName` or `StyleName(...)`"),
             );
+            None
         }
     }
 }
@@ -1290,10 +1604,10 @@ pub(crate) fn check_child_view_nesting(
         if call.in_each && s.has_n_plus_one {
             errors.push(
                 Diagnostic::new(
-                    format!("child view `{vname}` runs a query, relational derive, or `every` inside `.each` or `every`"),
+                    format!("child view `{vname}` runs a query inside `.each`"),
                     call.span,
                 )
-                .label("hoist queries and relational derives outside `.each`/`every` to prevent N+1 queries"),
+                .label("hoist queries outside `.each` to prevent N+1 queries"),
             );
         }
     }
