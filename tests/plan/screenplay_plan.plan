@@ -32,4 +32,4 @@ derives (3):
   - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
-css: 26 atomic rules, 1328 bytes
+css: 26 atomic rules, 1547 bytes

@@ -1,7 +1,7 @@
 run_seed DemoScreenplay ok as demo
 connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 assert requests alice == 1 -> ok
-stats alice: statements=9 requests=1 wire_up=256 wire_down=173 dom_ops=0 renders=0
+stats alice: statements=9 requests=1 wire_up=256 wire_down=173 dom_ops=1 renders=0
 assert requests alice == 1 -> ok
 stats alice: statements=9 requests=1 wire_up=223 wire_down=161 dom_ops=10 renders=0
 dom alice:
@@ -29,18 +29,20 @@ dom alice:
           <article class="n0 n76 n11 n2 n57 n33 n52 n37 n15 n86">
             <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n22 n30 n2 n16 n14 n82 n81" disabled value="INT. CAFE - DAY" />
           </article>
-          <article class="n0 n76 n11 n2 n37 n86">
+          <article class="n0 n76 n11 n4 n37 n86">
             <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n22 n30 n2 n16 n14 n82 n81" disabled value="Sunlight hits the counter." />
           </article>
         </div>
       </section>
     </div>
   </main>
-assert ssr_parity alice -> ok
+connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert ssr_parity bob -> ok
 mutate alice UpdateBlockText -> ok (idempotent)
 assert requests alice == 2 -> ok
 stats alice: statements=10 requests=2 wire_up=238 wire_down=576 dom_ops=0 renders=0
-assert ssr_parity alice -> ok
+refresh bob -> ok
+assert ssr_parity bob -> ok
 tags alice Selected: [92187310-9039-5ece-bf44-eb207d76316d]
 action alice Logout -> ok
 stats alice: statements=4 requests=3 wire_up=120 wire_down=967 dom_ops=0 renders=1

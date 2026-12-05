@@ -1,0 +1,113 @@
+error: `Link` cannot have both `to:` and `href:`
+  --> tests/fail/v10_link_and_handlers.noon:11:5
+   |
+11 |     Link("Both", to: Routes::Home, href: "https://a.example")
+   |     ^^^^
+
+error: `Link` requires `to:` or `href:`
+  --> tests/fail/v10_link_and_handlers.noon:13:5
+   |
+13 |     Link("Neither")
+   |     ^^^^ `to: Routes::<View>(...)` for a route, `href:` for an external URL
+
+error: `Link` `to:` expects `Routes::<View>(...)`, found `String`
+  --> tests/fail/v10_link_and_handlers.noon:15:26
+   |
+15 |     Link("StringTo", to: "https://a.example")
+   |                          ^^^^^^^^^^^^^^^^^^^ use `href:` for an external URL
+
+error: `new_tab` does not apply to `mailto:` links
+  --> tests/fail/v10_link_and_handlers.noon:17:51
+   |
+17 |     Link("MailLower", href: "mailto:a@b.example", new_tab: true)
+   |                                                   ^^^^^^^
+
+error: `new_tab` does not apply to `mailto:` links
+  --> tests/fail/v10_link_and_handlers.noon:18:51
+   |
+18 |     Link("MailUpper", href: "MAILTO:a@b.example", new_tab: true)
+   |                                                   ^^^^^^^
+
+error: `new_tab:` requires a static `Bool` literal (`true` or `false`)
+  --> tests/fail/v10_link_and_handlers.noon:20:59
+   |
+20 |     Link("DynNewTab", href: "https://a.example", new_tab: Ui.flag)
+   |                                                           ^^^^^^^
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:22:22
+   |
+22 |     Link("Js", href: "javascript:alert(1)")
+   |                      ^^^^^^^^^^^^^^^^^^^^^
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:23:24
+   |
+23 |     Link("Data", href: "data:text/html,x")
+   |                        ^^^^^^^^^^^^^^^^^^
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:24:25
+   |
+24 |     Link("Local", href: "/local")
+   |                         ^^^^^^^^ link to a route with `to: Routes::<View>(...)`
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:25:28
+   |
+25 |     Link("Userinfo", href: "https://a@b.example")
+   |                            ^^^^^^^^^^^^^^^^^^^^^
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:26:28
+   |
+26 |     Link("ProtoRel", href: "//host/x")
+   |                            ^^^^^^^^^^ link to a route with `to: Routes::<View>(...)`
+
+error: `Link` `href:` must be an `https:`, `http:`, or `mailto:` URL
+  --> tests/fail/v10_link_and_handlers.noon:27:27
+   |
+27 |     Link("RelPath", href: "photo.png")
+   |                           ^^^^^^^^^^^
+
+error: `on_click` on an external `Link` requires `new_tab: true`
+  --> tests/fail/v10_link_and_handlers.noon:29:49
+   |
+29 |     Link("ExtClick", href: "https://a.example", on_click: { Ui.clicks <- Ui.clicks + 1 })
+   |                                                 ^^^^^^^^ the page unloads before the handler finishes
+
+error: `href` is only valid on `Link`
+  --> tests/fail/v10_link_and_handlers.noon:31:24
+   |
+31 |     Button("BadProps", href: "https://a.example", new_tab: true)
+   |                        ^^^^
+
+error: `new_tab` is only valid on `Link`
+  --> tests/fail/v10_link_and_handlers.noon:31:51
+   |
+31 |     Button("BadProps", href: "https://a.example", new_tab: true)
+   |                                                   ^^^^^^^
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_link_and_handlers.noon:33:13
+   |
+33 |     Article(on_click: { Ui.clicks <- Ui.clicks + 1 }) {
+   |             ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_link_and_handlers.noon:36:9
+   |
+36 |     Box(on_click: { Ui.clicks <- Ui.clicks + 1 }) {
+   |         ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_link_and_handlers.noon:39:15
+   |
+39 |     P("para", on_click: { Ui.clicks <- Ui.clicks + 1 })
+   |               ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: `on_focus` is only valid on focusable elements
+  --> tests/fail/v10_link_and_handlers.noon:41:9
+   |
+41 |     Box(on_focus: { Ui.clicks <- Ui.clicks + 1 }) {
+   |         ^^^^^^^^

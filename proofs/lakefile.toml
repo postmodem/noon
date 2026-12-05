@@ -13,6 +13,14 @@ name = "orderkey-diff"
 root = "Diff.OrderKey"
 
 [[lean_exe]]
+name = "safeurl-diff"
+root = "Diff.SafeUrl"
+
+[[lean_exe]]
+name = "keybind-diff"
+root = "Diff.KeyBind"
+
+[[lean_exe]]
 name = "sql-diff"
 root = "Diff.Sql"
 

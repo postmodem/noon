@@ -39,4 +39,4 @@ route /boards/:board -> BoardView
 derives (1):
   - OpenOrArchived: incremental (relational filter/sort)
 
-css: 1 atomic rules, 251 bytes
+css: 1 atomic rules, 470 bytes

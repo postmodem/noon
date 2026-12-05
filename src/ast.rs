@@ -580,7 +580,204 @@ pub enum StmtKind {
         empty_parens: Option<Span>,
         body: Option<Block>,
     },
+    OnKey {
+        key: Expr,
+        mods: Option<Vec<Expr>>,
+        with_span: Option<Span>,
+        body: Expr,
+    },
     Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeySpec {
+    pub key: String,
+    pub is_char: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+impl KeySpec {
+    fn mod_prefix(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        if self.meta {
+            s.push_str("Meta+");
+        }
+        s
+    }
+
+    /// Canonical diagnostic label: e.g. `Ctrl+f`, `Shift+ArrowDown`, `Space`.
+    pub fn diag_label(&self) -> String {
+        let mut s = self.mod_prefix();
+        if self.is_char {
+            s.push_str(&self.key);
+        } else if self.key == " " {
+            s.push_str("Space");
+        } else {
+            s.push_str(&self.key);
+        }
+        s
+    }
+
+    /// Canonical `noon plan` label: e.g. `Ctrl+"f"`, `"j"`, `ArrowRight`.
+    pub fn plan_label(&self) -> String {
+        let mut s = self.mod_prefix();
+        if self.is_char {
+            s.push('"');
+            for ch in self.key.chars() {
+                match ch {
+                    '"' => s.push_str("\\\""),
+                    '\\' => s.push_str("\\\\"),
+                    '\u{08}' => s.push_str("\\b"),
+                    '\u{0C}' => s.push_str("\\f"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\t' => s.push_str("\\t"),
+                    c if (c as u32) < 0x20 => {
+                        use std::fmt::Write;
+                        let _ = write!(s, "\\u{:04x}", c as u32);
+                    }
+                    c => s.push(c),
+                }
+            }
+            s.push('"');
+        } else if self.key == " " {
+            s.push_str("Space");
+        } else {
+            s.push_str(&self.key);
+        }
+        s
+    }
+}
+
+pub fn parse_key_spec(key: &Expr, mods: Option<&[Expr]>) -> Option<KeySpec> {
+    let ExprKind::EnumVariant {
+        enum_name,
+        variant,
+        args,
+        empty_parens,
+    } = &key.kind
+    else {
+        return None;
+    };
+    if enum_name.name != "Key" || empty_parens.is_some() {
+        return None;
+    }
+    let (key_str, is_char) = if variant.name == "Char" {
+        if args.len() != 1 || args[0].name.is_some() {
+            return None;
+        }
+        let ExprKind::Str(parts) = &args[0].value.kind else {
+            return None;
+        };
+        let mut s = String::new();
+        for part in parts {
+            match part {
+                StrPart::Lit(lit) => s.push_str(lit),
+                StrPart::Expr(_, _) => return None,
+            }
+        }
+        let mut chars = s.chars();
+        let c = chars.next()?;
+        if chars.next().is_some() {
+            return None;
+        }
+        let code = c as u32;
+        if code <= 0x20 || code == 0x7f {
+            return None;
+        }
+        (s, true)
+    } else {
+        if !args.is_empty() {
+            return None;
+        }
+        let ev_key = match variant.name.as_str() {
+            "Enter" => "Enter",
+            "Escape" => "Escape",
+            "Tab" => "Tab",
+            "Backspace" => "Backspace",
+            "Delete" => "Delete",
+            "Space" => " ",
+            "ArrowUp" => "ArrowUp",
+            "ArrowDown" => "ArrowDown",
+            "ArrowLeft" => "ArrowLeft",
+            "ArrowRight" => "ArrowRight",
+            "Home" => "Home",
+            "End" => "End",
+            "PageUp" => "PageUp",
+            "PageDown" => "PageDown",
+            _ => return None,
+        };
+        (ev_key.to_string(), false)
+    };
+
+    let (mut ctrl, mut alt, mut shift, mut meta) = (false, false, false, false);
+    if let Some(list) = mods {
+        if list.is_empty() {
+            return None;
+        }
+        for m in list {
+            let ExprKind::EnumVariant {
+                enum_name,
+                variant,
+                args,
+                empty_parens,
+            } = &m.kind
+            else {
+                return None;
+            };
+            if enum_name.name != "KeyMod" || !args.is_empty() || empty_parens.is_some() {
+                return None;
+            }
+            match variant.name.as_str() {
+                "Ctrl" => {
+                    if ctrl {
+                        return None;
+                    }
+                    ctrl = true;
+                }
+                "Alt" => {
+                    if alt {
+                        return None;
+                    }
+                    alt = true;
+                }
+                "Shift" => {
+                    if shift {
+                        return None;
+                    }
+                    shift = true;
+                }
+                "Meta" => {
+                    if meta {
+                        return None;
+                    }
+                    meta = true;
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    Some(KeySpec {
+        key: key_str,
+        is_char,
+        ctrl,
+        alt,
+        shift,
+        meta,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]

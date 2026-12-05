@@ -425,6 +425,14 @@ const NODE_CHECK_JS: &str = r#"import { nodeVersionError } from "./core.mjs";
 
 const __nodeError = nodeVersionError(process.versions.node);
 if (__nodeError !== null) {
+  if (process.env.NOON_CLEANUP_BUNDLE === "1") {
+    try {
+      const { rmSync } = await import("node:fs");
+      const { dirname } = await import("node:path");
+      const { fileURLToPath } = await import("node:url");
+      rmSync(dirname(fileURLToPath(import.meta.url)), { recursive: true, force: true });
+    } catch {}
+  }
   process.stderr.write(`${__nodeError}\n`);
   process.exit(1);
 }
@@ -441,19 +449,14 @@ const { createSqliteHost, startHttpServer } = await import("./server_host.mjs");
 const { prepareRuntimeDb } = await import("./migrator.mjs");
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
-
-// Under `noon run`, exit (and remove this temporary bundle) once the `noon`
-// process that started this server is gone, so a killed `noon run` leaves no
-// server behind.
-const parentPid = Number(process.env.NOON_PARENT_PID ?? "0");
-if (parentPid > 0 && process.ppid === parentPid) {
-  setInterval(() => {
-    if (process.ppid === parentPid) return;
-    if (/^noon_run_\d+_\d+$/.test(path.basename(dir))) {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
-    process.exit(1);
-  }, 500).unref();
+const assets = {
+  css: fs.readFileSync(path.join(dir, "app.css")),
+  client: fs.readFileSync(path.join(dir, "client.mjs")),
+};
+if (process.env.NOON_CLEANUP_BUNDLE === "1") {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {}
 }
 
 const port = Number(process.argv[2] ?? "3000");
@@ -466,11 +469,6 @@ for (let i = 0; i < rest.length; i++) {
   if (rest[i] === "--env" && i + 1 < rest.length) envArg = rest[++i];
   else if (rest[i] === "--seed" && i + 1 < rest.length) seedArg = rest[++i];
 }
-
-const assets = {
-  css: fs.readFileSync(path.join(dir, "app.css")),
-  client: fs.readFileSync(path.join(dir, "client.mjs")),
-};
 
 const host = createSqliteHost(dbPath, "", { stmts: app.__STMTS });
 try {
@@ -513,6 +511,15 @@ fn build_seed_entry_mjs() -> String {
 const app = await import("./server.mjs");
 const { createSqliteHost } = await import("./server_host.mjs");
 const { prepareRuntimeDb } = await import("./migrator.mjs");
+
+if (process.env.NOON_CLEANUP_BUNDLE === "1") {
+  try {
+    const { rmSync } = await import("node:fs");
+    const { dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    rmSync(dirname(fileURLToPath(import.meta.url)), { recursive: true, force: true });
+  } catch {}
+}
 
 const args = process.argv.slice(2);
 const seedName = args[0];
@@ -565,6 +572,15 @@ const { createSqliteHost } = await import("./server_host.mjs");
 const { formatMigrationSqlLines, migrateBaseline, migrateUp, preflightCheck } = await import(
   "./migrator.mjs"
 );
+
+if (process.env.NOON_CLEANUP_BUNDLE === "1") {
+  try {
+    const { rmSync } = await import("node:fs");
+    const { dirname } = await import("node:path");
+    const { fileURLToPath } = await import("node:url");
+    rmSync(dirname(fileURLToPath(import.meta.url)), { recursive: true, force: true });
+  } catch {}
+}
 
 const args = process.argv.slice(2);
 const subcmd = args[0];
@@ -719,13 +735,17 @@ const clientMod = await import("./client.mjs");
 const { runDriveScript, readScriptFile, DriveError } = await import("./driver.mjs");
 
 const dir = path.dirname(fileURLToPath(import.meta.url));
-const scriptArg = process.argv[2] ?? "-";
-
 const assets = {
   css: fs.readFileSync(path.join(dir, "app.css")),
   client: fs.readFileSync(path.join(dir, "client.mjs")),
 };
+if (process.env.NOON_CLEANUP_BUNDLE === "1") {
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch {}
+}
 
+const scriptArg = process.argv[2] ?? "-";
 const scriptText = readScriptFile(scriptArg);
 try {
   await runDriveScript(app, clientMod, assets, scriptText);
@@ -747,6 +767,7 @@ pub fn run_drive(
 ) -> u8 {
     let tmp = temp_bundle_dir("drive");
     if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -758,20 +779,8 @@ pub fn run_drive(
     let mut cmd = crate::node_command();
     cmd.arg("--disable-warning=ExperimentalWarning")
         .arg(tmp.join("drive_entry.mjs"))
-        .arg(script_arg)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let code = match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1) as u8,
-        Err(e) => {
-            eprintln!("noon: failed to launch node: {e}");
-            1
-        }
-    };
-    let _ = std::fs::remove_dir_all(&tmp);
-    code
+        .arg(script_arg);
+    exec_node_bundle(cmd, &tmp)
 }
 
 pub struct RunServerOpts<'a> {
@@ -792,6 +801,7 @@ pub fn run_server(
 ) -> u8 {
     let tmp = temp_bundle_dir("run");
     if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -815,20 +825,7 @@ pub fn run_server(
     if let Some(s) = opts.seed {
         cmd.arg("--seed").arg(s);
     }
-    cmd.env("NOON_PARENT_PID", std::process::id().to_string());
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let code = match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1) as u8,
-        Err(e) => {
-            eprintln!("noon: failed to launch node: {e}");
-            1
-        }
-    };
-    let _ = std::fs::remove_dir_all(&tmp);
-    code
+    exec_node_bundle(cmd, &tmp)
 }
 
 pub struct RunSeedOpts<'a> {
@@ -849,6 +846,7 @@ pub fn run_seed(
 ) -> u8 {
     let tmp = temp_bundle_dir("seed");
     if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -867,19 +865,7 @@ pub fn run_seed(
     if opts.json_out {
         cmd.arg("--json");
     }
-    cmd.stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit());
-
-    let code = match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1) as u8,
-        Err(e) => {
-            eprintln!("noon: failed to launch node: {e}");
-            1
-        }
-    };
-    let _ = std::fs::remove_dir_all(&tmp);
-    code
+    exec_node_bundle(cmd, &tmp)
 }
 
 pub struct RunMigrateOpts<'a> {
@@ -901,6 +887,7 @@ pub fn run_migrate(
 ) -> u8 {
     let tmp = temp_bundle_dir("migrate");
     if let Err(msg) = emit_bundle(tir, rir, vir, nir, migrations, &tmp) {
+        let _ = std::fs::remove_dir_all(&tmp);
         eprintln!("noon: {msg}");
         return 1;
     }
@@ -924,19 +911,39 @@ pub fn run_migrate(
     if opts.json_out {
         cmd.arg("--json");
     }
-    cmd.stdin(Stdio::inherit())
+    exec_node_bundle(cmd, &tmp)
+}
+
+fn exec_node_bundle(mut cmd: std::process::Command, tmp: &Path) -> u8 {
+    cmd.env("NOON_CLEANUP_BUNDLE", "1")
+        .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
 
-    let code = match cmd.status() {
-        Ok(status) => status.code().unwrap_or(1) as u8,
-        Err(e) => {
-            eprintln!("noon: failed to launch node: {e}");
-            1
-        }
-    };
-    let _ = std::fs::remove_dir_all(&tmp);
-    code
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::process::CommandExt;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        let err = cmd.exec();
+        let _ = std::fs::remove_dir_all(tmp);
+        eprintln!("noon: failed to launch node: {err}");
+        1
+    }
+
+    #[cfg(not(unix))]
+    {
+        let code = match cmd.status() {
+            Ok(status) => status.code().unwrap_or(1) as u8,
+            Err(e) => {
+                eprintln!("noon: failed to launch node: {e}");
+                1
+            }
+        };
+        let _ = std::fs::remove_dir_all(tmp);
+        code
+    }
 }
 
 fn temp_bundle_dir(kind: &str) -> PathBuf {

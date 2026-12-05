@@ -49,11 +49,13 @@ assert ssr_parity alice
 input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
 derive_stats alice OrderedBlocks
 derive_stats alice Scenes
-assert ssr_parity alice
+connect bob /scripts/$demo.script
+assert ssr_parity bob
 
 # Splitting a SceneHeading (between b1 and b2) updates ScriptStats and ScriptEditor.
 click alice section article:nth-of-type(1) button
-assert ssr_parity alice
+refresh bob
+assert ssr_parity bob
 
 # Clicking a scene in SceneOutline toggles client tag Selected.
 click alice aside button

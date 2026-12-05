@@ -1,0 +1,113 @@
+error: `Dialog` cannot appear in a route fallback block
+  --> tests/fail/v10_dialog_fail.noon:25:5
+   |
+25 |     Dialog(aria_label: "Loading direct", on_close: { Ui.open <- false }) {
+   |     ^^^^^^
+
+error: child view calls are not allowed in `Route::Loading` or `Route::NotFound` blocks
+  --> tests/fail/v10_dialog_fail.noon:28:5
+   |
+28 |     DialogChild
+   |     ^^^^^^^^^^^ use inline HTML5/layout elements in route boundary blocks
+
+error: `Dialog` cannot appear in a route fallback block
+  --> tests/fail/v10_dialog_fail.noon:31:5
+   |
+31 |     Dialog(aria_label: "NotFound direct", on_close: { Ui.open <- false }) {
+   |     ^^^^^^
+
+error: child view calls are not allowed in `Route::Loading` or `Route::NotFound` blocks
+  --> tests/fail/v10_dialog_fail.noon:34:5
+   |
+34 |     DialogChild
+   |     ^^^^^^^^^^^ use inline HTML5/layout elements in route boundary blocks
+
+error: `Dialog` requires `aria_label:`
+  --> tests/fail/v10_dialog_fail.noon:42:5
+   |
+42 |     Dialog(on_close: { Ui.open <- false }) {
+   |     ^^^^^^
+
+error: `Dialog` requires `on_close:`
+  --> tests/fail/v10_dialog_fail.noon:45:5
+   |
+45 |     Dialog(aria_label: "No close") {
+   |     ^^^^^^
+
+error: `Dialog` does not accept `open:`
+  --> tests/fail/v10_dialog_fail.noon:48:37
+   |
+48 |     Dialog(aria_label: "Open prop", open: true, on_close: { Ui.open <- false }) {
+   |                                     ^^^^ wrap `Dialog` in `if cond { ... }` instead of `open:`
+
+error: `Dialog` cannot appear inside `Dialog`
+  --> tests/fail/v10_dialog_fail.noon:54:7
+   |
+54 |       Dialog(aria_label: "Inner", on_close: { Ui.open <- false }) {
+   |       ^^^^^^ place the `Dialog` in a view body or block container
+
+error: `Dialog` cannot appear inside `P`
+  --> tests/fail/v10_dialog_fail.noon:62:7
+   |
+62 |       Dialog(aria_label: "In P", on_close: { Ui.open <- false }) {
+   |       ^^^^^^ place the `Dialog` in a view body or block container
+
+error: `Dialog` cannot appear inside `Button`
+  --> tests/fail/v10_dialog_fail.noon:70:7
+   |
+70 |       Dialog(aria_label: "In Button", on_close: { Ui.open <- false }) {
+   |       ^^^^^^ place the `Dialog` in a view body or block container
+
+error: `Dialog` cannot appear inside a loop
+  --> tests/fail/v10_dialog_fail.noon:78:9
+   |
+78 |         Dialog(aria_label: "In loop", on_close: { Ui.open <- false }) {
+   |         ^^^^^^ move the `Dialog` out of the loop and select the item with a client resource
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_dialog_fail.noon:89:7
+   |
+89 |       on_click: { Ui.open <- false },
+   |       ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: `on_focus` is only valid on focusable elements
+  --> tests/fail/v10_dialog_fail.noon:90:7
+   |
+90 |       on_focus: { Ui.open <- false },
+   |       ^^^^^^^^
+
+error: `on_close` is only valid on `Dialog`
+  --> tests/fail/v10_dialog_fail.noon:94:9
+   |
+94 |     Box(on_close: { Ui.open <- false }) {
+   |         ^^^^^^^^
+
+error: `Dialog` cannot appear in a route fallback block
+  --> tests/fail/v10_dialog_fail.noon:28:5
+   |
+28 |     DialogChild
+   |     ^^^^^^^^^^^
+
+error: `Dialog` cannot appear in a route fallback block
+  --> tests/fail/v10_dialog_fail.noon:34:5
+   |
+34 |     DialogChild
+   |     ^^^^^^^^^^^
+
+error: `Dialog` cannot appear inside `Dialog`
+  --> tests/fail/v10_dialog_fail.noon:57:7
+   |
+57 |       DialogChild
+   |       ^^^^^^^^^^^ place the `Dialog` in a view body or block container
+
+error: `Dialog` cannot appear inside `P`
+  --> tests/fail/v10_dialog_fail.noon:65:7
+   |
+65 |       DialogChild
+   |       ^^^^^^^^^^^ place the `Dialog` in a view body or block container
+
+error: `Dialog` cannot appear inside a loop
+  --> tests/fail/v10_dialog_fail.noon:81:9
+   |
+81 |         DialogChild
+   |         ^^^^^^^^^^^ move the `Dialog` out of the loop and select the item with a client resource

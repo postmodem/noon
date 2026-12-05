@@ -25,7 +25,7 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.9.0, Lean 4.35.0, SQLite 3.54.0
+  noon 0.10.0, Lean 4.35.0, SQLite 3.54.0
   schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
@@ -33,7 +33,7 @@ proved (kernel-checked; re-checked in a separate process):
   every policy position is checked: 0 decided row by row
   route loads send server data only through reveal points: 4 of 4 routes
   statement texts and DDL are the printed forms of the proved terms: 47 statements
-  OrderKey model: results are valid and ordered; traps exactly as documented
+  OrderKey, SafeUrl, and KeyBind models: invariants proved in Lean
 tested:
   server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
   …
@@ -70,8 +70,8 @@ Noon is designed for code that agents write and people review.
 - **Tools instead of training data.** No model has seen much Noon, so the
   tools give exact feedback to iterate against:
   - `noon check` errors say what is wrong in one line and what to write instead
-  - `noon plan` prints every query, policy, reveal point, wire payload, and
-    statement count
+  - `noon plan` prints every query, policy, reveal point, keyboard binding,
+    wire payload, and statement count
   - `noon drive` runs the database, server, and several browsers in one
     deterministic process
   - `noon prove` checks the claims
@@ -212,11 +212,13 @@ the DOM nodes whose inputs changed: no virtual DOM and no re-render. Every
 route load, mutation, and server action has a statement count in `noon plan`,
 and `noon drive` checks it.
 
-### Compiler-owned styling and HTML5 checks
+### Compiler-owned styling, HTML5 checks, and keyboard shortcuts
 
 No `.css` files and no `class="..."` strings: `theme`, `page`, and `style`
-declarations compile to deduplicated atomic CSS, and views use `PascalCase`
-HTML5 elements with nesting and accessibility checks.
+declarations compile to deduplicated atomic CSS, views use `PascalCase` HTML5
+elements (including images, external links, selects, tables, lists, and modal
+dialogs) with content-model, safe-URL, and accessibility checks, and
+declarative `on_key` directives bind page and dialog shortcuts safely.
 
 ### Safe migrations and deterministic seeding
 
@@ -303,7 +305,7 @@ Lean's core library only.
 | Read this | For |
 | --- | --- |
 | [`docs/guarantees.md`](docs/guarantees.md) | What is proved, tested, assumed, and not claimed, and how to check a certificate by hand |
-| [`docs/language.md`](docs/language.md) | The `0.9` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.10` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire format, replies, client views, and `SimDOM` |

@@ -1,0 +1,52 @@
+theme T {
+  space {
+    xs: 4px
+  }
+}
+
+view DeclaredView {
+  Span("inline")
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # Unknown view elements, casing hints, and declared view with body
+    Tabel {
+      P("x")
+    }
+    Foo {
+      P("x")
+    }
+    Foo(x: 1) {
+      P("x")
+    }
+    THead {
+      Tr {
+        Th("h")
+      }
+    }
+    TBody {
+      Tr {
+        Td("d")
+      }
+    }
+    DeclaredView {
+      P("x")
+    }
+
+    # Additional structural parent and Td layout prop errors
+    Table {
+      Thead {
+        P("para in thead")
+      }
+      Tbody {
+        Tr {
+          P("para in tr")
+          Td("cell", gap: Theme.space.xs)
+        }
+      }
+    }
+  }
+}

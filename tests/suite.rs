@@ -13,6 +13,104 @@ fn node_bin() -> String {
     std::env::var("NOON_NODE").unwrap_or_else(|_| "node".into())
 }
 
+struct IsolatedTmpDir {
+    path: PathBuf,
+}
+
+impl IsolatedTmpDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("noon_test_tmp_{tag}_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create isolated TMPDIR");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn assert_empty(&self, context: &str) {
+        let entries: Vec<PathBuf> = std::fs::read_dir(&self.path)
+            .unwrap_or_else(|e| panic!("read TMPDIR `{}` ({context}): {e}", self.path.display()))
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "expected TMPDIR `{}` to be empty after {context}, found: {entries:?}",
+            self.path.display()
+        );
+    }
+}
+
+impl Drop for IsolatedTmpDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Runs a bundle-launching `noon` command (`drive`, `seed`, `migrate`, or a
+/// short-lived `run`) with an isolated `TMPDIR` and verifies that `TMPDIR` is
+/// empty after the child exits.
+fn run_noon_bundle<I, S>(args: I) -> std::process::Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let args_vec: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    let label = args_vec
+        .first()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "noon".into());
+    let tmp = IsolatedTmpDir::new(&label);
+    let out = Command::new(noon_bin())
+        .args(&args_vec)
+        .env("TMPDIR", tmp.path())
+        .output()
+        .expect("run noon bundle command");
+    tmp.assert_empty(&format!("noon {args_vec:?}"));
+    out
+}
+
+/// Spawns a bundle-launching `noon` child (`run` or piped `drive`) with an
+/// isolated `TMPDIR`, returning the child and its `TMPDIR` guard so the caller
+/// can assert emptiness after startup and exit.
+fn spawn_noon_bundle<I, S>(
+    args: I,
+    stdin: Stdio,
+    stdout: Stdio,
+    stderr: Stdio,
+) -> (std::process::Child, IsolatedTmpDir)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let args_vec: Vec<std::ffi::OsString> = args
+        .into_iter()
+        .map(|s| s.as_ref().to_os_string())
+        .collect();
+    let label = args_vec
+        .first()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "noon".into());
+    let tmp = IsolatedTmpDir::new(&label);
+    let child = Command::new(noon_bin())
+        .args(&args_vec)
+        .env("TMPDIR", tmp.path())
+        .stdin(stdin)
+        .stdout(stdout)
+        .stderr(stderr)
+        .spawn()
+        .expect("spawn noon bundle command");
+    (child, tmp)
+}
+
 fn update_expect() -> bool {
     std::env::var("UPDATE_EXPECT").as_deref() == Ok("1")
 }
@@ -44,7 +142,7 @@ fn cli_version_and_help() {
         .expect("run noon --version");
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(stdout, "noon 0.9.0\n");
+    assert_eq!(stdout, format!("noon {}\n", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]
@@ -146,14 +244,11 @@ fn sim_programs() {
                 continue;
             }
             count += 1;
-            let out = Command::new(noon_bin())
-                .args([
-                    "drive",
-                    path.to_str().unwrap(),
-                    drive_path.to_str().unwrap(),
-                ])
-                .output()
-                .expect("run noon drive");
+            let out = run_noon_bundle([
+                "drive",
+                path.to_str().unwrap(),
+                drive_path.to_str().unwrap(),
+            ]);
             assert!(
                 out.status.success(),
                 "noon drive `{}` failed:\nstdout:\n{}\nstderr:\n{}",
@@ -166,14 +261,11 @@ fn sim_programs() {
             assert_golden(&expected_path, &stdout);
 
             // Determinism: identical second invocation matches byte for byte.
-            let out2 = Command::new(noon_bin())
-                .args([
-                    "drive",
-                    path.to_str().unwrap(),
-                    drive_path.to_str().unwrap(),
-                ])
-                .output()
-                .expect("run noon drive twice");
+            let out2 = run_noon_bundle([
+                "drive",
+                path.to_str().unwrap(),
+                drive_path.to_str().unwrap(),
+            ]);
             assert_eq!(
                 out.stdout,
                 out2.stdout,
@@ -201,14 +293,11 @@ fn sim_programs_expected_failures() {
     for err_path in entries {
         let program = err_path.with_extension("noon");
         let drive_path = err_path.with_extension("drive");
-        let out = Command::new(noon_bin())
-            .args([
-                "drive",
-                program.to_str().unwrap(),
-                drive_path.to_str().unwrap(),
-            ])
-            .output()
-            .expect("run noon drive");
+        let out = run_noon_bundle([
+            "drive",
+            program.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ]);
         assert!(
             !out.status.success(),
             "noon drive `{}` should fail:\nstdout:\n{}",
@@ -234,12 +323,8 @@ fn v07_screenplay_drives() {
     );
 
     for script in scripts {
-        let run = || {
-            Command::new(noon_bin())
-                .args(["drive", program.to_str().unwrap(), script.to_str().unwrap()])
-                .output()
-                .expect("run noon drive")
-        };
+        let run =
+            || run_noon_bundle(["drive", program.to_str().unwrap(), script.to_str().unwrap()]);
         let out = run();
         assert!(
             out.status.success(),
@@ -432,17 +517,14 @@ fn live_http_server_smoke() {
         .to_string();
 
     // Seed the database using first-class `noon seed --json` (zero raw SQLite inserts).
-    let seed_out = Command::new(noon_bin())
-        .args([
-            "seed",
-            prog,
-            "DemoScreenplay",
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("noon seed");
+    let seed_out = run_noon_bundle([
+        "seed",
+        prog,
+        "DemoScreenplay",
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         seed_out.status.success(),
         "noon seed failed:\n{}",
@@ -451,19 +533,19 @@ fn live_http_server_smoke() {
     let seed_json_str = String::from_utf8_lossy(&seed_out.stdout).trim().to_string();
 
     // Start `noon run --port 0 --db <tmp>` against the seeded database.
-    let mut child = Command::new(noon_bin())
-        .args([
+    let (mut child, run_tmp) = spawn_noon_bundle(
+        [
             "run",
             prog,
             "--port",
             "0",
             "--db",
             db_path.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn noon run");
+        ],
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    );
 
     let stdout = child.stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
@@ -787,6 +869,7 @@ assert.equal(plain.headers["cache-control"], "private, no-store");
 
     let _ = child.kill();
     let _ = child.wait();
+    run_tmp.assert_empty("live_http_server_smoke noon run");
     let _ = std::fs::remove_dir_all(&base);
 
     assert!(
@@ -928,6 +1011,23 @@ view Home {
         sa.matches("background-color:rgb(28 25 23 / 0.502)").count(),
         2,
         "expected exactly 1 deduped base rule + 1 print rule:\n{sa}"
+    );
+    assert!(sa.contains("pre{margin:0}"), "missing pre reset:\n{sa}");
+    assert!(
+        sa.contains("table{border-collapse:collapse}"),
+        "missing table reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("select{font:inherit;color:inherit}"),
+        "missing select reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("dialog{border:0;padding:0;color:inherit;background:transparent;max-width:100vw;max-height:100vh}"),
+        "missing dialog reset:\n{sa}"
+    );
+    assert!(
+        sa.contains("dialog::backdrop{background:rgb(0 0 0 / 0.5)}"),
+        "missing dialog::backdrop reset:\n{sa}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
@@ -1269,17 +1369,14 @@ fn v05_slice2_seed_cli_and_prod_guard() {
     // 2. `noon seed --json` executes dev seed on dev DB, returns handle IDs (no password_hash),
     //    produces RFC 4122 UUIDv5 for Id.named, and is idempotent on re-run.
     let dev_db = base.join("dev.db");
-    let run1 = Command::new(noon_bin())
-        .args([
-            "seed",
-            prog,
-            "DemoApp",
-            "--db",
-            dev_db.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("noon seed DemoApp 1");
+    let run1 = run_noon_bundle([
+        "seed",
+        prog,
+        "DemoApp",
+        "--db",
+        dev_db.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         run1.status.success(),
         "noon seed DemoApp failed:\n{}",
@@ -1291,17 +1388,14 @@ fn v05_slice2_seed_cli_and_prod_guard() {
         "seed JSON must never leak server columns:\n{s1}"
     );
 
-    let run2 = Command::new(noon_bin())
-        .args([
-            "seed",
-            prog,
-            "DemoApp",
-            "--db",
-            dev_db.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("noon seed DemoApp 2");
+    let run2 = run_noon_bundle([
+        "seed",
+        prog,
+        "DemoApp",
+        "--db",
+        dev_db.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(run2.status.success());
     let s2 = String::from_utf8_lossy(&run2.stdout);
     assert_eq!(
@@ -1331,18 +1425,15 @@ assert.equal(typeof j.result.alice, "string");
     // 3. Prod guard: dev/test seed refused with --env prod; bootstrap seed succeeds on prod DB;
     //    subsequent dev/test seed without --env is STILL refused because noon_meta.env == 'prod'.
     let prod_db = base.join("prod.db");
-    let refuse1 = Command::new(noon_bin())
-        .args([
-            "seed",
-            prog,
-            "DemoApp",
-            "--db",
-            prod_db.to_str().unwrap(),
-            "--env",
-            "prod",
-        ])
-        .output()
-        .expect("refuse dev seed on --env prod");
+    let refuse1 = run_noon_bundle([
+        "seed",
+        prog,
+        "DemoApp",
+        "--db",
+        prod_db.to_str().unwrap(),
+        "--env",
+        "prod",
+    ]);
     assert!(
         !refuse1.status.success(),
         "dev seed must fail with --env prod"
@@ -1353,41 +1444,32 @@ assert.equal(typeof j.result.alice, "string");
         "expected prod refusal diagnostic:\n{err1}"
     );
 
-    let boot_ok = Command::new(noon_bin())
-        .args([
-            "seed",
-            prog,
-            "BaseWorkspace",
-            "--db",
-            prod_db.to_str().unwrap(),
-            "--env",
-            "prod",
-            "--arg",
-            r#"{"label":"prod-hq"}"#,
-            "--json",
-        ])
-        .output()
-        .expect("bootstrap seed on prod DB");
+    let boot_ok = run_noon_bundle([
+        "seed",
+        prog,
+        "BaseWorkspace",
+        "--db",
+        prod_db.to_str().unwrap(),
+        "--env",
+        "prod",
+        "--arg",
+        r#"{"label":"prod-hq"}"#,
+        "--json",
+    ]);
     assert!(
         boot_ok.status.success(),
         "bootstrap seed must succeed on prod DB:\n{}",
         String::from_utf8_lossy(&boot_ok.stderr)
     );
 
-    let refuse2 = Command::new(noon_bin())
-        .args(["seed", prog, "DemoApp", "--db", prod_db.to_str().unwrap()])
-        .output()
-        .expect("refuse dev seed on prod-tagged DB");
+    let refuse2 = run_noon_bundle(["seed", prog, "DemoApp", "--db", prod_db.to_str().unwrap()]);
     assert!(
         !refuse2.status.success(),
         "dev seed must fail on prod-tagged DB even without --env prod"
     );
 
     // 4. `noon run --seed` validates unknown seed name before opening DB / binding port.
-    let bad_run = Command::new(noon_bin())
-        .args(["run", prog, "--seed", "NoSuchSeed"])
-        .output()
-        .expect("noon run --seed unknown");
+    let bad_run = run_noon_bundle(["run", prog, "--seed", "NoSuchSeed"]);
     assert!(!bad_run.status.success());
     assert!(String::from_utf8_lossy(&bad_run.stderr).contains("unknown seed `NoSuchSeed`"));
 
@@ -1999,14 +2081,11 @@ dom anon
     )
     .unwrap();
 
-    let drive_out = Command::new(noon_bin())
-        .args([
-            "drive",
-            app_path.to_str().unwrap(),
-            drive_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let drive_out = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        drive_path.to_str().unwrap(),
+    ]);
     assert!(
         drive_out.status.success(),
         "drive failed:\nstdout:\n{}\nstderr:\n{}",
@@ -2044,10 +2123,7 @@ dom anon
     );
 
     // 3. Offline `noon migrate plan` (no --db) prints full chain and SQL.
-    let plan_offline = Command::new(noon_bin())
-        .args(["migrate", "plan", app_path.to_str().unwrap(), "--json"])
-        .output()
-        .unwrap();
+    let plan_offline = run_noon_bundle(["migrate", "plan", app_path.to_str().unwrap(), "--json"]);
     assert!(
         plan_offline.status.success(),
         "{}",
@@ -2149,17 +2225,14 @@ db.close();
     // Baseline it against 0001 first (so it sits cleanly at 0001 with 0002 & 0003 pending).
     // Wait: remove noon_meta first so we exercise baseline on a pre-0.5-style DB as well, OR keep noon_meta empty.
     // Here noon_meta is empty -> baseline handles it cleanly!
-    let bl = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "baseline",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let bl = run_noon_bundle([
+        "migrate",
+        "baseline",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         bl.status.success(),
         "baseline failed:\n{}",
@@ -2167,17 +2240,14 @@ db.close();
     );
 
     // `noon migrate plan --db` prints only pending (0002, 0003) and does not modify DB.
-    let plan_db = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "plan",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let plan_db = run_noon_bundle([
+        "migrate",
+        "plan",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         plan_db.status.success(),
         "{}",
@@ -2198,16 +2268,13 @@ db.close();
     );
 
     // `noon migrate up` WITHOUT `--allow-destructive` refuses on populated DB!
-    let up_refused = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let up_refused = run_noon_bundle([
+        "migrate",
+        "up",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+    ]);
     assert!(!up_refused.status.success());
     let up_refused_err = String::from_utf8_lossy(&up_refused.stderr);
     assert!(
@@ -2216,18 +2283,15 @@ db.close();
     );
 
     // `noon migrate up --allow-destructive --json` succeeds and creates readable WAL-safe `.bak.db`!
-    let up_ok = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--allow-destructive",
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let up_ok = run_noon_bundle([
+        "migrate",
+        "up",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--allow-destructive",
+        "--json",
+    ]);
     assert!(
         up_ok.status.success(),
         "migrate up failed:\n{}",
@@ -2296,17 +2360,14 @@ db.close();
     );
 
     // `noon migrate status` and `noon migrate verify` both pass cleanly.
-    let st = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "status",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let st = run_noon_bundle([
+        "migrate",
+        "status",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         st.status.success(),
         "{}",
@@ -2315,17 +2376,14 @@ db.close();
     let st_out = String::from_utf8_lossy(&st.stdout);
     assert!(st_out.contains("\"pending\":[]"), "{st_out}");
 
-    let ver = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "verify",
-            app_path.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let ver = run_noon_bundle([
+        "migrate",
+        "verify",
+        app_path.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         ver.status.success(),
         "verify failed:\n{}",
@@ -2336,17 +2394,14 @@ db.close();
     // 5. Brand-new empty DB: `noon migrate up` succeeds WITHOUT `--allow-destructive`, creates NO `.bak.db`,
     //    and NEVER runs `SeedV2` automatically (user table stays empty).
     let fresh_db = base.join("fresh.db");
-    let up_fresh = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_path.to_str().unwrap(),
-            "--db",
-            fresh_db.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
+    let up_fresh = run_noon_bundle([
+        "migrate",
+        "up",
+        app_path.to_str().unwrap(),
+        "--db",
+        fresh_db.to_str().unwrap(),
+        "--json",
+    ]);
     assert!(
         up_fresh.status.success(),
         "fresh migrate up failed:\n{}",
@@ -2468,18 +2523,15 @@ view Home {
 
     // 1. Migrate a fresh DB to head (0002) and verify clean.
     let db_clean = base.join("clean.db");
-    let up = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_v2.to_str().unwrap(),
-            "--db",
-            db_clean.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let up = run_noon_bundle([
+        "migrate",
+        "up",
+        app_v2.to_str().unwrap(),
+        "--db",
+        db_clean.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(
         up.status.success(),
         "{}",
@@ -2518,7 +2570,7 @@ view Home {
             mig_dir.to_str().unwrap(),
         ],
     ] {
-        let out = Command::new(noon_bin()).args(&args).output().unwrap();
+        let out = run_noon_bundle(&args);
         assert!(!out.status.success(), "expected failure for {args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -2571,7 +2623,7 @@ db.close();
             mig_dir.to_str().unwrap(),
         ],
     ] {
-        let out = Command::new(noon_bin()).args(&args).output().unwrap();
+        let out = run_noon_bundle(&args);
         assert!(!out.status.success(), "expected drift failure for {args:?}");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -2582,18 +2634,15 @@ db.close();
 
     // 4. `noon migrate baseline` refuses empty DB & mismatched DB; adopts `direct`-mode DB matching 0001!
     let empty_db = base.join("empty.db");
-    let bl_empty = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "baseline",
-            app_v2.to_str().unwrap(),
-            "--db",
-            empty_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let bl_empty = run_noon_bundle([
+        "migrate",
+        "baseline",
+        app_v2.to_str().unwrap(),
+        "--db",
+        empty_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(!bl_empty.status.success());
     assert!(
         String::from_utf8_lossy(&bl_empty.stderr).contains("cannot baseline an empty database")
@@ -2606,19 +2655,19 @@ db.close();
     std::fs::copy(&app_v1, &direct_app).unwrap();
     let direct_db = base.join("direct.db");
 
-    let mut srv = Command::new(noon_bin())
-        .args([
+    let (mut srv, srv_tmp) = spawn_noon_bundle(
+        [
             "run",
             direct_app.to_str().unwrap(),
             "--port",
             "0",
             "--db",
             direct_db.to_str().unwrap(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        ],
+        Stdio::null(),
+        Stdio::piped(),
+        Stdio::piped(),
+    );
     {
         let mut reader = BufReader::new(srv.stdout.take().unwrap());
         let mut line = String::new();
@@ -2630,21 +2679,19 @@ db.close();
     }
     let _ = srv.kill();
     let _ = srv.wait();
+    srv_tmp.assert_empty("v05_slice4 direct noon run");
 
     // `noon run` with app_v2 + migrations refuses `direct`-mode DB.
-    let run_direct_refused = Command::new(noon_bin())
-        .args([
-            "run",
-            app_v2.to_str().unwrap(),
-            "--port",
-            "0",
-            "--db",
-            direct_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let run_direct_refused = run_noon_bundle([
+        "run",
+        app_v2.to_str().unwrap(),
+        "--port",
+        "0",
+        "--db",
+        direct_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(!run_direct_refused.status.success());
     assert!(
         String::from_utf8_lossy(&run_direct_refused.stderr)
@@ -2652,18 +2699,15 @@ db.close();
     );
 
     // Baseline the `direct`-mode DB into `migrated` mode at 0001.
-    let bl_ok = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "baseline",
-            app_v2.to_str().unwrap(),
-            "--db",
-            direct_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let bl_ok = run_noon_bundle([
+        "migrate",
+        "baseline",
+        app_v2.to_str().unwrap(),
+        "--db",
+        direct_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(
         bl_ok.status.success(),
         "{}",
@@ -2671,19 +2715,16 @@ db.close();
     );
 
     // Now `noon run` refuses because 0002 is pending!
-    let run_pending = Command::new(noon_bin())
-        .args([
-            "run",
-            app_v2.to_str().unwrap(),
-            "--port",
-            "0",
-            "--db",
-            direct_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let run_pending = run_noon_bundle([
+        "run",
+        app_v2.to_str().unwrap(),
+        "--port",
+        "0",
+        "--db",
+        direct_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(!run_pending.status.success());
     assert!(
         String::from_utf8_lossy(&run_pending.stderr).contains("pending migration(s)"),
@@ -2692,20 +2733,17 @@ db.close();
     );
 
     // Apply 0002 with `--env prod` -> succeeds, promotes DB to `prod`.
-    let up_prod = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_v2.to_str().unwrap(),
-            "--db",
-            direct_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-            "--env",
-            "prod",
-        ])
-        .output()
-        .unwrap();
+    let up_prod = run_noon_bundle([
+        "migrate",
+        "up",
+        app_v2.to_str().unwrap(),
+        "--db",
+        direct_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+        "--env",
+        "prod",
+    ]);
     assert!(
         up_prod.status.success(),
         "{}",
@@ -2713,21 +2751,18 @@ db.close();
     );
 
     // Now `noon run --env dev` against the `prod`-tagged DB refuses!
-    let run_downgrade = Command::new(noon_bin())
-        .args([
-            "run",
-            app_v2.to_str().unwrap(),
-            "--port",
-            "0",
-            "--db",
-            direct_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-            "--env",
-            "dev",
-        ])
-        .output()
-        .unwrap();
+    let run_downgrade = run_noon_bundle([
+        "run",
+        app_v2.to_str().unwrap(),
+        "--port",
+        "0",
+        "--db",
+        direct_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+        "--env",
+        "dev",
+    ]);
     assert!(!run_downgrade.status.success());
     assert!(
         String::from_utf8_lossy(&run_downgrade.stderr)
@@ -2757,18 +2792,15 @@ db.close();
             .unwrap()
             .success()
     );
-    let bl_mm = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "baseline",
-            app_v2.to_str().unwrap(),
-            "--db",
-            mismatch_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let bl_mm = run_noon_bundle([
+        "migrate",
+        "baseline",
+        app_v2.to_str().unwrap(),
+        "--db",
+        mismatch_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(!bl_mm.status.success());
     assert!(String::from_utf8_lossy(&bl_mm.stderr).contains("database schema drift detected"));
 
@@ -2799,52 +2831,43 @@ db.close();
             .unwrap()
             .success()
     );
-    let bl_leg = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "baseline",
-            app_v2.to_str().unwrap(),
-            "--db",
-            legacy_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let bl_leg = run_noon_bundle([
+        "migrate",
+        "baseline",
+        app_v2.to_str().unwrap(),
+        "--db",
+        legacy_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(
         bl_leg.status.success(),
         "{}",
         String::from_utf8_lossy(&bl_leg.stderr)
     );
-    let up_leg = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "up",
-            app_v2.to_str().unwrap(),
-            "--db",
-            legacy_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let up_leg = run_noon_bundle([
+        "migrate",
+        "up",
+        app_v2.to_str().unwrap(),
+        "--db",
+        legacy_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(
         up_leg.status.success(),
         "{}",
         String::from_utf8_lossy(&up_leg.stderr)
     );
-    let ver_leg = Command::new(noon_bin())
-        .args([
-            "migrate",
-            "verify",
-            app_v2.to_str().unwrap(),
-            "--db",
-            legacy_db.to_str().unwrap(),
-            "--migrations",
-            mig_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let ver_leg = run_noon_bundle([
+        "migrate",
+        "verify",
+        app_v2.to_str().unwrap(),
+        "--db",
+        legacy_db.to_str().unwrap(),
+        "--migrations",
+        mig_dir.to_str().unwrap(),
+    ]);
     assert!(
         ver_leg.status.success(),
         "{}",
@@ -3066,7 +3089,7 @@ route "/" to HomePage {
     .unwrap();
 
     let run_cmd = |args: &[&str]| -> String {
-        let out = Command::new(noon_bin()).args(args).output().unwrap();
+        let out = run_noon_bundle(args);
         assert!(
             out.status.success(),
             "noon {:?} failed:\nstdout:\n{}\nstderr:\n{}",
@@ -3698,14 +3721,11 @@ quit
     )
     .unwrap();
 
-    let drv = Command::new(noon_bin())
-        .args([
-            "drive",
-            app_path.to_str().unwrap(),
-            drive_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let drv = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        drive_path.to_str().unwrap(),
+    ]);
     assert!(
         drv.status.success(),
         "drive failed:\nstdout:\n{}\nstderr:\n{}",
@@ -3997,14 +4017,11 @@ quit
     )
     .unwrap();
 
-    let drv = Command::new(noon_bin())
-        .args([
-            "drive",
-            app_path.to_str().unwrap(),
-            drive_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let drv = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        drive_path.to_str().unwrap(),
+    ]);
     assert!(
         drv.status.success(),
         "drive failed:\nstdout:\n{}\nstderr:\n{}",
@@ -4156,7 +4173,7 @@ fn v06_slice4_stdlib_and_regex() {
     std::fs::create_dir_all(&base).unwrap();
 
     let run_cmd = |args: &[&str]| -> String {
-        let out = Command::new(noon_bin()).args(args).output().unwrap();
+        let out = run_noon_bundle(args);
         assert!(
             out.status.success(),
             "noon {} failed:\nstdout:\n{}\nstderr:\n{}",
@@ -4577,14 +4594,11 @@ view Home {{
 fn v07_guard_drive(p: &GuardProject, script: &str) -> String {
     let script_path = p.dir.join("guard.drive");
     std::fs::write(&script_path, script).unwrap();
-    let out = Command::new(noon_bin())
-        .args([
-            "drive",
-            p.app.to_str().unwrap(),
-            script_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let out = run_noon_bundle([
+        "drive",
+        p.app.to_str().unwrap(),
+        script_path.to_str().unwrap(),
+    ]);
     assert!(
         out.status.success(),
         "drive failed:\nstdout:\n{}\nstderr:\n{}",
@@ -4617,7 +4631,7 @@ fn v07_slice1_migration_guards() {
     let base = std::env::temp_dir().join(format!("noon_v07_guards_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     std::fs::create_dir_all(&base).unwrap();
-    let noon = |args: &[&str]| Command::new(noon_bin()).args(args).output().unwrap();
+    let noon = |args: &[&str]| run_noon_bundle(args);
 
     // 1. `DivByZero` through `noon migrate up`: exit 1, exact error, version pending, table unchanged.
     let div = v07_guard_project(&base, "div", "Int", "row.a / row.b");
@@ -6244,7 +6258,7 @@ view Home {{
         "INSERT INTO item(id, name, nick) VALUES {};",
         values.join(", ")
     );
-    let noon = |args: &[&str]| Command::new(noon_bin()).args(args).output().unwrap();
+    let noon = |args: &[&str]| run_noon_bundle(args);
 
     // 1. `noon migrate up` over seeded rows equals `runtime/core.mjs` on the same strings.
     let db = base.join("app.db");
@@ -7060,15 +7074,12 @@ host.sql.close();
 
 #[test]
 fn v07_no_oracle_in_cli() {
-    let out = Command::new(noon_bin())
-        .args([
-            "drive",
-            "examples/screenplay.noon",
-            "examples/screenplay.drive",
-            "--oracle",
-        ])
-        .output()
-        .unwrap();
+    let out = run_noon_bundle([
+        "drive",
+        "examples/screenplay.noon",
+        "examples/screenplay.drive",
+        "--oracle",
+    ]);
     assert_eq!(out.status.code(), Some(2));
     assert!(
         String::from_utf8_lossy(&out.stderr)
@@ -7133,14 +7144,11 @@ action alice Logout {}\nstats alice\n";
     std::fs::create_dir_all(&dir).unwrap();
     let script_path = dir.join("actions.drive");
     std::fs::write(&script_path, script).unwrap();
-    let out = Command::new(noon_bin())
-        .args([
-            "drive",
-            "examples/screenplay.noon",
-            script_path.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
+    let out = run_noon_bundle([
+        "drive",
+        "examples/screenplay.noon",
+        script_path.to_str().unwrap(),
+    ]);
     let _ = std::fs::remove_file(&script_path);
     let _ = std::fs::remove_dir(&dir);
     assert!(
@@ -7598,13 +7606,12 @@ action home CreateScreenplay {"title": "Second"}
 assert requests home == 1
 reply home
 "#;
-    let mut child = Command::new(noon_bin())
-        .args(["drive", "examples/screenplay.noon", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let (mut child, drive_tmp) = spawn_noon_bundle(
+        ["drive", "examples/screenplay.noon", "-"],
+        Stdio::piped(),
+        Stdio::piped(),
+        Stdio::piped(),
+    );
     {
         use std::io::Write;
         child
@@ -7615,6 +7622,7 @@ reply home
             .unwrap();
     }
     let out = child.wait_with_output().unwrap();
+    drive_tmp.assert_empty("v07_delta_reply_frames noon drive -");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         out.status.success(),
@@ -7698,39 +7706,44 @@ for (const node of [doc.body, main, form, div, textarea]) {
     node.addEventListener(type, record(name(node)));
   }
 }
-await textarea.dispatchEvent("input");
+const inputRes = await textarea.dispatchEvent("input");
+await inputRes.handlersSettled;
+assert.equal(inputRes.defaultPrevented, false);
 assert.deepEqual(seen, [
-  ["textarea", "input", "textarea", "textarea", AT_TARGET],
-  ["div", "input", "textarea", "div", BUBBLING_PHASE],
-  ["form", "input", "textarea", "form", BUBBLING_PHASE],
-  ["main", "input", "textarea", "main", BUBBLING_PHASE],
-  ["body", "input", "textarea", "body", BUBBLING_PHASE],
+  ["TEXTAREA", "input", "TEXTAREA", "TEXTAREA", AT_TARGET],
+  ["DIV", "input", "TEXTAREA", "DIV", BUBBLING_PHASE],
+  ["FORM", "input", "TEXTAREA", "FORM", BUBBLING_PHASE],
+  ["MAIN", "input", "TEXTAREA", "MAIN", BUBBLING_PHASE],
+  ["BODY", "input", "TEXTAREA", "BODY", BUBBLING_PHASE],
 ]);
 
 // `focus` runs at the target only; `focusin` bubbles.
 seen.length = 0;
-await textarea.dispatchEvent("focus");
-assert.deepEqual(seen, [["textarea", "focus", "textarea", "textarea", AT_TARGET]]);
+const focusRes = await textarea.dispatchEvent("focus");
+await focusRes.handlersSettled;
+assert.deepEqual(seen, [["TEXTAREA", "focus", "TEXTAREA", "TEXTAREA", AT_TARGET]]);
 seen.length = 0;
-await textarea.dispatchEvent("focusin");
+const focusinRes = await textarea.dispatchEvent("focusin");
+await focusinRes.handlersSettled;
 assert.deepEqual(
   seen.map((s) => s[0]),
-  ["textarea", "div", "form", "main", "body"]
+  ["TEXTAREA", "DIV", "FORM", "MAIN", "BODY"]
 );
-assert.ok(seen.every((s) => s[1] === "focusin" && s[2] === "textarea"));
+assert.ok(seen.every((s) => s[1] === "focusin" && s[2] === "TEXTAREA"));
 
 // Focusing as the user dispatches `focus` and then `focusin`.
 seen.length = 0;
-await textarea.focusAsUser();
+const userFocus = await textarea.focusAsUser();
+await userFocus.handlersSettled;
 assert.deepEqual(
   seen.map((s) => `${s[0]}:${s[1]}`),
   [
-    "textarea:focus",
-    "textarea:focusin",
-    "div:focusin",
-    "form:focusin",
-    "main:focusin",
-    "body:focusin",
+    "TEXTAREA:focus",
+    "TEXTAREA:focusin",
+    "DIV:focusin",
+    "FORM:focusin",
+    "MAIN:focusin",
+    "BODY:focusin",
   ]
 );
 
@@ -7741,17 +7754,20 @@ let afterDispatch;
 main.addEventListener("click", (ev) => {
   afterDispatch = ev;
 });
-const clicked = button.dispatchEvent("click");
+const clickRes = await button.dispatchEvent("click");
+await clickRes.handlersSettled;
 assert.equal(afterDispatch.target, button);
 assert.equal(afterDispatch.currentTarget, null);
-await clicked;
+assert.equal(clickRes.event, afterDispatch);
+assert.equal(clickRes.defaultPrevented, false);
 assert.deepEqual(
   seen.map((s) => `${s[0]}:${s[2]}`),
-  ["div:button", "form:button", "main:button", "body:button"]
+  ["DIV:BUTTON", "FORM:BUTTON", "MAIN:BUTTON", "BODY:BUTTON"]
 );
 
-// `submit` bubbles, and `preventDefault()` makes the dispatch report the
-// default as prevented; listeners start without waiting for each other.
+// `submit` bubbles, `preventDefault()` marks `defaultPrevented`, and dispatch
+// returns `{ event, defaultPrevented, handlersSettled }` without waiting for
+// suspended async listeners.
 const order = [];
 let release;
 const gate = new Promise((r) => (release = r));
@@ -7764,38 +7780,46 @@ form.addEventListener("submit", async (ev) => {
 main.addEventListener("submit", (ev) => {
   order.push(`main ${ev.defaultPrevented} ${name(ev.target)}`);
 });
-const submitted = form.dispatchEvent("submit");
-assert.deepEqual(order, ["form start", "main true form"]);
+const subRes = await form.dispatchEvent("submit");
+assert.equal(subRes.defaultPrevented, true);
+assert.deepEqual(order, ["form start", "main true FORM"]);
 release();
-assert.equal(await submitted, false);
-assert.deepEqual(order, ["form start", "main true form", "form end"]);
+await subRes.handlersSettled;
+assert.deepEqual(order, ["form start", "main true FORM", "form end"]);
 
-// A click on a `submit` button submits its form; preventing the click's
-// default does not.
+// A click on a `submit` button submits its form (and since `gate` is already
+// resolved, the inter-listener microtask checkpoint flushes `form end` before
+// `main`'s listener starts); preventing the click's default skips submit.
 order.length = 0;
-await button.dispatchEvent("click");
-assert.deepEqual(order, ["form start", "main true form", "form end"]);
+const submitClick = await button.dispatchEvent("click");
+await submitClick.handlersSettled;
+assert.equal(submitClick.defaultPrevented, false);
+assert.deepEqual(order, ["form start", "form end", "main true FORM"]);
 order.length = 0;
 button.addEventListener("click", (ev) => ev.preventDefault());
-assert.equal(await button.dispatchEvent("click"), false);
+const preventedClick = await button.dispatchEvent("click");
+await preventedClick.handlersSettled;
+assert.equal(preventedClick.defaultPrevented, true);
 assert.deepEqual(order, []);
 
 // A disabled button dispatches no `click`.
 seen.length = 0;
 button.disabled = true;
-await button.dispatchEvent("click");
+const disabledClick = await button.dispatchEvent("click");
+await disabledClick.handlersSettled;
 assert.deepEqual(seen, []);
 
-// A listener that throws does not stop the walk; the dispatch rejects.
+// A listener that throws does not stop the walk; the rejection surfaces on `handlersSettled`.
 const other = doc.createElement("span");
 p.appendChild(other);
 const hits = [];
 other.addEventListener("click", () => {
   throw new Error("boom");
 });
-p.addEventListener("click", () => hits.push("p"));
-await assert.rejects(other.dispatchEvent("click"), /boom/);
-assert.deepEqual(hits, ["p"]);
+p.addEventListener("click", () => hits.push("P"));
+const errRes = await other.dispatchEvent("click");
+assert.deepEqual(hits, ["P"]);
+await assert.rejects(errRes.handlersSettled, /boom/);
 
 // Nodes keep their identity: `insertBefore` of a connected node moves it
 // and counts one operation; inserting a node before itself leaves it in
@@ -7828,10 +7852,498 @@ const path = [];
 for (const node of [list, p, main, doc.body]) {
   node.addEventListener("input", (ev) => path.push(name(ev.currentTarget)));
 }
-await b.dispatchEvent("input");
-assert.deepEqual(path, ["p", "main", "body"]);
+const movedRes = await b.dispatchEvent("input");
+await movedRes.handlersSettled;
+assert.deepEqual(path, ["P", "MAIN", "BODY"]);
 "#;
     run_node_script("v07_sim_dom_events", script);
+}
+
+/// Spec 0009 `SimDOM` WHATWG event dispatch, focus model, DOM helpers, and
+/// bracket/quote-aware `click ... with <Mods>` / `focus` drive checks.
+#[test]
+fn v10_sim_dom_events() {
+    let script = r#"
+import assert from "node:assert/strict";
+import {
+  createSimDocument,
+  parseHtmlFragment,
+  serializeSimDOM,
+  AT_TARGET,
+  BUBBLING_PHASE,
+} from "./runtime/sim_dom.mjs";
+
+// 1. Propagation path includes `document`; `addEventListener`/`removeEventListener` on both.
+{
+  const doc = createSimDocument();
+  doc.body.appendChild(parseHtmlFragment('<section><div><button>Go</button></div></section>', doc));
+  const section = doc.body.childNodes[0];
+  const div = section.childNodes[0];
+  const btn = div.childNodes[0];
+
+  const log = [];
+  const label = (n) => (n.nodeType === 9 ? "DOCUMENT" : n.tagName);
+  const onBtn = (ev) => log.push([label(ev.currentTarget), ev.eventPhase]);
+  const onDiv = (ev) => log.push([label(ev.currentTarget), ev.eventPhase]);
+  const onSec = (ev) => log.push([label(ev.currentTarget), ev.eventPhase]);
+  const onBody = (ev) => log.push([label(ev.currentTarget), ev.eventPhase]);
+  const onDoc = (ev) => log.push([label(ev.currentTarget), ev.eventPhase]);
+
+  btn.addEventListener("click", onBtn);
+  div.addEventListener("click", onDiv);
+  section.addEventListener("click", onSec);
+  doc.body.addEventListener("click", onBody);
+  doc.addEventListener("click", onDoc);
+
+  const res1 = await btn.dispatchEvent("click");
+  await res1.handlersSettled;
+  assert.deepEqual(log, [
+    ["BUTTON", AT_TARGET],
+    ["DIV", BUBBLING_PHASE],
+    ["SECTION", BUBBLING_PHASE],
+    ["BODY", BUBBLING_PHASE],
+    ["DOCUMENT", BUBBLING_PHASE],
+  ]);
+
+  // removeEventListener on both SimElement and SimDocument.
+  div.removeEventListener("click", onDiv);
+  doc.removeEventListener("click", onDoc);
+  log.length = 0;
+  const res2 = await btn.dispatchEvent("click");
+  await res2.handlersSettled;
+  assert.deepEqual(log, [
+    ["BUTTON", AT_TARGET],
+    ["SECTION", BUBBLING_PHASE],
+    ["BODY", BUBBLING_PHASE],
+  ]);
+}
+
+// 2. `cancelable` flag and `preventDefault()` no-op on non-cancelable events.
+{
+  const doc = createSimDocument();
+  const input = doc.createElement("input");
+  doc.body.appendChild(input);
+
+  for (const type of ["input", "change", "focus", "focusin", "close"]) {
+    let sawCancelable = null;
+    const fn = (ev) => {
+      sawCancelable = ev.cancelable;
+      ev.preventDefault();
+    };
+    input.addEventListener(type, fn);
+    const res = await input.dispatchEvent(type);
+    await res.handlersSettled;
+    input.removeEventListener(type, fn);
+    assert.equal(sawCancelable, false, `${type} must not be cancelable`);
+    assert.equal(res.defaultPrevented, false, `preventDefault on ${type} must be a no-op`);
+    assert.equal(res.event.defaultPrevented, false);
+  }
+
+  for (const type of ["click", "keydown", "submit"]) {
+    let sawCancelable = null;
+    const fn = (ev) => {
+      sawCancelable = ev.cancelable;
+      ev.preventDefault();
+    };
+    input.addEventListener(type, fn);
+    const res = await input.dispatchEvent(type);
+    await res.handlersSettled;
+    input.removeEventListener(type, fn);
+    assert.equal(sawCancelable, true, `${type} must be cancelable`);
+    assert.equal(res.defaultPrevented, true, `preventDefault on ${type} must cancel default`);
+  }
+
+  // `cancel` respects init.cancelable.
+  const onCancel = (ev) => ev.preventDefault();
+  input.addEventListener("cancel", onCancel);
+  const nonCancelable = await input.dispatchEvent("cancel", { cancelable: false });
+  assert.equal(nonCancelable.event.cancelable, false);
+  assert.equal(nonCancelable.defaultPrevented, false);
+  const cancelable = await input.dispatchEvent("cancel", { cancelable: true });
+  assert.equal(cancelable.event.cancelable, true);
+  assert.equal(cancelable.defaultPrevented, true);
+}
+
+// 3. `stopPropagation()` at target, ancestor, and body stops later nodes while
+//    running remaining listeners on the current node.
+for (const stopAt of ["target", "ancestor", "body"]) {
+  const doc = createSimDocument();
+  doc.body.appendChild(parseHtmlFragment("<div><button>Hit</button></div>", doc));
+  const div = doc.body.childNodes[0];
+  const btn = div.childNodes[0];
+  const log = [];
+
+  btn.addEventListener("click", (ev) => {
+    log.push("btn-1");
+    if (stopAt === "target") ev.stopPropagation();
+  });
+  btn.addEventListener("click", () => log.push("btn-2"));
+  div.addEventListener("click", (ev) => {
+    log.push("div-1");
+    if (stopAt === "ancestor") ev.stopPropagation();
+  });
+  div.addEventListener("click", () => log.push("div-2"));
+  doc.body.addEventListener("click", (ev) => {
+    log.push("body-1");
+    if (stopAt === "body") ev.stopPropagation();
+  });
+  doc.body.addEventListener("click", () => log.push("body-2"));
+  doc.addEventListener("click", () => log.push("doc-1"));
+
+  const res = await btn.dispatchEvent("click");
+  await res.handlersSettled;
+
+  if (stopAt === "target") {
+    assert.deepEqual(log, ["btn-1", "btn-2"]);
+  } else if (stopAt === "ancestor") {
+    assert.deepEqual(log, ["btn-1", "btn-2", "div-1", "div-2"]);
+  } else {
+    assert.deepEqual(log, ["btn-1", "btn-2", "div-1", "div-2", "body-1", "body-2"]);
+  }
+}
+
+// 4. Snapshotted path when a listener removes an ancestor node mid-dispatch.
+{
+  const doc = createSimDocument();
+  doc.body.appendChild(parseHtmlFragment("<section><div><button>X</button></div></section>", doc));
+  const section = doc.body.childNodes[0];
+  const div = section.childNodes[0];
+  const btn = div.childNodes[0];
+  const visited = [];
+
+  btn.addEventListener("click", () => {
+    visited.push("BUTTON");
+    section.remove();
+    assert.equal(btn.isConnected, false);
+  });
+  div.addEventListener("click", () => visited.push("DIV"));
+  section.addEventListener("click", () => visited.push("SECTION"));
+  doc.body.addEventListener("click", () => visited.push("BODY"));
+  doc.addEventListener("click", () => visited.push("DOCUMENT"));
+
+  const res = await btn.dispatchEvent("click");
+  await res.handlersSettled;
+  assert.deepEqual(visited, ["BUTTON", "DIV", "SECTION", "BODY", "DOCUMENT"]);
+}
+
+// 5. Inter-listener microtask checkpoint order: two async listeners that each
+//    `await Promise.resolve()` once flush their post-await continuation before
+//    the next listener starts.
+{
+  const doc = createSimDocument();
+  const btn = doc.createElement("button");
+  doc.body.appendChild(btn);
+  const steps = [];
+
+  btn.addEventListener("click", async () => {
+    steps.push("L1-before");
+    await Promise.resolve();
+    steps.push("L1-after");
+  });
+  doc.body.addEventListener("click", async () => {
+    steps.push("L2-before");
+    await Promise.resolve();
+    steps.push("L2-after");
+  });
+
+  const res = await btn.dispatchEvent("click");
+  await res.handlersSettled;
+  assert.deepEqual(steps, ["L1-before", "L1-after", "L2-before", "L2-after"]);
+}
+
+// 6. `{ event, defaultPrevented, handlersSettled }` returns immediately after
+//    propagation + default action even when an async listener awaits an external
+//    unresolved promise, and `handlersSettled` resolves/rejects when that settles.
+{
+  const doc = createSimDocument();
+  const btn = doc.createElement("button");
+  doc.body.appendChild(btn);
+
+  let releaseOk;
+  const gateOk = new Promise((r) => (releaseOk = r));
+  let doneOk = false;
+  const okListener = async () => {
+    await gateOk;
+    doneOk = true;
+  };
+  btn.addEventListener("click", okListener);
+
+  const resOk = await btn.dispatchEvent("click");
+  assert.equal(doneOk, false, "dispatchEvent must not block on external promise");
+  assert.equal(resOk.defaultPrevented, false);
+  releaseOk();
+  await resOk.handlersSettled;
+  assert.equal(doneOk, true);
+  btn.removeEventListener("click", okListener);
+
+  let rejectErr;
+  const gateErr = new Promise((_, rej) => (rejectErr = rej));
+  btn.addEventListener("click", async () => {
+    await gateErr;
+  });
+  const resErr = await btn.dispatchEvent("click");
+  rejectErr(new Error("async boom"));
+  await assert.rejects(resErr.handlersSettled, /async boom/);
+}
+
+// 7. Uppercase `tagName`, lowercase serialization, `contains()`, `querySelectorAll(tag)`,
+//    `isConnected`, and `input`/`textarea` selection APIs.
+{
+  const doc = createSimDocument();
+  doc.body.appendChild(
+    parseHtmlFragment('<section><p>one</p><div><p>two</p></div><input value="hello" /><textarea>world</textarea></section>', doc)
+  );
+  const section = doc.body.childNodes[0];
+  const ps = section.querySelectorAll("p");
+  assert.equal(section.tagName, "SECTION");
+  assert.equal(ps.length, 2);
+  assert.equal(ps[0].tagName, "P");
+  assert.equal(ps[0].textContent, "one");
+  assert.equal(ps[1].textContent, "two");
+  assert.equal(doc.querySelectorAll("p").length, 2);
+
+  const snap = serializeSimDOM(doc.body);
+  assert.ok(snap.includes("<section>") && snap.includes("<p>one</p>"), snap);
+
+  assert.equal(doc.contains(doc), true);
+  assert.equal(doc.contains(ps[1]), true);
+  assert.equal(section.contains(ps[1]), true);
+  assert.equal(ps[1].contains(section), false);
+  assert.equal(ps[1].isConnected, true);
+
+  const detached = doc.createElement("div");
+  assert.equal(detached.tagName, "DIV");
+  assert.equal(detached.isConnected, false);
+  assert.equal(doc.contains(detached), false);
+
+  const inp = doc.querySelector("input");
+  const ta = doc.querySelector("textarea");
+  assert.equal(inp.selectionStart, 5);
+  assert.equal(inp.selectionEnd, 5);
+  assert.equal(inp.selectionDirection, "none");
+  inp.setSelectionRange(1, 4, "forward");
+  assert.equal(inp.selectionStart, 1);
+  assert.equal(inp.selectionEnd, 4);
+  assert.equal(inp.selectionDirection, "forward");
+  inp.setSelectionRange(4, 2, "backward");
+  assert.equal(inp.selectionStart, 2);
+  assert.equal(inp.selectionEnd, 2);
+  assert.equal(inp.selectionDirection, "backward");
+
+  ta.value = "abc";
+  assert.equal(ta.selectionStart, 3);
+  assert.equal(ta.selectionEnd, 3);
+  ta.setSelectionRange(0, 2, "forward");
+  assert.equal(ta.selectionStart, 0);
+  assert.equal(ta.selectionEnd, 2);
+  assert.equal(ta.selectionDirection, "forward");
+
+  assert.equal(ps[0].selectionStart, undefined);
+  assert.equal(ps[0].selectionEnd, undefined);
+  assert.equal(ps[0].selectionDirection, undefined);
+}
+
+// 8. `focus()` already-focused no-op, `focus` then `focusin`, and `activeElement`
+//    fallback to `body` when removed, disabled, inert, or when `<a>` loses `href`.
+{
+  const doc = createSimDocument();
+  doc.body.appendChild(
+    parseHtmlFragment('<div><button>Btn</button><a href="/ok">Link</a><p>Plain</p></div>', doc)
+  );
+  const div = doc.body.childNodes[0];
+  const btn = div.childNodes[0];
+  const link = div.childNodes[1];
+  const p = div.childNodes[2];
+
+  assert.equal(doc.activeElement, doc.body);
+
+  const events = [];
+  btn.addEventListener("focus", () => events.push("btn:focus"));
+  btn.addEventListener("focusin", () => events.push("btn:focusin"));
+  div.addEventListener("focus", () => events.push("div:focus"));
+  div.addEventListener("focusin", () => events.push("div:focusin"));
+  doc.addEventListener("focusin", () => events.push("doc:focusin"));
+
+  const f1 = await btn.focus();
+  await f1.handlersSettled;
+  assert.equal(f1.focused, true);
+  assert.equal(doc.activeElement, btn);
+  assert.deepEqual(events, ["btn:focus", "btn:focusin", "div:focusin", "doc:focusin"]);
+
+  // Focusing the already-focused element is a no-op (no events re-fired).
+  events.length = 0;
+  const f2 = await btn.focus();
+  await f2.handlersSettled;
+  assert.equal(f2.focused, false);
+  assert.deepEqual(events, []);
+
+  // Non-focusable `<p>` does not take focus.
+  const fp = await p.focus();
+  assert.equal(fp.focused, false);
+  assert.equal(doc.activeElement, btn);
+
+  // Disabling the focused button falls back to `body`.
+  btn.disabled = true;
+  assert.equal(doc.activeElement, doc.body);
+  btn.disabled = false;
+
+  // Inert behind a modal dialog falls back to `body` and blocks focus.
+  await btn.focus();
+  assert.equal(doc.activeElement, btn);
+  const dlg = doc.createElement("dialog");
+  doc.body.appendChild(dlg);
+  doc._modalDialogs.push(dlg);
+  assert.equal(doc.activeElement, doc.body);
+  assert.equal((await btn.focus()).focused, false);
+  doc._modalDialogs.pop();
+
+  // Removing a focused element falls back to `body`.
+  await btn.focus();
+  assert.equal(doc.activeElement, btn);
+  btn.remove();
+  assert.equal(doc.activeElement, doc.body);
+
+  // `<a>` with `href` is focusable; removing `href` falls back to `body`.
+  assert.equal((await link.focus()).focused, true);
+  assert.equal(doc.activeElement, link);
+  link.removeAttribute("href");
+  assert.equal(doc.activeElement, doc.body);
+  assert.equal((await link.focus()).focused, false);
+}
+"#;
+    run_node_script("v10_sim_dom_events", script);
+
+    // Drive checks: `focus` on non-focusable `<p>`, bracket/quote-aware
+    // `click ... with <Mods>` parsing, and unknown modifier rejection.
+    let base = std::env::temp_dir().join(format!("noon_v10_sim_dom_drive_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app_path = base.join("app.noon");
+    std::fs::write(
+        &app_path,
+        r#"
+client resource Ui {
+  focused: Int = 0
+  text: String = ""
+  clicks: Int = 0
+}
+
+route "/" to Home {
+  when Route::Loading { P("loading") }
+  when Route::NotFound { P("not found") }
+}
+
+route "/other" to Other {
+  when Route::Loading { P("loading") }
+  when Route::NotFound { P("not found") }
+}
+
+view Home {
+  Main {
+    P("plain")
+    Input(
+      aria_label: "Open with Ctrl",
+      value: Ui.text,
+      on_input: { v => Ui.text <- v },
+      on_focus: { Ui.focused <- Ui.focused + 1 }
+    )
+    Button(on_click: { Ui.clicks <- Ui.clicks + 1 }) { "Go" }
+    Link(to: Routes::Other) { "Other" }
+    P("focused=#{Ui.focused} clicks=#{Ui.clicks}")
+  }
+}
+
+view Other {
+  Main { P("on other") }
+}
+"#,
+    )
+    .unwrap();
+
+    // `focus` on `<p>` fails with ``element `p` is not focusable``.
+    let focus_fail = base.join("focus_fail.drive");
+    std::fs::write(
+        &focus_fail,
+        "client a1 as public\nconnect a1 /\nfocus a1 p\n",
+    )
+    .unwrap();
+    let out_focus = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        focus_fail.to_str().unwrap(),
+    ]);
+    assert!(
+        !out_focus.status.success(),
+        "focus on `<p>` must fail:\nstdout:\n{}",
+        String::from_utf8_lossy(&out_focus.stdout)
+    );
+    let focus_err = String::from_utf8_lossy(&out_focus.stderr);
+    assert!(
+        focus_err.contains("element `p` is not focusable"),
+        "expected non-focusable error, got:\n{focus_err}"
+    );
+
+    // Bracket/quote-aware `click`: `input[aria-label="Open with Ctrl"]` stays
+    // intact (does NOT split on `with Ctrl`), and `click ... with Ctrl` on an
+    // internal link prints `browser default` without navigating.
+    let mod_ok = base.join("mod_ok.drive");
+    std::fs::write(
+        &mod_ok,
+        concat!(
+            "client a1 as public\n",
+            "connect a1 /\n",
+            "click a1 input[aria-label=\"Open with Ctrl\"]\n",
+            "click a1 a[href=\"/other\"] with Ctrl\n",
+            "click a1 button with Ctrl+Shift\n",
+            "dom a1\n",
+        ),
+    )
+    .unwrap();
+    let out_ok = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        mod_ok.to_str().unwrap(),
+    ]);
+    assert!(
+        out_ok.status.success(),
+        "bracket-aware click drive failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        ok_stdout.contains("click a1 a[href=\"/other\"] -> browser default /other"),
+        "{ok_stdout}"
+    );
+    assert!(
+        ok_stdout.contains("focused=1 clicks=1"),
+        "expected focus on quoted `with Ctrl` selector and button click:\n{ok_stdout}"
+    );
+
+    // Unknown modifier fails with an error.
+    let mod_bad = base.join("mod_bad.drive");
+    std::fs::write(
+        &mod_bad,
+        "client a1 as public\nconnect a1 /\nclick a1 button with Bogus\n",
+    )
+    .unwrap();
+    let out_bad = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        mod_bad.to_str().unwrap(),
+    ]);
+    assert!(
+        !out_bad.status.success(),
+        "unknown modifier `Bogus` must fail:\nstdout:\n{}",
+        String::from_utf8_lossy(&out_bad.stdout)
+    );
+    let bad_err = String::from_utf8_lossy(&out_bad.stderr);
+    assert!(
+        bad_err.contains("unknown modifier `Bogus`"),
+        "expected unknown modifier error, got:\n{bad_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// The surgical client: the built module never moves focus, reads
@@ -7899,58 +8411,256 @@ assert.ok(fixed.doc.domOps > 0);
     run_bundle_script("v07_surgical_client", &bundle, &script);
 }
 
-/// Killing `noon run` (even with SIGKILL) stops its Node server and removes the
-/// temporary bundle, so no server outlives the command.
-#[cfg(target_os = "linux")]
+/// Sending `SIGTERM` or `SIGKILL` directly to the `exec`'d `noon run` PID stops
+/// the listening server, closes its port, and leaves its per-test `TMPDIR`
+/// completely empty (both immediately after startup and after exit).
+#[cfg(unix)]
 #[test]
 fn v07_noon_run_leaves_no_orphan_server() {
-    let mut child = Command::new(noon_bin())
-        .args(["run", "examples/screenplay.noon", "--port", "0"])
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    for sig in ["SIGTERM", "SIGKILL"] {
+        let (mut child, tmp) = spawn_noon_bundle(
+            ["run", "examples/screenplay.noon", "--port", "0"],
+            Stdio::null(),
+            Stdio::piped(),
+            Stdio::piped(),
+        );
+        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read start-up line");
+        assert!(line.starts_with("schema_version "), "{sig}: {line}");
+        line.clear();
+        reader.read_line(&mut line).expect("read listening line");
+        let base_url = line
+            .trim()
+            .strip_prefix("listening ")
+            .unwrap_or_else(|| panic!("{sig}: unexpected listening line `{line}`"))
+            .to_string();
+        let addr = base_url
+            .strip_prefix("http://")
+            .unwrap_or_else(|| panic!("{sig}: unexpected base URL `{base_url}`"))
+            .to_string();
+
+        // `run.mjs` cleans up the temp bundle immediately after reading assets
+        // into memory, so `TMPDIR` is already empty while the server runs.
+        tmp.assert_empty(&format!("noon run startup ({sig})"));
+
+        // Verify the server accepts HTTP requests before signaling.
+        {
+            let mut stream =
+                TcpStream::connect(&addr).unwrap_or_else(|e| panic!("{sig}: connect {addr}: {e}"));
+            stream
+                .write_all(b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+                .expect("write HTTP request");
+            let mut resp = String::new();
+            stream
+                .read_to_string(&mut resp)
+                .expect("read HTTP response");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 "),
+                "{sig}: expected HTTP 200 before signal, got:\n{resp}"
+            );
+        }
+
+        let pid = child.id();
+        if sig == "SIGKILL" {
+            child.kill().expect("SIGKILL noon run");
+        } else {
+            let sig_out = Command::new(node_bin())
+                .args([
+                    "-e",
+                    "process.kill(Number(process.argv[1]), process.argv[2])",
+                    &pid.to_string(),
+                    sig,
+                ])
+                .env_remove("LD_LIBRARY_PATH")
+                .output()
+                .expect("send SIGTERM to noon run");
+            assert!(
+                sig_out.status.success(),
+                "sending {sig} failed: {}",
+                String::from_utf8_lossy(&sig_out.stderr)
+            );
+        }
+
+        let status = child.wait().expect("reap noon run");
+        assert!(
+            !status.success(),
+            "{sig}: expected non-zero exit after signal, got {status}"
+        );
+
+        // The listening port must be closed immediately (no orphan server).
+        assert!(
+            TcpStream::connect(&addr).is_err(),
+            "{sig}: port {addr} remained open after noon run exited"
+        );
+        tmp.assert_empty(&format!("noon run exit ({sig})"));
+    }
+}
+
+/// Process lifetime & temp-bundle cleanup: `drive`, `seed`, and `migrate status`
+/// leave their per-test `TMPDIR` empty; an old-Node failure in `NODE_CHECK_JS`
+/// cleans up its temp bundle before exiting; and running a `noon build -o dist`
+/// bundle via `node dist/run.mjs` preserves all built files intact.
+#[test]
+fn v10_process_lifetime() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
+    let work = std::env::temp_dir().join(format!("noon_v10_lifetime_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    // 1. `noon drive`, `noon seed`, and `noon migrate status` each leave their
+    //    isolated `TMPDIR` empty (checked inside `run_noon_bundle`).
+    let drv = run_noon_bundle([
+        "drive",
+        "examples/screenplay.noon",
+        "examples/screenplay.drive",
+    ]);
+    assert!(
+        drv.status.success(),
+        "noon drive failed:\n{}",
+        String::from_utf8_lossy(&drv.stderr)
+    );
+
+    let db_path = work.join("seed.db");
+    let seed = run_noon_bundle([
+        "seed",
+        "examples/screenplay.noon",
+        "DemoScreenplay",
+        "--db",
+        db_path.to_str().unwrap(),
+    ]);
+    assert!(
+        seed.status.success(),
+        "noon seed failed:\n{}",
+        String::from_utf8_lossy(&seed.stderr)
+    );
+
+    let status = run_noon_bundle([
+        "migrate",
+        "status",
+        "examples/screenplay.noon",
+        "--db",
+        db_path.to_str().unwrap(),
+    ]);
+    assert!(
+        status.status.success(),
+        "noon migrate status failed:\n{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    // 2. `NODE_CHECK_JS` old-Node early-exit cleanup leaves `TMPDIR` empty.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let old_node = work.join("old_node");
+        std::fs::write(
+            &old_node,
+            "#!/bin/sh\nshift\nentry=\"$1\"\nshift\nexec \"$NOON_TEST_REAL_NODE\" --input-type=module -e 'import { pathToFileURL } from \"node:url\"; Object.defineProperty(process, \"versions\", { value: { ...process.versions, node: \"20.0.0\" } }); await import(pathToFileURL(process.argv[1]).href);' \"$entry\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&old_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_tmp = IsolatedTmpDir::new("old_node_check");
+        let out = Command::new(noon_bin())
+            .args([
+                "drive",
+                "examples/screenplay.noon",
+                "examples/screenplay.drive",
+            ])
+            .env("TMPDIR", old_tmp.path())
+            .env("NOON_NODE", &old_node)
+            .env("NOON_TEST_REAL_NODE", node_bin())
+            .output()
+            .expect("run noon drive with simulated old node");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for old Node:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Node 22.16 or newer is required (found `v20.0.0`)"),
+            "expected Node version diagnostic, got:\n{stderr}"
+        );
+        old_tmp.assert_empty("NODE_CHECK_JS old-Node early exit");
+    }
+
+    // 3. `noon build -o dist` preservation: running `node dist/run.mjs` without
+    //    `NOON_CLEANUP_BUNDLE` serves requests and leaves `dist/` intact.
+    let dist = work.join("dist");
+    let built = Command::new(noon_bin())
+        .args(["build", "examples/screenplay.noon", "-o"])
+        .arg(&dist)
+        .output()
+        .expect("noon build -o dist");
+    assert!(
+        built.status.success(),
+        "noon build failed:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+
+    let dist_db = work.join("dist.db");
+    let mut srv = Command::new(node_bin())
+        .arg("--disable-warning=ExperimentalWarning")
+        .arg(dist.join("run.mjs"))
+        .arg("0")
+        .arg(&dist_db)
+        .env_remove("NOON_CLEANUP_BUNDLE")
+        .env_remove("LD_LIBRARY_PATH")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn noon run");
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
+        .expect("spawn node dist/run.mjs");
+    let mut reader = BufReader::new(srv.stdout.take().unwrap());
     let mut line = String::new();
-    reader.read_line(&mut line).expect("read start-up line");
+    reader
+        .read_line(&mut line)
+        .expect("read dist start-up line");
     assert!(line.starts_with("schema_version "), "{line}");
     line.clear();
-    reader.read_line(&mut line).expect("read listening line");
-    assert!(
-        line.starts_with("listening "),
-        "unexpected first line `{line}`"
-    );
+    reader
+        .read_line(&mut line)
+        .expect("read dist listening line");
+    let addr = line
+        .trim()
+        .strip_prefix("listening http://")
+        .unwrap_or_else(|| panic!("unexpected dist listening line `{line}`"))
+        .to_string();
 
-    let noon_pid = child.id();
-    let children = std::fs::read_to_string(format!("/proc/{noon_pid}/task/{noon_pid}/children"))
-        .expect("read noon's child list");
-    let node_pid: u32 = children
-        .split_whitespace()
-        .next()
-        .expect("noon run has a node child")
-        .parse()
-        .unwrap();
-    let cmdline = std::fs::read(format!("/proc/{node_pid}/cmdline")).expect("read node cmdline");
-    let bundle_dir = cmdline
-        .split(|b| *b == 0)
-        .map(|a| String::from_utf8_lossy(a).into_owned())
-        .find(|a| a.ends_with("run.mjs"))
-        .map(|a| PathBuf::from(a).parent().unwrap().to_path_buf())
-        .expect("node runs the bundle's run.mjs");
-    assert!(bundle_dir.is_dir());
-
-    child.kill().expect("kill noon run");
-    child.wait().expect("reap noon run");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while Path::new(&format!("/proc/{node_pid}")).exists() || bundle_dir.exists() {
+    {
+        let mut stream = TcpStream::connect(&addr).expect("connect to dist server");
+        stream
+            .write_all(b"GET /login HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .expect("write HTTP request to dist server");
+        let mut resp = String::new();
+        stream
+            .read_to_string(&mut resp)
+            .expect("read HTTP response from dist server");
         assert!(
-            std::time::Instant::now() < deadline,
-            "node server {node_pid} or bundle {} outlived `noon run`",
-            bundle_dir.display()
+            resp.starts_with("HTTP/1.1 200 "),
+            "expected HTTP 200 from dist server, got:\n{resp}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+
+    let _ = srv.kill();
+    let _ = srv.wait();
+
+    for file in ["run.mjs", "server.mjs", "client.mjs", "app.css"] {
+        assert!(
+            dist.join(file).is_file(),
+            "built bundle file `dist/{file}` must remain intact after running node dist/run.mjs"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 /// `require "rel/path"` resolves to `rel/path.noon`, a path written with `.noon`
@@ -8507,6 +9217,7 @@ assert.equal(htmlRes.headers["x-content-type-options"], "nosniff");
 assert.equal(htmlRes.headers["x-frame-options"], "DENY");
 assert.equal(htmlRes.headers["referrer-policy"], "same-origin");
 assert.ok(htmlRes.headers["content-security-policy"]?.includes("script-src 'self'"));
+assert.ok(htmlRes.headers["content-security-policy"]?.includes("img-src 'self' https: http:"));
 
 const cssRes = await server.handleRequest({ method: "GET", url: app.assetPaths.css, headers: {} });
 assert.equal(cssRes.status, 200);
@@ -8815,7 +9526,7 @@ assert.equal(pwInput.value, "", "controlled password input must clear when state
 
 // Duplicate keys: initially 3 <p> inside <section>, after Shrink must be exactly 1 <p> (zero orphaned DOM nodes).
 const sec = querySelector(doc.body, "section");
-const countPs = () => sec.childNodes.filter((n) => n.nodeType === 1 && n.tagName === "p").length;
+const countPs = () => sec.childNodes.filter((n) => n.nodeType === 1 && n.tagName === "P").length;
 assert.equal(countPs(), 3);
 const shrinkBtn = querySelector(doc.body, "button:nth-of-type(2)");
 await shrinkBtn.dispatchEvent("click");
@@ -8870,5 +9581,492 @@ host.sql.close();
         &bundle,
         script,
     );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v10_select_and_dialog_errors() {
+    let dir = IsolatedTmpDir::new("v10_select_dialog_err");
+    let app_path = dir.path().join("app.noon");
+    std::fs::write(
+        &app_path,
+        r#"client resource Ui {
+  choice: String = "a"
+  text: String = ""
+  open_earlier: Bool = false
+  open_later: Bool = false
+  earlier_clicks: Int = 0
+  later_clicks: Int = 0
+  submits: Int = 0
+}
+
+route "/" to Home {
+  when Route::Loading { P("loading") }
+  when Route::NotFound { P("not found") }
+}
+
+view Home {
+  Main {
+    P("choice=#{Ui.choice} earlier=#{Ui.earlier_clicks} later=#{Ui.later_clicks} submits=#{Ui.submits}")
+    Select(
+      aria_label: "Choice",
+      value: Ui.choice,
+      on_change: { v => Ui.choice <- v }
+    ) {
+      SelectOption("A", value: "a")
+      SelectOption("B", value: "b")
+      SelectOption("Disabled Opt", value: "disabled_opt", disabled: true)
+    }
+    Select(
+      aria_label: "Disabled",
+      value: "a",
+      disabled: true,
+      on_change: { _ => }
+    ) {
+      SelectOption("A", value: "a")
+    }
+    Form(on_submit: { Ui.submits <- Ui.submits + 1 }) {
+      Input(
+        aria_label: "Note",
+        value: Ui.text,
+        on_input: { v => Ui.text <- v }
+      )
+      Button("Submit", submit: true)
+    }
+    Button("Open Later", on_click: { Ui.open_later <- true })
+    if Ui.open_earlier {
+      Dialog(aria_label: "DialogEarlier", on_close: { Ui.open_earlier <- false }) {
+        P("earlier dialog")
+        Button("Earlier Action", on_click: { Ui.earlier_clicks <- Ui.earlier_clicks + 1 })
+      }
+    }
+    if Ui.open_later {
+      Dialog(aria_label: "DialogLater", on_close: { Ui.open_later <- false }) {
+        P("later dialog")
+        Button("Open Earlier", on_click: { Ui.open_earlier <- true })
+        Button("Later Action", on_click: { Ui.later_clicks <- Ui.later_clicks + 1 })
+      }
+    }
+  }
+}
+"#,
+    )
+    .expect("write app.noon");
+
+    let run_drive_err = |name: &str, script: &str, expected_err: &str| {
+        let drive_path = dir.path().join(format!("{name}.drive"));
+        std::fs::write(&drive_path, script).expect("write drive script");
+        let out = run_noon_bundle([
+            "drive",
+            app_path.to_str().unwrap(),
+            drive_path.to_str().unwrap(),
+        ]);
+        assert!(
+            !out.status.success(),
+            "case `{name}` must fail:\nstdout:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "case `{name}`: expected stderr containing `{expected_err}`, got:\n{stderr}"
+        );
+    };
+
+    // 1. Missing option value.
+    run_drive_err(
+        "select_missing_option",
+        "client a1 as public\nconnect a1 /\nselect a1 select \"missing\"\n",
+        "no <option> with value \"missing\"",
+    );
+
+    // 2. Disabled option.
+    run_drive_err(
+        "select_disabled_option",
+        "client a1 as public\nconnect a1 /\nselect a1 select \"disabled_opt\"\n",
+        "<option> \"disabled_opt\" is disabled",
+    );
+
+    // 3. Disabled `<select>`.
+    run_drive_err(
+        "select_disabled_element",
+        "client a1 as public\nconnect a1 /\nselect a1 select[aria-label=\"Disabled\"] \"a\"\n",
+        "<select> `select[aria-label=\"Disabled\"]` is disabled",
+    );
+
+    // 4. Non-`<select>` target.
+    run_drive_err(
+        "select_non_select_target",
+        "client a1 as public\nconnect a1 /\nselect a1 p \"a\"\n",
+        "element `p` is not a <select>",
+    );
+
+    // 5. While a `Dialog` is open, `select`, `click`, `input`, `focus`, and
+    // `submit` targeting elements outside the topmost open dialog each fail
+    // with `is inert behind an open dialog`.
+    let open_one = "client a1 as public\nconnect a1 /\nclick a1 main > button\n";
+    for (case, cmd) in [
+        ("inert_select", "select a1 select \"b\"\n"),
+        ("inert_click", "click a1 main > button\n"),
+        ("inert_input", "input a1 input \"hi\"\n"),
+        ("inert_focus", "focus a1 input\n"),
+        ("inert_submit", "submit a1 form\n"),
+    ] {
+        run_drive_err(
+            case,
+            &format!("{open_one}{cmd}"),
+            "is inert behind an open dialog",
+        );
+    }
+
+    // 6. Two open dialogs (`DialogLater` opened first, `DialogEarlier` opened
+    // second — appearing earlier in DOM order): clicking inside the older
+    // `DialogLater` fails as inert, while clicking inside the newly opened
+    // `DialogEarlier` succeeds.
+    let open_both = concat!(
+        "client a1 as public\n",
+        "connect a1 /\n",
+        "click a1 main > button\n",
+        "click a1 dialog[aria-label=\"DialogLater\"] button:nth-of-type(1)\n",
+    );
+    run_drive_err(
+        "older_dialog_inert",
+        &format!("{open_both}click a1 dialog[aria-label=\"DialogLater\"] button:nth-of-type(2)\n"),
+        "is inert behind an open dialog",
+    );
+
+    let ok_path = dir.path().join("newer_dialog_ok.drive");
+    std::fs::write(
+        &ok_path,
+        format!("{open_both}click a1 dialog[aria-label=\"DialogEarlier\"] button\ndom a1\n"),
+    )
+    .expect("write newer_dialog_ok.drive");
+    let out_ok = run_noon_bundle([
+        "drive",
+        app_path.to_str().unwrap(),
+        ok_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out_ok.status.success(),
+        "clicking inside newly opened DialogEarlier must succeed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out_ok.stdout);
+    assert!(
+        stdout.contains("earlier=1 later=0"),
+        "expected DialogEarlier click to increment earlier_clicks:\n{stdout}"
+    );
+}
+
+#[test]
+fn v10_on_key_listener_lifecycle() {
+    let base =
+        std::env::temp_dir().join(format!("noon_v10_on_key_lifecycle_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("app.noon");
+    let bundle = base.join("dist");
+    std::fs::write(
+        &app,
+        r#"client resource Ui {
+  count: Int = 0
+}
+
+route "/" to Home {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+view Home {
+  Main {
+    on_key Key::Char("j") {
+      Ui.count <- Ui.count + 1
+    }
+    if Ui.count % 2 == 0 {
+      on_key Key::Char("k") {
+        Ui.count <- Ui.count + 10
+      }
+    }
+    P("count=#{Ui.count}")
+    Button("Bump", on_click: { Ui.count <- Ui.count + 1 })
+  }
+}
+"#,
+    )
+    .unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const client = await load("client.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { createSimDocument, loadSsrBody, querySelector } = await load("sim_dom.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", {
+  stmts: app.__STMTS,
+  initialTime: 1700000000000,
+  seed: 1n,
+  deterministicCrypto: true,
+});
+await prepareRuntimeDb(host, app, { env: "dev" });
+const server = createServerHandler(app, host, { css: "", client: "" });
+const res = await server.handleRequest({ method: "GET", url: "/", headers: {} });
+assert.equal(res.status, 200);
+
+const doc = createSimDocument();
+loadSsrBody(doc, res.body);
+const store = client.createStore();
+const initJson = res.body.match(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/)[1];
+const init = JSON.parse(initJson);
+store.applyWireSnapshot(init);
+
+const keydownCount = () => (doc.listeners.get("keydown") ?? []).length;
+assert.equal(keydownCount(), 0, "no keydown listener before mount");
+
+const mounted = client.mountRoute(
+  doc.body,
+  store,
+  { clock: { now: () => 1700000000000 }, doc, strictAdopt: true },
+  init,
+  true,
+);
+assert.equal(keydownCount(), 1, "exactly one keydown listener while mounted");
+
+const p = querySelector(doc.body, "p");
+assert.equal(p.textContent, "count=0");
+
+// Trigger 100 surgical reactive updates (toggling the conditional `on_key` branch too).
+for (let i = 1; i <= 100; i++) {
+  store.setResourceField("Ui", "count", i);
+  store.flush();
+  assert.equal(keydownCount(), 1, `keydown listener count drifted on update ${i}`);
+}
+assert.equal(p.textContent, "count=100");
+
+// Keydown dispatch works while mounted.
+const resMounted = await doc.body.dispatchEvent("keydown", { key: "j" });
+await resMounted.handlersSettled;
+store.flush();
+assert.equal(resMounted.defaultPrevented, true);
+assert.equal(p.textContent, "count=101");
+assert.equal(keydownCount(), 1);
+
+// Unmount removes the listener cleanly.
+mounted.unmount();
+assert.equal(keydownCount(), 0, "keydown listener count must be 0 after unmount");
+
+// Subsequent keydown does not fire the detached listener.
+const resUnmounted = await doc.body.dispatchEvent("keydown", { key: "j" });
+await resUnmounted.handlersSettled;
+assert.equal(resUnmounted.defaultPrevented, false);
+
+host.sql.close();
+"#;
+    run_bundle_script("v10_on_key_listener_lifecycle", &bundle, script);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn v10_build_determinism_all_elements() {
+    let base =
+        std::env::temp_dir().join(format!("noon_v10_det_all_elements_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let app = base.join("all_elements.noon");
+    std::fs::write(
+        &app,
+        r##"theme T {
+  color {
+    accent: Color.hex("#2266cc")
+    border: Color.hex("#cccccc")
+    ink: Color.hex("#111111")
+  }
+  space {
+    xs: 4px
+    sm: 8px
+    md: 16px
+  }
+}
+
+synced entity Item {
+  title: String
+  photo: String
+}
+
+policy Item {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
+
+client resource Ui {
+  active: Bool = false
+  choice: String = "a"
+  modal_open: Bool = false
+  hits: Int = 0
+}
+
+query AllItems() {
+  Item.all()
+}
+
+style PhotoCover {
+  width: Size::Fill
+  aspect_ratio: (width: 16, height: 9)
+  object_fit: ObjectFit::Cover
+  overflow: Overflow::Hidden
+}
+
+style NoWrapCell {
+  white_space: WhiteSpace::NoWrap
+  overflow: Overflow::Auto
+}
+
+style ToggleCard(active: Bool) {
+  border: (width: active ? 2px : 1px, line: Line::Solid, color: active ? Theme.color.accent : Theme.color.border)
+  pad: (x: active ? Theme.space.xs : Theme.space.md, y: Theme.space.sm)
+}
+
+route "/" to Home {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+route "/about" to About {
+  when Route::Loading { P("Loading") }
+  when Route::NotFound { P("Missing") }
+}
+
+view About {
+  Main {
+    H1("About")
+    Link("Back", to: Routes::Home)
+  }
+}
+
+view Home {
+  items = AllItems()
+  Main(style: ToggleCard(active: Ui.active)) {
+    on_key Key::Char("f") with [KeyMod::Ctrl] {
+      Ui.hits <- Ui.hits + 1
+    }
+    on_key Key::ArrowDown {
+      Ui.active <- !Ui.active
+    }
+    H1("All Elements")
+    Nav {
+      Link("About", to: Routes::About)
+      Link("Docs", href: "https://example.com/docs", new_tab: true)
+    }
+    P {
+      "Press "
+      Kbd("Ctrl+F")
+      " for "
+      Strong("search")
+      " or inspect "
+      Code("on_key")
+    }
+    Pre("line 1\nline 2")
+    Img(
+      src: "https://cdn.example/banner.png",
+      alt: "Banner",
+      loading: ImgLoading::Lazy,
+      style: PhotoCover,
+    )
+    Select(
+      aria_label: "Filter",
+      value: Ui.choice,
+      on_change: { v => Ui.choice <- v },
+    ) {
+      SelectOption("Alpha", value: "a")
+      SelectOption("Beta", value: "b")
+    }
+    Table {
+      Thead {
+        Tr {
+          Th("Title")
+          Th("Photo")
+        }
+      }
+      Tbody {
+        items.each { item =>
+          Tr {
+            Td(style: NoWrapCell) {
+              Span(item.title)
+            }
+            Td {
+              Img(src: item.photo, alt: item.title)
+            }
+          }
+        }
+      }
+    }
+    Ul {
+      Li("Unordered one")
+      Li("Unordered two")
+    }
+    Ol {
+      Li("Ordered one")
+      Li("Ordered two")
+    }
+    Button("Open Dialog", on_click: { Ui.modal_open <- true })
+    if Ui.modal_open {
+      Dialog(aria_label: "Details", on_close: { Ui.modal_open <- false }) {
+        on_key Key::Enter with [KeyMod::Ctrl] {
+          Ui.modal_open <- false
+        }
+        P("Dialog content (#{Ui.hits})")
+        Button("Close", on_click: { Ui.modal_open <- false })
+      }
+    }
+  }
+}
+"##,
+    )
+    .unwrap();
+
+    let d1 = base.join("dist_a");
+    let d2 = base.join("dist_b");
+    for d in [&d1, &d2] {
+        let out = Command::new(noon_bin())
+            .args(["build", app.to_str().unwrap(), "-o", d.to_str().unwrap()])
+            .output()
+            .expect("run noon build");
+        assert!(
+            out.status.success(),
+            "noon build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let files1 = bundle_files(&d1);
+    let files2 = bundle_files(&d2);
+    assert_eq!(files1, files2, "builds wrote different file sets");
+    for file in ["server.mjs", "client.mjs", "schema.sql", "app.css"] {
+        assert!(files1.iter().any(|f| f == file), "build missing `{file}`");
+    }
+    for file in &files1 {
+        let a = std::fs::read(d1.join(file)).unwrap();
+        let b = std::fs::read(d2.join(file)).unwrap();
+        assert_eq!(a, b, "non-deterministic build output in `{file}`");
+    }
+
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -1,0 +1,191 @@
+theme T {
+  color {
+    accent: Color.hex("#2266cc")
+    border: Color.hex("#cccccc")
+    ink: Color.hex("#111111")
+  }
+  space {
+    xs: 4px
+    sm: 8px
+    md: 16px
+  }
+}
+
+enum Loading {
+  Idle
+  Busy
+}
+
+struct Code {
+  label: String
+  key_hint: String
+}
+
+synced entity Table {
+  name: String
+  photo_url: String
+  snippet: String
+}
+
+policy Table {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
+
+client resource Ui {
+  active: Bool = false
+  status: Loading = Loading::Idle
+}
+
+query AllTables() {
+  Table.all()
+}
+
+mutation SetPhotoUrl(row: Table, url: String) {
+  row.update!(photo_url: url)
+}
+
+mutation SetSnippet(row: Table, snippet: String) {
+  row.update!(snippet: snippet)
+}
+
+style PhotoCover {
+  width: Size::Fill
+  aspect_ratio: (width: 16, height: 9)
+  object_fit: ObjectFit::Cover
+  overflow: Overflow::Hidden
+}
+
+style PhotoScaleDown {
+  object_fit: ObjectFit::ScaleDown
+  aspect_ratio: (width: 16, height: 9)
+}
+
+style NoWrapCell {
+  white_space: WhiteSpace::NoWrap
+  overflow: Overflow::Hidden
+}
+
+style RowBand {
+  ink: Theme.color.ink
+}
+
+style ToggleCard(active: Bool) {
+  border: (width: 1px, line: Line::Solid, color: active ? Theme.color.accent : Theme.color.border)
+  border_bottom: (width: active ? 2px : 1px, line: Line::Solid, color: Theme.color.accent)
+  pad: (x: active ? Theme.space.xs : Theme.space.md, y: Theme.space.sm)
+}
+
+function make_code(label: String, key_hint: String) -> Code {
+  Code(label: label, key_hint: key_hint)
+}
+
+function loading_label(s: Loading) -> String {
+  match s {
+    Loading::Idle { "idle" }
+    Loading::Busy { "busy" }
+  }
+}
+
+route "/" to Home {}
+
+view Home {
+  rows = AllTables()
+  sample = make_code("Save", "Ctrl+S")
+  Main {
+    H1("Elements and Style")
+    P {
+      "Status: "
+      Strong(loading_label(Ui.status))
+      " | "
+      Code(sample.label)
+      " via "
+      Kbd(sample.key_hint)
+    }
+
+    # Static Img variants (https://, root-relative, alt: "", Eager, Lazy, omitted loading)
+    Section {
+      Img(
+        src: "https://cdn.example/banner.png",
+        alt: "Banner",
+        loading: ImgLoading::Eager,
+        style: PhotoCover,
+      )
+      Img(
+        src: "/img/x.png",
+        alt: "",
+        loading: ImgLoading::Lazy,
+        style: PhotoScaleDown,
+      )
+      Img(src: "https://cdn.example/plain.png", alt: "Plain")
+    }
+
+    # Dynamic Img(src:) and dynamic Pre leading-LF parity
+    rows.each { row =>
+      Article {
+        Img(
+          src: row.photo_url,
+          alt: row.name,
+          loading: ImgLoading::Lazy,
+          style: PhotoCover,
+        )
+        Pre(row.snippet)
+      }
+    }
+
+    # Static Pre with leading LF and Pre with phrasing child
+    Pre("\nline 1\nline 2")
+    Pre {
+      Code("let x = 1")
+    }
+
+    # Table / Thead / Tbody / Tr / Th / Td
+    Table(width: Size::Fill) {
+      Thead(style: RowBand) {
+        Tr(style: RowBand) {
+          Th("Name", pad: Theme.space.xs)
+          Th(pad: Theme.space.xs) {
+            Strong("Shortcut")
+          }
+        }
+      }
+      Tbody(style: RowBand) {
+        rows.each { row =>
+          Tr {
+            Td(row.name, pad: Theme.space.xs, style: NoWrapCell)
+            Td(pad: Theme.space.xs) {
+              Kbd("j")
+              " / "
+              Code(row.name)
+            }
+          }
+        }
+      }
+    }
+
+    # Ul / Ol / Li
+    Ul(gap: Theme.space.xs) {
+      Li("First bullet")
+      Li {
+        Strong("Bold bullet")
+        " with "
+        Code("inline()")
+      }
+    }
+    Ol(gap: Theme.space.xs) {
+      Li("Step one")
+      Li("Step two")
+    }
+
+    # Tuple-ternary style toggled at runtime
+    Box(style: ToggleCard(active: Ui.active)) {
+      Span("Active: #{Ui.active}")
+      Button(
+        "Toggle style",
+        on_click: {
+          Ui.active <- !Ui.active
+          Ui.status <- Ui.active ? Loading::Busy : Loading::Idle
+        },
+      )
+    }
+  }
+}

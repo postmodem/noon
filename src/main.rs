@@ -27,6 +27,7 @@ mod prove;
 mod regex_vm;
 mod rir;
 mod routing;
+mod safe_url;
 mod sha256;
 mod source;
 mod sql_pred;
@@ -503,7 +504,7 @@ fn dispatch(args: &Args) -> u8 {
                     &nir,
                     &server,
                     migrations.as_ref(),
-                    sources.loaded_rel_paths()
+                    &sources
                 )
             );
             0

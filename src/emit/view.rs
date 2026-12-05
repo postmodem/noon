@@ -187,6 +187,26 @@ pub fn emit_client_views(js: &mut JsEmitter<'_>) -> String {
     }
     out.push_str("};\n\n");
 
+    let uses_dialog = views.iter().any(|v| has_dialog(&v.nodes))
+        || cv.js.nir.not_found.values().any(|t| has_dialog(&t.nodes));
+    let uses_keybind = views.iter().any(|v| has_keybind(&v.nodes))
+        || cv.js.nir.not_found.values().any(|t| has_keybind(&t.nodes));
+    let mut hook_entries = Vec::new();
+    if uses_dialog {
+        hook_entries.push("dialog: createDialogHooks()");
+    }
+    if uses_keybind {
+        hook_entries.push("key: createKeyHooks()");
+    }
+    let mount_call = if hook_entries.is_empty() {
+        "return mountView(__V, __ROUTES, root, store, host, init, adopt);".to_string()
+    } else {
+        format!(
+            "return mountView(__V, __ROUTES, root, store, host, init, adopt, {{ {} }});",
+            hook_entries.join(", ")
+        )
+    };
+
     out.push_str("export const __NOON_CANCEL = Symbol(\"noon_cancel\");\n\n");
     out.push_str(
         r#"async function __runHandler(__ctx, fn) {
@@ -209,9 +229,11 @@ export function createSession(store, transport, opts) {
 // Mounts the route of `init` on `root`, adopting its server-rendered DOM
 // unless `adopt` is false.
 export function mountRoute(root, store, host, init, adopt = true) {
-  return mountView(__V, __ROUTES, root, store, host, init, adopt);
-}
-
+"#,
+    );
+    out.push_str(&format!("  {mount_call}\n}}\n"));
+    out.push_str(
+        r#"
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   const initEl = document.getElementById("__noon_init");
   if (initEl) {
@@ -476,7 +498,7 @@ impl ClientViews<'_, '_> {
 
     fn node_summary(&self, t: &ViewTemplate, n: &TNode, s: &mut Summary) {
         match n {
-            TNode::Static(_) => {}
+            TNode::Static(_) | TNode::KeyBind(_) => {}
             TNode::Text { slot, value } | TNode::Local { slot, value, .. } => {
                 s.entries(&self.slot_entries(t, *slot, &[value]))
             }
@@ -488,13 +510,18 @@ impl ClientViews<'_, '_> {
                 for a in &el.attrs {
                     match a {
                         TAttr::Static(..) => {}
-                        TAttr::Dynamic { slot, value, .. } => {
+                        TAttr::Dynamic { slot, value, .. }
+                        | TAttr::SafeImgSrc { slot, value }
+                        | TAttr::SafeLinkHref { slot, value, .. } => {
                             s.entries(&self.slot_entries(t, *slot, &[value]))
                         }
                         TAttr::Disabled { slot, cond } => {
                             s.entries(&self.slot_entries(t, *slot, &[cond]))
                         }
                     }
+                }
+                if let Some((slot, value)) = &el.select_value {
+                    s.entries(&self.slot_entries(t, *slot, &[value]));
                 }
                 match &el.content {
                     TContent::Void => {}
@@ -699,6 +726,18 @@ impl ClientViews<'_, '_> {
                     xs.join(", ")
                 )
             }
+            TNode::KeyBind(kb) => {
+                let h = self.handler_js(&kb.handler, ind);
+                format!(
+                    "{{ k: 7, key: {}, ch: {}, ctrl: {}, alt: {}, shift: {}, meta: {}, h: {h} }}",
+                    json_string(&kb.key),
+                    kb.is_char,
+                    kb.ctrl,
+                    kb.alt,
+                    kb.shift,
+                    kb.meta,
+                )
+            }
         }
     }
 
@@ -759,6 +798,18 @@ impl ClientViews<'_, '_> {
                         self.slot_js(t, *slot, cond)
                     )),
                 },
+                TAttr::SafeImgSrc { slot, value } => attrs.push(format!(
+                    "{{ n: \"src\", x: 3, {} }}",
+                    self.slot_js(t, *slot, value)
+                )),
+                TAttr::SafeLinkHref {
+                    slot,
+                    value,
+                    new_tab,
+                } => attrs.push(format!(
+                    "{{ n: \"href\", x: 4, nt: {new_tab}, {} }}",
+                    self.slot_js(t, *slot, value)
+                )),
             }
         }
         parts.push(format!("a: [{}]", attrs.join(", ")));
@@ -779,10 +830,21 @@ impl ClientViews<'_, '_> {
             }
             parts.push(format!("h: {{ {} }}", hs.join(", ")));
         }
-        let link = el.tag == "a"
-            && el.events.contains(&"click")
-            && !el.handlers.iter().any(|h| h.event == "click");
+        let link = el.link_kind == Some(LinkKind::Internal);
         parts.push(format!("ln: {link}"));
+        if let Some(lk) = el.link_kind {
+            parts.push(format!("lk: {}", json_string(lk.as_str())));
+        }
+        if let Some((slot, value)) = &el.select_value {
+            parts.push(format!("sv: {{ {} }}", self.slot_js(t, *slot, value)));
+        }
+        if el.tag == "dialog" {
+            let dc = match &el.dialog_close {
+                Some(h) => self.handler_js(h, ind + 2),
+                None => "null".into(),
+            };
+            parts.push(format!("dlg: {dc}"));
+        }
         match &el.content {
             TContent::Children(c) => {
                 let kids = self.nodes_js(t, c, ind + 2);
@@ -1111,7 +1173,12 @@ fn static_markup(n: &TNode) -> Option<(String, Vec<String>)> {
 /// Appends a static element's markup to `out`; false when it has slots or
 /// handlers.
 fn static_element(el: &TElement, out: &mut String) -> bool {
-    if !el.events.is_empty() || !el.handlers.is_empty() {
+    if matches!(el.tag, "a" | "select" | "option" | "dialog")
+        || !el.events.is_empty()
+        || !el.handlers.is_empty()
+        || el.select_value.is_some()
+        || el.dialog_close.is_some()
+    {
         return false;
     }
     out.push_str(&format!("<{}", el.tag));
@@ -1128,7 +1195,9 @@ fn static_element(el: &TElement, out: &mut String) -> bool {
                 Some(false) => {}
                 None => return false,
             },
-            TAttr::Dynamic { .. } => return false,
+            TAttr::Dynamic { .. } | TAttr::SafeImgSrc { .. } | TAttr::SafeLinkHref { .. } => {
+                return false;
+            }
         }
     }
     out.push('>');
@@ -1143,6 +1212,9 @@ fn static_element(el: &TElement, out: &mut String) -> bool {
             out.push_str("</textarea>");
         }
         TContent::Children(c) => {
+            if el.tag == "pre" {
+                out.push('\n');
+            }
             for k in c {
                 match static_markup(k) {
                     Some((h, _)) => out.push_str(&h),
@@ -1179,6 +1251,27 @@ fn strs(set: &BTreeSet<String>) -> String {
         .map(|s| json_string(s))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn has_dialog(nodes: &[TNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TNode::Element(el) => {
+            el.tag == "dialog" || matches!(&el.content, TContent::Children(c) if has_dialog(c))
+        }
+        TNode::Region { region, .. } => region_branches(region).into_iter().any(|b| has_dialog(b)),
+        TNode::List { list, .. } => has_dialog(list_body(list)),
+        _ => false,
+    })
+}
+
+fn has_keybind(nodes: &[TNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TNode::KeyBind(_) => true,
+        TNode::Element(el) => matches!(&el.content, TContent::Children(c) if has_keybind(c)),
+        TNode::Region { region, .. } => region_branches(region).into_iter().any(|b| has_keybind(b)),
+        TNode::List { list, .. } => has_keybind(list_body(list)),
+        _ => false,
+    })
 }
 
 fn region_branches(r: &Region) -> Vec<&Vec<TNode>> {
@@ -1223,5 +1316,159 @@ fn list_fns(l: &TList) -> Vec<&Function> {
             }
             v
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_fn() -> Function {
+        Function {
+            name: "f".into(),
+            origin: FnOrigin::Fragment,
+            params: Vec::new(),
+            locals: Vec::new(),
+            ret: Type::String,
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn static_element_handles_void_img_and_pre_leading_lf() {
+        let img = TElement {
+            tag: "img",
+            class: TClass::Static("c0".into()),
+            attrs: vec![
+                TAttr::Static("src", "/a.png".into()),
+                TAttr::Static("alt", String::new()),
+                TAttr::Static("loading", "lazy".into()),
+            ],
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Void,
+        };
+        let mut out = String::new();
+        assert!(static_element(&img, &mut out));
+        assert_eq!(
+            out,
+            r#"<img class="c0" src="/a.png" alt="" loading="lazy">"#
+        );
+
+        let dyn_img = TElement {
+            tag: "img",
+            class: TClass::None,
+            attrs: vec![
+                TAttr::SafeImgSrc {
+                    slot: 0,
+                    value: dummy_fn(),
+                },
+                TAttr::Static("alt", "Pic".into()),
+            ],
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Void,
+        };
+        let mut dyn_out = String::new();
+        assert!(!static_element(&dyn_img, &mut dyn_out));
+
+        let pre_leading = TElement {
+            tag: "pre",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Children(vec![TNode::Static("\nhello".into())]),
+        };
+        let mut pre_out = String::new();
+        assert!(static_element(&pre_leading, &mut pre_out));
+        assert_eq!(pre_out, "<pre>\n\nhello</pre>");
+
+        let pre_empty = TElement {
+            tag: "pre",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Children(Vec::new()),
+        };
+        let mut empty_out = String::new();
+        assert!(static_element(&pre_empty, &mut empty_out));
+        assert_eq!(empty_out, "<pre>\n</pre>");
+
+        for tag in ["select", "option", "dialog"] {
+            let el = TElement {
+                tag,
+                class: TClass::None,
+                attrs: Vec::new(),
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: None,
+                dialog_close: None,
+                content: TContent::Children(Vec::new()),
+            };
+            let mut buf = String::new();
+            assert!(!static_element(&el, &mut buf), "{tag} must not be static");
+        }
+
+        let kb = TNode::KeyBind(TKeyBind {
+            key: "j".into(),
+            is_char: true,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            handler: THandler {
+                event: "keydown",
+                expr: ast::Expr {
+                    kind: AK::HandlerBlock {
+                        param: None,
+                        body: ast::Block {
+                            stmts: Vec::new(),
+                            span: crate::source::Span {
+                                file: crate::source::FileId(0),
+                                start: 0,
+                                end: 0,
+                            },
+                        },
+                    },
+                    span: crate::source::Span {
+                        file: crate::source::FileId(0),
+                        start: 0,
+                        end: 0,
+                    },
+                },
+                env: Vec::new(),
+            },
+        });
+        let el_with_kb = TElement {
+            tag: "div",
+            class: TClass::None,
+            attrs: Vec::new(),
+            events: Vec::new(),
+            handlers: Vec::new(),
+            link_kind: None,
+            select_value: None,
+            dialog_close: None,
+            content: TContent::Children(vec![kb]),
+        };
+        let mut kb_buf = String::new();
+        assert!(
+            !static_element(&el_with_kb, &mut kb_buf),
+            "element containing KeyBind must not be static"
+        );
     }
 }

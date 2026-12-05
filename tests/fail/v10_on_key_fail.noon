@@ -1,0 +1,40 @@
+client resource Ui {
+  n: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  _bad_key = Key::Enter
+  _bad_mod = KeyMod::Ctrl
+
+  Main {
+    P("key errors")
+
+    # Key::Char validation
+    on_key Key::Char("") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char(" ") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("\t") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("\n") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("\r") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("Escape") { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("ab") { Ui.n <- Ui.n + 1 }
+
+    # with [...] modifier validation
+    on_key Key::Char("a") with [] { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("b") with [KeyMod::Ctrl, KeyMod::Ctrl] { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("c") with ["ctrl"] { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("d") with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+    on_key Key::Char("e") with [KeyMod::Alt] { Ui.n <- Ui.n + 1 }
+
+    # Key::Tab requires Ctrl, Alt, or Meta
+    on_key Key::Tab { Ui.n <- Ui.n + 1 }
+    on_key Key::Tab with [KeyMod::Shift] { Ui.n <- Ui.n + 1 }
+
+    # Non-Key expression in on_key
+    on_key KeyMod::Ctrl { Ui.n <- Ui.n + 1 }
+
+    # Handler parameter rejected in on_key
+    on_key Key::Char("z") { x => Ui.n <- Ui.n + 1 }
+  }
+}

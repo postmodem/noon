@@ -1,0 +1,111 @@
+synced entity Entry {
+  url: String
+  note: String
+}
+
+policy Entry {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
+
+client resource Ui {
+  clicks: Int = 0
+  draft: String = ""
+  focused_input: Bool = false
+  action_done: Bool = false
+}
+
+query AllEntries() {
+  Entry.all()
+}
+
+mutation SetUrl(entry: Entry, url: String) {
+  entry.update!(url: url)
+}
+
+mutation SetNote(entry: Entry, note: String) {
+  entry.update!(note: note)
+}
+
+server action SlowAction(entry: Entry) {
+  entry.update!(note: "action_ok")
+}
+
+policy SlowAction {
+  allow [Action::Call] for Public
+}
+
+route "/" to Home {}
+route "/target" to Target {}
+route "/other" to Other {}
+
+view Home {
+  entries = AllEntries()
+  Main {
+    H1("Home")
+    Span("Clicks: #{Ui.clicks}")
+    Span("Focused: #{Ui.focused_input}")
+    Span("Action done: #{Ui.action_done}")
+    entries.each { row =>
+      Article {
+        Link("Dyn", href: row.url)
+        Link(
+          "DynNew",
+          href: row.url,
+          new_tab: true,
+          on_click: { Ui.clicks <- Ui.clicks + 1 },
+        )
+        Link(
+          "Click then target",
+          to: Routes::Target,
+          on_click: { run SetNote(entry: row, note: "before_nav") },
+        )
+        Span("Note: #{row.note}")
+        Button(
+          "Run slow",
+          on_click: {
+            _ = call SlowAction(entry: row)
+            Ui.action_done <- true
+          },
+        )
+      }
+    }
+    Nav {
+      Link("Go target", to: Routes::Target)
+      Link("Go target new tab", to: Routes::Target, new_tab: true)
+      Link("Static ext", href: "https://static.example/docs")
+      Link("Static ext new tab", href: "https://static.example/new", new_tab: true)
+      Link(
+        "Click overrides route",
+        to: Routes::Target,
+        on_click: { goto Routes::Other },
+      )
+      Link(href: "https://nested.example/path") {
+        Span("Nested label")
+      }
+    }
+    Input(
+      value: Ui.draft,
+      aria_label: "Open with Ctrl",
+      on_focus: { Ui.focused_input <- true },
+      on_input: { v => Ui.draft <- v },
+    )
+  }
+}
+
+view Target {
+  entries = AllEntries()
+  Main {
+    H1("Target")
+    entries.each { row =>
+      Span("Note: #{row.note}")
+    }
+    Link("Back home", to: Routes::Home)
+  }
+}
+
+view Other {
+  Main {
+    H1("Other")
+    Link("Back home", to: Routes::Home)
+  }
+}

@@ -1,0 +1,252 @@
+connect alice / -> ok
+assert dom_ops alice == 0 -> ok
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:0,down:0,cf:0,J:0,t:0</p>
+    <p>defaults=enter:0,space:0,esc:0,btn:0,sub:0</p>
+    <p>dialog=right:0,closes:0,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice j -> handled
+key alice ArrowDown -> handled
+key alice Ctrl+f -> handled
+key alice J -> handled
+key alice t -> handled
+key alice Enter -> handled
+key alice Space -> handled
+key alice Escape -> handled
+key alice Meta+j -> unhandled
+key alice Ctrl+j -> unhandled
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:1,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:0,sub:0</p>
+    <p>dialog=right:0,closes:0,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice j -> unhandled
+key alice Ctrl+f -> handled
+key alice composing j -> unhandled
+key alice composing Ctrl+f -> unhandled
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:0,sub:0</p>
+    <p>dialog=right:0,closes:0,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice Enter -> default click
+key alice Space -> default click
+key alice Ctrl+Enter -> unhandled
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:2,sub:0</p>
+    <p>dialog=right:0,closes:0,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice Enter -> default submit
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:2,sub:1</p>
+    <p>dialog=right:0,closes:0,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice j -> unhandled
+key alice ArrowRight -> handled
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:2,sub:1</p>
+    <p>dialog=right:1,closes:1,e:0,l:0,stack:</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice l -> handled
+key alice x -> handled
+key alice l -> unhandled
+key alice e -> handled
+key alice x -> handled
+key alice Escape -> canceled dialog
+key alice l -> handled
+key alice Escape -> canceled dialog
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:2,sub:1</p>
+    <p>dialog=right:1,closes:1,e:1,l:2,stack:|x_later|x_earlier|close_earlier|close_later</p>
+    <p>cond=c:0,branch:,phase:</p>
+  </main>
+key alice c -> unhandled
+key alice m -> handled
+key alice p -> handled
+key alice c -> handled
+key alice m -> handled
+key alice p -> handled
+dom alice:
+  <main>
+    <h1>Keyboard</h1>
+    <p>fn_local=42</p>
+    <div>
+      "alpha "
+      "omega"
+    </div>
+    <input aria-label="Search" type="text" value="" />
+    <form>
+      <input aria-label="Form input" type="text" value="" />
+    </form>
+    <section>
+      <button type="button">Action</button>
+      <button type="button">Open dialog</button>
+      <button type="button">Open later</button>
+      <button type="button">Toggle cond</button>
+      <button type="button">Toggle branch</button>
+      <button type="button">Switch phase</button>
+      <a href="/other">Other</a>
+    </section>
+    <p>keys=j:1,down:1,cf:2,J:1,t:1</p>
+    <p>defaults=enter:1,space:1,esc:1,btn:2,sub:1</p>
+    <p>dialog=right:1,closes:1,e:1,l:2,stack:|x_later|x_earlier|close_earlier|close_later</p>
+    <p>cond=c:1,branch:|if_a|if_b,phase:|first|second</p>
+  </main>
+key alice j -> unhandled
+key alice Ctrl+f -> unhandled
+dom alice:
+  <main>
+    <h1>Other page</h1>
+  </main>

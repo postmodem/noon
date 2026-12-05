@@ -1,0 +1,119 @@
+error: `aspect_ratio` must be `(width: <Int>, height: <Int>)` with positive `Int` literals
+  --> tests/fail/v10_elements_and_style.noon:18:17
+   |
+18 |   aspect_ratio: (width: 0, height: 1)
+   |                 ^^^^^^^^^^^^^^^^^^^^^ e.g. `aspect_ratio: (width: 16, height: 9)`
+
+error: invalid `object_fit` value
+  --> tests/fail/v10_elements_and_style.noon:19:15
+   |
+19 |   object_fit: ObjectFit::Bogus
+   |               ^^^^^^^^^^^^^^^^ use `ObjectFit::Cover`, `ObjectFit::Contain`, `ObjectFit::Fill`, `ObjectFit::ScaleDown`, or `ObjectFit::None`
+
+error: invalid `overflow` value
+  --> tests/fail/v10_elements_and_style.noon:20:13
+   |
+20 |   overflow: Overflow::Bogus
+   |             ^^^^^^^^^^^^^^^ use `Overflow::Visible`, `Overflow::Hidden`, `Overflow::Auto`, or `Overflow::Scroll`
+
+error: invalid `white_space` value
+  --> tests/fail/v10_elements_and_style.noon:21:16
+   |
+21 |   white_space: WhiteSpace::Bogus
+   |                ^^^^^^^^^^^^^^^^^ use `WhiteSpace::Normal`, `WhiteSpace::NoWrap`, `WhiteSpace::Pre`, or `WhiteSpace::PreWrap`
+
+error: invalid color value
+  --> tests/fail/v10_elements_and_style.noon:22:72
+   |
+22 |   border: (width: a ? (b ? 3px : 2px) : 1px, line: Line::Solid, color: bogus)
+   |                                                                        ^^^^^ use `Color.rgb(r, g, b)`, `Color.rgba(r, g, b, a)`, `Color.hex("...")`, `Theme.color.<token>`, `Color::Transparent`, or `Color::Inherit`
+
+error: `aspect_ratio` must be `(width: <Int>, height: <Int>)` with positive `Int` literals
+  --> tests/fail/v10_elements_and_style.noon:26:17
+   |
+26 |   aspect_ratio: (width: 4.0, height: 3)
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^ e.g. `aspect_ratio: (width: 16, height: 9)`
+
+error: `Img` requires `src:`
+  --> tests/fail/v10_elements_and_style.noon:34:5
+   |
+34 |     Img(alt: "missing src")
+   |     ^^^
+
+error: `Img` requires `alt:`
+  --> tests/fail/v10_elements_and_style.noon:35:5
+   |
+35 |     Img(src: "/a.png")
+   |     ^^^ describe the image, or write `alt: ""` for a decorative image
+
+error: void element `Img` cannot have a `{ ... }` body
+  --> tests/fail/v10_elements_and_style.noon:36:5
+   |
+36 |     Img(src: "/a.png", alt: "void body") {
+   |     ^^^ pass props in `(...)` instead
+
+error: `Img` `src:` must be an `https:`, `http:`, or root-relative `/` URL
+  --> tests/fail/v10_elements_and_style.noon:39:14
+   |
+39 |     Img(src: "javascript:alert(1)", alt: "js")
+   |              ^^^^^^^^^^^^^^^^^^^^^
+
+error: `Img` `src:` must be an `https:`, `http:`, or root-relative `/` URL
+  --> tests/fail/v10_elements_and_style.noon:40:14
+   |
+40 |     Img(src: "photo.png", alt: "rel")
+   |              ^^^^^^^^^^^
+
+error: `Img` `src:` must be an `https:`, `http:`, or root-relative `/` URL
+  --> tests/fail/v10_elements_and_style.noon:41:14
+   |
+41 |     Img(src: "mailto:a@b.example", alt: "mailto")
+   |              ^^^^^^^^^^^^^^^^^^^^
+
+error: invalid `loading` value on `Img`
+  --> tests/fail/v10_elements_and_style.noon:42:53
+   |
+42 |     Img(src: "/a.png", alt: "bad loading", loading: ImgLoading::Nope)
+   |                                                     ^^^^^^^^^^^^^^^^ use `ImgLoading::Lazy` or `ImgLoading::Eager`
+
+error: `on_click` is only valid on `Button` and `Link`
+  --> tests/fail/v10_elements_and_style.noon:43:38
+   |
+43 |     Img(src: "/a.png", alt: "click", on_click: { Ui.clicks <- Ui.clicks + 1 })
+   |                                      ^^^^^^^^ put the main action in a `Button` or `Link`, or use `on_key`
+
+error: `on_focus` is only valid on focusable elements
+  --> tests/fail/v10_elements_and_style.noon:44:38
+   |
+44 |     Img(src: "/a.png", alt: "focus", on_focus: { Ui.clicks <- Ui.clicks + 1 })
+   |                                      ^^^^^^^^
+
+error: unknown view element `Image`
+  --> tests/fail/v10_elements_and_style.noon:45:5
+   |
+45 |     Image(src: "/a.png", alt: "a")
+   |     ^^^^^ use `Img` instead of `Image`
+
+error: visual style property `object_fit` is not allowed inline on `Img`
+  --> tests/fail/v10_elements_and_style.noon:51:7
+   |
+51 |       object_fit: ObjectFit::Cover,
+   |       ^^^^^^^^^^ move `object_fit:` into a `style` block
+
+error: visual style property `aspect_ratio` is not allowed inline on `Img`
+  --> tests/fail/v10_elements_and_style.noon:52:7
+   |
+52 |       aspect_ratio: (width: 16, height: 9),
+   |       ^^^^^^^^^^^^ move `aspect_ratio:` into a `style` block
+
+error: visual style property `overflow` is not allowed inline on `Img`
+  --> tests/fail/v10_elements_and_style.noon:53:7
+   |
+53 |       overflow: Overflow::Hidden,
+   |       ^^^^^^^^ move `overflow:` into a `style` block
+
+error: visual style property `white_space` is not allowed inline on `Img`
+  --> tests/fail/v10_elements_and_style.noon:54:7
+   |
+54 |       white_space: WhiteSpace::NoWrap,
+   |       ^^^^^^^^^^^ move `white_space:` into a `style` block

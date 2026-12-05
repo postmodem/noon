@@ -1,0 +1,45 @@
+client resource Ui {
+  flag: Bool = false
+  clicks: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # Link with both to: and href:
+    Link("Both", to: Routes::Home, href: "https://a.example")
+    # Link with neither to: nor href:
+    Link("Neither")
+    # Link with String passed to to:
+    Link("StringTo", to: "https://a.example")
+    # Link with new_tab: true on mailto: (lowercase and uppercase)
+    Link("MailLower", href: "mailto:a@b.example", new_tab: true)
+    Link("MailUpper", href: "MAILTO:a@b.example", new_tab: true)
+    # Link with non-literal new_tab:
+    Link("DynNewTab", href: "https://a.example", new_tab: Ui.flag)
+    # Link with unsafe literal href:
+    Link("Js", href: "javascript:alert(1)")
+    Link("Data", href: "data:text/html,x")
+    Link("Local", href: "/local")
+    Link("Userinfo", href: "https://a@b.example")
+    Link("ProtoRel", href: "//host/x")
+    Link("RelPath", href: "photo.png")
+    # External Link with on_click: without new_tab: true
+    Link("ExtClick", href: "https://a.example", on_click: { Ui.clicks <- Ui.clicks + 1 })
+    # href: and new_tab: on non-Link element
+    Button("BadProps", href: "https://a.example", new_tab: true)
+    # on_click: on non-interactive elements
+    Article(on_click: { Ui.clicks <- Ui.clicks + 1 }) {
+      P("art")
+    }
+    Box(on_click: { Ui.clicks <- Ui.clicks + 1 }) {
+      P("box")
+    }
+    P("para", on_click: { Ui.clicks <- Ui.clicks + 1 })
+    # on_focus: on non-focusable element
+    Box(on_focus: { Ui.clicks <- Ui.clicks + 1 }) {
+      P("focus")
+    }
+  }
+}

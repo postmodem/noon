@@ -18,8 +18,10 @@ connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 assert ssr_parity alice -> ok
 derive_stats alice OrderedBlocks: recomputations=1 deltas=1
 derive_stats alice Scenes: recomputations=0 deltas=0
-assert ssr_parity alice -> ok
-assert ssr_parity alice -> ok
+connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert ssr_parity bob -> ok
+refresh bob -> ok
+assert ssr_parity bob -> ok
 tags alice Selected: [92187310-9039-5ece-bf44-eb207d76316d]
 mutate alice UpdateBlockText -> denied
 refresh bob -> ok

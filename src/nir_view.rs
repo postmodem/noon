@@ -215,6 +215,30 @@ impl ViewLower<'_> {
             StmtKind::Element {
                 name, args, body, ..
             } => self.element(&name.name, args, body.as_ref(), out),
+            StmtKind::OnKey {
+                key, mods, body, ..
+            } => {
+                if let Some(spec) = ast::parse_key_spec(key, mods.as_deref()) {
+                    let handler = THandler {
+                        event: "keydown",
+                        expr: body.clone(),
+                        env: self
+                            .visible()
+                            .into_iter()
+                            .map(|(n, (t, _))| (n, t))
+                            .collect(),
+                    };
+                    out.push(TNode::KeyBind(TKeyBind {
+                        key: spec.key,
+                        is_char: spec.is_char,
+                        ctrl: spec.ctrl,
+                        alt: spec.alt,
+                        shift: spec.shift,
+                        meta: spec.meta,
+                        handler,
+                    }));
+                }
+            }
             StmtKind::Each {
                 collection,
                 key,
@@ -436,16 +460,76 @@ impl ViewLower<'_> {
         if el == "Input" {
             attrs.push(TAttr::Static("type", input_kind_type(args).into()));
         }
-        if el == "Link"
-            && let Some(to) = find_named_arg(args, "to")
-        {
-            attrs.push(self.attr("href", SlotKind::Attr("href"), to));
+        if el == "Img" {
+            if let Some(src) = find_named_arg(args, "src") {
+                let f = self.frag(src);
+                if let Some(s) = folded_str(&f) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Image) {
+                        attrs.push(TAttr::Static("src", s.to_string()));
+                    }
+                } else {
+                    let slot = self.slot(SlotKind::Attr("src"), &[&f]);
+                    attrs.push(TAttr::SafeImgSrc { slot, value: f });
+                }
+            }
+            if let Some(alt) = find_named_arg(args, "alt") {
+                attrs.push(self.attr("alt", SlotKind::Attr("alt"), alt));
+            }
+            if let Some(loading) = img_loading_attr(args) {
+                attrs.push(TAttr::Static("loading", loading.into()));
+            }
+        }
+        let mut link_kind = None;
+        let mut link_new_tab = false;
+        if el == "Link" {
+            link_new_tab = matches!(
+                find_named_arg(args, "new_tab"),
+                Some(ast::Expr {
+                    kind: AK::Bool(true),
+                    ..
+                })
+            );
+            if let Some(to) = find_named_arg(args, "to") {
+                link_kind = Some(if link_new_tab {
+                    LinkKind::InternalNewTab
+                } else {
+                    LinkKind::Internal
+                });
+                attrs.push(self.attr("href", SlotKind::Attr("href"), to));
+                if link_new_tab {
+                    attrs.push(TAttr::Static("target", "_blank".into()));
+                }
+            } else if let Some(href) = find_named_arg(args, "href") {
+                link_kind = Some(LinkKind::External);
+                let f = self.frag(href);
+                if let Some(s) = folded_str(&f) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Link) {
+                        attrs.push(TAttr::Static("href", s.to_string()));
+                        if link_new_tab {
+                            attrs.push(TAttr::Static("target", "_blank".into()));
+                        }
+                        attrs.push(TAttr::Static("rel", "noopener noreferrer".into()));
+                    }
+                } else {
+                    let slot = self.slot(SlotKind::Attr("href"), &[&f]);
+                    attrs.push(TAttr::SafeLinkHref {
+                        slot,
+                        value: f,
+                        new_tab: link_new_tab,
+                    });
+                }
+            }
         }
         if let Some(l) = find_named_arg(args, "aria_label") {
             attrs.push(self.attr("aria-label", SlotKind::Attr("aria-label"), l));
         }
         if let Some(p) = find_named_arg(args, "placeholder") {
             attrs.push(self.attr("placeholder", SlotKind::Attr("placeholder"), p));
+        }
+        if el == "SelectOption"
+            && let Some(v) = find_named_arg(args, "value")
+        {
+            attrs.push(self.attr("value", SlotKind::Attr("value"), v));
         }
         if let Some(d) = find_named_arg(args, "disabled") {
             let cond = self.frag(d);
@@ -457,22 +541,36 @@ impl ViewLower<'_> {
         {
             attrs.push(self.attr("value", SlotKind::Value, v));
         }
+        let select_value = if el == "Select" {
+            find_named_arg(args, "value").map(|v| {
+                let f = self.frag(v);
+                let slot = self.slot(SlotKind::Value, &[&f]);
+                (slot, f)
+            })
+        } else {
+            None
+        };
 
         let mut events = Vec::new();
         let mut handlers = Vec::new();
-        if el == "Link" {
-            events.push("click");
-        }
         for (prop, ev) in [
             ("on_click", "click"),
             ("on_focus", "focus"),
             ("on_submit", "submit"),
             ("on_input", "input"),
+            ("on_change", "change"),
         ] {
-            if let Some(h) = find_named_arg(args, prop)
-                && !events.contains(&ev)
-            {
-                events.push(ev);
+            if let Some(h) = find_named_arg(args, prop) {
+                if el == "Link"
+                    && ev == "click"
+                    && link_kind == Some(LinkKind::External)
+                    && !link_new_tab
+                {
+                    continue;
+                }
+                if !events.contains(&ev) {
+                    events.push(ev);
+                }
                 handlers.push(THandler {
                     event: ev,
                     expr: h.clone(),
@@ -484,8 +582,24 @@ impl ViewLower<'_> {
                 });
             }
         }
+        if link_kind == Some(LinkKind::Internal) && !events.contains(&"click") {
+            events.push("click");
+        }
+        let dialog_close = if el == "Dialog" {
+            find_named_arg(args, "on_close").map(|h| THandler {
+                event: "close",
+                expr: h.clone(),
+                env: self
+                    .visible()
+                    .into_iter()
+                    .map(|(n, (t, _))| (n, t))
+                    .collect(),
+            })
+        } else {
+            None
+        };
 
-        let content = if tag == "input" {
+        let content = if is_void_tag(tag) {
             TContent::Void
         } else if tag == "textarea" {
             let value = find_named_arg(args, "value").map(|e| self.frag(e));
@@ -507,6 +621,9 @@ impl ViewLower<'_> {
             attrs,
             events,
             handlers,
+            link_kind,
+            select_value,
+            dialog_close,
             content,
         }))
     }
@@ -954,7 +1071,9 @@ fn is_text_static(s: &str) -> bool {
 }
 
 fn rendering(nodes: &[TNode]) -> impl DoubleEndedIterator<Item = &TNode> {
-    nodes.iter().filter(|n| !matches!(n, TNode::Local { .. }))
+    nodes
+        .iter()
+        .filter(|n| !matches!(n, TNode::Local { .. } | TNode::KeyBind(_)))
 }
 
 fn list_start(nodes: &[TNode], sums: &HashMap<String, Summary>) -> bool {
@@ -979,7 +1098,7 @@ fn node_start(n: &TNode, sums: &HashMap<String, Summary>) -> bool {
     match n {
         TNode::Static(s) => is_text_static(s),
         TNode::Text { .. } => true,
-        TNode::Local { .. } | TNode::Element(_) => false,
+        TNode::Local { .. } | TNode::KeyBind(_) | TNode::Element(_) => false,
         TNode::Region { region, .. } => region_lists(region).iter().any(|l| list_start(l, sums)),
         TNode::List { list, .. } => list_start(list_body(list), sums),
         TNode::Child { view, .. } => sums.get(view).is_some_and(|s| s.start),
@@ -1117,7 +1236,7 @@ fn finish_nodes(nodes: &mut Vec<TNode>, sums: &HashMap<String, Summary>) {
     let old = std::mem::take(nodes);
     let mut prev_end = false;
     for n in old {
-        if matches!(n, TNode::Local { .. }) {
+        if matches!(n, TNode::Local { .. } | TNode::KeyBind(_)) {
             nodes.push(n);
             continue;
         }
@@ -1138,6 +1257,10 @@ fn finish_nodes(nodes: &mut Vec<TNode>, sums: &HashMap<String, Summary>) {
 }
 
 // ---- element helpers shared with the client emitter ----
+
+pub fn is_void_tag(tag: &str) -> bool {
+    matches!(tag, "input" | "img")
+}
 
 pub fn html_tag_for(el: &str) -> &'static str {
     match el {
@@ -1161,8 +1284,25 @@ pub fn html_tag_for(el: &str) -> &'static str {
         "Button" => "button",
         "Input" => "input",
         "TextArea" => "textarea",
+        "Select" => "select",
+        "SelectOption" => "option",
+        "Dialog" => "dialog",
         "Form" => "form",
         "Label" => "label",
+        "Img" => "img",
+        "Table" => "table",
+        "Thead" => "thead",
+        "Tbody" => "tbody",
+        "Tr" => "tr",
+        "Th" => "th",
+        "Td" => "td",
+        "Ul" => "ul",
+        "Ol" => "ol",
+        "Li" => "li",
+        "Pre" => "pre",
+        "Kbd" => "kbd",
+        "Strong" => "strong",
+        "Code" => "code",
         _ => "div",
     }
 }
@@ -1176,7 +1316,23 @@ pub fn find_named_arg<'a>(args: &'a [CallArg], name: &str) -> Option<&'a ast::Ex
 pub fn find_positional_text_arg<'a>(el: &str, args: &'a [CallArg]) -> Option<&'a ast::Expr> {
     if !matches!(
         el,
-        "H1" | "H2" | "H3" | "H4" | "H5" | "H6" | "P" | "Span" | "Button" | "Link"
+        "H1" | "H2"
+            | "H3"
+            | "H4"
+            | "H5"
+            | "H6"
+            | "P"
+            | "Span"
+            | "Button"
+            | "Link"
+            | "SelectOption"
+            | "Th"
+            | "Td"
+            | "Li"
+            | "Pre"
+            | "Kbd"
+            | "Strong"
+            | "Code"
     ) {
         return None;
     }
@@ -1204,6 +1360,22 @@ pub fn input_kind_type(args: &[CallArg]) -> &'static str {
             _ => "text",
         },
         _ => "text",
+    }
+}
+
+pub fn img_loading_attr(args: &[CallArg]) -> Option<&'static str> {
+    match find_named_arg(args, "loading") {
+        Some(ast::Expr {
+            kind: AK::EnumVariant {
+                enum_name, variant, ..
+            },
+            ..
+        }) if enum_name.name == "ImgLoading" => match variant.name.as_str() {
+            "Lazy" => Some("lazy"),
+            "Eager" => Some("eager"),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1432,5 +1604,235 @@ view Home {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn lowers_link_variants_and_preserves_on_click() {
+        const LINK_SRC: &str = r##"BAD_URL = "javascript:alert(1)"
+
+client resource Ui {
+  url: String = "https://example.com"
+  clicks: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    Link("Internal", to: Routes::Home, on_click: { Ui.clicks <- Ui.clicks + 1 })
+    Link("InternalTab", to: Routes::Home, new_tab: true)
+    Link("ExtStatic", href: "https://example.com")
+    Link("ExtDynamic", href: Ui.url, new_tab: true, on_click: { Ui.clicks <- Ui.clicks + 1 })
+    Link("ExtBadConst", href: BAD_URL)
+  }
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), LINK_SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+        let home = nir
+            .views
+            .into_iter()
+            .find(|v| v.name == "Home")
+            .expect("Home");
+        let links = children(&home.nodes[0]);
+        assert_eq!(links.len(), 5);
+
+        let TNode::Element(l0) = &links[0] else {
+            panic!("link 0");
+        };
+        assert_eq!(l0.link_kind, Some(LinkKind::Internal));
+        assert_eq!(l0.events, vec!["click"]);
+        assert_eq!(l0.handlers.len(), 1);
+        assert_eq!(l0.handlers[0].event, "click");
+
+        let TNode::Element(l1) = &links[1] else {
+            panic!("link 1");
+        };
+        assert_eq!(l1.link_kind, Some(LinkKind::InternalNewTab));
+        assert!(l1.events.is_empty());
+        assert!(l1.handlers.is_empty());
+        assert!(matches!(
+            l1.attrs.as_slice(),
+            [
+                TAttr::Static("href", h),
+                TAttr::Static("target", t)
+            ] if h == "/" && t == "_blank"
+        ));
+
+        let TNode::Element(l2) = &links[2] else {
+            panic!("link 2");
+        };
+        assert_eq!(l2.link_kind, Some(LinkKind::External));
+        assert!(l2.events.is_empty());
+        assert!(matches!(
+            l2.attrs.as_slice(),
+            [
+                TAttr::Static("href", h),
+                TAttr::Static("rel", r)
+            ] if h == "https://example.com" && r == "noopener noreferrer"
+        ));
+
+        let TNode::Element(l3) = &links[3] else {
+            panic!("link 3");
+        };
+        assert_eq!(l3.link_kind, Some(LinkKind::External));
+        assert_eq!(l3.events, vec!["click"]);
+        assert_eq!(l3.handlers.len(), 1);
+        assert!(matches!(
+            l3.attrs.as_slice(),
+            [TAttr::SafeLinkHref { new_tab: true, .. }]
+        ));
+
+        let TNode::Element(l4) = &links[4] else {
+            panic!("link 4");
+        };
+        assert_eq!(l4.link_kind, Some(LinkKind::External));
+        assert!(l4.attrs.is_empty());
+    }
+
+    #[test]
+    fn slice2_tags_void_loading_and_positional_text() {
+        for (el, tag) in [
+            ("Img", "img"),
+            ("Table", "table"),
+            ("Thead", "thead"),
+            ("Tbody", "tbody"),
+            ("Tr", "tr"),
+            ("Th", "th"),
+            ("Td", "td"),
+            ("Ul", "ul"),
+            ("Ol", "ol"),
+            ("Li", "li"),
+            ("Pre", "pre"),
+            ("Kbd", "kbd"),
+            ("Strong", "strong"),
+            ("Code", "code"),
+        ] {
+            assert_eq!(html_tag_for(el), tag);
+        }
+
+        assert!(is_void_tag("input"));
+        assert!(is_void_tag("img"));
+        assert!(!is_void_tag("pre"));
+        assert!(!is_void_tag("table"));
+
+        let span = crate::source::Span::new(FileId(0), 0, 0);
+        let make_loading = |variant: &str| {
+            vec![CallArg {
+                name: Some(ast::Ident {
+                    name: "loading".into(),
+                    span,
+                }),
+                value: ast::Expr {
+                    kind: AK::EnumVariant {
+                        enum_name: ast::Ident {
+                            name: "ImgLoading".into(),
+                            span,
+                        },
+                        variant: ast::Ident {
+                            name: variant.into(),
+                            span,
+                        },
+                        args: Vec::new(),
+                        empty_parens: None,
+                    },
+                    span,
+                },
+                span,
+            }]
+        };
+        assert_eq!(img_loading_attr(&make_loading("Lazy")), Some("lazy"));
+        assert_eq!(img_loading_attr(&make_loading("Eager")), Some("eager"));
+        assert_eq!(img_loading_attr(&[]), None);
+
+        let pos_arg = vec![CallArg {
+            name: None,
+            value: ast::Expr {
+                kind: AK::Str(vec![ast::StrPart::Lit("x".into())]),
+                span,
+            },
+            span,
+        }];
+        for el in ["Th", "Td", "Li", "Pre", "Kbd", "Strong", "Code"] {
+            assert!(
+                find_positional_text_arg(el, &pos_arg).is_some(),
+                "{el} should accept positional text"
+            );
+        }
+        for el in ["Table", "Thead", "Tbody", "Tr", "Ul", "Ol", "Img"] {
+            assert!(
+                find_positional_text_arg(el, &pos_arg).is_none(),
+                "{el} should not accept positional text"
+            );
+        }
+    }
+
+    #[test]
+    fn lowers_on_key_non_rendering_and_region_marker() {
+        const KEY_SRC: &str = r##"client resource Ui {
+  open: Bool = true
+  n: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    "Left"
+    on_key Key::Char("j") { Ui.n <- Ui.n + 1 }
+    "Right"
+    if Ui.open {
+      on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.n <- Ui.n + 1 }
+    } else {
+      on_key Key::ArrowDown with [KeyMod::Shift] { Ui.n <- Ui.n - 1 }
+    }
+  }
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), KEY_SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+        let home = nir
+            .views
+            .into_iter()
+            .find(|v| v.name == "Home")
+            .expect("Home");
+        let main = children(&home.nodes[0]);
+        assert!(matches!(&main[0], TNode::Static(s) if s == "Left"));
+        let TNode::KeyBind(kb) = &main[1] else {
+            panic!("expected KeyBind at main[1], got {:?}", main[1]);
+        };
+        assert_eq!(kb.key, "j");
+        assert!(kb.is_char);
+        assert!(!kb.ctrl && !kb.alt && !kb.shift && !kb.meta);
+        assert_eq!(kb.handler.event, "keydown");
+        assert!(matches!(&main[2], TNode::Static(s) if s == MARKER));
+        assert!(matches!(&main[3], TNode::Static(s) if s == "Right"));
+        let TNode::Region { marker, region, .. } = &main[4] else {
+            panic!("expected Region at main[4], got {:?}", main[4]);
+        };
+        assert!(
+            *marker,
+            "region whose branches contain only KeyBind must have marker = true"
+        );
+        let Region::If {
+            then_nodes,
+            else_nodes,
+            ..
+        } = region
+        else {
+            panic!("expected Region::If");
+        };
+        assert!(matches!(
+            &then_nodes[0],
+            TNode::KeyBind(k) if k.key == "f" && k.is_char && k.ctrl && !k.shift
+        ));
+        assert!(matches!(
+            &else_nodes[0],
+            TNode::KeyBind(k) if k.key == "ArrowDown" && !k.is_char && !k.ctrl && k.shift
+        ));
     }
 }

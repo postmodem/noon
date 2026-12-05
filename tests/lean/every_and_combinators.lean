@@ -1,4 +1,4 @@
--- noon 0.9.0 certificate for every_and_combinators.noon
+-- noon 0.10.0 certificate for every_and_combinators.noon
 -- schema_version 279eeacdd79b50ac, statements 35, stmt_table_sha256 5a762a3da69bf9f5ca8d62d74fc88a451fe91d15fecaddffdfd0e73eafffc3b0
 import Noon
 open Noon

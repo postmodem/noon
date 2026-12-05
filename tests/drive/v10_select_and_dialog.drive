@@ -1,0 +1,139 @@
+seed 10
+clock 1700000000000
+
+sql INSERT INTO sort_opt(id, seq, code, label, disabled) VALUES ('o1', 1, 'dyn1', 'Dynamic 1', 0)
+sql INSERT INTO setting(id, choice, modal_open) VALUES ('s1', 'alpha', 0)
+
+client alice as public
+client bob as public
+
+# === Select #2: Initial SSR adoption (zero dom_ops) and synced-row parity ===
+connect alice /
+assert dom_ops alice == 0
+assert ssr_parity alice
+dom alice
+
+select alice select[aria-label="Synced choice"] "beta"
+assert ssr_parity alice
+
+select alice select[aria-label="Synced choice"] "gamma"
+assert ssr_parity alice
+
+# === Dialog #1: Synced-row-backed Dialog + initial SSR <dialog open> adoption by bob ===
+mutate alice SetModalOpen {"setting":"s1","open":true}
+assert ssr_parity alice
+dom alice
+
+connect bob /
+assert ssr_parity bob
+
+# bob has no user activation yet: Escape closes and runs on_close once (updates synced row).
+key bob Escape
+assert ssr_parity bob
+
+refresh alice
+assert ssr_parity alice
+
+# === Select #1: Static + .each options bound to client resource Ui.sort ===
+select alice label select "oldest"
+dom alice
+
+# Second selection and explicit focus keep focus on <select> (select_focus stays 1).
+select alice label select "dyn1"
+focus alice label select
+dom alice
+
+# Mutate .each options without changing Ui.sort: add, update value in place, remove, re-add.
+mutate alice AddOpt {"id":"o2","seq":2,"code":"dyn2","label":"Dynamic 2","disabled":false}
+select alice label select "dyn2"
+dom alice
+
+# Rename o2's code in place to "dyn2_renamed" without Ui.sort changing: clears selected.
+mutate alice UpdateOptCode {"opt":"o2","code":"dyn2_renamed"}
+dom alice
+
+# Rename o1's code in place to "dyn2" without Ui.sort changing: o1 automatically gets selected!
+mutate alice UpdateOptCode {"opt":"o1","code":"dyn2"}
+dom alice
+
+# Delete o1 (currently selected) without Ui.sort changing: selection clears cleanly.
+mutate alice DeleteOpt {"opt":"o1"}
+dom alice
+
+# Re-add an option with code "dyn2" without Ui.sort changing: new option gets selected!
+mutate alice AddOpt {"id":"o3","seq":3,"code":"dyn2","label":"Dynamic 2 Back","disabled":false}
+dom alice
+
+# === Select #3: Controlled snap-back when on_change leaves value: unchanged ===
+select alice select[aria-label="Locked choice"] "try"
+dom alice
+
+select alice select[aria-label="Locked choice"] "try"
+dom alice
+
+# === Dialog #2: Dialog nested inside a newly created container ===
+click alice section button:nth-of-type(1)
+dom alice
+key alice Escape
+dom alice
+
+# === Dialog #3: Activation, single-run on_close, keep_open, cancelable then non-cancelable Escape ===
+click alice section button:nth-of-type(2)
+dom alice
+
+# With activation from click: Escape -> canceled dialog, close_count == 1, stays open.
+key alice Escape
+dom alice
+
+# Without activation (no click between): Escape -> closed dialog, close_count == 2, re-shows via showModal().
+key alice Escape
+dom alice
+
+# Allow close (grants activation), then Escape -> canceled dialog, close_count == 3, unmounts.
+click alice dialog[aria-label="Keep open dialog"] button
+key alice Escape
+dom alice
+
+# === Dialog #4: Surgical updates inside an open Dialog (no on_close, focus stays intact) ===
+click alice section button:nth-of-type(3)
+input alice dialog[aria-label="Edit dialog"] input[aria-label="Edit input"] "hello"
+focus alice dialog[aria-label="Edit dialog"] input[aria-label="Edit input"]
+click alice dialog[aria-label="Edit dialog"] button:nth-of-type(1)
+click alice dialog[aria-label="Edit dialog"] button:nth-of-type(1)
+dom alice
+click alice dialog[aria-label="Edit dialog"] button:nth-of-type(2)
+dom alice
+
+# === Dialog #5: Empty-focusable Dialog vs Dialog with Button, and focus restore to opener ===
+click alice section button:nth-of-type(4)
+dom alice
+key alice Escape
+dom alice
+
+click alice section button:nth-of-type(5)
+dom alice
+click alice dialog[aria-label="Confirm dialog"] button
+dom alice
+
+# === Dialog #6: Direct Dialog-to-Dialog switch inside match (A -> B -> None) ===
+click alice section button:nth-of-type(6)
+dom alice
+click alice dialog[aria-label="Modal A"] button
+dom alice
+click alice dialog[aria-label="Modal B"] button
+dom alice
+
+# === Dialog #7: Top-layer open order (DialogEarlier first in DOM, DialogLater second in DOM) ===
+# Open DialogLater FIRST, then open DialogEarlier SECOND from inside DialogLater.
+click alice section button:nth-of-type(7)
+click alice dialog[aria-label="DialogLater"] button
+dom alice
+
+# Escape closes DialogEarlier (most recently opened / topmost) while DialogLater stays open underneath!
+key alice Escape
+dom alice
+
+# Second Escape closes DialogLater underneath.
+key alice Escape
+dom alice
+quit

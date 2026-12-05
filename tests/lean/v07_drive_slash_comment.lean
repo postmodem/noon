@@ -1,4 +1,4 @@
--- noon 0.9.0 certificate for v07_drive_slash_comment.noon
+-- noon 0.10.0 certificate for v07_drive_slash_comment.noon
 -- schema_version 3e8275eb43dca7d8, statements 16, stmt_table_sha256 016db94e153c88e3035023ccbc031f014548ac16930c7cf9603ae4665f94b9cb
 import Noon
 open Noon

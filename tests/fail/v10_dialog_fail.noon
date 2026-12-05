@@ -1,0 +1,98 @@
+synced entity Item {
+  name: String
+}
+
+policy Item {
+  allow [Action::Read] for Public
+}
+
+client resource Ui {
+  open: Bool = false
+}
+
+query AllItems() {
+  Item.all()
+}
+
+view DialogChild {
+  Dialog(aria_label: "From child", on_close: { Ui.open <- false }) {
+    P("child dialog")
+  }
+}
+
+route "/items/:item" to ItemPage(item: Item) {
+  when Route::Loading {
+    Dialog(aria_label: "Loading direct", on_close: { Ui.open <- false }) {
+      P("loading")
+    }
+    DialogChild
+  }
+  when Route::NotFound {
+    Dialog(aria_label: "NotFound direct", on_close: { Ui.open <- false }) {
+      P("not found")
+    }
+    DialogChild
+  }
+}
+
+view ItemPage(item: Item) {
+  items = AllItems()
+  Main {
+    # Missing required props and open: hint
+    Dialog(on_close: { Ui.open <- false }) {
+      P("no label")
+    }
+    Dialog(aria_label: "No close") {
+      P("no close")
+    }
+    Dialog(aria_label: "Open prop", open: true, on_close: { Ui.open <- false }) {
+      P("open prop")
+    }
+
+    # Dialog inside Dialog (direct and via child view)
+    Dialog(aria_label: "Outer", on_close: { Ui.open <- false }) {
+      Dialog(aria_label: "Inner", on_close: { Ui.open <- false }) {
+        P("nested")
+      }
+      DialogChild
+    }
+
+    # Dialog inside P (direct and via child view)
+    P {
+      Dialog(aria_label: "In P", on_close: { Ui.open <- false }) {
+        Span("in p")
+      }
+      DialogChild
+    }
+
+    # Dialog inside Button
+    Button(on_click: { Ui.open <- true }) {
+      Dialog(aria_label: "In Button", on_close: { Ui.open <- false }) {
+        Span("in button")
+      }
+    }
+
+    # Dialog inside .each (direct and via child view)
+    items.each { it =>
+      Box {
+        Dialog(aria_label: "In loop", on_close: { Ui.open <- false }) {
+          P(it.name)
+        }
+        DialogChild
+      }
+    }
+
+    # Forbidden handlers on Dialog and on_close: on Box
+    Dialog(
+      aria_label: "Bad handlers",
+      on_close: { Ui.open <- false },
+      on_click: { Ui.open <- false },
+      on_focus: { Ui.open <- false },
+    ) {
+      P("bad handlers")
+    }
+    Box(on_close: { Ui.open <- false }) {
+      P("box close")
+    }
+  }
+}

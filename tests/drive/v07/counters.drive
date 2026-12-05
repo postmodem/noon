@@ -20,8 +20,10 @@ assert wire_up alice == 0
 assert wire_down alice == 2284
 assert dom_ops alice == 0
 assert renders alice == 6
+assert ssr_parity alice
 
 # A keystroke sends only the mutation; its reply carries the changed row.
+focus alice textarea[aria-label="Block $demo.b2"]
 input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
 stats alice
 assert statements alice == 9
@@ -33,7 +35,6 @@ assert renders alice == 0
 
 # `dom`, `assert`, and `stats` lines read the previous step without starting a new one.
 dom alice
-assert ssr_parity alice
 stats alice
 
 # A click on the first block's Split button.

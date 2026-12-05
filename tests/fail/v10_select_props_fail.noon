@@ -1,0 +1,50 @@
+client resource Ui {
+  val: String = "a"
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # Missing required Select props
+    Select(value: Ui.val, on_change: { v => Ui.val <- v }) {
+      SelectOption("A", value: "a")
+    }
+    Select(aria_label: "No value", on_change: { v => Ui.val <- v }) {
+      SelectOption("A", value: "a")
+    }
+    Select(aria_label: "No change", value: Ui.val) {
+      SelectOption("A", value: "a")
+    }
+
+    # Handler cross-hints and restrictions
+    Select(
+      aria_label: "OnInput",
+      value: Ui.val,
+      on_input: { v => Ui.val <- v },
+      on_change: { v => Ui.val <- v },
+    ) {
+      SelectOption("A", value: "a")
+    }
+    Input(aria_label: "In", value: Ui.val, on_change: { v => Ui.val <- v })
+    TextArea(aria_label: "Ta", value: Ui.val, on_change: { v => Ui.val <- v })
+    Box(on_change: { v => Ui.val <- v }) {
+      P("box")
+    }
+    Select(
+      aria_label: "Click",
+      value: Ui.val,
+      on_change: { v => Ui.val <- v },
+      on_click: { Ui.val <- "x" },
+    ) {
+      SelectOption("A", value: "a")
+    }
+
+    # Interactive nesting: Select inside Button
+    Button(on_click: { Ui.val <- "x" }) {
+      Select(aria_label: "Nested", value: Ui.val, on_change: { v => Ui.val <- v }) {
+        SelectOption("A", value: "a")
+      }
+    }
+  }
+}

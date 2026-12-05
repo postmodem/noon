@@ -685,6 +685,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 Ty::Unit
             }
+            StmtKind::OnKey { .. } => {
+                self.error("`on_key` is only valid inside a `view`", stmt.span, None);
+                Ty::Unit
+            }
             StmtKind::Expr(e) => {
                 if self.try_check_entity_op_stmt(e) {
                     Ty::Unit
@@ -3334,6 +3338,18 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         if enum_name.name == "Color" {
             self.error(
                 "`Color` values are only valid in `theme` and `style`",
+                span,
+                None,
+            );
+            return Ty::Error;
+        }
+        if enum_name.name == "Key" {
+            self.error("`Key` values are only valid in `on_key`", span, None);
+            return Ty::Error;
+        }
+        if enum_name.name == "KeyMod" {
+            self.error(
+                "`KeyMod` values are only valid in `on_key` `with [...]`",
                 span,
                 None,
             );
@@ -7954,13 +7970,13 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
 
         match &expr.kind {
             ExprKind::HandlerBlock { param, body } => {
-                if event_name == "on_input" && param.is_none() {
+                if matches!(event_name, "on_input" | "on_change") && param.is_none() {
                     self.error(
-                        "`on_input` requires a value parameter",
+                        format!("`{event_name}` requires a value parameter"),
                         expr.span,
-                        Some("write `on_input: { val => ... }`"),
+                        Some(&format!("write `{event_name}: {{ val => ... }}`")),
                     );
-                } else if event_name != "on_input" && param.is_some() {
+                } else if !matches!(event_name, "on_input" | "on_change") && param.is_some() {
                     self.error(
                         format!("`{event_name}` does not take a block parameter"),
                         expr.span,
@@ -7976,8 +7992,12 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 self.pop_scope();
             }
             _ => {
-                if event_name == "on_input" {
-                    self.error("`on_input` requires `{ val => ... }`", expr.span, None);
+                if matches!(event_name, "on_input" | "on_change") {
+                    self.error(
+                        format!("`{event_name}` requires `{{ val => ... }}`"),
+                        expr.span,
+                        None,
+                    );
                 }
                 if !self.try_check_entity_op_stmt(expr) {
                     let _ = self.check_expr(expr, None);

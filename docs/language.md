@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.9`)
+# Noon Language Reference (`0.10`)
 
 Noon (`.noon`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, SQL queries,
@@ -78,9 +78,9 @@ first-party authentication, compiler-owned styling, and compiled reactive views.
 | **Hard reserved keywords (24)** | `auth`, `break`, `derive`, `else`, `enum`, `false`, `function`, `if`, `match`, `mutation`, `next`, `policy`, `predicate`, `require`, `return`, `route`, `scope`, `struct`, `style`, `theme`, `true`, `view`, `when`, `while` |
 | **Hard-keyword member/arg carve-outs (2)** | `scope` (`row.scope`, `scope:` in `spawn`/`ensure`, `index [scope, ...]`), `style` (`style:` on view elements) |
 | **Contextual tier words** | `synced`, `server`, `client` |
-| **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill` |
+| **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill`, `on_key` |
 | **Contextual prepositions & theme sections** | `in`, `on`, `for`, `by`, `reveals`, `to`, `map_to`, `fill`, `using`, `color`, `space`, `radius`, `font`, plus migration operator names (§8) |
-| **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder` |
+| **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder`, `src`, `alt`, `loading`, `href`, `new_tab`, `on_change`, `on_close` |
 
 Contextual keywords remain valid as `snake_case` local, parameter, and column
 names.
@@ -152,10 +152,12 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
      (`OrderedBlocks(script: script)`, `Badge(tone: BadgeTone::Warning)`).
 3. **Positional `PascalCase` exceptions (built-in only):**
    - Single-payload built-in wrappers/variants: `Some(v)`, `Ok(v)`, `Error(e)`,
-     `Stamped::Confirmed(v)`.
+     `Stamped::Confirmed(v)`, `Key::Char("<c>")`.
    - Text-bearing built-in HTML elements (`H1`..`H6`, `P`, `Span`, `Button`,
-     `Link`), which take an optional single positional `String` before named
-     props (mutually exclusive with `{ ... }`).
+     `Link`, `Th`, `Td`, `Li`, `Pre`, `Kbd`, `Strong`, `Code`, `SelectOption`),
+     which take a single positional `String` before named props (optional and
+     mutually exclusive with `{ ... }`; required on `SelectOption`, which
+     forbids `{ ... }`).
 
 ### Built-in types
 
@@ -248,10 +250,11 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
 
 ### Reserved `PascalCase` names
 
-- **Compile-time built-in names (19):** `Color`, `Public`, `Any`, `Route`,
+- **Compile-time built-in names (25):** `Color`, `Public`, `Any`, `Route`,
   `Action`, `State`, `Media`, `Nulls`, `Layout`, `Align`, `Justify`,
   `TextAlign`, `Weight`, `Size`, `FontSize`, `Line`, `Paper`, `Font`,
-  `InputKind`.
+  `InputKind`, `ImgLoading`, `ObjectFit`, `Overflow`, `WhiteSpace`, `Key`,
+  `KeyMod`.
 - **Built-in types, constructors & namespaces (23):** `Int`, `Float`, `Bool`,
   `String`, `Instant`, `OrderKey`, `Unit`, `Viewer`, `Id`, `Map`, `Regex`,
   `RegexMatch`, `Option`, `Result`, `Stamped`, `Routes`, `Theme`, `Password`,
@@ -577,7 +580,8 @@ style OutlineItem(selected: Bool) {
 
 - Parameterized over `Bool` and unit `enum` types only. Supports block
   `if / else if / else` (`else` optional), exhaustive `match` over unit enums,
-  ternary `cond ? a : b`, and conditions using `&&`, `||`, `!`, `==`, `!=`.
+  ternary `cond ? a : b` (including inside `border*`/`outline` and `pad:`
+  named-tuple fields), and conditions using `&&`, `||`, `!`, `==`, `!=`.
 - Setting the same CSS property (including `pad` shorthand/side overlaps) more
   than once along any execution path within a `style` base body or a `when`
   overlay is a compile error.
@@ -594,7 +598,7 @@ style OutlineItem(selected: Bool) {
   `@layer inline`; `State::*` overlays emit into `@layer state`; `Media::Print`
   emits into `@layer print`.
 
-#### Style properties (23)
+#### Style properties (27)
 
 | Property | Accepted values |
 |---|---|
@@ -605,12 +609,16 @@ style OutlineItem(selected: Bool) {
 | `line_height` | positive `Int` or `Float` |
 | `text_align` | `TextAlign::Left`, `TextAlign::Center`, `TextAlign::Right` |
 | `uppercase`, `hide`, `keep_with_next` | any style `Bool` expression (`uppercase` emits `uppercase`/`none`; `hide` emits `display:none` when `true`; `keep_with_next` emits `break-after:avoid` when `true`) |
-| `border`, `border_top`, `border_right`, `border_bottom`, `border_left`, `outline` | `Line::None` or `(width: <dim>, line: Line::Solid \| Line::Dashed \| Line::Dotted, color: <color>)` |
+| `border`, `border_top`, `border_right`, `border_bottom`, `border_left`, `outline` | `Line::None` or `(width: <dim>, line: Line::Solid \| Line::Dashed \| Line::Dotted, color: <color>)` (each tuple field also accepts ternary `cond ? a : b`) |
 | `radius` | `<dim>`, `Theme.radius.<tok>` |
 | `width`, `height` | `Size::Fill`, `Size::Hug`, `<dim>`, `Theme.space.<tok>` |
 | `min_height`, `max_width` | `<dim>`, `Theme.space.<tok>` |
-| `pad` | `<dim>`, `Theme.space.<tok>`, `(all:)`, `(x:, y:)`, `(top:, right:, bottom:, left:)` |
+| `pad` | `<dim>`, `Theme.space.<tok>`, `(all:)`, `(x:, y:)`, `(top:, right:, bottom:, left:)` (each tuple field also accepts ternary `cond ? a : b`) |
 | `opacity` | `0`, `1`, or `Float` in `0.0..=1.0` |
+| `object_fit` | `ObjectFit::Cover`, `ObjectFit::Contain`, `ObjectFit::Fill`, `ObjectFit::ScaleDown`, `ObjectFit::None` |
+| `aspect_ratio` | `(width: <pos Int lit>, height: <pos Int lit>)` |
+| `overflow` | `Overflow::Visible`, `Overflow::Hidden`, `Overflow::Auto`, `Overflow::Scroll` |
+| `white_space` | `WhiteSpace::Normal`, `WhiteSpace::NoWrap`, `WhiteSpace::Pre`, `WhiteSpace::PreWrap` |
 
 #### Built-in styling, layout & clause enums
 
@@ -626,12 +634,18 @@ style OutlineItem(selected: Bool) {
 | `Line` | `None`, `Solid`, `Dashed`, `Dotted` |
 | `Paper` | `Letter`, `A4` |
 | `Font` | `SystemSans`, `SansSerif`, `Serif`, `Monospace`, `Inherit` (`Inherit` in `style` only) |
+| `ObjectFit` | `Cover`, `Contain`, `Fill`, `ScaleDown`, `None` |
+| `Overflow` | `Visible`, `Hidden`, `Auto`, `Scroll` |
+| `WhiteSpace` | `Normal`, `NoWrap`, `Pre`, `PreWrap` |
 | `State` | `Hover`, `Focus`, `Active`, `Disabled` |
 | `Media` | `Dark` (`theme` only), `Print` (`style` only) |
 | `Route` | `Authenticated`, `Unauthenticated`, `Loading`, `NotFound` |
 | `InputKind` | `Text`, `Email`, `Password` |
+| `ImgLoading` | `Lazy`, `Eager` |
 | `Action` | `Read`, `Insert`, `Update`, `Delete`, `Call` |
 | `Nulls` | `First`, `Last` |
+| `Key` | `Enter`, `Escape`, `Tab`, `Backspace`, `Delete`, `Space`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`, `PageUp`, `PageDown`, `Char("<c>")` (`on_key` only) |
+| `KeyMod` | `Ctrl`, `Alt`, `Shift`, `Meta` (`on_key` `with [...]` only) |
 
 ### `route` & `Routes::*`
 
@@ -661,47 +675,61 @@ route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
 ### `view` & built-in HTML elements
 
 - `view Name[(params...)] { ... }`: Transitively read-only UI component.
-- **Dedicated view-element namespace:** The 27 built-in HTML elements collide
+- **Dedicated view-element namespace:** The 44 built-in HTML elements collide
   only with `view` declarations; `entity`, `scope`, `struct`, `enum`, `query`,
   `derive`, `style`, etc. may freely use names such as `Article`, `Section`,
-  `Form`, `Link`, `Box`, or `Table`.
+  `Form`, `Link`, `Box`, `Table`, or `Code`.
 
-#### Built-in HTML view elements (27)
+#### Built-in HTML view elements (44)
 
 | Kind | Elements |
 |---|---|
-| **Containers (16)** | `Main`, `Header`, `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`, `Link`, `Column`, `Row`, `Wrap`, `Grid`, `Box` |
-| **Text (8)** | `H1`, `H2`, `H3`, `H4`, `H5`, `H6`, `P`, `Span` |
-| **Void (3)** | `Input`, `TextArea`, `Spacer` |
+| **Containers (20)** | `Main`, `Header`, `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`, `Link`, `Column`, `Row`, `Wrap`, `Grid`, `Box`, `Ul`, `Ol`, `Li`, `Dialog` |
+| **Tables (6)** | `Table`, `Thead`, `Tbody`, `Tr`, `Th`, `Td` |
+| **Text (12)** | `H1`, `H2`, `H3`, `H4`, `H5`, `H6`, `P`, `Span`, `Pre`, `Kbd`, `Strong`, `Code` |
+| **Controls (2)** | `Select`, `SelectOption` |
+| **Void (4)** | `Input`, `TextArea`, `Spacer`, `Img` |
 
 - Zero-arg elements and zero-param child views are written bare (`Spacer`,
   `Column { ... }`, `LoginPage`).
-- `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either one positional
-  `String` argument or a `{ ... }` body, never both. Bare expressions inside an
-  element `{ ... }` body must have type `String`.
+- `H1`..`H6`, `P`, `Span`, `Button`, `Link`, `Th`, `Td`, `Li`, `Pre`, `Kbd`,
+  `Strong`, and `Code` accept either one positional `String` argument or a
+  `{ ... }` body, never both; `SelectOption` requires one positional `String`
+  argument and rejects `{ ... }`. Bare expressions inside an element `{ ... }`
+  body must have type `String` (structural parents `Table`, `Thead`, `Tbody`,
+  `Tr`, `Ul`, `Ol`, and `Select` reject bare text and direct child-view calls).
 - **HTML5 content-model nesting:** Forbids `P` inside `P`, block/layout elements
-  inside `P` or `Span`, `Form` inside `Form`, `Label` inside `Label`, and
-  interactive elements (`Button`, `Link`, `Input`, `TextArea`) inside `Button`
-  or `Link` (checked transitively across child views).
+  inside phrasing positions (`P`, `Span`, `H1`..`H6`, `Pre`, `Kbd`, `Strong`,
+  `Code`, `Button`, `Link`), `Form` inside `Form`, `Label` inside `Label`, and
+  interactive elements (`Button`, `Link`, `Input`, `TextArea`, `Select`) inside
+  `Button` or `Link` (checked transitively across child views). Structural table
+  (`Table` → `Thead`/`Tbody` → `Tr` → `Th`/`Td`), list (`Ul`/`Ol` → `Li`), and
+  selection (`Select` → `SelectOption`) elements must appear directly inside
+  their required parent (including through `if`, `if Pat =`, `match`, and
+  `.each`). `Dialog` is a block element that cannot appear inside phrasing,
+  interactive, table, or list elements, another `Dialog`, `.each`, or
+  `when Route::Loading`/`Route::NotFound` (checked transitively across child
+  views).
 
 #### View element properties
 
 | Scope | Properties |
 |---|---|
-| **Container layout only** | `layout: Layout::Row \| Column \| Wrap \| Grid` (forbidden on `Column`, `Row`, `Wrap`, `Grid`), `columns:` (positive `Int`, `Grid` / `Layout::Grid` only), `gap:` (`<dim>` or `Theme.space.<tok>`), `align: Align::*`, `justify: Justify::*` |
-| **All elements (layout & style)** | `align_self: Align::*`, `grow:` (non-negative `Int`), `width:`, `height:`, `min_height:`, `max_width:`, `pad:`, `style:` (`StyleName` or `StyleName(param: val, ...)`) |
-| **Interactive & semantic props** | `Button`: `submit: true \| false` (`true` requires enclosing `Form`), `disabled: Bool`; `Input`: `kind: InputKind::Text \| Email \| Password` (`Password` never serializes `value` in SSR HTML), `value: String`, `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `TextArea`: `value: String` (preserves leading LF and CRs in SSR), `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `Link`: required `to: Routes::...`; `Form`: `on_submit: { ... }`; all elements: `on_click: { ... }`, `on_focus: { ... }` |
+| **Container layout only** | `layout: Layout::Row \| Column \| Wrap \| Grid` (forbidden on `Column`, `Row`, `Wrap`, `Grid`), `columns:` (positive `Int`, `Grid` / `Layout::Grid` only), `gap:` (`<dim>` or `Theme.space.<tok>`), `align: Align::*`, `justify: Justify::*` (container elements only; rejected on table elements) |
+| **All elements (layout & style)** | `align_self: Align::*`, `grow:` (non-negative `Int`), `width:`, `height:`, `min_height:`, `max_width:`, `pad:` (rejected on `Thead`, `Tbody`, `Tr`, and `SelectOption`), `style:` (`StyleName` or `StyleName(param: val, ...)`; rejected on `SelectOption`) |
+| **Interactive & semantic props** | `Button`: `submit: true \| false` (`true` requires enclosing `Form`), `disabled: Bool`; `Input`: `kind: InputKind::Text \| Email \| Password` (`Password` never serializes `value` in SSR HTML), `value: String`, `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `TextArea`: `value: String` (preserves leading LF and CRs in SSR), `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `Select`: required `value: String`, required `on_change: { v => ... }`, `aria_label: String`, `disabled: Bool`; `SelectOption`: required positional `String` text, required `value: String`, `disabled: Bool`; `Dialog`: required `aria_label: String`, required `on_close: { ... }` (always modal, mounted conditionally via `if` / `if Pat =` / `match`; rejects `open:`); `Link`: required `to: Routes::...` or `href: String` (safe-URL `"link"` grammar; mutually exclusive), optional static `new_tab: Bool` (default `false`; forbidden on `mailto:`); `Img`: required `src: String` (safe-URL `"image"` grammar), required `alt: String` (`""` for decorative), optional `loading: ImgLoading::Lazy \| Eager`; `Form`: `on_submit: { ... }`; `on_click: { ... }`: `Button` and `Link` only (on `Link(href:)` requires `new_tab: true`); `on_focus: { ... }`: focusable elements only (`Button`, `Link`, `Input`, `TextArea`, `Select`) |
 
 - **Strict inline layout boundary:** Visual and typography properties (`bg`,
   `ink`, `font`, `font_size`, `weight`, `line_height`, `text_align`,
   `uppercase`, `border*`, `outline`, `radius`, `opacity`, `hide`,
-  `keep_with_next`) are forbidden inline and must live in a `style` block.
+  `keep_with_next`, `object_fit`, `aspect_ratio`, `overflow`, `white_space`)
+  are forbidden inline and must live in a `style` block.
 - Inline `width`, `height`, `min_height`, `max_width`, or `pad` cannot collide
   with the same CSS property (including `padding` shorthand/side overlap) set
   unconditionally in the element's attached `style:`.
-- `Input` and `TextArea` require `aria_label: String` or an enclosing
-  `Label { ... }`. `disabled:` is valid only on `Button`, `Input`, and
-  `TextArea`.
+- `Input`, `TextArea`, and `Select` require `aria_label: String` or an enclosing
+  `Label { ... }`. `disabled:` is valid only on `Button`, `Input`, `TextArea`,
+  `Select`, and `SelectOption`.
 - **Iteration & zero-N+1:**
   - `collection.each[(key: { item => expr })] { item => ... }` (auto-keyed on
     entity/scope rows; `key:` required on non-entity lists).
@@ -710,6 +738,54 @@ route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
   - Calling `Table.get`, `Table.must_get`, a `query`, or a child view that runs
     a `query` inside `.each` or `[T]` block combinators in a `view` is a compile
     error.
+
+#### Keyboard shortcuts (`on_key`)
+
+```
+on_key Key::Char("j") { focus_next!() }
+on_key Key::Char("f") with [KeyMod::Ctrl] { Ui.search_open <- true }
+on_key Key::ArrowDown with [KeyMod::Shift] { extend_selection!() }
+```
+
+- **Syntax:** `on_key <KeyExpr> [with [<KeyMod>, ...]] { <handler_stmts> }`.
+  `on_key` is a contextual view statement starter recognized in view-statement
+  position only before a `PascalCase` name (so `snake_case` locals, parameters,
+  and functions named `on_key` remain legal). It emits no DOM nodes and takes a
+  zero-parameter handler block checked under the same rules as `on_click:`.
+  Conditional bindings are wrapped in `if`, `if Pat =`, or `match`.
+- **`Key` and `KeyMod`:**
+  - `Key` unit variants (`Enter`, `Escape`, `Tab`, `Backspace`, `Delete`,
+    `Space`, `ArrowUp`, `ArrowDown`, `ArrowLeft`, `ArrowRight`, `Home`, `End`,
+    `PageUp`, `PageDown`) match W3C UI Events `KeyboardEvent.key`
+    (`Key::Space` matches `" "`). `Key::Char("<c>")` takes one positional string
+    literal of a single printable Unicode scalar value (excluding space `" "`
+    and ASCII controls `U+0000`–`U+001F` and `U+007F`). `Key` values are valid
+    only in `on_key`.
+  - `with [...]` takes a non-empty list of distinct `KeyMod::Ctrl`,
+    `KeyMod::Alt`, `KeyMod::Shift`, or `KeyMod::Meta` values (`KeyMod` is valid
+    only inside `on_key`'s `with [...]`). `KeyMod::Alt` and `KeyMod::Shift`
+    cannot be combined with `Key::Char`; `Key::Tab` requires `KeyMod::Ctrl`,
+    `KeyMod::Alt`, or `KeyMod::Meta`; `Key::Escape` (with or without modifiers)
+    is forbidden inside `Dialog`, where `on_close:` handles Escape.
+- **Placement & scopes:** `on_key` is valid in block positions (view bodies,
+  block containers, `Dialog`, `Li`, `Td`, `Th`) and rejected in phrasing
+  positions, interactive elements, `Select`, table/list structure elements,
+  `.each`, and `when Route::Loading` / `when Route::NotFound` (checked
+  transitively across child views). An `on_key` inside a `Dialog` belongs to
+  that dialog's scope; every other `on_key` belongs to the page scope.
+- **Duplicates & dispatch:** Within a scope (page or one `Dialog`), two
+  bindings with the same key and modifier set that are unconditionally active
+  together (or unconditionally in the same `if` / `if Pat =` / `match` branch)
+  are a compile error. Bindings in distinct branches of one `if`/`match` or
+  under separate conditions are allowed, and the first active binding in
+  document order wins at run time. On a match, the runtime calls
+  `ev.preventDefault()` synchronously before running the handler. Dispatch is
+  suppressed when `ev.defaultPrevented` is true, during IME composition
+  (`ev.isComposing` or `ev.keyCode == 229`), on `Escape` while a modal dialog is
+  open, for bindings outside the topmost open dialog (or any dialog binding
+  when none is open), for unmodified bindings in text fields (`input`,
+  `textarea`, `select`, `contenteditable`), and for bare `Enter`/`Space` on a
+  focused `button` or `a[href]`.
 
 ---
 
@@ -809,6 +885,12 @@ evaluation order; a failing row aborts and rolls back the migration
     signature; `reveal points (<n>):` lists every action's `reveals [...]` and
     `Password.verify?` call sites (`server action Login: Password.verify? hash
     (User.password_hash)`) followed by policy questions reading `server` data.
+  - For routes with at least one reachable `on_key`, `noon plan` prints a
+    `keys:` block after `index warnings:`, grouped by scope (`page:` and
+    `dialog <file>:<line> ["<aria_label>"]`), with modifiers in canonical
+    `Ctrl+Alt+Shift+Meta+` order, JSON-quoted character keys, and
+    `(conditional)` on branch-guarded bindings (omitted for routes with no
+    reachable `on_key`).
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
 - `noon emit-lean FILE [--migrations DIR]` — print the byte-deterministic Lean

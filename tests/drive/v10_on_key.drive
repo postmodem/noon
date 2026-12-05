@@ -1,0 +1,83 @@
+seed 11
+clock 1700000000000
+
+client alice as public
+
+# === Initial SSR adoption with adjacent text nodes separated by on_key ===
+connect alice /
+assert dom_ops alice == 0
+assert ssr_parity alice
+dom alice
+
+# === Basic page bindings and modifier rejection ===
+key alice j
+key alice ArrowDown
+key alice Ctrl+f
+key alice J
+key alice t
+key alice Enter
+key alice Space
+key alice Escape
+key alice Meta+j
+key alice Ctrl+j
+dom alice
+
+# === Focused Input: bare keys suppressed, Ctrl+f allowed, composing suppressed ===
+focus alice input[aria-label="Search"]
+key alice j
+key alice Ctrl+f
+key alice composing j
+key alice composing Ctrl+f
+dom alice
+
+# === Focused Button: bare Enter/Space run default click, Ctrl+Enter does not ===
+focus alice section button:nth-of-type(1)
+key alice Enter
+key alice Space
+key alice Ctrl+Enter
+dom alice
+
+# === Focused Input inside Form: bare Enter runs default submit ===
+focus alice input[aria-label="Form input"]
+key alice Enter
+dom alice
+
+# === Dialog scope isolation and Escape close request ===
+click alice section button:nth-of-type(2)
+key alice j
+key alice ArrowRight
+key alice Escape
+dom alice
+
+# === Top-layer open order: earlier-in-DOM dialog opened after later-in-DOM dialog ===
+click alice section button:nth-of-type(3)
+key alice l
+key alice x
+click alice dialog[aria-label="DialogLater"] button
+key alice l
+key alice e
+key alice x
+key alice Escape
+key alice l
+key alice Escape
+dom alice
+
+# === Conditional if-guarded binding and if/match branch switching ===
+key alice c
+key alice m
+key alice p
+click alice section button:nth-of-type(4)
+key alice c
+click alice section button:nth-of-type(5)
+key alice m
+click alice section button:nth-of-type(6)
+key alice p
+dom alice
+
+# === Route navigation gives a fresh document without previous route's on_key ===
+click alice a[href="/other"]
+key alice j
+key alice Ctrl+f
+dom alice
+
+quit

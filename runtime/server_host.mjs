@@ -36,7 +36,7 @@ const SECURITY_HEADERS = {
 };
 
 const HTML_CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
+  "default-src 'self'; img-src 'self' https: http:; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'";
 
 const DYNAMIC_HEADERS = {
   "cache-control": "private, no-store",

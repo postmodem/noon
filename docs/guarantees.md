@@ -30,18 +30,20 @@ Every claim has one status:
   │ JavaScript policy checks = the rules            │   │ NOT NULL, UNIQUE, keys, FKs │
   │ every policy position checked or listed         │   │ node:sqlite binds numbers   │
   │ route loads reveal server data only through     │   │ as REAL                     │
-  │   the reveal points the certificate computes    │   │ Lean kernel, Node, V8, OS,  │
-  │ statement text and DDL print from the terms     │   │ hardware, disk              │
-  │ OrderKey model: valid, ordered, traps as stated │   └─────────────────────────────┘
-  └─────────────────────────────────────────────────┘
+  │   the reveal points the certificate computes    │   │ browser <dialog>, <select>, │
+  │ statement text and DDL print from the terms     │   │ <pre>, modifier clicks      │
+  │ OrderKey model: valid, ordered, traps as stated │   │ Lean kernel, Node, V8, OS   │
+  │ SafeUrl model: grammar, controls, userinfo      │   │ exec/signals, hardware,     │
+  │ KeyBind model: scope, dialog/IME/field/control  │   │ disk                        │
+  └─────────────────────────────────────────────────┘   └─────────────────────────────┘
   ┌─ tested ────────────────────────────────────────────────────────────────────────┐
   │ certificate texts = the bundle's __STMTS and schema; JavaScript decisions sit at │
   │ their sites; binds passed as the terms say; route loads run their listed         │
   │ statements with binds from route parameters, the viewer id, constants, or        │
   │ observed columns; server actions reveal only through `reveals` and roll back on  │
   │ `Error(...)` unless marked `return commit Error(...)`; row-by-row questions and  │
-  │ mixed atoms agree with the general definition; Lean models agree with SQLite,    │
-  │ Node, Rust, and the oracle                                                       │
+  │ mixed atoms agree with the general definition; Lean models (`SQL`, `Js`,         │
+  │ `OrderKey`, `SafeUrl`, `KeyBind`) agree with SQLite, Node, Rust, and the oracle  │
   └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -58,6 +60,8 @@ Every claim has one status:
 | A route load holds no write (sliding `SessionRenew` runs outside the read transaction), its `auth` entity and id are not `server`, and its stated reveal points equal those the certificate computes (as sets) | proved |
 | Each statement's text and each JavaScript decision's text is the printed form of its term, every term is well-typed against the schema (comparisons stay within one storage-class family: numbers with numbers, text with text), and the schema prints to the program's DDL | proved |
 | `OrderKey` model: results of `first`, `between`, `after`, and `before` are valid keys, ordered as specified, and the operations trap exactly on the documented inputs | proved |
+| `SafeUrl` model (`Noon.SafeUrl`): every accepted string is non-empty, free of ASCII C0 controls, space, and `U+007F`, matches the exact `"image"` or `"link"` grammar, rejects `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, `//`, `/\`, and HTTP(S) userinfo `@`, and separates `"image"` and `"link"` forms (6 theorems in `proofs/Noon/SafeUrlProps.lean`) | proved |
+| `KeyBind` model (`Noon.KeyBind`): `dispatchKey` never matches when `defaultPrevented` or during IME composition (`isComposing` / `keyCode = 229`), never matches `Escape` while a dialog is open, isolates matches to the topmost open dialog (or page when none is open), requires `ctrl`/`alt`/`meta` in text fields, skips unmodified `Enter`/`Space` on focused `button`/`a[href]`, and returns the first eligible match in document order (8 theorems in `proofs/Noon/KeyBindProps.lean`) | proved |
 | The certificate's statement texts and DDL are the bundle's `__STMTS` and schema, byte for byte, and each JavaScript decision text appears in the server module | tested (`v08_certificate_matches_bundle`) |
 | Every statement of every golden program has a certificate term | tested (`v08_statement_shapes`) |
 | Route loads run the statements their certificate entry lists, snapshot only wire-projected columns, start with the viewer statement, and bind only route parameters, the viewer id, constants, or observed viewer columns (the confinement theorem assumes the same bind lists on both databases) | tested (`v08_route_statements_match_plan`) |
@@ -68,6 +72,8 @@ Every claim has one status:
 | The Lean SQL model agrees with SQLite on the modeled fragment, including `INTEGER` columns compared with `REAL` binds | tested (SQLite differential, 100,000 cases) |
 | The Lean model of the printed JavaScript fragment (`===`, `!==`, `includes`, `idOf`, `&&`, `\|\|`, `!`, `null`) agrees with Node | tested (JavaScript differential, 100,000 cases) |
 | The Rust and JavaScript `OrderKey` agree with the Lean model | tested (`OrderKey` differential, 1,485,300 key pairs / 8,911,800 results) |
+| The Rust (`src/safe_url.rs`) and JavaScript (`runtime/core.mjs::safeUrl`) URL validators agree with the Lean `Noon.SafeUrl` model | tested (`safeurl-diff` 3-way differential, 50,247 URLs / 100,494 checks) |
+| The JavaScript keyboard shortcut dispatcher (`runtime/client_view.mjs::matchKeyBind`) agrees with the Lean `Noon.KeyBind` model | tested (`keybind-diff` 2-way differential, 5,780 cases) |
 | Server actions send `server` data to client-visible output only through `reveals` entries and built-in reveal points, including flows through `server function` and `Viewer.required()` | tested (`tests/fail/v08_*`, `v08_confinement_*` drive programs, `v09_server_function_confinement`, `v09_viewer_required`) |
 | Returning `Error(...)` from a `server action` rolls back all SQLite writes and discards pending `Session.*!` cookie headers and client row deltas; returning `commit Error(...)` commits writes, streams deltas, and emits session headers; traps and policy denials always roll back | tested (`v09_action_tx_rollback_and_commit`) |
 | `Viewer.required()` compiles only in `server action`s whose policy allows `for Viewer` and has no `for Public` rule, and evaluates to the authenticated `User` row | tested (`tests/fail/v09_viewer_required_*`, `v09_viewer_required`) |
@@ -81,12 +87,14 @@ Every claim has one status:
 | `node:sqlite` binds `Int`, `Bool`, and `Instant` arguments as `REAL` values equal to the integer | assumed (exercised by the SQLite differential) |
 | The Lean 4.35.0 kernel is sound (`leanchecker` runs the same kernel) | assumed |
 | A prebuilt prelude, when `noon prove` uses one, was built from the embedded sources | assumed (its recorded source hash is checked) |
-| Node, V8, the operating system, hardware, and disk durability | assumed |
+| Real browsers implement WHATWG `<dialog>` top-layer stacking, inertness, and user activation, `<pre>` leading-LF stripping, `<select>` selection, and modifier-click defaults | assumed |
+| Node, V8, the operating system (including Unix `exec` and signal delivery), hardware, and disk durability | assumed |
 | Timing, statement counts, and traps as channels for `server` data | not claimed |
 | Confinement of mutations and server actions as a theorem (it is a compile-time check), and a Lean proof of server-action transaction rollback/commit (tested, not proved) | not claimed |
 | `server` data published by a migration that changes a tier, or by a backfill or seed writing synced columns | not claimed |
 | Deployments other than one local SQLite file | not claimed |
 | Signed provenance from certificate to bundle, and attestation of a running server | not claimed |
+| `SimDOM` deviations from real browsers (`Tab` focus navigation, native `<select>` picker, scrolling and layout, platform click-focus differences, simulated network timing; Spec 0009 §7.6), and Unix `exec` process replacement on non-Unix OSes | not claimed |
 
 A certificate covers the program it was emitted from: `noon prove` exits 1
 and claims nothing proved when the certificate does not check.
@@ -103,8 +111,9 @@ What must be right for a proved line to mean what it says:
   (`src/emit/lean.rs`)
 - the Lean `meaning` in `proofs/Noon/Policy.lean`: the statement of what a
   policy means
-- the Lean models of SQL (`Stmt.lean`, `Select.lean`) and of the printed
-  JavaScript fragment and `idOf` (`Js.lean`)
+- the Lean models of SQL (`Stmt.lean`, `Select.lean`), the printed JavaScript
+  fragment and `idOf` (`Js.lean`), safe URLs (`SafeUrl.lean`), and keyboard
+  dispatch (`KeyBind.lean`)
 - a prebuilt prelude, when `noon prove` uses one
 - SQLite, Node, the operating system, and hardware
 

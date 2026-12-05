@@ -6,19 +6,22 @@
 // keys its subtree reads and `n` the scope names it reads. Template nodes:
 //   { k: 0, h, m }                 static markup and its top-level node shapes
 //   { k: 1, v, d }                 text slot
-//   { k: 2, t, c, cv, a, ta, h, ln, kids }   element
+//   { k: 2, t, c, cv, a, ta, h, ln, lk, sv, dlg, kids } element
 //   { k: 3, c, ng, sj, arms, df, b, mk, d }  region (if or case) and branches
 //   { k: 4, it, kk, vars, r, kt, d }         list and its row template
 //   { k: 5, w, a, d }              child view instance
 //   { k: 6, n, v, d }              view-body binding
+//   { k: 7, key, ch, ctrl, alt, shift, meta, h } keyboard shortcut
 // `v` functions evaluate a slot as `(scope, store)`; `d` lists what a slot
 // reads: global keys (`T:Table`, `D:Derive`, `G:Tag`, `R:Res`, `R:Res.field`,
 // `V`, `P:Action`, `Q`), scope names (`["n", name, cols]`), and client tags
 // read on a scope name's id (`["k", tag, name]`).
 
-import { asciiLower, idOf } from "./core.mjs";
+import { asciiLower, idOf, safeUrl } from "./core.mjs";
 
 const NO_NAMES = new Map();
+
+const LINK_KIND = (globalThis[Symbol.for("noon.linkKind")] ??= new WeakMap());
 
 // Thrown when the server-rendered DOM does not have the template's shape.
 class AdoptMismatch extends Error {
@@ -34,12 +37,12 @@ function domPath(node) {
   let el = node;
   while (el && el.nodeType !== 1) el = el.parentNode;
   const parts = [];
-  while (el && el.parentNode && el.tagName !== "body") {
+  while (el && el.parentNode && asciiLower(el.tagName) !== "body") {
     const tag = asciiLower(el.tagName);
     let same = 0;
     let pos = 0;
     for (let c = el.parentNode.firstChild; c; c = c.nextSibling) {
-      if (c.nodeType === 1 && c.tagName === el.tagName) {
+      if (c.nodeType === 1 && asciiLower(c.tagName) === tag) {
         same += 1;
         if (c === el) pos = same;
       }
@@ -54,7 +57,7 @@ function domPath(node) {
 // Mounts the route of `init` on `root`: adopts the server-rendered DOM when
 // `adopt`, otherwise clears `root` and creates the route's nodes. Returns
 // `{ unmount }`.
-function mountView(views, routes, root, store, host, init, adopt) {
+function mountView(views, routes, root, store, host, init, adopt, hooks = null) {
   const cx = {
     views,
     store,
@@ -63,12 +66,13 @@ function mountView(views, routes, root, store, host, init, adopt) {
     root,
     ctx: { store, host, doc: host.doc },
     handlers: new WeakMap(),
+    hooks,
     top: null,
     params: null,
   };
   if (!root.__noonListening) {
     root.__noonListening = true;
-    for (const type of ["click", "input", "submit", "focusin"]) {
+    for (const type of ["click", "input", "submit", "focusin", "change"]) {
       root.addEventListener(type, (ev) => {
         const active = root.__noonView;
         return active ? viewDispatch(active, ev) : undefined;
@@ -105,8 +109,10 @@ function mountView(views, routes, root, store, host, init, adopt) {
         cx.top = { desc: tpl, scope, parts: [], view: name };
         if (name) host.countRender?.();
         adoptList(cx, cx.top, cx.top.parts, tpl.nodes, root, root.firstChild);
+        cx.hooks?.dialog?.flushMounts(cx);
       } catch (err) {
         if (!err || !err.adoptMismatch || host.strictAdopt) throw err;
+        if (cx.top && cx.hooks?.dialog) cx.hooks.dialog.unmountAll(cx, cx.top);
         cx.handlers = new WeakMap();
         clearRoot(root);
         cx.top = createTop(cx, tpl, scope, name);
@@ -118,9 +124,12 @@ function mountView(views, routes, root, store, host, init, adopt) {
   } else if (!adopt) {
     clearRoot(root);
   }
+  cx.hooks?.key?.onMount?.(cx);
   store.onFlush = (ch) => viewFlush(cx, ch);
   return {
     unmount() {
+      cx.hooks?.key?.onUnmount?.(cx);
+      if (cx.top && cx.hooks?.dialog) cx.hooks.dialog.unmountAll(cx, cx.top);
       if (store.onFlush && root.__noonView === cx) store.onFlush = null;
       if (root.__noonView === cx) root.__noonView = null;
     },
@@ -135,6 +144,7 @@ function createTop(cx, tpl, scope, name) {
   const top = { desc: tpl, scope, parts: [], view: name };
   if (name) cx.host.countRender?.();
   createList(cx, top, top.parts, tpl.nodes, cx.root, null);
+  cx.hooks?.dialog?.flushMounts(cx);
   return top;
 }
 
@@ -157,7 +167,7 @@ function viewFlush(cx, ch) {
   }
   if (missing) {
     if (cx.top) {
-      removeRange(cx.top);
+      removeRange(cx, cx.top);
       cx.top = null;
     }
     return;
@@ -169,7 +179,10 @@ function viewFlush(cx, ch) {
     return;
   }
   for (const p of cx.params ?? []) cx.top.scope[p.name] = p.value;
-  if (enters(cx.top.desc, ch, names)) updateRange(cx, cx.top, ch, names);
+  if (enters(cx.top.desc, ch, names)) {
+    updateRange(cx, cx.top, ch, names);
+    cx.hooks?.dialog?.flushMounts(cx);
+  }
 }
 
 // Runs the handlers recorded on the path from the event target to the root,
@@ -191,26 +204,74 @@ function viewDispatch(cx, ev) {
 
 // Records an element's handlers; each runs against the range's scope at
 // dispatch time.
-function bindHandlers(cx, el, nd, range) {
+function bindHandlers(cx, el, nd, range, p) {
   if (!nd.h && !nd.ln) return;
   const hs = {};
   if (nd.h) {
     for (const type of Object.keys(nd.h)) {
       const fn = nd.h[type];
-      hs[type] = (cx, ev) => fn(cx, ev, range.scope);
+      if (type === "click" && nd.lk) continue;
+      if (type === "change" && nd.sv) {
+        hs[type] = async (cx, ev, el) => {
+          try {
+            await fn(cx, ev, range.scope);
+          } finally {
+            if (el.isConnected && cx.root.__noonView === cx) syncSelect(el, p.sv);
+          }
+        };
+      } else {
+        hs[type] = (cx, ev) => fn(cx, ev, range.scope);
+      }
     }
   }
-  if (nd.ln) hs.click = linkClick;
+  if (nd.ln) {
+    const userClick = nd.h?.click ?? null;
+    hs.click = (cx, ev, el) => linkClick(cx, ev, el, userClick, range.scope);
+  } else if (nd.lk && nd.h?.click) {
+    const userClick = nd.h.click;
+    const external = nd.lk === "external";
+    hs.click = (cx, ev, el) => {
+      if (isModifiedClick(ev)) return undefined;
+      if (external && !el.hasAttribute("href")) return undefined;
+      return userClick(cx, ev, range.scope);
+    };
+  }
   cx.handlers.set(el, hs);
 }
 
-// An internal link: the host follows it as a page load when it can, or it
-// becomes a queued `navigate`.
-function linkClick(cx, ev, el) {
+function isModifiedClick(ev) {
+  return (ev.button ?? 0) !== 0 || Boolean(ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey);
+}
+
+// An internal link: ignores modified/non-primary clicks, delegates to the
+// browser when no `on_click` is attached and `followLink` permits, otherwise
+// prevents default synchronously, runs any `on_click`, and navigates unless
+// `on_click` already navigated via `goto` or threw.
+function linkClick(cx, ev, el, userClick, scope) {
+  if (isModifiedClick(ev)) return undefined;
   const href = el.getAttribute("href");
-  if (cx.host.followLink && cx.host.followLink(href)) return undefined;
+  if (!userClick) {
+    if (cx.host.followLink && cx.host.followLink(href)) return undefined;
+    ev.preventDefault();
+    return cx.host.navigate(href);
+  }
   ev.preventDefault();
-  return cx.host.navigate(href);
+  return runLinkClick(cx, ev, href, userClick, scope);
+}
+
+async function runLinkClick(cx, ev, href, userClick, scope) {
+  let navigated = false;
+  const spyHost = {
+    ...cx.host,
+    navigate(path) {
+      navigated = true;
+      return cx.host.navigate(path);
+    },
+  };
+  const spyCx = { ...cx, host: spyHost, ctx: { ...cx.ctx, host: spyHost } };
+  await userClick(spyCx, ev, scope);
+  if (!navigated && cx.root.__noonView === cx) return cx.host.navigate(href);
+  return undefined;
 }
 
 // ---- adoption ----
@@ -262,15 +323,23 @@ function adoptNode(cx, range, parts, nd, parent, cur) {
     case 2: {
       expect(cx, range, cur, nd.t, parent);
       const el = cur;
-      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, kids: [] };
+      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, sv: null, kids: [] };
       if (nd.cv) p.cls = String(nd.cv.v(s, store));
-      for (const a of nd.a) p.attrs.push(a.v ? attrValue(a, a.v(s, store)) : null);
+      for (const a of nd.a) {
+        const v = a.v ? attrValue(a, a.v(s, store)) : null;
+        p.attrs.push(v);
+        if (a.v && (a.x === 3 || a.x === 4)) applySafeAttr(el, a, v);
+      }
       if (nd.ta) p.ta = nd.ta.v(s, store);
-      bindHandlers(cx, el, nd, range);
+      if (nd.sv) p.sv = String(nd.sv.v(s, store));
+      if (nd.lk) LINK_KIND.set(el, nd.lk);
+      bindHandlers(cx, el, nd, range, p);
       if (nd.kids) {
         const end = adoptList(cx, range, p.kids, nd.kids, el, el.firstChild);
         if (end !== null) throw new AdoptMismatch(range.view, end);
       }
+      if (nd.sv) syncSelect(el, p.sv);
+      if (nd.dlg !== undefined) cx.hooks?.dialog?.onAdopt(cx, p, el, nd.dlg, range);
       parts.push(p);
       return cur.nextSibling;
     }
@@ -320,6 +389,10 @@ function adoptNode(cx, range, parts, nd, parent, cur) {
       parts.push({ k: 6, d: nd });
       return cur;
     }
+    case 7: {
+      parts.push({ k: 7, d: nd, run: (ev) => nd.h(cx, ev, s) });
+      return cur;
+    }
   }
   return cur;
 }
@@ -367,7 +440,7 @@ function createNode(cx, range, parts, nd, parent, before) {
     }
     case 2: {
       const el = doc.createElement(nd.t);
-      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, kids: [] };
+      const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, sv: null, kids: [] };
       const cls = nd.cv ? String(nd.cv.v(s, store)) : nd.c;
       if (nd.cv) p.cls = cls;
       if (cls) el.setAttribute("class", cls);
@@ -383,6 +456,8 @@ function createNode(cx, range, parts, nd, parent, before) {
           if (v) el.disabled = true;
         } else if (a.x === 2) {
           el.value = v;
+        } else if (a.x === 3 || a.x === 4) {
+          applySafeAttr(el, a, v);
         } else {
           el.setAttribute(a.n, v);
         }
@@ -391,8 +466,12 @@ function createNode(cx, range, parts, nd, parent, before) {
         p.ta = nd.ta.v(s, store);
         el.value = p.ta;
       }
-      bindHandlers(cx, el, nd, range);
+      if (nd.sv) p.sv = String(nd.sv.v(s, store));
+      if (nd.lk) LINK_KIND.set(el, nd.lk);
+      bindHandlers(cx, el, nd, range, p);
       if (nd.kids) createList(cx, range, p.kids, nd.kids, el, null);
+      if (nd.sv) syncSelect(el, p.sv);
+      if (nd.dlg !== undefined) cx.hooks?.dialog?.onCreate(cx, p, el, nd.dlg, range);
       parent.insertBefore(el, before);
       parts.push(p);
       return;
@@ -435,6 +514,10 @@ function createNode(cx, range, parts, nd, parent, before) {
     case 6: {
       s[nd.n] = nd.v(s, store);
       parts.push({ k: 6, d: nd });
+      return;
+    }
+    case 7: {
+      parts.push({ k: 7, d: nd, run: (ev) => nd.h(cx, ev, s) });
       return;
     }
   }
@@ -509,7 +592,61 @@ function regionBranch(nd, s, store) {
 }
 
 function attrValue(a, v) {
-  return a.x === 1 ? Boolean(v) : String(v);
+  if (a.x === 1) return Boolean(v);
+  const s = String(v);
+  if (a.x === 3) return safeUrl(s, "image") ? s : null;
+  if (a.x === 4) return safeUrl(s, "link") ? s : null;
+  return s;
+}
+
+function applySafeAttr(el, a, v) {
+  if (a.x === 3) {
+    if (v !== null) {
+      if (el.getAttribute("src") !== v) el.setAttribute("src", v);
+    } else if (el.hasAttribute("src")) {
+      el.removeAttribute("src");
+    }
+    return;
+  }
+  if (v !== null) {
+    if (el.getAttribute("href") !== v) el.setAttribute("href", v);
+    if (a.nt && el.getAttribute("target") !== "_blank") el.setAttribute("target", "_blank");
+    if (el.getAttribute("rel") !== "noopener noreferrer") {
+      el.setAttribute("rel", "noopener noreferrer");
+    }
+  } else {
+    if (el.hasAttribute("href")) el.removeAttribute("href");
+    if (a.nt && el.hasAttribute("target")) el.removeAttribute("target");
+    if (el.hasAttribute("rel")) el.removeAttribute("rel");
+  }
+}
+
+function collectOptions(node, out) {
+  for (const c of node.childNodes) {
+    if (c.nodeType !== 1) continue;
+    if (asciiLower(c.tagName) === "option") out.push(c);
+    else collectOptions(c, out);
+  }
+}
+
+function syncSelect(el, val) {
+  const opts = [];
+  collectOptions(el, opts);
+  let matchOpt = null;
+  for (const opt of opts) {
+    if (opt.getAttribute("value") === val) {
+      matchOpt = opt;
+      break;
+    }
+  }
+  for (const opt of opts) {
+    const want = opt === matchOpt;
+    if (opt.hasAttribute("selected") !== want) {
+      if (want) opt.setAttribute("selected", "");
+      else opt.removeAttribute("selected");
+    }
+  }
+  if (matchOpt !== null && el.value !== val) el.value = val;
 }
 
 // ---- nodes of ranges ----
@@ -574,8 +711,41 @@ function partFirst(p) {
   return null;
 }
 
-function removeRange(r) {
+function unmountRange(cx, r, dh, state, closeOpen) {
+  if (!r) return;
+  for (let i = r.parts.length - 1; i >= 0; i--) {
+    unmountPart(cx, r.parts[i], dh, state, closeOpen);
+  }
+}
+
+function unmountPart(cx, p, dh, state, closeOpen) {
+  switch (p.k) {
+    case 2:
+      for (let i = p.kids.length - 1; i >= 0; i--) {
+        unmountPart(cx, p.kids[i], dh, state, closeOpen);
+      }
+      if (p._dlg) dh.onUnmount(cx, p, state, closeOpen);
+      break;
+    case 3:
+      if (p.branch) unmountRange(cx, p.branch, dh, state, closeOpen);
+      break;
+    case 4:
+      for (let i = p.rows.length - 1; i >= 0; i--) {
+        unmountRange(cx, p.rows[i], dh, state, closeOpen);
+      }
+      break;
+    case 5:
+      if (p.child) unmountRange(cx, p.child, dh, state, closeOpen);
+      break;
+  }
+}
+
+function removeRange(cx, r) {
+  const dh = cx.hooks?.dialog;
+  const state = dh ? dh.beginUnmount() : null;
+  if (dh) unmountRange(cx, r, dh, state, false);
   for (const n of rangeNodes(r, [])) n.parentNode.removeChild(n);
+  if (dh) dh.endUnmount(cx, state);
 }
 
 // ---- updates ----
@@ -690,6 +860,7 @@ function updatePart(cx, r, p, ch, names) {
         } else if (v !== p.attrs[i]) {
           p.attrs[i] = v;
           if (a.x === 1) el.disabled = v;
+          else if (a.x === 3 || a.x === 4) applySafeAttr(el, a, v);
           else el.setAttribute(a.n, v);
         }
       }
@@ -698,7 +869,9 @@ function updatePart(cx, r, p, ch, names) {
         p.ta = v;
         if (el.value !== v) el.value = v;
       }
+      if (nd.sv && hits(nd.sv.d, ch, names, s)) p.sv = String(nd.sv.v(s, store));
       if (p.kids.length > 0) updateList(cx, r, p.kids, ch, names);
+      if (nd.sv) syncSelect(el, p.sv);
       return names;
     }
     case 3: {
@@ -707,10 +880,17 @@ function updatePart(cx, r, p, ch, names) {
         const [idx, binds] = regionBranch(nd, s, store);
         if (idx !== p.idx) {
           const old = p.branch ? rangeNodes(p.branch, []) : [];
-          const before = p.mk ?? old[0];
-          const parent = before.parentNode;
+          const anchor = p.mk ?? old[0];
+          const parent = anchor.parentNode;
+          const before = p.mk ?? (old.length > 0 ? old[old.length - 1].nextSibling : null);
+          if (p.branch) {
+            const dh = cx.hooks?.dialog;
+            const state = dh ? dh.beginUnmount() : null;
+            if (dh) unmountRange(cx, p.branch, dh, state, false);
+            for (const n of old) parent.removeChild(n);
+            if (dh) dh.endUnmount(cx, state);
+          }
           p.branch = idx >= 0 ? createBranch(cx, r, nd, idx, binds, parent, before) : null;
-          for (const n of old) parent.removeChild(n);
           p.idx = idx;
           return names;
         }
@@ -831,7 +1011,7 @@ function reconcile(cx, r, p, items, ch) {
     if (next.has(row.key)) {
       kept.push(row);
     } else {
-      removeRange(row);
+      removeRange(cx, row);
       p.byKey.delete(row.key);
     }
   }
@@ -886,4 +1066,255 @@ function longestRun(rows, pos) {
   const out = new Set();
   for (let i = tails.length > 0 ? tails[tails.length - 1] : -1; i >= 0; i = prev[i]) out.add(rows[i]);
   return out;
+}
+
+// Modal `<dialog>` lifecycle hooks, injected by `mountRoute` only when the
+// compiled program contains at least one `Dialog` (tree-shaken otherwise).
+export function createDialogHooks() {
+  const stack = [];
+  const pendingMounts = [];
+
+  function pushToStack(el) {
+    const idx = stack.indexOf(el);
+    if (idx >= 0) stack.splice(idx, 1);
+    stack.push(el);
+  }
+
+  function removeFromStack(el) {
+    const idx = stack.indexOf(el);
+    if (idx >= 0) stack.splice(idx, 1);
+  }
+
+  function isFocusableEl(doc, el) {
+    if (!el || el.nodeType !== 1 || !el.isConnected || el === doc.body) return false;
+    if (typeof el.isFocusable === "function") return el.isFocusable();
+    if (el.disabled) return false;
+    if (typeof el.closest === "function" && el.closest("[inert]")) return false;
+    const tag = asciiLower(el.tagName);
+    if (tag === "button" || tag === "input" || tag === "textarea" || tag === "select") return true;
+    if (tag === "a") return el.hasAttribute("href");
+    return typeof el.tabIndex === "number" && el.tabIndex >= 0;
+  }
+
+  function getFocusableActive(doc) {
+    const active = doc?.activeElement ?? null;
+    return isFocusableEl(doc, active) ? active : null;
+  }
+
+  function restoreFocus(doc, candidates) {
+    for (const target of candidates) {
+      if (isFocusableEl(doc, target)) {
+        target.focus();
+        return;
+      }
+    }
+    if (doc && "_focusedElement" in doc) {
+      doc._focusedElement = null;
+    } else if (doc?.body && typeof doc.body.focus === "function") {
+      doc.body.focus();
+    }
+  }
+
+  function attach(cx, p, el, closeHandler, range) {
+    const onCancel = (ev) => {
+      ev.preventDefault();
+      if (!ev.defaultPrevented) return undefined;
+      if (stack[stack.length - 1] !== el) return undefined;
+      return closeHandler ? closeHandler(cx, ev, range.scope) : undefined;
+    };
+    const onClose = async (ev) => {
+      const wasTop = stack.length > 0 && stack[stack.length - 1] === el;
+      removeFromStack(el);
+      if (p._dlg) p._dlg.closedAsTop = wasTop;
+      try {
+        if (closeHandler) await closeHandler(cx, ev, range.scope);
+      } finally {
+        if (el.isConnected && !el.open && cx.root.__noonView === cx) {
+          if (p._dlg) p._dlg.closedAsTop = false;
+          el.showModal();
+          pushToStack(el);
+        }
+      }
+    };
+    el.addEventListener("cancel", onCancel);
+    el.addEventListener("close", onClose);
+    p._dlg = { el, onCancel, onClose, savedFocus: null, closedAsTop: false };
+    pendingMounts.push({ el, p });
+  }
+
+  const hooks = {
+    getStack() {
+      return stack;
+    },
+    onCreate(cx, p, el, closeHandler, range) {
+      attach(cx, p, el, closeHandler, range);
+    },
+    onAdopt(cx, p, el, closeHandler, range) {
+      attach(cx, p, el, closeHandler, range);
+      if (el.hasAttribute("open")) el.removeAttribute("open");
+    },
+    flushMounts(cx) {
+      if (pendingMounts.length === 0) return;
+      const queued = pendingMounts.splice(0, pendingMounts.length);
+      for (const entry of queued) {
+        const { el, p } = entry;
+        if (!p._dlg || !el.isConnected) continue;
+        if (!el.open) {
+          p._dlg.savedFocus = getFocusableActive(cx.doc);
+          el.showModal();
+        }
+        pushToStack(el);
+      }
+    },
+    beginUnmount() {
+      return { needRestore: false, candidates: [] };
+    },
+    onUnmount(cx, p, state, closeOpen) {
+      const info = p._dlg;
+      if (!info) return;
+      const { el, onCancel, onClose, savedFocus, closedAsTop } = info;
+      el.removeEventListener("cancel", onCancel);
+      el.removeEventListener("close", onClose);
+      for (let i = pendingMounts.length - 1; i >= 0; i--) {
+        if (pendingMounts[i].p === p) pendingMounts.splice(i, 1);
+      }
+      const idx = stack.indexOf(el);
+      const wasTop = (idx >= 0 && idx === stack.length - 1) || Boolean(closedAsTop);
+      if (idx >= 0) stack.splice(idx, 1);
+      p._dlg = null;
+      if (closeOpen) {
+        if (el.open && typeof el.close === "function") el.close();
+        return;
+      }
+      if (state) {
+        if (wasTop) state.needRestore = true;
+        if (savedFocus) state.candidates.push(savedFocus);
+      }
+    },
+    endUnmount(cx, state) {
+      if (!state || !state.needRestore) return;
+      restoreFocus(cx.doc, state.candidates);
+    },
+    unmountAll(cx, top) {
+      pendingMounts.length = 0;
+      unmountRange(cx, top, hooks, null, true);
+      stack.length = 0;
+    },
+  };
+  return hooks;
+}
+
+// Pure keyboard shortcut dispatch decision, matching `Noon.KeyBind.dispatchKey`.
+export function matchKeyBind(openDialogs, active, ev, bindings) {
+  if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229) return null;
+  if (openDialogs.length > 0 && ev.key === "Escape") return null;
+  const targetScope = openDialogs.length > 0 ? openDialogs[openDialogs.length - 1] : null;
+  for (const b of bindings) {
+    if (b.scope !== targetScope) continue;
+    if (active === "text" && !(b.ctrl || b.alt || b.meta)) continue;
+    if (
+      active === "interactive" &&
+      !b.isChar &&
+      (b.key === "Enter" || b.key === " ") &&
+      !(b.ctrl || b.alt || b.meta || b.shift)
+    ) {
+      continue;
+    }
+    if (b.key !== ev.key) continue;
+    if (
+      b.ctrl !== Boolean(ev.ctrlKey) ||
+      b.alt !== Boolean(ev.altKey) ||
+      b.meta !== Boolean(ev.metaKey)
+    ) {
+      continue;
+    }
+    if (!b.isChar && b.shift !== Boolean(ev.shiftKey)) continue;
+    return b;
+  }
+  return null;
+}
+
+// Document-level keyboard shortcut hooks, injected by `mountRoute` only when
+// the compiled program contains at least one `on_key` (tree-shaken otherwise).
+export function createKeyHooks() {
+  let doc = null;
+  let listener = null;
+
+  function classifyActive(el) {
+    if (!el || el.nodeType !== 1) return "other";
+    const tag = asciiLower(el.tagName);
+    if (tag === "input" || tag === "textarea" || tag === "select") return "text";
+    if (el.isContentEditable) return "text";
+    const ce = el.getAttribute?.("contenteditable");
+    if (ce !== null && ce !== undefined) {
+      const low = asciiLower(ce);
+      if (low === "" || low === "true" || low === "plaintext-only") return "text";
+    }
+    if (tag === "button" || (tag === "a" && el.hasAttribute?.("href"))) return "interactive";
+    return "other";
+  }
+
+  function collectRange(r, scope, out) {
+    if (!r) return;
+    for (const p of r.parts) collectPart(p, scope, out);
+  }
+
+  function collectPart(p, scope, out) {
+    switch (p.k) {
+      case 2: {
+        const nextScope = p.d.t === "dialog" ? p.el : scope;
+        for (const k of p.kids) collectPart(k, nextScope, out);
+        break;
+      }
+      case 3:
+        if (p.branch) collectRange(p.branch, scope, out);
+        break;
+      case 4:
+        for (const row of p.rows) collectRange(row, scope, out);
+        break;
+      case 5:
+        if (p.child) collectRange(p.child, scope, out);
+        break;
+      case 7: {
+        const nd = p.d;
+        out.push({
+          scope,
+          key: nd.key,
+          isChar: nd.ch,
+          ctrl: nd.ctrl,
+          alt: nd.alt,
+          shift: nd.shift,
+          meta: nd.meta,
+          run: p.run,
+        });
+        break;
+      }
+    }
+  }
+
+  return {
+    onMount(cx) {
+      doc = cx.doc ?? globalThis.document ?? null;
+      if (!doc || typeof doc.addEventListener !== "function") return;
+      listener = (ev) => {
+        if (!cx.top || cx.root.__noonView !== cx) return undefined;
+        const bindings = [];
+        collectRange(cx.top, null, bindings);
+        const openDialogs = cx.hooks?.dialog?.getStack?.() ?? doc._modalDialogs ?? [];
+        const active = classifyActive(doc.activeElement);
+        const matched = matchKeyBind(openDialogs, active, ev, bindings);
+        if (!matched) return undefined;
+        ev.preventDefault();
+        return matched.run(ev);
+      };
+      doc.addEventListener("keydown", listener);
+    },
+    onUnmount() {
+      if (doc && listener && typeof doc.removeEventListener === "function") {
+        doc.removeEventListener("keydown", listener);
+      }
+      listener = null;
+      doc = null;
+    },
+  };
 }

@@ -1,0 +1,74 @@
+theme T {
+  space {
+    xs: 4px
+    sm: 8px
+  }
+}
+
+view InlineChild {
+  Span("inline")
+}
+
+view BlockChild {
+  Box {
+    P("block")
+  }
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # Table, list, and phrasing content-model errors
+    Table {
+      Td("cell in table")
+      Tr {
+        Td("row in table")
+      }
+      "bare text in table"
+      InlineChild
+    }
+    Thead {
+      Tr {
+        Th("outside table")
+      }
+    }
+    Ul {
+      Tr {
+        Td("tr in ul")
+      }
+      "bare text in ul"
+      InlineChild
+    }
+    Box {
+      Li("li in box")
+    }
+    Pre {
+      P("p in pre")
+    }
+    H1 {
+      Table {
+        Tbody {
+          Tr {
+            Td("table in h1")
+          }
+        }
+      }
+      BlockChild
+    }
+
+    # Table container layout props and structural wrapper prop errors
+    Table(gap: Theme.space.sm, layout: Layout::Column) {
+      Thead(width: Size::Fill) {
+        Tr(gap: Theme.space.sm, pad: Theme.space.xs) {
+          Td("cell", layout: Layout::Row)
+        }
+      }
+      Tbody(align_self: Align::Center, grow: 1) {
+        Tr {
+          Td("ok")
+        }
+      }
+    }
+  }
+}

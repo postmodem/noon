@@ -9,6 +9,7 @@ assert wire_up alice == 0 -> ok
 assert wire_down alice == 2284 -> ok
 assert dom_ops alice == 0 -> ok
 assert renders alice == 6 -> ok
+assert ssr_parity alice -> ok
 stats alice: statements=9 requests=1 wire_up=256 wire_down=173 dom_ops=0 renders=0
 assert statements alice == 9 -> ok
 assert requests alice == 1 -> ok
@@ -41,7 +42,7 @@ dom alice:
             <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n22 n30 n2 n16 n14 n82 n81" value="INT. CAFE - DAY" />
             <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
-          <article class="n0 n76 n11 n2 n37 n86">
+          <article class="n0 n76 n11 n4 n37 n86">
             <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n22 n30 n2 n16 n14 n82 n81" value="Sunlight hits the counter." />
             <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
@@ -49,7 +50,6 @@ dom alice:
       </section>
     </div>
   </main>
-assert ssr_parity alice -> ok
 stats alice: statements=9 requests=1 wire_up=256 wire_down=173 dom_ops=0 renders=0
 stats alice: statements=10 requests=1 wire_up=297 wire_down=148 dom_ops=17 renders=1
 assert statements alice == 10 -> ok

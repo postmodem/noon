@@ -1,0 +1,287 @@
+enum Modal {
+  None
+  A
+  B
+}
+
+synced entity SortOpt {
+  seq: Int
+  code: String
+  label: String
+  disabled: Bool
+}
+
+policy SortOpt {
+  allow [Action::Read, Action::Insert, Action::Update, Action::Delete] for Public
+}
+
+synced entity Setting {
+  choice: String
+  modal_open: Bool
+}
+
+policy Setting {
+  allow [Action::Read, Action::Update] for Public
+}
+
+client resource Ui {
+  sort: String = "newest"
+  select_focus_count: Int = 0
+  locked: String = "stay"
+  locked_attempts: Int = 0
+  nested_open: Bool = false
+  keep_dialog_open: Bool = false
+  keep_open: Bool = true
+  close_count: Int = 0
+  edit_open: Bool = false
+  edit_text: String = ""
+  edit_clicks: Int = 0
+  edit_close_count: Int = 0
+  edit_input_focus: Int = 0
+  edit_btn_focus: Int = 0
+  notice_open: Bool = false
+  confirm_open: Bool = false
+  modal: Modal = Modal::None
+  earlier_open: Bool = false
+  later_open: Bool = false
+  focus_log: String = ""
+  stack_log: String = ""
+}
+
+query AllSortOpts() {
+  SortOpt.all().order { o => o.seq }
+}
+
+query AllSettings() {
+  Setting.all()
+}
+
+mutation SetChoice(setting: Setting, choice: String) {
+  setting.update!(choice: choice)
+}
+
+mutation SetModalOpen(setting: Setting, open: Bool) {
+  setting.update!(modal_open: open)
+}
+
+mutation AddOpt(id: Id<SortOpt>, seq: Int, code: String, label: String, disabled: Bool) {
+  spawn SortOpt(id: id, seq: seq, code: code, label: label, disabled: disabled)
+}
+
+mutation UpdateOptCode(opt: SortOpt, code: String) {
+  opt.update!(code: code)
+}
+
+mutation DeleteOpt(opt: SortOpt) {
+  opt.despawn!()
+}
+
+route "/" to Home {}
+
+view Home {
+  opts = AllSortOpts()
+  settings = AllSettings()
+
+  Main {
+    H1("Select and Dialog")
+
+    # Select #1: static + .each options bound to client resource Ui.sort inside Label
+    Label {
+      "Sort"
+      Select(
+        value: Ui.sort,
+        on_change: { v => Ui.sort <- v },
+        on_focus: { Ui.select_focus_count <- Ui.select_focus_count + 1 },
+      ) {
+        SelectOption("Newest", value: "newest")
+        SelectOption("Oldest", value: "oldest")
+        SelectOption("Archived", value: "archived", disabled: true)
+        opts.each { o =>
+          SelectOption(o.label, value: o.code, disabled: o.disabled)
+        }
+      }
+    }
+    P("sort=#{Ui.sort} select_focus=#{Ui.select_focus_count}")
+
+    # Select #2: bound to synced entity row Setting.choice (+ synced-row-backed Dialog #1)
+    settings.each { s =>
+      Box {
+        Select(
+          aria_label: "Synced choice",
+          value: s.choice,
+          on_change: { v => run SetChoice(setting: s, choice: v) },
+        ) {
+          SelectOption("Alpha", value: "alpha")
+          SelectOption("Beta", value: "beta")
+          SelectOption("Gamma", value: "gamma")
+        }
+        P("synced=#{s.choice}")
+      }
+    }
+
+    if Some(s) = settings.first() {
+      if s.modal_open {
+        Dialog(aria_label: "Synced dialog", on_close: { run SetModalOpen(setting: s, open: false) }) {
+          P("Synced modal open")
+          Button("Close synced", on_click: { run SetModalOpen(setting: s, open: false) })
+        }
+      }
+    }
+
+    # Select #3: controlled snap-back (on_change leaves Ui.locked unchanged)
+    Select(
+      aria_label: "Locked choice",
+      value: Ui.locked,
+      on_change: { v => Ui.locked_attempts <- Ui.locked_attempts + 1 },
+    ) {
+      SelectOption("Stay", value: "stay")
+      SelectOption("Try", value: "try")
+    }
+    P("locked=#{Ui.locked} attempts=#{Ui.locked_attempts}")
+
+    # Dialog openers and status readouts
+    Section {
+      Button("Open nested", on_click: { Ui.nested_open <- true })
+      Button("Open keep", on_click: { Ui.keep_dialog_open <- true })
+      Button("Open edit", on_click: { Ui.edit_open <- true })
+      Button(
+        "Open notice",
+        on_click: { Ui.notice_open <- true },
+        on_focus: { Ui.focus_log <- "#{Ui.focus_log}|notice_opener" },
+      )
+      Button(
+        "Open confirm",
+        on_click: { Ui.confirm_open <- true },
+        on_focus: { Ui.focus_log <- "#{Ui.focus_log}|confirm_opener" },
+      )
+      Button(
+        "Open modal A",
+        on_click: { Ui.modal <- Modal::A },
+        on_focus: { Ui.focus_log <- "#{Ui.focus_log}|modal_opener" },
+      )
+      Button("Open later", on_click: { Ui.later_open <- true })
+    }
+    P("keep_closes=#{Ui.close_count} edit_closes=#{Ui.edit_close_count} edit_clicks=#{Ui.edit_clicks}")
+    P("edit_focus=in:#{Ui.edit_input_focus},btn:#{Ui.edit_btn_focus}")
+    P("focus_log=#{Ui.focus_log}")
+    P("stack_log=#{Ui.stack_log}")
+
+    # Dialog #2: nested inside newly created container
+    if Ui.nested_open {
+      Box {
+        Dialog(aria_label: "Nested dialog", on_close: { Ui.nested_open <- false }) {
+          P("Nested content")
+          Button("Close nested", on_click: { Ui.nested_open <- false })
+        }
+      }
+    }
+
+    # Dialog #3: activation / cancelable vs non-cancelable Escape / keep_open
+    if Ui.keep_dialog_open {
+      Dialog(
+        aria_label: "Keep open dialog",
+        on_close: {
+          Ui.close_count <- Ui.close_count + 1
+          if !Ui.keep_open {
+            Ui.keep_dialog_open <- false
+          }
+        },
+      ) {
+        P("Keep open close_count=#{Ui.close_count}")
+        Button("Allow close", on_click: { Ui.keep_open <- false })
+      }
+    }
+
+    # Dialog #4: surgical updates inside an open Dialog
+    if Ui.edit_open {
+      Dialog(
+        aria_label: "Edit dialog",
+        on_close: {
+          Ui.edit_close_count <- Ui.edit_close_count + 1
+          Ui.edit_open <- false
+        },
+      ) {
+        Input(
+          aria_label: "Edit input",
+          value: Ui.edit_text,
+          on_input: { v => Ui.edit_text <- v },
+          on_focus: { Ui.edit_input_focus <- Ui.edit_input_focus + 1 },
+        )
+        Button(
+          "Edit inc",
+          on_click: { Ui.edit_clicks <- Ui.edit_clicks + 1 },
+          on_focus: { Ui.edit_btn_focus <- Ui.edit_btn_focus + 1 },
+        )
+        Button("Close edit", on_click: { Ui.edit_open <- false })
+        P("edit_text=#{Ui.edit_text} edit_clicks=#{Ui.edit_clicks}")
+      }
+    }
+
+    # Dialog #5a: empty-focusable Dialog (focuses <dialog> itself, restores opener on unmount)
+    if Ui.notice_open {
+      Dialog(aria_label: "Notice dialog", on_close: { Ui.notice_open <- false }) {
+        P("Notice")
+      }
+    }
+
+    # Dialog #5b: Dialog with Button (focuses first focusable descendant, restores opener)
+    if Ui.confirm_open {
+      Dialog(aria_label: "Confirm dialog", on_close: { Ui.confirm_open <- false }) {
+        Button(
+          "Confirm ok",
+          on_click: { Ui.confirm_open <- false },
+          on_focus: { Ui.focus_log <- "#{Ui.focus_log}|confirm_ok" },
+        )
+      }
+    }
+
+    # Dialog #6: direct Dialog-to-Dialog switch inside match
+    match Ui.modal {
+      Modal::A {
+        Dialog(aria_label: "Modal A", on_close: { Ui.modal <- Modal::None }) {
+          Button(
+            "Switch to B",
+            on_click: { Ui.modal <- Modal::B },
+            on_focus: { Ui.focus_log <- "#{Ui.focus_log}|modal_a_btn" },
+          )
+        }
+      }
+      Modal::B {
+        Dialog(aria_label: "Modal B", on_close: { Ui.modal <- Modal::None }) {
+          Button(
+            "Done B",
+            on_click: { Ui.modal <- Modal::None },
+            on_focus: { Ui.focus_log <- "#{Ui.focus_log}|modal_b_btn" },
+          )
+        }
+      }
+      Modal::None {
+      }
+    }
+
+    # Dialog #7: top-layer open order (DialogEarlier first in DOM, DialogLater second in DOM)
+    if Ui.earlier_open {
+      Dialog(
+        aria_label: "DialogEarlier",
+        on_close: {
+          Ui.earlier_open <- false
+          Ui.stack_log <- "#{Ui.stack_log}|closed_earlier"
+        },
+      ) {
+        P("Earlier in DOM")
+      }
+    }
+    if Ui.later_open {
+      Dialog(
+        aria_label: "DialogLater",
+        on_close: {
+          Ui.later_open <- false
+          Ui.stack_log <- "#{Ui.stack_log}|closed_later"
+        },
+      ) {
+        P("Later in DOM")
+        Button("Open earlier", on_click: { Ui.earlier_open <- true })
+      }
+    }
+  }
+}

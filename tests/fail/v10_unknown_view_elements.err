@@ -1,0 +1,53 @@
+error: unknown view element `Tabel`
+  --> tests/fail/v10_unknown_view_elements.noon:16:5
+   |
+16 |     Tabel {
+   |     ^^^^^ use a built-in semantic HTML5 or layout element
+
+error: unknown view element `Foo`
+  --> tests/fail/v10_unknown_view_elements.noon:19:5
+   |
+19 |     Foo {
+   |     ^^^ use a built-in semantic HTML5 or layout element
+
+error: unknown view element `Foo`
+  --> tests/fail/v10_unknown_view_elements.noon:22:5
+   |
+22 |     Foo(x: 1) {
+   |     ^^^ use a built-in semantic HTML5 or layout element
+
+error: unknown view element `THead`
+  --> tests/fail/v10_unknown_view_elements.noon:25:5
+   |
+25 |     THead {
+   |     ^^^^^ use `Thead` instead of `THead`
+
+error: unknown view element `TBody`
+  --> tests/fail/v10_unknown_view_elements.noon:30:5
+   |
+30 |     TBody {
+   |     ^^^^^ use `Tbody` instead of `TBody`
+
+error: view `DeclaredView` does not accept a `{ ... }` body
+  --> tests/fail/v10_unknown_view_elements.noon:35:5
+   |
+35 |     DeclaredView {
+   |     ^^^^^^^^^^^^
+
+error: `Thead` can only contain `Tr`
+  --> tests/fail/v10_unknown_view_elements.noon:42:9
+   |
+42 |         P("para in thead")
+   |         ^
+
+error: `Tr` can only contain `Th` or `Td`
+  --> tests/fail/v10_unknown_view_elements.noon:46:11
+   |
+46 |           P("para in tr")
+   |           ^
+
+error: layout props are not valid on `Td`
+  --> tests/fail/v10_unknown_view_elements.noon:47:22
+   |
+47 |           Td("cell", gap: Theme.space.xs)
+   |                      ^^^ table elements use table layout

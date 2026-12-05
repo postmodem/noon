@@ -432,6 +432,10 @@ impl<'t> Flow<'t> {
                 }
                 Label::default()
             }
+            StmtKind::OnKey { body, .. } => {
+                self.expr(body);
+                Label::default()
+            }
             StmtKind::Expr(e) => self.expr(e),
         }
     }

@@ -118,7 +118,13 @@ suites run via `cargo test` and `nix flake check`.
   Differentials, each from compiled Lean executables in `proofs/Diff/`: the SQL
   model against `node:sqlite` and the printed JavaScript fragment against Node
   (100,000 cases each from seed `0x9e3779b9`), `OrderKey` against Rust and
-  `runtime/core.mjs` (8,910,936 results), and the meaning differential above.
+  `runtime/core.mjs` (8,910,936 results), `safeurl-diff` 3-way comparing
+  `Noon.SafeUrl.safeUrl`, `src/safe_url.rs`, and `runtime/core.mjs::safeUrl`
+  (50,247 URLs / 100,494 checks from the edge/control table plus seed
+  `0x5afe0123`), `keybind-diff` 2-way comparing `Noon.KeyBind.dispatchKey` and
+  `runtime/client_view.mjs::matchKeyBind` (5,780 cases across dialog stacks,
+  active element kinds, modifiers, suppression flags, and seed `0x6b657942`),
+  and the meaning differential above.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both
@@ -199,14 +205,26 @@ suites run via `cargo test` and `nix flake check`.
   `Σ`, `ΑΣ.`, `ΑΣΑ`, U+16EA0) through compiled code in SSR, the client, and
   a mutation, and `.trim()` on a seeded row removing U+FEFF, U+3000, and U+2028
   and keeping U+0085, with SSR parity.
-- **`v07_sim_dom_events`:** `SimDOM`'s event walk: bubbling innermost first
-  with `currentTarget` and `eventPhase`, `focus` not bubbling and `focusin`
-  bubbling, `preventDefault` on `submit` and on a submit button's `click`,
-  a throwing listener not stopping the others, and `insertBefore` moving a
-  node as one operation.
-- **`v07_noon_run_leaves_no_orphan_server`** (Linux): Kills `noon run` with
-  `SIGKILL` and checks that its Node server exits and its temporary bundle
-  directory is removed.
+- **`v07_sim_dom_events` & `v10_sim_dom_events`:** `SimDOM`'s WHATWG event
+  walk: bubbling innermost first through `document` with `currentTarget`,
+  `eventPhase`, `cancelable`, `stopPropagation()`, and snapshotted paths on node
+  removal; inter-listener microtask checkpoints and the
+  `{ event, defaultPrevented, handlersSettled }` dispatch result; uppercase
+  `tagName`; `focus()` no-op when already focused, `focus` (non-bubbling) then
+  `focusin` (bubbling), and `activeElement` falling back to `body` when an
+  element disconnects, becomes disabled, becomes inert, or (`<a>`) loses `href`;
+  `preventDefault` on `submit` and on a submit button's `click` (ignored when
+  `cancelable` is false); a throwing listener not stopping the others; and
+  `insertBefore` moving a node as one operation.
+- **`v07_noon_run_leaves_no_orphan_server` & `v10_process_lifetime`:** Every
+  bundle-launching `noon` test child (`run`, `drive`, `seed`, `migrate`) runs
+  with `TMPDIR` set to a per-test directory and verifies that `TMPDIR` is empty
+  after the child exits (including the `NODE_CHECK_JS` old-Node failure branch).
+  On Linux/Unix, `v07_noon_run_leaves_no_orphan_server` sends `SIGTERM` and
+  `SIGKILL` directly to the `exec`'d `noon run` PID and checks that the server
+  exits and `TMPDIR` is empty, while `v10_process_lifetime` also verifies that
+  running a `noon build -o dir` bundle via `node dir/run.mjs` leaves `dir`
+  intact.
 - **`v07_drive_slash_comment`:** A drive script with a `// note` line 3
   fails with exactly
   ``noon: line 3: `//` is not a comment: use `#` for line comments``.
@@ -432,7 +450,22 @@ suites run via `cargo test` and `nix flake check`.
   `v09_view_namespace_isolation`, `v09_css_layer_and_layout`
   (`@layer reset, layout, base, inline, state, print;`, `hide: true`, inline
   layout boundary), `v09_doc_surface_parity` (`docs/language.md` parity with
-  compiler tables), and `tests/fail/v09_*`.
+  compiler tables: 24 hard keywords, 44 HTML view elements, 25 compile-time
+  built-ins, 27 style properties, and migration operators), and
+  `tests/fail/v09_*`.
+- **`v10_*` media, forms, dialogs, tables, and keyboard suites:**
+  `tests/fail/v10_*` (safe-URL literals, `Img`/`Link` props and `on_click:`/
+  `on_focus:` restrictions, `Select`/`SelectOption` and `Dialog` placement and
+  props, table/list/phrasing rules, unknown view elements and casing hints,
+  `style`-only additions, and `on_key` / `Key` / `KeyMod` diagnostics),
+  `tests/plan/v10_*` (`noon plan` `keys:` output by page and dialog scope),
+  `tests/drive/v10_*` (dynamic safe-URL omission/removal and SSR parity,
+  `Link` modifier clicks and drive outputs, `Img`/`Table`/`Ul`/`Ol`/`Pre`
+  leading-LF parity and style tuple ternaries, `Select` static/dynamic `.each`
+  sync and controlled snap-back, `Dialog` surgical mount/SSR adoption/top-layer
+  stacking/cancelable & non-cancelable Escape/focus handoff/inertness, and
+  `on_key` dispatch/scopes/suppression/default actions), and
+  `v10_select_and_dialog_errors` in `tests/suite.rs`.
 
 To regenerate expected golden files for review:
 
@@ -458,10 +491,12 @@ example over a generated database; `docs/building.md` describes the run.
 | `sql <SQL>` | Execute raw SQL against the in-memory SQLite DB |
 | `client <name> as <user_id \| public>` | Create a simulated browser client with per-client cookie jar and session |
 | `connect <name> <path>` | Fetch SSR HTML (following `302` redirects), parse its body into `SimDOM`, have the client adopt it (an adoption mismatch fails the step), print chain (`bad_request` for a `400`) |
-| `click <name> <selector>` | Dispatch `click` on first matching element (submits enclosing `Form` for enabled `submit` buttons) |
-| `input <name> <selector> "<text>"` | Set `.value` and dispatch `input` |
-| `focus <name> <selector>` | Dispatch `focus` at the element, then `focusin`, which bubbles |
-| `submit <name> <selector>` | Dispatch `submit` |
+| `click <name> <selector> [with <Mods>]` | Focus target if focusable, grant user activation, and dispatch `click` on first matching non-inert element (`<Mods>` is `Ctrl`, `Alt`, `Shift`, `Meta`, joined by `+`; trailing `with <Mods>` is recognized only outside `[...]` brackets and quoted strings). Submits enclosing `Form` for enabled `submit` buttons; prints `click <name> <selector> -> external <url>`, `-> new tab <url>`, or `-> browser default <url>` when an unprevented `<a>` click leaves the app (silent for normal internal `Link(to:)`, placeholder `<a>`, and `Button`) |
+| `input <name> <selector> "<text>"` | Focus target if not already focused, grant user activation, set `.value`, and dispatch bubbling `input` (fails on disabled or inert elements) |
+| `select <name> <selector> "<value>"` | Fail unless target is an enabled, non-inert `<select>` with an enabled `<option>` of exactly `<value>`; focus `<select>`, grant user activation, select the option, and dispatch bubbling `input` then `change` |
+| `focus <name> <selector>` | Call `focus()` on a focusable, non-inert element (no-op if already `activeElement`, else updates `activeElement` and dispatches `focus` then `focusin`; fails on non-focusable or inert elements) |
+| `submit <name> <selector>` | Dispatch `submit` on a non-inert form |
+| `key <name> [composing] <spec>` | Dispatch bubbling `keydown` on `activeElement` (`<spec>` is `[Ctrl+][Alt+][Shift+][Meta+]<Key>`, where `<Key>` is a `Key` unit variant name or single printable char such as `j`, `J`, `?`, `+`; `composing` sets `isComposing`; non-`Escape` keys grant user activation). If not prevented and unmodified, runs default action (`Enter` on `button`/`a[href]` or `Space` on `button` -> `click`; `Enter` in `input` inside `Form` -> `submit`; `Escape` with open dialog -> close request). Prints `key <name> [composing ]<spec> -> handled \| canceled dialog \| closed dialog \| default <click\|submit> \| unhandled` |
 | `mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]` | Queue the mutation on the client (sent with its current path, or `null` before any `connect`), drain the queue, and print the reply status (`held` when the reply is not delivered in the step) |
 | `action <name> <ActionName> [<json>]` | Queue the server action on the client the same way; `session_changed` resets the store and queues a snapshot load |
 | `refresh <name>` | Queue a snapshot load of the current route (following redirects), drain the queue, and print the status (`bad_request` for a `400`) |
@@ -476,17 +511,32 @@ example over a generated database; `docs/building.md` describes the run.
 | `assert <counter> <name> == <n>` / `assert <counter> <name> <= <n>` | Check a counter of the previous step; print `assert dom_ops alice == 0 -> ok`, or fail the script with `assert dom_ops alice == 0 failed: dom_ops=3` |
 | `quit` | End simulation |
 
-The input commands (`click`, `input`, `focus`, `submit`) dispatch through
-`SimDOM`'s event walk (`click`, `input`, `submit`, and `focusin` bubble to
-`body`; `focus` does not; see `docs/runtime.md`) and run the dispatch
-until every handler has finished or is suspended on a `call` reply; the
-client's queue is served whenever every handler is finished or suspended,
-and the step ends when the queue is empty and no handler can make progress.
-Under `hold`, a handler suspended on a held reply stays suspended into later
-steps and resumes at `release`, whose step counts its work. A held request
-and its statements count in the step that sends it; its response bytes count
-in the step that delivers it. `connect` loads a page outside the queue: it
-drops queued requests, and its own requests are not held.
+The input commands (`click`, `input`, `select`, `focus`, `submit`, `key`)
+dispatch through `SimDOM`'s WHATWG event walk (snapshotted path from target
+through `body` to `document`, inter-listener microtask checkpoints,
+`stopPropagation()`, `cancelable`/`preventDefault()`, and default actions; see
+`docs/runtime.md`). Commands targeting an element outside the topmost open
+`<dialog>` fail with `` element `<selector>` is inert behind an open dialog ``.
+No queued `ClientSession` request starts until propagation and the default
+action finish; `driver.mjs` then drains the client's FIFO queue in order
+(preserving `hold`/`release`) and settles handler continuations as replies
+arrive, ending the step when the queue is empty and no handler can make
+progress. Under `hold`, a handler suspended on a held reply stays suspended
+into later steps and resumes at `release`, whose step counts its work. A held
+request and its statements count in the step that sends it; its response bytes
+count in the step that delivers it. `connect` (like `navigate` and redirects)
+calls `unmount()` on the previous route and creates a fresh simulated document
+(clearing `activeElement`, listeners, open dialogs, and user activation);
+`connect` loads outside the queue, drops queued requests, and its own requests
+are not held.
+
+`SimDOM` deviations from real browsers (Spec 0009 §7.6): `SimDOM` focuses every
+clicked focusable element (some platforms do not focus buttons or links on
+click); `Tab` / `Shift+Tab` do not move focus (use `focus`); each `Escape`
+requests close on the topmost dialog only; `<select>` has no picker (`select`
+sets the value directly); there is no scrolling or layout; and queued requests
+start after propagation and default actions finish rather than on real network
+timing.
 
 Drive scripts take `#` comment lines only: a line whose first non-blank
 character is `#` is a comment. A line starting with `//` fails the script with

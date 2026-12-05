@@ -88,13 +88,13 @@ error: `label:` prop is not supported
 72 |   Input(value: "", label: "Email")
    |                    ^^^^^ use `aria_label:` for screen-reader labels or wrap in `Label { ... }`
 
-error: `disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `Box`
+error: `disabled:` is only valid on `Button`, `Input`, `TextArea`, `Select`, and `SelectOption`, not `Box`
   --> tests/fail/v09_views_styles_routes.noon:74:7
    |
 74 |   Box(disabled: true) {
    |       ^^^^^^^^
 
-error: `disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `P`
+error: `disabled:` is only valid on `Button`, `Input`, `TextArea`, `Select`, and `SelectOption`, not `P`
   --> tests/fail/v09_views_styles_routes.noon:75:12
    |
 75 |     P("x", disabled: true)

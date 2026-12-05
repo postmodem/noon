@@ -28,6 +28,8 @@ struct Ssr<'e, 'a> {
     pending: Vec<Piece>,
     ind: usize,
     next_tmp: usize,
+    uses_safe_url: bool,
+    select_ctx: Option<(String, String)>,
 }
 
 pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
@@ -36,6 +38,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     js.in_view_or_compute = true;
     js.ssr = true;
 
+    let mut uses_safe_url = false;
     let mut out = String::new();
     let views = js.nir.views.clone();
     for v in &views {
@@ -49,6 +52,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
         let mut s = Ssr::new(js, 2);
         s.nodes(&v.nodes);
         s.flush();
+        uses_safe_url |= s.uses_safe_url;
         out.push_str(&s.out);
         out.push_str("  return __out;\n}\n\n");
     }
@@ -84,6 +88,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
             let mut s = Ssr::new(js, 6);
             s.nodes(&t.nodes);
             s.flush();
+            uses_safe_url |= s.uses_safe_url;
             out.push_str(&s.out);
         } else {
             out.push_str("      __out += \"<p>Not Found</p>\";\n");
@@ -113,7 +118,11 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
 
     js.ssr = prev_ssr;
     js.in_view_or_compute = prev_vc;
-    out
+    if uses_safe_url {
+        format!("import {{ safeUrl as __safeUrl }} from \"./core.mjs\";\n\n{out}")
+    } else {
+        out
+    }
 }
 
 /// Whether values of `ty` print as text without escaping.
@@ -142,6 +151,8 @@ impl<'e, 'a> Ssr<'e, 'a> {
             pending: Vec::new(),
             ind,
             next_tmp: 0,
+            uses_safe_url: false,
+            select_ctx: None,
         }
     }
 
@@ -312,6 +323,7 @@ impl<'e, 'a> Ssr<'e, 'a> {
                     string: true,
                 });
             }
+            TNode::KeyBind(_) => {}
         }
     }
 
@@ -502,35 +514,21 @@ impl<'e, 'a> Ssr<'e, 'a> {
     fn element(&mut self, el: &TElement) {
         self.markup(&format!("<{}", el.tag));
         self.class(&el.class);
+        if el.tag == "dialog" {
+            self.markup(" open");
+        }
         let is_password_input = el.tag == "input"
             && el
                 .attrs
                 .iter()
                 .any(|a| matches!(a, TAttr::Static("type", v) if v == "password"));
-        for a in &el.attrs {
-            match a {
-                TAttr::Static(name, v) => {
-                    if is_password_input && *name == "value" {
-                        continue;
-                    }
-                    self.markup(&format!(" {name}=\"{}\"", escape_html(v)));
-                }
-                TAttr::Dynamic { name, value, .. } => {
-                    if is_password_input && *name == "value" {
-                        continue;
-                    }
-                    self.markup(&format!(" {name}=\""));
-                    self.text(value);
-                    self.markup("\"");
-                }
-                TAttr::Disabled { cond, .. } => match self.literal(cond) {
-                    Some(Value::Bool(true)) => self.markup(" disabled"),
-                    Some(Value::Bool(false)) => {}
-                    _ => {
-                        let c = self.value(cond);
-                        self.line(&format!("if ({c}) __out += \" disabled\";"));
-                    }
-                },
+        if el.tag == "option"
+            && let Some((sel_val, sel_matched)) = self.select_ctx.clone()
+        {
+            self.option_attrs(&el.attrs, &sel_val, &sel_matched);
+        } else {
+            for a in &el.attrs {
+                self.attr(a, is_password_input);
             }
         }
         self.markup(">");
@@ -555,8 +553,149 @@ impl<'e, 'a> Ssr<'e, 'a> {
                 self.markup("</textarea>");
             }
             TContent::Children(nodes) => {
-                self.nodes(nodes);
+                if el.tag == "pre" {
+                    self.markup("\n");
+                }
+                if let Some((_, value_fn)) = &el.select_value {
+                    let v = self.value(value_fn);
+                    let sel_val = self.tmp();
+                    let sel_matched = self.tmp();
+                    self.line("{");
+                    self.ind += 2;
+                    self.line(&format!("const {sel_val} = {v};"));
+                    self.line(&format!("let {sel_matched} = false;"));
+                    let prev = self.select_ctx.replace((sel_val, sel_matched));
+                    self.nodes(nodes);
+                    self.flush();
+                    self.select_ctx = prev;
+                    self.ind -= 2;
+                    self.line("}");
+                } else {
+                    self.nodes(nodes);
+                }
                 self.markup(&format!("</{}>", el.tag));
+            }
+        }
+    }
+
+    fn option_attrs(&mut self, attrs: &[TAttr], sel_val: &str, sel_matched: &str) {
+        let mut static_val: Option<String> = None;
+        let mut dyn_val: Option<&Function> = None;
+        for a in attrs {
+            match a {
+                TAttr::Static("value", v) => static_val = Some(v.clone()),
+                TAttr::Dynamic {
+                    name: "value",
+                    value,
+                    ..
+                } => {
+                    if let Some(s) = folded_str(&ssr_specialize(self.js.tir, self.js.nir, value)) {
+                        static_val = Some(s.to_string());
+                    } else {
+                        dyn_val = Some(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = dyn_val {
+            let v = self.value(f);
+            let opt_val = self.tmp();
+            self.line("{");
+            self.ind += 2;
+            self.line(&format!("const {opt_val} = {v};"));
+            self.markup(" value=\"");
+            self.pending.push(Piece::Js {
+                code: format!("escapeHtml({opt_val})"),
+                string: true,
+            });
+            self.markup("\"");
+            for a in attrs {
+                if !matches!(
+                    a,
+                    TAttr::Static("value", _) | TAttr::Dynamic { name: "value", .. }
+                ) {
+                    self.attr(a, false);
+                }
+            }
+            self.line(&format!(
+                "if (!{sel_matched} && {opt_val} === {sel_val}) {{ __out += \" selected\"; {sel_matched} = true; }}"
+            ));
+            self.ind -= 2;
+            self.line("}");
+        } else {
+            for a in attrs {
+                self.attr(a, false);
+            }
+            if let Some(s) = static_val {
+                self.line(&format!(
+                    "if (!{sel_matched} && {} === {sel_val}) {{ __out += \" selected\"; {sel_matched} = true; }}",
+                    json_string(&s)
+                ));
+            }
+        }
+    }
+
+    fn attr(&mut self, a: &TAttr, is_password_input: bool) {
+        match a {
+            TAttr::Static(name, v) => {
+                if is_password_input && *name == "value" {
+                    return;
+                }
+                self.markup(&format!(" {name}=\"{}\"", escape_html(v)));
+            }
+            TAttr::Dynamic { name, value, .. } => {
+                if is_password_input && *name == "value" {
+                    return;
+                }
+                self.markup(&format!(" {name}=\""));
+                self.text(value);
+                self.markup("\"");
+            }
+            TAttr::Disabled { cond, .. } => match self.literal(cond) {
+                Some(Value::Bool(true)) => self.markup(" disabled"),
+                Some(Value::Bool(false)) => {}
+                _ => {
+                    let c = self.value(cond);
+                    self.line(&format!("if ({c}) __out += \" disabled\";"));
+                }
+            },
+            TAttr::SafeImgSrc { value, .. } => {
+                if let Some(s) = folded_str(&ssr_specialize(self.js.tir, self.js.nir, value)) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Image) {
+                        self.markup(&format!(" src=\"{}\"", escape_html(s)));
+                    }
+                } else {
+                    self.uses_safe_url = true;
+                    let v = self.value(value);
+                    let tmp = self.tmp();
+                    self.line(&format!(
+                        "{{ const {tmp} = {v}; if (__safeUrl({tmp}, \"image\")) __out += ` src=\"${{escapeHtml({tmp})}}\"`; }}"
+                    ));
+                }
+            }
+            TAttr::SafeLinkHref { value, new_tab, .. } => {
+                if let Some(s) = folded_str(&ssr_specialize(self.js.tir, self.js.nir, value)) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Link) {
+                        self.markup(&format!(" href=\"{}\"", escape_html(s)));
+                        if *new_tab {
+                            self.markup(" target=\"_blank\"");
+                        }
+                        self.markup(" rel=\"noopener noreferrer\"");
+                    }
+                } else {
+                    self.uses_safe_url = true;
+                    let v = self.value(value);
+                    let tmp = self.tmp();
+                    let suffix = if *new_tab {
+                        " target=\"_blank\" rel=\"noopener noreferrer\""
+                    } else {
+                        " rel=\"noopener noreferrer\""
+                    };
+                    self.line(&format!(
+                        "{{ const {tmp} = {v}; if (__safeUrl({tmp}, \"link\")) __out += ` href=\"${{escapeHtml({tmp})}}\"{suffix}`; }}"
+                    ));
+                }
             }
         }
     }
@@ -688,5 +827,213 @@ impl<'e, 'a> Ssr<'e, 'a> {
             format!("const {name} = {{ {} }};\n", entries.join(", ")),
         );
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::js::EmitSide;
+    use crate::source::FileId;
+
+    #[test]
+    fn ssr_emits_void_img_order_and_pre_leading_lf() {
+        const SRC: &str = r##"client resource Ui {
+  src: String = "/a.png"
+  code: String = "\nhello"
+}
+
+route "/" to Home {}
+
+view Home {
+  P(Ui.src)
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let rir = crate::rir::build(&tir);
+        let mut nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+
+        let dyn_src = match &nir.views[0].nodes[0] {
+            TNode::Element(p) => match &p.content {
+                TContent::Children(kids) => match &kids[0] {
+                    TNode::Text { value, .. } => value.clone(),
+                    _ => panic!("expected text node"),
+                },
+                _ => panic!("expected children"),
+            },
+            _ => panic!("expected P element"),
+        };
+
+        nir.views[0].nodes = vec![
+            TNode::Element(Box::new(TElement {
+                tag: "img",
+                class: TClass::Static("c0".into()),
+                attrs: vec![
+                    TAttr::SafeImgSrc {
+                        slot: 0,
+                        value: dyn_src,
+                    },
+                    TAttr::Static("alt", String::new()),
+                    TAttr::Static("loading", "eager".into()),
+                ],
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: None,
+                dialog_close: None,
+                content: TContent::Void,
+            })),
+            TNode::Element(Box::new(TElement {
+                tag: "pre",
+                class: TClass::None,
+                attrs: Vec::new(),
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: None,
+                dialog_close: None,
+                content: TContent::Children(vec![TNode::Static("\nhello".into())]),
+            })),
+        ];
+
+        let mut js = JsEmitter::new(&tir, &rir, &nir, EmitSide::Server);
+        let out = emit_ssr_views(&mut js);
+        assert!(out.contains(r#"import { safeUrl as __safeUrl } from "./core.mjs";"#));
+        assert!(out.contains(r#"__out += "<img class=\"c0\"";"#));
+        assert!(
+            out.contains(r#"if (__safeUrl(__s1, "image")) __out += ` src="${escapeHtml(__s1)}"`;"#)
+        );
+        assert!(out.contains(r#"__out += " alt=\"\" loading=\"eager\"><pre>\n\nhello</pre>";"#));
+        assert!(!out.contains("</img>"));
+    }
+
+    #[test]
+    fn ssr_emits_select_option_and_dialog_markup() {
+        const SRC: &str = r##"client resource Ui {
+  choice: String = "b"
+  opt_val: String = "b"
+}
+
+route "/" to Home {}
+
+view Home {
+  P(Ui.choice)
+  P(Ui.opt_val)
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let rir = crate::rir::build(&tir);
+        let mut nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+
+        let choice_fn = match &nir.views[0].nodes[0] {
+            TNode::Element(p) => match &p.content {
+                TContent::Children(kids) => match &kids[0] {
+                    TNode::Text { value, .. } => value.clone(),
+                    _ => panic!("expected text"),
+                },
+                _ => panic!("expected children"),
+            },
+            _ => panic!("expected P"),
+        };
+        let opt_val_fn = match &nir.views[0].nodes[1] {
+            TNode::Element(p) => match &p.content {
+                TContent::Children(kids) => match &kids[0] {
+                    TNode::Text { value, .. } => value.clone(),
+                    _ => panic!("expected text"),
+                },
+                _ => panic!("expected children"),
+            },
+            _ => panic!("expected P"),
+        };
+        let true_fn = Function {
+            name: "t".into(),
+            origin: FnOrigin::Fragment,
+            params: Vec::new(),
+            locals: Vec::new(),
+            ret: Type::Bool,
+            body: vec![Stmt::Return(Some(Expr::lit(Type::Bool, Value::Bool(true))))],
+        };
+
+        nir.views[0].nodes = vec![
+            TNode::Element(Box::new(TElement {
+                tag: "select",
+                class: TClass::None,
+                attrs: vec![TAttr::Static("aria-label", "Pick".into())],
+                events: vec!["change"],
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: Some((0, choice_fn)),
+                dialog_close: None,
+                content: TContent::Children(vec![
+                    TNode::Element(Box::new(TElement {
+                        tag: "option",
+                        class: TClass::None,
+                        attrs: vec![
+                            TAttr::Static("value", "a".into()),
+                            TAttr::Disabled {
+                                slot: 0,
+                                cond: true_fn.clone(),
+                            },
+                        ],
+                        events: Vec::new(),
+                        handlers: Vec::new(),
+                        link_kind: None,
+                        select_value: None,
+                        dialog_close: None,
+                        content: TContent::Children(vec![TNode::Static("A".into())]),
+                    })),
+                    TNode::Element(Box::new(TElement {
+                        tag: "option",
+                        class: TClass::None,
+                        attrs: vec![
+                            TAttr::Dynamic {
+                                slot: 1,
+                                name: "value",
+                                value: opt_val_fn,
+                            },
+                            TAttr::Disabled {
+                                slot: 0,
+                                cond: true_fn,
+                            },
+                        ],
+                        events: Vec::new(),
+                        handlers: Vec::new(),
+                        link_kind: None,
+                        select_value: None,
+                        dialog_close: None,
+                        content: TContent::Children(vec![TNode::Static("B".into())]),
+                    })),
+                ]),
+            })),
+            TNode::Element(Box::new(TElement {
+                tag: "dialog",
+                class: TClass::Static("c0".into()),
+                attrs: vec![TAttr::Static("aria-label", "Details".into())],
+                events: Vec::new(),
+                handlers: Vec::new(),
+                link_kind: None,
+                select_value: None,
+                dialog_close: None,
+                content: TContent::Children(vec![TNode::Static("Hi".into())]),
+            })),
+        ];
+
+        let mut js = JsEmitter::new(&tir, &rir, &nir, EmitSide::Server);
+        let out = emit_ssr_views(&mut js);
+        assert!(out.contains(r#"<select aria-label=\"Pick\">"#));
+        assert!(!out.contains(r#"<select value="#));
+        assert!(out.contains(r#"<option value=\"a\" disabled"#));
+        assert!(
+            out.contains(r#"if (!__s2 && "a" === __s1) { __out += " selected"; __s2 = true; }"#)
+        );
+        assert!(out.contains(r#"__out += " value=\"" + escapeHtml(__s3) + "\" disabled";"#));
+        assert!(
+            out.contains(r#"if (!__s2 && __s3 === __s1) { __out += " selected"; __s2 = true; }"#)
+        );
+        assert!(out.contains(r#"<dialog class=\"c0\" open aria-label=\"Details\">Hi</dialog>"#));
     }
 }

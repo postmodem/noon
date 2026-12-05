@@ -1,0 +1,57 @@
+theme T {
+  color {
+    accent: Color.hex("#112233")
+    border: Color.hex("#445566")
+  }
+  space {
+    xs: 4px
+    sm: 8px
+    md: 16px
+  }
+}
+
+client resource Ui {
+  clicks: Int = 0
+}
+
+style BadStyles(a: Bool, b: Bool) {
+  aspect_ratio: (width: 0, height: 1)
+  object_fit: ObjectFit::Bogus
+  overflow: Overflow::Bogus
+  white_space: WhiteSpace::Bogus
+  border: (width: a ? (b ? 3px : 2px) : 1px, line: Line::Solid, color: bogus)
+}
+
+style BadAspectFloat {
+  aspect_ratio: (width: 4.0, height: 3)
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    # Img errors
+    Img(alt: "missing src")
+    Img(src: "/a.png")
+    Img(src: "/a.png", alt: "void body") {
+      P("nope")
+    }
+    Img(src: "javascript:alert(1)", alt: "js")
+    Img(src: "photo.png", alt: "rel")
+    Img(src: "mailto:a@b.example", alt: "mailto")
+    Img(src: "/a.png", alt: "bad loading", loading: ImgLoading::Nope)
+    Img(src: "/a.png", alt: "click", on_click: { Ui.clicks <- Ui.clicks + 1 })
+    Img(src: "/a.png", alt: "focus", on_focus: { Ui.clicks <- Ui.clicks + 1 })
+    Image(src: "/a.png", alt: "a")
+
+    # New style properties rejected inline on elements
+    Img(
+      src: "/a.png",
+      alt: "inline style props",
+      object_fit: ObjectFit::Cover,
+      aspect_ratio: (width: 16, height: 9),
+      overflow: Overflow::Hidden,
+      white_space: WhiteSpace::NoWrap,
+    )
+  }
+}

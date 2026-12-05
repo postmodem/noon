@@ -1,0 +1,119 @@
+error: `Td` must be directly inside `Tr`
+  --> tests/fail/v10_tables_lists_text.noon:24:7
+   |
+24 |       Td("cell in table")
+   |       ^^
+
+error: `Tr` must be directly inside `Thead` or `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:25:7
+   |
+25 |       Tr {
+   |       ^^ wrap rows in `Tbody { ... }`
+
+error: `Table` can only contain `Thead` or `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:28:7
+   |
+28 |       "bare text in table"
+   |       ^^^^^^^^^^^^^^^^^^^^
+
+error: `Table` can only contain `Thead` or `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:29:7
+   |
+29 |       InlineChild
+   |       ^^^^^^^^^^^
+
+error: `Thead` must be directly inside `Table`
+  --> tests/fail/v10_tables_lists_text.noon:31:5
+   |
+31 |     Thead {
+   |     ^^^^^ wrap in `Table { ... }`
+
+error: `Tr` must be directly inside `Thead` or `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:37:7
+   |
+37 |       Tr {
+   |       ^^ wrap rows in `Tbody { ... }`
+
+error: `Ul` can only contain `Li`
+  --> tests/fail/v10_tables_lists_text.noon:40:7
+   |
+40 |       "bare text in ul"
+   |       ^^^^^^^^^^^^^^^^^ wrap the content in `Li`
+
+error: `Ul` can only contain `Li`
+  --> tests/fail/v10_tables_lists_text.noon:41:7
+   |
+41 |       InlineChild
+   |       ^^^^^^^^^^^ wrap the content in `Li`
+
+error: `Li` must be directly inside `Ul` or `Ol`
+  --> tests/fail/v10_tables_lists_text.noon:44:7
+   |
+44 |       Li("li in box")
+   |       ^^
+
+error: block element `P` cannot appear inside `Pre`
+  --> tests/fail/v10_tables_lists_text.noon:47:7
+   |
+47 |       P("p in pre")
+   |       ^ use a container such as `Column`, `Row`, or `Section` instead
+
+error: block element `Table` cannot appear inside `H1`
+  --> tests/fail/v10_tables_lists_text.noon:50:7
+   |
+50 |       Table {
+   |       ^^^^^ use a container such as `Column`, `Row`, or `Section` instead
+
+error: layout props are not valid on `Table`
+  --> tests/fail/v10_tables_lists_text.noon:61:11
+   |
+61 |     Table(gap: Theme.space.sm, layout: Layout::Column) {
+   |           ^^^ table elements use table layout
+
+error: layout props are not valid on `Table`
+  --> tests/fail/v10_tables_lists_text.noon:61:32
+   |
+61 |     Table(gap: Theme.space.sm, layout: Layout::Column) {
+   |                                ^^^^^^ table elements use table layout
+
+error: `width` is not valid on `Thead`
+  --> tests/fail/v10_tables_lists_text.noon:62:13
+   |
+62 |       Thead(width: Size::Fill) {
+   |             ^^^^^ apply `pad` or sizing to `Table`, `Th`, or `Td`, or use `style:`
+
+error: layout props are not valid on `Tr`
+  --> tests/fail/v10_tables_lists_text.noon:63:12
+   |
+63 |         Tr(gap: Theme.space.sm, pad: Theme.space.xs) {
+   |            ^^^ table elements use table layout
+
+error: `pad` is not valid on `Tr`
+  --> tests/fail/v10_tables_lists_text.noon:63:33
+   |
+63 |         Tr(gap: Theme.space.sm, pad: Theme.space.xs) {
+   |                                 ^^^ apply `pad` or sizing to `Table`, `Th`, or `Td`, or use `style:`
+
+error: layout props are not valid on `Td`
+  --> tests/fail/v10_tables_lists_text.noon:64:22
+   |
+64 |           Td("cell", layout: Layout::Row)
+   |                      ^^^^^^ table elements use table layout
+
+error: `align_self` is not valid on `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:67:13
+   |
+67 |       Tbody(align_self: Align::Center, grow: 1) {
+   |             ^^^^^^^^^^ apply `pad` or sizing to `Table`, `Th`, or `Td`, or use `style:`
+
+error: `grow` is not valid on `Tbody`
+  --> tests/fail/v10_tables_lists_text.noon:67:40
+   |
+67 |       Tbody(align_self: Align::Center, grow: 1) {
+   |                                        ^^^^ apply `pad` or sizing to `Table`, `Th`, or `Td`, or use `style:`
+
+error: child view `BlockChild` renders a block element inside `H1`
+  --> tests/fail/v10_tables_lists_text.noon:57:7
+   |
+57 |       BlockChild
+   |       ^^^^^^^^^^ move the child view into a container such as `Column`, `Row`, or `Section`
