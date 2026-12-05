@@ -8,6 +8,7 @@ client bob as $demo.bob
 client anon as public
 
 connect alice /scripts/$demo.script
+focus alice textarea[aria-label="Block $demo.b2"]
 
 # While the first keystroke's reply is held, later keystrokes queue behind
 # it; the store keeps its confirmed state and the textarea what was typed.
@@ -24,4 +25,5 @@ release alice
 assert requests alice == 2
 assert dom_ops alice == 0
 dom alice
-assert ssr_parity alice
+connect bob /scripts/$demo.script
+assert ssr_parity bob

@@ -29,7 +29,7 @@ dom alice:
             <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n22 n30 n2 n16 n14 n82 n81" value="INT. CAFE - DAY" />
             <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
-          <article class="n0 n76 n11 n2 n37 n86">
+          <article class="n0 n76 n11 n4 n37 n86">
             <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n22 n30 n2 n16 n14 n82 n81" value="Sun" />
             <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
@@ -37,4 +37,5 @@ dom alice:
       </section>
     </div>
   </main>
-assert ssr_parity alice -> ok
+connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
+assert ssr_parity bob -> ok

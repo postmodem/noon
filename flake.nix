@@ -41,6 +41,7 @@
         fileset = lib.fileset.unions [
           ./proofs
           ./src/order_key.rs
+          ./src/safe_url.rs
           ./runtime/core.mjs
           ./examples/screenplay.lean
           ./tests/lean
@@ -337,6 +338,11 @@
                 rustc --edition 2024 -O -o $TMPDIR/orderkey-harness Diff/orderkey/harness.rs
                 bash Diff/orderkey/run.sh .lake/build/bin/orderkey-diff $TMPDIR/orderkey-harness \
                   ../runtime/core.mjs $TMPDIR/orderkey
+
+                lake build safeurl-diff
+                rustc --edition 2024 -O -o $TMPDIR/safeurl-harness Diff/safeurl/harness.rs
+                bash Diff/safeurl/run.sh .lake/build/bin/safeurl-diff $TMPDIR/safeurl-harness \
+                  ../runtime/core.mjs $TMPDIR/safeurl
 
                 lake build sql-diff js-diff
                 bash Diff/sql/run.sh .lake/build/bin/sql-diff $TMPDIR/sql

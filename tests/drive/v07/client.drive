@@ -22,6 +22,7 @@ assert dom_ops alice == 3
 tags alice Selected
 
 # A keystroke's reply leaves the textarea that already shows the text alone.
+focus alice textarea[aria-label="Block $demo.b2"]
 input alice textarea[aria-label="Block $demo.b2"] "Sunlight hits the counter."
 assert renders alice == 0
 assert dom_ops alice == 0

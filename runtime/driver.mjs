@@ -6,7 +6,7 @@ import { strTrim } from "./core.mjs";
 import { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } from "./server_host.mjs";
 import { migrateUp, prepareRuntimeDb } from "./migrator.mjs";
 import {
-  createSimDocument,
+  SimDocument,
   loadSsrBody,
   parseFullSsrBody,
   querySelector,
@@ -113,9 +113,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   }
 
   // Serves the client's queue between handler runs until the queue is empty
-  // and no handler can make progress, or the request in flight has a held
+  // and all dispatched handlers settle, or the request in flight has a held
   // reply.
   async function drain(client) {
+    let held = false;
     for (;;) {
       await settle();
       if (client.serving) {
@@ -124,15 +125,25 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
           serving.then(() => "done"),
           client.heldSignal.promise.then(() => "held"),
         ]);
-        if (r === "held") break;
+        if (r === "held") {
+          held = true;
+          break;
+        }
         if (client.serving === serving) client.serving = null;
         continue;
       }
-      if (client.session.queue.length === 0) break;
+      if (client.session.queue.length === 0) {
+        if (client.pendingDispatches.size > 0 && !client.holding) {
+          await Promise.all([...client.pendingDispatches]);
+          if (client.serving || client.session.queue.length > 0) continue;
+        }
+        break;
+      }
       const serving = client.session.serveNext();
       serving.catch(() => {});
       client.serving = serving;
     }
+    if (!held) await settle();
     if (client.handlerErrors.length > 0) throw client.handlerErrors.shift();
   }
 
@@ -147,10 +158,18 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     return reply;
   }
 
-  // Starts a drive input's event dispatch; handlers that stay suspended on a
-  // held reply resume in a later step.
-  function startDispatch(client, dispatch) {
-    dispatch.catch((err) => client.handlerErrors.push(err));
+  // Tracks a dispatch result's `handlersSettled` promise so rejections surface
+  // deterministically in `client.handlerErrors` and `drain(client)` waits for
+  // settled handlers once queued replies complete.
+  function trackDispatch(client, res) {
+    if (!res || !res.handlersSettled) return;
+    const p = res.handlersSettled.catch((err) => {
+      client.handlerErrors.push(err);
+    });
+    client.pendingDispatches.add(p);
+    p.finally(() => {
+      client.pendingDispatches.delete(p);
+    });
   }
 
   function stepCounters(client) {
@@ -385,7 +404,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const [, name, who] = m;
       const cookies = new Map();
       seedClientSessionCookie(name, who, cookies);
-      const doc = createSimDocument();
+      const doc = new SimDocument();
       const rng = createSeededRng(BigInt(clients.size + 100));
       const client = {
         name,
@@ -407,11 +426,12 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
         heldSignal: deferred(),
         // The queue item being served, as a promise
         serving: null,
+        pendingDispatches: new Set(),
         handlerErrors: [],
         session: null,
-        // Loads `path` as a new page, following redirects: SSR, a fresh store,
-        // and the route mounted on it. Requests of a page load the user starts
-        // (`connect`) are not held.
+        // Loads `path` as a new page, following redirects: SSR, a fresh
+        // document and store, and the route mounted on it. Requests of a page
+        // load the user starts (`connect`) are not held.
         async connectPath(path, { holdable = true } = {}) {
           let curPath = path;
           const redirects = [];
@@ -441,8 +461,10 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
             ? JSON.parse(initMatch[1])
             : { status: ssrRes.status === 400 ? "bad_request" : "not_found", slices: {}, viewer: null };
           client.lastStatus = init.status;
+          client.mounted?.unmount();
+          client.mounted = null;
+          client.doc = new SimDocument();
           if (initMatch) loadSsrBody(client.doc, ssrRes.body);
-          else client.doc.body.childNodes = [];
           client.store = clientMod.createStore();
           client.session.store = client.store;
           client.session.path = client.path;
@@ -520,20 +542,110 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const m = /^(\S+)\s+(\S+)$/.exec(expanded);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`connect <name> <path>\``);
       const client = getClient(m[1]);
+      client.pendingDispatches.clear();
       client.session.reset(client.store, m[2]);
       const { status, redirects } = await client.connectPath(m[2], { holdable: false });
       const chain = redirects.map((r) => `redirect ${r}`).concat([status]);
       process.stdout.write(`connect ${m[1]} ${m[2]} -> ${chain.join(" -> ")}\n`);
-    } else if (cmd === "click" || cmd === "focus" || cmd === "submit") {
+    } else if (cmd === "click") {
       const expanded = expandBindings(rest, false, lineNo);
       const sp = expanded.search(/\s/);
+      if (sp < 0) {
+        throw new DriveError(`line ${lineNo + 1}: expected \`click <name> <selector> [with <Mods>]\``);
+      }
+      const cname = expanded.slice(0, sp);
+      const { sel, mods, hasMod } = parseClickSelectorAndMods(
+        strTrim(expanded.slice(sp + 1)),
+        lineNo
+      );
+      if (!sel) {
+        throw new DriveError(`line ${lineNo + 1}: expected \`click <name> <selector> [with <Mods>]\``);
+      }
+      const client = getClient(cname);
+      const el = querySelector(client.doc.body, sel);
+      if (!el) throw new Error(`line ${lineNo + 1}: click ${cname}: no element matches \`${sel}\``);
+      if (client.doc._isInert(el)) {
+        throw new DriveError(
+          `line ${lineNo + 1}: element \`${sel}\` is inert behind an open dialog`
+        );
+      }
+      client.store.resetStepStats();
+      client.doc._userActivated = true;
+      if (el.isFocusable()) {
+        const focusRes = await el.focus();
+        trackDispatch(client, focusRes);
+      }
+      const clickRes = await el.dispatchEvent("click", {
+        button: 0,
+        ctrlKey: mods.ctrlKey,
+        altKey: mods.altKey,
+        shiftKey: mods.shiftKey,
+        metaKey: mods.metaKey,
+      });
+      trackDispatch(client, clickRes);
+      let linkOutput = null;
+      if (!clickRes.defaultPrevented) {
+        let anchor = el;
+        while (anchor && anchor.nodeType === 1) {
+          if (anchor._tag === "a") break;
+          if (anchor._tag === "body") {
+            anchor = null;
+            break;
+          }
+          anchor = anchor.parentNode;
+        }
+        if (anchor && anchor.nodeType === 1 && anchor._tag === "a" && anchor.hasAttribute("href")) {
+          const href = anchor.getAttribute("href");
+          const kind = globalThis[Symbol.for("noon.linkKind")]?.get(anchor);
+          if (kind === "external") {
+            linkOutput = `click ${cname} ${sel} -> external ${href}\n`;
+          } else if (kind === "internal_new_tab") {
+            linkOutput = `click ${cname} ${sel} -> new tab ${href}\n`;
+          } else if (kind === "internal" && hasMod) {
+            linkOutput = `click ${cname} ${sel} -> browser default ${href}\n`;
+          }
+        }
+      }
+      await drain(client);
+      if (linkOutput) process.stdout.write(linkOutput);
+    } else if (cmd === "focus") {
+      const expanded = expandBindings(rest, false, lineNo);
+      const sp = expanded.search(/\s/);
+      if (sp < 0) throw new DriveError(`line ${lineNo + 1}: expected \`focus <name> <selector>\``);
       const cname = expanded.slice(0, sp);
       const sel = strTrim(expanded.slice(sp + 1));
       const client = getClient(cname);
       const el = querySelector(client.doc.body, sel);
-      if (!el) throw new Error(`line ${lineNo + 1}: ${cmd} ${cname}: no element matches \`${sel}\``);
+      if (!el) throw new Error(`line ${lineNo + 1}: focus ${cname}: no element matches \`${sel}\``);
+      if (client.doc._isInert(el)) {
+        throw new DriveError(
+          `line ${lineNo + 1}: element \`${sel}\` is inert behind an open dialog`
+        );
+      }
+      if (!el.isFocusable()) {
+        throw new DriveError(`line ${lineNo + 1}: element \`${sel}\` is not focusable`);
+      }
       client.store.resetStepStats();
-      startDispatch(client, cmd === "focus" ? el.focusAsUser() : el.dispatchEvent(cmd));
+      const focusRes = await el.focus();
+      trackDispatch(client, focusRes);
+      await drain(client);
+    } else if (cmd === "submit") {
+      const expanded = expandBindings(rest, false, lineNo);
+      const sp = expanded.search(/\s/);
+      if (sp < 0) throw new DriveError(`line ${lineNo + 1}: expected \`submit <name> <selector>\``);
+      const cname = expanded.slice(0, sp);
+      const sel = strTrim(expanded.slice(sp + 1));
+      const client = getClient(cname);
+      const el = querySelector(client.doc.body, sel);
+      if (!el) throw new Error(`line ${lineNo + 1}: submit ${cname}: no element matches \`${sel}\``);
+      if (client.doc._isInert(el)) {
+        throw new DriveError(
+          `line ${lineNo + 1}: element \`${sel}\` is inert behind an open dialog`
+        );
+      }
+      client.store.resetStepStats();
+      const submitRes = await el.dispatchEvent("submit");
+      trackDispatch(client, submitRes);
       await drain(client);
     } else if (cmd === "input") {
       // input <name> <selector> "<text>"
@@ -550,9 +662,20 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
       const client = getClient(cname);
       const el = querySelector(client.doc.body, sel);
       if (!el) throw new Error(`line ${lineNo + 1}: input ${cname}: no element matches \`${sel}\``);
+      if (client.doc._isInert(el)) {
+        throw new DriveError(
+          `line ${lineNo + 1}: element \`${sel}\` is inert behind an open dialog`
+        );
+      }
       client.store.resetStepStats();
+      client.doc._userActivated = true;
+      if (el.isFocusable()) {
+        const focusRes = await el.focus();
+        trackDispatch(client, focusRes);
+      }
       el.setValueAsUser(text);
-      startDispatch(client, el.dispatchEvent("input"));
+      const inputRes = await el.dispatchEvent("input");
+      trackDispatch(client, inputRes);
       await drain(client);
     } else if (cmd === "mutate") {
       // mutate <name> <mut> <json> [client_id=...] [mutation_id=...] [schema_version=...]
@@ -693,6 +816,71 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
   } finally {
     host.sql.close();
   }
+}
+
+const CLICK_MOD_MAP = {
+  Ctrl: "ctrlKey",
+  Alt: "altKey",
+  Shift: "shiftKey",
+  Meta: "metaKey",
+};
+
+// Splits `<selector> [with <Mods>]`, recognizing `with` only outside `[...]`
+// brackets and quoted strings so selectors like `a[aria-label="Open with Ctrl"]`
+// stay intact.
+function parseClickSelectorAndMods(tail, lineNo) {
+  let bracketDepth = 0;
+  let quote = null;
+  let withIdx = -1;
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < tail.length) {
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      continue;
+    }
+    if (ch === "]" && bracketDepth > 0) {
+      bracketDepth -= 1;
+      continue;
+    }
+    if (bracketDepth === 0 && /\s/.test(ch)) {
+      if (/^\s+with(?:\s|$)/.test(tail.slice(i))) {
+        withIdx = i;
+        break;
+      }
+    }
+  }
+  const mods = { ctrlKey: false, altKey: false, shiftKey: false, metaKey: false };
+  if (withIdx < 0) {
+    return { sel: strTrim(tail), mods, hasMod: false };
+  }
+  const sel = strTrim(tail.slice(0, withIdx));
+  const afterWith = strTrim(tail.slice(withIdx).replace(/^\s+with/, ""));
+  if (!afterWith) {
+    throw new DriveError(`line ${lineNo + 1}: expected modifier after \`with\``);
+  }
+  if (/\s/.test(afterWith)) {
+    throw new DriveError(`line ${lineNo + 1}: unknown modifier \`${afterWith}\``);
+  }
+  for (const tok of afterWith.split("+")) {
+    const prop = CLICK_MOD_MAP[tok];
+    if (!prop) {
+      throw new DriveError(`line ${lineNo + 1}: unknown modifier \`${tok}\``);
+    }
+    mods[prop] = true;
+  }
+  return { sel, mods, hasMod: true };
 }
 
 function formatMigrationTrap(err) {

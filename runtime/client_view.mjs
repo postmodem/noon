@@ -6,7 +6,7 @@
 // keys its subtree reads and `n` the scope names it reads. Template nodes:
 //   { k: 0, h, m }                 static markup and its top-level node shapes
 //   { k: 1, v, d }                 text slot
-//   { k: 2, t, c, cv, a, ta, h, ln, kids }   element
+//   { k: 2, t, c, cv, a, ta, h, ln, lk, kids } element
 //   { k: 3, c, ng, sj, arms, df, b, mk, d }  region (if or case) and branches
 //   { k: 4, it, kk, vars, r, kt, d }         list and its row template
 //   { k: 5, w, a, d }              child view instance
@@ -16,9 +16,11 @@
 // `V`, `P:Action`, `Q`), scope names (`["n", name, cols]`), and client tags
 // read on a scope name's id (`["k", tag, name]`).
 
-import { asciiLower, idOf } from "./core.mjs";
+import { asciiLower, idOf, safeUrl } from "./core.mjs";
 
 const NO_NAMES = new Map();
+
+const LINK_KIND = (globalThis[Symbol.for("noon.linkKind")] ??= new WeakMap());
 
 // Thrown when the server-rendered DOM does not have the template's shape.
 class AdoptMismatch extends Error {
@@ -34,12 +36,12 @@ function domPath(node) {
   let el = node;
   while (el && el.nodeType !== 1) el = el.parentNode;
   const parts = [];
-  while (el && el.parentNode && el.tagName !== "body") {
+  while (el && el.parentNode && asciiLower(el.tagName) !== "body") {
     const tag = asciiLower(el.tagName);
     let same = 0;
     let pos = 0;
     for (let c = el.parentNode.firstChild; c; c = c.nextSibling) {
-      if (c.nodeType === 1 && c.tagName === el.tagName) {
+      if (c.nodeType === 1 && asciiLower(c.tagName) === tag) {
         same += 1;
         if (c === el) pos = same;
       }
@@ -197,20 +199,58 @@ function bindHandlers(cx, el, nd, range) {
   if (nd.h) {
     for (const type of Object.keys(nd.h)) {
       const fn = nd.h[type];
+      if (type === "click" && nd.lk) continue;
       hs[type] = (cx, ev) => fn(cx, ev, range.scope);
     }
   }
-  if (nd.ln) hs.click = linkClick;
+  if (nd.ln) {
+    const userClick = nd.h?.click ?? null;
+    hs.click = (cx, ev, el) => linkClick(cx, ev, el, userClick, range.scope);
+  } else if (nd.lk && nd.h?.click) {
+    const userClick = nd.h.click;
+    const external = nd.lk === "external";
+    hs.click = (cx, ev, el) => {
+      if (isModifiedClick(ev)) return undefined;
+      if (external && !el.hasAttribute("href")) return undefined;
+      return userClick(cx, ev, range.scope);
+    };
+  }
   cx.handlers.set(el, hs);
 }
 
-// An internal link: the host follows it as a page load when it can, or it
-// becomes a queued `navigate`.
-function linkClick(cx, ev, el) {
+function isModifiedClick(ev) {
+  return (ev.button ?? 0) !== 0 || Boolean(ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey);
+}
+
+// An internal link: ignores modified/non-primary clicks, delegates to the
+// browser when no `on_click` is attached and `followLink` permits, otherwise
+// prevents default synchronously, runs any `on_click`, and navigates unless
+// `on_click` already navigated via `goto` or threw.
+function linkClick(cx, ev, el, userClick, scope) {
+  if (isModifiedClick(ev)) return undefined;
   const href = el.getAttribute("href");
-  if (cx.host.followLink && cx.host.followLink(href)) return undefined;
+  if (!userClick) {
+    if (cx.host.followLink && cx.host.followLink(href)) return undefined;
+    ev.preventDefault();
+    return cx.host.navigate(href);
+  }
   ev.preventDefault();
-  return cx.host.navigate(href);
+  return runLinkClick(cx, ev, href, userClick, scope);
+}
+
+async function runLinkClick(cx, ev, href, userClick, scope) {
+  let navigated = false;
+  const spyHost = {
+    ...cx.host,
+    navigate(path) {
+      navigated = true;
+      return cx.host.navigate(path);
+    },
+  };
+  const spyCx = { ...cx, host: spyHost, ctx: { ...cx.ctx, host: spyHost } };
+  await userClick(spyCx, ev, scope);
+  if (!navigated && cx.root.__noonView === cx) return cx.host.navigate(href);
+  return undefined;
 }
 
 // ---- adoption ----
@@ -264,8 +304,13 @@ function adoptNode(cx, range, parts, nd, parent, cur) {
       const el = cur;
       const p = { k: 2, d: nd, el, cls: null, attrs: [], ta: null, kids: [] };
       if (nd.cv) p.cls = String(nd.cv.v(s, store));
-      for (const a of nd.a) p.attrs.push(a.v ? attrValue(a, a.v(s, store)) : null);
+      for (const a of nd.a) {
+        const v = a.v ? attrValue(a, a.v(s, store)) : null;
+        p.attrs.push(v);
+        if (a.v && (a.x === 3 || a.x === 4)) applySafeAttr(el, a, v);
+      }
       if (nd.ta) p.ta = nd.ta.v(s, store);
+      if (nd.lk) LINK_KIND.set(el, nd.lk);
       bindHandlers(cx, el, nd, range);
       if (nd.kids) {
         const end = adoptList(cx, range, p.kids, nd.kids, el, el.firstChild);
@@ -383,6 +428,8 @@ function createNode(cx, range, parts, nd, parent, before) {
           if (v) el.disabled = true;
         } else if (a.x === 2) {
           el.value = v;
+        } else if (a.x === 3 || a.x === 4) {
+          applySafeAttr(el, a, v);
         } else {
           el.setAttribute(a.n, v);
         }
@@ -391,6 +438,7 @@ function createNode(cx, range, parts, nd, parent, before) {
         p.ta = nd.ta.v(s, store);
         el.value = p.ta;
       }
+      if (nd.lk) LINK_KIND.set(el, nd.lk);
       bindHandlers(cx, el, nd, range);
       if (nd.kids) createList(cx, range, p.kids, nd.kids, el, null);
       parent.insertBefore(el, before);
@@ -509,7 +557,33 @@ function regionBranch(nd, s, store) {
 }
 
 function attrValue(a, v) {
-  return a.x === 1 ? Boolean(v) : String(v);
+  if (a.x === 1) return Boolean(v);
+  const s = String(v);
+  if (a.x === 3) return safeUrl(s, "image") ? s : null;
+  if (a.x === 4) return safeUrl(s, "link") ? s : null;
+  return s;
+}
+
+function applySafeAttr(el, a, v) {
+  if (a.x === 3) {
+    if (v !== null) {
+      if (el.getAttribute("src") !== v) el.setAttribute("src", v);
+    } else if (el.hasAttribute("src")) {
+      el.removeAttribute("src");
+    }
+    return;
+  }
+  if (v !== null) {
+    if (el.getAttribute("href") !== v) el.setAttribute("href", v);
+    if (a.nt && el.getAttribute("target") !== "_blank") el.setAttribute("target", "_blank");
+    if (el.getAttribute("rel") !== "noopener noreferrer") {
+      el.setAttribute("rel", "noopener noreferrer");
+    }
+  } else {
+    if (el.hasAttribute("href")) el.removeAttribute("href");
+    if (a.nt && el.hasAttribute("target")) el.removeAttribute("target");
+    if (el.hasAttribute("rel")) el.removeAttribute("rel");
+  }
 }
 
 // ---- nodes of ranges ----
@@ -690,6 +764,7 @@ function updatePart(cx, r, p, ch, names) {
         } else if (v !== p.attrs[i]) {
           p.attrs[i] = v;
           if (a.x === 1) el.disabled = v;
+          else if (a.x === 3 || a.x === 4) applySafeAttr(el, a, v);
           else el.setAttribute(a.n, v);
         }
       }

@@ -27,6 +27,7 @@ mod prove;
 mod regex_vm;
 mod rir;
 mod routing;
+mod safe_url;
 mod sha256;
 mod source;
 mod sql_pred;

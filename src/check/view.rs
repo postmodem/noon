@@ -574,6 +574,10 @@ fn check_element(
     let mut has_columns_prop = None;
     let mut has_aria_label_prop = false;
     let mut has_to_prop = false;
+    let mut has_href_prop = false;
+    let mut href_literal: Option<String> = None;
+    let mut new_tab_true: Option<Span> = None;
+    let mut on_click_span: Option<Span> = None;
     let mut attached_style: Option<usize> = None;
     let mut inline_sizing_props: Vec<(String, Span, &Expr)> = Vec::new();
     let mut seen_named = HashSet::new();
@@ -935,17 +939,94 @@ fn check_element(
                     }
                     let ty = checker.check_expr(&arg.value, Some(&Ty::RouteTarget));
                     if !ty.is_error() && ty != Ty::RouteTarget {
+                        let label = if ty == Ty::String {
+                            "use `href:` for an external URL"
+                        } else {
+                            "pass a typed `Routes::<ViewName>(...)` value"
+                        };
                         checker.error(
                             format!(
                                 "`Link` `to:` expects `Routes::<View>(...)`, found `{}`",
                                 ty.display(checker.tir)
                             ),
                             arg.value.span,
-                            Some("pass a typed `Routes::<ViewName>(...)` value"),
+                            Some(label),
                         );
                     }
                 }
+                "href" => {
+                    has_href_prop = true;
+                    if el != "Link" {
+                        checker.error("`href` is only valid on `Link`", key.span, None);
+                    }
+                    let ty = checker.check_expr(&arg.value, Some(&Ty::String));
+                    if !ty.is_error() && ty != Ty::String {
+                        checker.error(
+                            format!(
+                                "`href` expects `String`, found `{}`",
+                                ty.display(checker.tir)
+                            ),
+                            arg.value.span,
+                            None,
+                        );
+                    } else if el == "Link"
+                        && let Some(lit) = uninterpolated_str_lit(&arg.value)
+                    {
+                        if !crate::safe_url::safe_url(&lit, crate::safe_url::UrlKind::Link) {
+                            let label = if lit.starts_with('/') {
+                                Some("link to a route with `to: Routes::<View>(...)`")
+                            } else {
+                                None
+                            };
+                            checker.error(
+                                "`Link` `href:` must be an `https:`, `http:`, or `mailto:` URL",
+                                arg.value.span,
+                                label,
+                            );
+                        }
+                        href_literal = Some(lit);
+                    }
+                }
+                "new_tab" => {
+                    if el != "Link" {
+                        checker.error("`new_tab` is only valid on `Link`", key.span, None);
+                    }
+                    match arg.value.kind {
+                        ExprKind::Bool(true) => {
+                            new_tab_true = Some(key.span);
+                        }
+                        ExprKind::Bool(false) => {}
+                        _ => {
+                            checker.error(
+                                "`new_tab:` requires a static `Bool` literal (`true` or `false`)",
+                                arg.value.span,
+                                None,
+                            );
+                        }
+                    }
+                }
                 "on_click" | "on_focus" | "on_submit" | "on_input" => {
+                    if key.name == "on_click" {
+                        on_click_span = Some(key.span);
+                        if !matches!(el, "Button" | "Link") {
+                            checker.error(
+                                "`on_click` is only valid on `Button` and `Link`",
+                                key.span,
+                                Some(
+                                    "put the main action in a `Button` or `Link`, or use `on_key`",
+                                ),
+                            );
+                        }
+                    }
+                    if key.name == "on_focus"
+                        && !matches!(el, "Button" | "Link" | "Input" | "TextArea" | "Select")
+                    {
+                        checker.error(
+                            "`on_focus` is only valid on focusable elements",
+                            key.span,
+                            None,
+                        );
+                    }
                     if key.name == "on_submit" && el != "Form" {
                         checker.error("`on_submit` is only valid on `Form`", key.span, None);
                     }
@@ -1105,7 +1186,7 @@ fn check_element(
     }
     let missing_label =
         matches!(el, "Input" | "TextArea") && !has_aria_label_prop && !ancestors.in_label;
-    let missing_to = el == "Link" && !has_to_prop;
+    let missing_link_target = el == "Link" && !has_to_prop && !has_href_prop;
     if missing_label {
         checker.error(
             format!("`{el}` requires an `aria_label:` prop or an enclosing `Label` element"),
@@ -1113,16 +1194,41 @@ fn check_element(
             Some("add `aria_label: \"...\"` for screen-reader accessibility or wrap in `Label { ... }`"),
         );
     }
-    if missing_to {
+    if el == "Link" && has_to_prop && has_href_prop {
+        checker.error("`Link` cannot have both `to:` and `href:`", name.span, None);
+    }
+    if missing_link_target {
         checker.error(
-            "`Link` requires a `to: Routes::<View>(...)` argument",
+            "`Link` requires `to:` or `href:`",
             name.span,
-            None,
+            Some("`to: Routes::<View>(...)` for a route, `href:` for an external URL"),
+        );
+    }
+    if el == "Link"
+        && let Some(nt_span) = new_tab_true
+        && let Some(lit) = href_literal.as_deref()
+        && lit
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
+    {
+        checker.error("`new_tab` does not apply to `mailto:` links", nt_span, None);
+    }
+    if el == "Link"
+        && has_href_prop
+        && !has_to_prop
+        && new_tab_true.is_none()
+        && let Some(oc_span) = on_click_span
+    {
+        checker.error(
+            "`on_click` on an external `Link` requires `new_tab: true`",
+            oc_span,
+            Some("the page unloads before the handler finishes"),
         );
     }
     if let Some(ep) = empty_parens
         && !missing_label
-        && !missing_to
+        && !missing_link_target
     {
         checker.errors.push(empty_parens_call_diag(el, ep));
     }
@@ -1149,6 +1255,20 @@ fn check_element(
         check_view_block(checker, blk, &next);
         checker.pop_scope();
     }
+}
+
+fn uninterpolated_str_lit(expr: &Expr) -> Option<String> {
+    let ExprKind::Str(parts) = &expr.kind else {
+        return None;
+    };
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            ast::StrPart::Lit(s) => out.push_str(s),
+            ast::StrPart::Expr(_, _) => return None,
+        }
+    }
+    Some(out)
 }
 
 fn validate_align_value(checker: &mut ExprChecker<'_, '_>, prop: &str, value: &Expr) {

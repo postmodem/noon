@@ -1541,3 +1541,47 @@ export class NoonRegex {
     return parts.join("");
   }
 }
+
+function asciiLowerCode(c) {
+  return c >= 0x41 && c <= 0x5a ? c + 0x20 : c;
+}
+
+function hasPrefixAsciiCI(s, lowerPrefix) {
+  if (s.length < lowerPrefix.length) return false;
+  for (let i = 0; i < lowerPrefix.length; i++) {
+    if (asciiLowerCode(s.charCodeAt(i)) !== lowerPrefix.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function checkUrlAuthority(s, start) {
+  let seen = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x2f || c === 0x3f || c === 0x23) return seen;
+    if (c === 0x5c || c === 0x40) return false;
+    seen = true;
+  }
+  return seen;
+}
+
+export function safeUrl(raw, kind) {
+  if (typeof raw !== "string" || raw.length === 0) return false;
+  if (kind !== "image" && kind !== "link") return false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f) return false;
+  }
+  if (hasPrefixAsciiCI(raw, "https://")) return checkUrlAuthority(raw, 8);
+  if (hasPrefixAsciiCI(raw, "http://")) return checkUrlAuthority(raw, 7);
+  if (kind === "link") {
+    return hasPrefixAsciiCI(raw, "mailto:") && raw.length > 7;
+  }
+  if (kind === "image") {
+    if (raw.charCodeAt(0) !== 0x2f) return false;
+    if (raw.length === 1) return true;
+    const next = raw.charCodeAt(1);
+    return next !== 0x2f && next !== 0x5c;
+  }
+  return false;
+}

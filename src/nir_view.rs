@@ -436,10 +436,46 @@ impl ViewLower<'_> {
         if el == "Input" {
             attrs.push(TAttr::Static("type", input_kind_type(args).into()));
         }
-        if el == "Link"
-            && let Some(to) = find_named_arg(args, "to")
-        {
-            attrs.push(self.attr("href", SlotKind::Attr("href"), to));
+        let mut link_kind = None;
+        let mut link_new_tab = false;
+        if el == "Link" {
+            link_new_tab = matches!(
+                find_named_arg(args, "new_tab"),
+                Some(ast::Expr {
+                    kind: AK::Bool(true),
+                    ..
+                })
+            );
+            if let Some(to) = find_named_arg(args, "to") {
+                link_kind = Some(if link_new_tab {
+                    LinkKind::InternalNewTab
+                } else {
+                    LinkKind::Internal
+                });
+                attrs.push(self.attr("href", SlotKind::Attr("href"), to));
+                if link_new_tab {
+                    attrs.push(TAttr::Static("target", "_blank".into()));
+                }
+            } else if let Some(href) = find_named_arg(args, "href") {
+                link_kind = Some(LinkKind::External);
+                let f = self.frag(href);
+                if let Some(s) = folded_str(&f) {
+                    if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Link) {
+                        attrs.push(TAttr::Static("href", s.to_string()));
+                        if link_new_tab {
+                            attrs.push(TAttr::Static("target", "_blank".into()));
+                        }
+                        attrs.push(TAttr::Static("rel", "noopener noreferrer".into()));
+                    }
+                } else {
+                    let slot = self.slot(SlotKind::Attr("href"), &[&f]);
+                    attrs.push(TAttr::SafeLinkHref {
+                        slot,
+                        value: f,
+                        new_tab: link_new_tab,
+                    });
+                }
+            }
         }
         if let Some(l) = find_named_arg(args, "aria_label") {
             attrs.push(self.attr("aria-label", SlotKind::Attr("aria-label"), l));
@@ -460,19 +496,23 @@ impl ViewLower<'_> {
 
         let mut events = Vec::new();
         let mut handlers = Vec::new();
-        if el == "Link" {
-            events.push("click");
-        }
         for (prop, ev) in [
             ("on_click", "click"),
             ("on_focus", "focus"),
             ("on_submit", "submit"),
             ("on_input", "input"),
         ] {
-            if let Some(h) = find_named_arg(args, prop)
-                && !events.contains(&ev)
-            {
-                events.push(ev);
+            if let Some(h) = find_named_arg(args, prop) {
+                if el == "Link"
+                    && ev == "click"
+                    && link_kind == Some(LinkKind::External)
+                    && !link_new_tab
+                {
+                    continue;
+                }
+                if !events.contains(&ev) {
+                    events.push(ev);
+                }
                 handlers.push(THandler {
                     event: ev,
                     expr: h.clone(),
@@ -483,6 +523,9 @@ impl ViewLower<'_> {
                         .collect(),
                 });
             }
+        }
+        if link_kind == Some(LinkKind::Internal) && !events.contains(&"click") {
+            events.push("click");
         }
 
         let content = if tag == "input" {
@@ -507,6 +550,7 @@ impl ViewLower<'_> {
             attrs,
             events,
             handlers,
+            link_kind,
             content,
         }))
     }
@@ -1432,5 +1476,91 @@ view Home {
                 ..
             }
         )));
+    }
+
+    #[test]
+    fn lowers_link_variants_and_preserves_on_click() {
+        const LINK_SRC: &str = r##"BAD_URL = "javascript:alert(1)"
+
+client resource Ui {
+  url: String = "https://example.com"
+  clicks: Int = 0
+}
+
+route "/" to Home {}
+
+view Home {
+  Main {
+    Link("Internal", to: Routes::Home, on_click: { Ui.clicks <- Ui.clicks + 1 })
+    Link("InternalTab", to: Routes::Home, new_tab: true)
+    Link("ExtStatic", href: "https://example.com")
+    Link("ExtDynamic", href: Ui.url, new_tab: true, on_click: { Ui.clicks <- Ui.clicks + 1 })
+    Link("ExtBadConst", href: BAD_URL)
+  }
+}
+"##;
+        let prog = crate::parser::parse(FileId(0), LINK_SRC).expect("parse");
+        let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("{e:?}"));
+        let vir = crate::vir::build(&tir);
+        let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|e| panic!("{e:?}"));
+        let home = nir
+            .views
+            .into_iter()
+            .find(|v| v.name == "Home")
+            .expect("Home");
+        let links = children(&home.nodes[0]);
+        assert_eq!(links.len(), 5);
+
+        let TNode::Element(l0) = &links[0] else {
+            panic!("link 0");
+        };
+        assert_eq!(l0.link_kind, Some(LinkKind::Internal));
+        assert_eq!(l0.events, vec!["click"]);
+        assert_eq!(l0.handlers.len(), 1);
+        assert_eq!(l0.handlers[0].event, "click");
+
+        let TNode::Element(l1) = &links[1] else {
+            panic!("link 1");
+        };
+        assert_eq!(l1.link_kind, Some(LinkKind::InternalNewTab));
+        assert!(l1.events.is_empty());
+        assert!(l1.handlers.is_empty());
+        assert!(matches!(
+            l1.attrs.as_slice(),
+            [
+                TAttr::Static("href", h),
+                TAttr::Static("target", t)
+            ] if h == "/" && t == "_blank"
+        ));
+
+        let TNode::Element(l2) = &links[2] else {
+            panic!("link 2");
+        };
+        assert_eq!(l2.link_kind, Some(LinkKind::External));
+        assert!(l2.events.is_empty());
+        assert!(matches!(
+            l2.attrs.as_slice(),
+            [
+                TAttr::Static("href", h),
+                TAttr::Static("rel", r)
+            ] if h == "https://example.com" && r == "noopener noreferrer"
+        ));
+
+        let TNode::Element(l3) = &links[3] else {
+            panic!("link 3");
+        };
+        assert_eq!(l3.link_kind, Some(LinkKind::External));
+        assert_eq!(l3.events, vec!["click"]);
+        assert_eq!(l3.handlers.len(), 1);
+        assert!(matches!(
+            l3.attrs.as_slice(),
+            [TAttr::SafeLinkHref { new_tab: true, .. }]
+        ));
+
+        let TNode::Element(l4) = &links[4] else {
+            panic!("link 4");
+        };
+        assert_eq!(l4.link_kind, Some(LinkKind::External));
+        assert!(l4.attrs.is_empty());
     }
 }

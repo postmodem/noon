@@ -1,0 +1,103 @@
+seed 10
+clock 1700000000000
+
+sql INSERT INTO entry(id, url, note) VALUES ('e1', 'https://a.example/x', 'init')
+
+client alice as public
+client bob as public
+
+# Initial render: all four static Link forms plus valid dynamic URLs.
+connect alice /
+dom alice
+assert ssr_parity alice
+
+# Valid dynamic URL transitions preserve SSR parity.
+mutate alice SetUrl {"entry":"e1","url":"HTTP://a.example"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"mailto:a@b.example"}
+assert ssr_parity alice
+
+# Rejected dynamic URLs render inert placeholder <a> (no href/target/rel) and suppress on_click.
+mutate alice SetUrl {"entry":"e1","url":"javascript:alert(1)"}
+dom alice
+assert ssr_parity alice
+click alice article a:nth-of-type(2)
+assert ssr_parity alice
+
+mutate alice SetUrl {"entry":"e1","url":"data:text/html,x"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"https:a.example"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"https://"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"https://a@b.example"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"//host/x"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"/\\host/x"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"/img/x.png"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"photo.png"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":" https://a.example"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"\thttps://a.example"}
+assert ssr_parity alice
+mutate alice SetUrl {"entry":"e1","url":"\nhttps://a.example"}
+assert ssr_parity alice
+
+# Recovering to a valid URL restores attributes and re-enables on_click on DynNew.
+mutate alice SetUrl {"entry":"e1","url":"https://a.example/recovered"}
+assert ssr_parity alice
+click alice article a:nth-of-type(2)
+dom alice
+
+# Static new-tab, external, and nested-descendant link clicks report leaving the app.
+click alice nav a:nth-of-type(2)
+click alice nav a:nth-of-type(3)
+click alice nav a:nth-of-type(4)
+click alice nav a:nth-of-type(6) span
+
+# Modifier clicks on internal Link(to:) print browser default, run no handler, and stay on route.
+click alice article a:nth-of-type(3) with Ctrl
+click alice article a:nth-of-type(3) with Meta
+click alice article a:nth-of-type(3) with Shift
+click alice article a:nth-of-type(3) with Alt
+click alice article a:nth-of-type(3) with Ctrl+Shift
+dom alice
+
+# Normal Link(to:) navigates cleanly.
+click alice nav a:nth-of-type(1)
+dom alice
+assert ssr_parity alice
+click alice main a
+
+# Link(to:, on_click:) runs on_click before navigating.
+click alice article a:nth-of-type(3)
+assert requests alice == 2
+dom alice
+assert ssr_parity alice
+click alice main a
+
+# Link(to:, on_click: { goto Routes::Other }) navigates once to Other without double-navigating.
+click alice nav a:nth-of-type(5)
+assert requests alice == 1
+dom alice
+assert ssr_parity alice
+click alice main a
+
+# Bracket/quote-aware selector parsing keeps "with Ctrl" inside attribute quotes intact.
+click alice input[aria-label="Open with Ctrl"]
+dom alice
+
+# Click handler calling a server action under hold/release drains cleanly without deadlock.
+hold alice
+click alice article button
+assert requests alice == 1
+release alice
+dom alice
+
+connect bob /
+assert ssr_parity bob
+quit

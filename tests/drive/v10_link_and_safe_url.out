@@ -1,0 +1,218 @@
+connect alice / -> ok
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 0</span>
+    <span>Focused: false</span>
+    <span>Action done: false</span>
+    <article>
+      <a href="https://a.example/x" rel="noopener noreferrer">Dyn</a>
+      <a href="https://a.example/x" rel="noopener noreferrer" target="_blank">DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: init</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 0</span>
+    <span>Focused: false</span>
+    <span>Action done: false</span>
+    <article>
+      <a>Dyn</a>
+      <a>DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: init</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+assert ssr_parity alice -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+mutate alice SetUrl -> ok
+assert ssr_parity alice -> ok
+click alice article a:nth-of-type(2) -> external https://a.example/recovered
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 1</span>
+    <span>Focused: false</span>
+    <span>Action done: false</span>
+    <article>
+      <a href="https://a.example/recovered" rel="noopener noreferrer">Dyn</a>
+      <a href="https://a.example/recovered" rel="noopener noreferrer" target="_blank">DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: init</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+click alice nav a:nth-of-type(2) -> new tab /target
+click alice nav a:nth-of-type(3) -> external https://static.example/docs
+click alice nav a:nth-of-type(4) -> external https://static.example/new
+click alice nav a:nth-of-type(6) span -> external https://nested.example/path
+click alice article a:nth-of-type(3) -> browser default /target
+click alice article a:nth-of-type(3) -> browser default /target
+click alice article a:nth-of-type(3) -> browser default /target
+click alice article a:nth-of-type(3) -> browser default /target
+click alice article a:nth-of-type(3) -> browser default /target
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 1</span>
+    <span>Focused: false</span>
+    <span>Action done: false</span>
+    <article>
+      <a href="https://a.example/recovered" rel="noopener noreferrer">Dyn</a>
+      <a href="https://a.example/recovered" rel="noopener noreferrer" target="_blank">DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: init</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+dom alice:
+  <main>
+    <h1>Target</h1>
+    <span>Note: init</span>
+    <a href="/">Back home</a>
+  </main>
+assert ssr_parity alice -> ok
+assert requests alice == 2 -> ok
+dom alice:
+  <main>
+    <h1>Target</h1>
+    <span>Note: before_nav</span>
+    <a href="/">Back home</a>
+  </main>
+assert ssr_parity alice -> ok
+assert requests alice == 1 -> ok
+dom alice:
+  <main>
+    <h1>Other</h1>
+    <a href="/">Back home</a>
+  </main>
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 0</span>
+    <span>Focused: true</span>
+    <span>Action done: false</span>
+    <article>
+      <a href="https://a.example/recovered" rel="noopener noreferrer">Dyn</a>
+      <a href="https://a.example/recovered" rel="noopener noreferrer" target="_blank">DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: before_nav</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+assert requests alice == 1 -> ok
+dom alice:
+  <main>
+    <h1>Home</h1>
+    <span>Clicks: 0</span>
+    <span>Focused: true</span>
+    <span>Action done: true</span>
+    <article>
+      <a href="https://a.example/recovered" rel="noopener noreferrer">Dyn</a>
+      <a href="https://a.example/recovered" rel="noopener noreferrer" target="_blank">DynNew</a>
+      <a href="/target">Click then target</a>
+      <span>Note: action_ok</span>
+      <button type="button">Run slow</button>
+    </article>
+    <nav>
+      <a href="/target">Go target</a>
+      <a href="/target" target="_blank">Go target new tab</a>
+      <a href="https://static.example/docs" rel="noopener noreferrer">Static ext</a>
+      <a href="https://static.example/new" rel="noopener noreferrer" target="_blank">Static ext new tab</a>
+      <a href="/target">Click overrides route</a>
+      <a href="https://nested.example/path" rel="noopener noreferrer">
+        <span>Nested label</span>
+      </a>
+    </nav>
+    <input aria-label="Open with Ctrl" type="text" value="" />
+  </main>
+connect bob / -> ok
+assert ssr_parity bob -> ok

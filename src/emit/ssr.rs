@@ -28,6 +28,7 @@ struct Ssr<'e, 'a> {
     pending: Vec<Piece>,
     ind: usize,
     next_tmp: usize,
+    uses_safe_url: bool,
 }
 
 pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
@@ -36,6 +37,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
     js.in_view_or_compute = true;
     js.ssr = true;
 
+    let mut uses_safe_url = false;
     let mut out = String::new();
     let views = js.nir.views.clone();
     for v in &views {
@@ -49,6 +51,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
         let mut s = Ssr::new(js, 2);
         s.nodes(&v.nodes);
         s.flush();
+        uses_safe_url |= s.uses_safe_url;
         out.push_str(&s.out);
         out.push_str("  return __out;\n}\n\n");
     }
@@ -84,6 +87,7 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
             let mut s = Ssr::new(js, 6);
             s.nodes(&t.nodes);
             s.flush();
+            uses_safe_url |= s.uses_safe_url;
             out.push_str(&s.out);
         } else {
             out.push_str("      __out += \"<p>Not Found</p>\";\n");
@@ -113,7 +117,11 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
 
     js.ssr = prev_ssr;
     js.in_view_or_compute = prev_vc;
-    out
+    if uses_safe_url {
+        format!("import {{ safeUrl as __safeUrl }} from \"./core.mjs\";\n\n{out}")
+    } else {
+        out
+    }
 }
 
 /// Whether values of `ty` print as text without escaping.
@@ -142,6 +150,7 @@ impl<'e, 'a> Ssr<'e, 'a> {
             pending: Vec::new(),
             ind,
             next_tmp: 0,
+            uses_safe_url: false,
         }
     }
 
@@ -531,6 +540,43 @@ impl<'e, 'a> Ssr<'e, 'a> {
                         self.line(&format!("if ({c}) __out += \" disabled\";"));
                     }
                 },
+                TAttr::SafeImgSrc { value, .. } => {
+                    if let Some(s) = folded_str(&ssr_specialize(self.js.tir, self.js.nir, value)) {
+                        if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Image) {
+                            self.markup(&format!(" src=\"{}\"", escape_html(s)));
+                        }
+                    } else {
+                        self.uses_safe_url = true;
+                        let v = self.value(value);
+                        let tmp = self.tmp();
+                        self.line(&format!(
+                            "{{ const {tmp} = {v}; if (__safeUrl({tmp}, \"image\")) __out += ` src=\"${{escapeHtml({tmp})}}\"`; }}"
+                        ));
+                    }
+                }
+                TAttr::SafeLinkHref { value, new_tab, .. } => {
+                    if let Some(s) = folded_str(&ssr_specialize(self.js.tir, self.js.nir, value)) {
+                        if crate::safe_url::safe_url(s, crate::safe_url::UrlKind::Link) {
+                            self.markup(&format!(" href=\"{}\"", escape_html(s)));
+                            if *new_tab {
+                                self.markup(" target=\"_blank\"");
+                            }
+                            self.markup(" rel=\"noopener noreferrer\"");
+                        }
+                    } else {
+                        self.uses_safe_url = true;
+                        let v = self.value(value);
+                        let tmp = self.tmp();
+                        let suffix = if *new_tab {
+                            " target=\"_blank\" rel=\"noopener noreferrer\""
+                        } else {
+                            " rel=\"noopener noreferrer\""
+                        };
+                        self.line(&format!(
+                            "{{ const {tmp} = {v}; if (__safeUrl({tmp}, \"link\")) __out += ` href=\"${{escapeHtml({tmp})}}\"{suffix}`; }}"
+                        ));
+                    }
+                }
             }
         }
         self.markup(">");

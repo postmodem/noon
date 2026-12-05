@@ -1,6 +1,6 @@
 // Deterministic SimDOM implementation for headless simulation and SSR parity verification.
 
-import { asciiLower, strTrim } from "./core.mjs";
+import { asciiLower, asciiUpper, strTrim } from "./core.mjs";
 
 // Counts one mutation against the node's owning document (nodes parsed for SSR parity have none).
 function countOp(node) {
@@ -17,8 +17,30 @@ function adopt(node, doc) {
   return node;
 }
 
-// Event types that bubble from the target through its ancestors.
-const BUBBLING_TYPES = new Set(["click", "input", "submit", "focusin"]);
+// Default bubbling and cancelable flags for standard event types.
+const EVENT_DEFAULTS = {
+  click: { bubbles: true, cancelable: true },
+  keydown: { bubbles: true, cancelable: true },
+  submit: { bubbles: true, cancelable: true },
+  input: { bubbles: true, cancelable: false },
+  change: { bubbles: true, cancelable: false },
+  focusin: { bubbles: true, cancelable: false },
+  focus: { bubbles: false, cancelable: false },
+  close: { bubbles: false, cancelable: false },
+};
+
+const FORM_CONTROL_TAGS = new Set(["button", "input", "textarea", "select"]);
+
+const RESERVED_EVENT_KEYS = new Set([
+  "type",
+  "target",
+  "currentTarget",
+  "eventPhase",
+  "bubbles",
+  "cancelable",
+  "defaultPrevented",
+  "_stopped",
+]);
 
 // Event phases, numbered as in the DOM `Event` interface.
 export const NONE = 0;
@@ -27,53 +49,138 @@ export const BUBBLING_PHASE = 3;
 
 // An event in dispatch: `target` is the node it was dispatched at and
 // `currentTarget` the node whose listeners are running (null outside
-// dispatch). Fields of `init` other than `type`, `target`, and
-// `currentTarget` are copied onto the event.
+// dispatch).
 export class SimEvent {
   constructor(type, target, init = {}) {
     for (const [k, v] of Object.entries(init)) {
-      if (k !== "type" && k !== "target" && k !== "currentTarget") this[k] = v;
+      if (!RESERVED_EVENT_KEYS.has(k)) this[k] = v;
     }
     this.type = type;
-    this.bubbles = BUBBLING_TYPES.has(type);
     this.target = target;
     this.currentTarget = null;
     this.eventPhase = NONE;
+    if (type === "cancel") {
+      this.bubbles = false;
+      this.cancelable = Boolean(init.cancelable ?? false);
+    } else if (Object.prototype.hasOwnProperty.call(EVENT_DEFAULTS, type)) {
+      this.bubbles = EVENT_DEFAULTS[type].bubbles;
+      this.cancelable = EVENT_DEFAULTS[type].cancelable;
+    } else {
+      this.bubbles = Boolean(init.bubbles ?? false);
+      this.cancelable = Boolean(init.cancelable ?? false);
+    }
     this.defaultPrevented = false;
+    this._stopped = false;
+    if (type === "keydown" || type === "keyup") {
+      this.key = init.key ?? "";
+      this.ctrlKey = Boolean(init.ctrlKey ?? false);
+      this.altKey = Boolean(init.altKey ?? false);
+      this.shiftKey = Boolean(init.shiftKey ?? false);
+      this.metaKey = Boolean(init.metaKey ?? false);
+      this.isComposing = Boolean(init.isComposing ?? false);
+      this.keyCode = init.keyCode ?? 0;
+      this.repeat = Boolean(init.repeat ?? false);
+    } else if (type === "click") {
+      this.button = init.button ?? 0;
+      this.ctrlKey = Boolean(init.ctrlKey ?? false);
+      this.altKey = Boolean(init.altKey ?? false);
+      this.shiftKey = Boolean(init.shiftKey ?? false);
+      this.metaKey = Boolean(init.metaKey ?? false);
+    }
   }
 
   preventDefault() {
-    this.defaultPrevented = true;
+    if (this.cancelable) this.defaultPrevented = true;
+  }
+
+  stopPropagation() {
+    this._stopped = true;
   }
 }
 
 // The nodes an event dispatched at `target` visits, innermost first: the
-// target alone, or, when `bubbles`, the target and its ancestors up to and
-// including `body` (or the root of a detached tree).
+// target alone, or, when `bubbles`, the target, its ancestors up to `body`,
+// and its owning document (or the root of a detached tree).
 export function eventPath(target, bubbles) {
   const path = [target];
-  if (!bubbles) return path;
+  if (!bubbles || target.nodeType === 9) return path;
   let cur = target;
-  while (cur.parentNode && !(cur.nodeType === 1 && cur.tagName === "body")) {
+  while (cur.parentNode && !(cur.nodeType === 1 && cur._tag === "body")) {
     cur = cur.parentNode;
     path.push(cur);
+  }
+  if (cur.nodeType === 1 && cur._tag === "body" && cur.ownerDocument) {
+    path.push(cur.ownerDocument);
   }
   return path;
 }
 
-// Starts `node`'s listeners for `ev.type` in registration order, collecting
-// their promises in `running`; a listener added during dispatch does not run,
-// and one that throws does not stop the others.
-function invokeListeners(node, ev, running) {
-  const list = node.listeners?.get(ev.type);
-  if (!list) return;
-  for (const fn of [...list]) {
-    try {
-      running.push(fn.call(node, ev));
-    } catch (err) {
-      running.push(Promise.reject(err));
+// Dispatches `type` on `target` following WHATWG propagation with snapshotted
+// path, inter-listener microtask checkpoints, and default actions. Resolves to
+// `{ event, defaultPrevented, handlersSettled }` once propagation and default
+// actions complete without waiting for suspended async handlers.
+async function dispatchOnTarget(target, type, init = {}) {
+  const ev = new SimEvent(type, target, init);
+  if (
+    target.nodeType === 1 &&
+    target._disabled &&
+    FORM_CONTROL_TAGS.has(target._tag) &&
+    (type === "click" || type === "input" || type === "change")
+  ) {
+    return { event: ev, defaultPrevented: false, handlersSettled: Promise.resolve() };
+  }
+  const path = eventPath(target, ev.bubbles);
+  const running = [];
+  for (let i = 0; i < path.length; i++) {
+    const node = path[i];
+    ev.currentTarget = node;
+    ev.eventPhase = i === 0 ? AT_TARGET : BUBBLING_PHASE;
+    const list = node.listeners?.get(ev.type);
+    if (list && list.length > 0) {
+      for (const fn of [...list]) {
+        if (!list.includes(fn)) continue;
+        let p = null;
+        try {
+          const ret = fn.call(node, ev);
+          if (ret && typeof ret.then === "function") {
+            p = Promise.resolve(ret);
+          }
+        } catch (err) {
+          p = Promise.reject(err);
+        }
+        if (p) {
+          // Suppress unhandled-rejection warnings during inter-listener checkpoints;
+          // `handlersSettled` (`Promise.all(running)`) still surfaces the rejection.
+          p.catch(() => {});
+          running.push(p);
+        }
+        await Promise.resolve();
+      }
+    }
+    if (ev._stopped) break;
+  }
+  ev.currentTarget = null;
+  ev.eventPhase = NONE;
+  if (
+    target.nodeType === 1 &&
+    type === "click" &&
+    !ev.defaultPrevented &&
+    target._tag === "button" &&
+    target.attributes.get("type") === "submit"
+  ) {
+    let cur = target.parentNode;
+    while (cur) {
+      if (cur.nodeType === 1 && cur._tag === "form") {
+        const sub = await cur.dispatchEvent("submit");
+        sub.handlersSettled.catch(() => {});
+        running.push(sub.handlersSettled);
+        break;
+      }
+      cur = cur.parentNode;
     }
   }
+  const handlersSettled = running.length > 0 ? Promise.all(running) : Promise.resolve();
+  return { event: ev, defaultPrevented: ev.defaultPrevented, handlersSettled };
 }
 
 export class SimNode {
@@ -129,8 +236,32 @@ export class SimNode {
     return child;
   }
 
+  get isConnected() {
+    const doc = this.ownerDocument;
+    if (!doc || !doc.body) return false;
+    let cur = this;
+    while (cur) {
+      if (cur === doc.body) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
   removeChild(child) {
     countOp(this);
+    const doc = this.ownerDocument;
+    if (doc && doc._focusedElement && child.contains(doc._focusedElement)) {
+      doc._focusedElement = null;
+    }
     return this.detachChild(child);
   }
 
@@ -159,11 +290,17 @@ export class SimNode {
 export class SimElement extends SimNode {
   constructor(tagName) {
     super(1);
-    this.tagName = asciiLower(tagName);
+    this._tag = asciiLower(tagName);
+    this.tagName = asciiUpper(this._tag);
     this.attributes = new Map();
     this.listeners = new Map();
     this._value = "";
     this._disabled = false;
+    if (this._tag === "input" || this._tag === "textarea") {
+      this._selectionStart = 0;
+      this._selectionEnd = 0;
+      this._selectionDirection = "none";
+    }
   }
 
   setAttribute(name, value) {
@@ -172,9 +309,18 @@ export class SimElement extends SimNode {
     if (name === "value") {
       this._value = val;
       this.attributes.set("value", val);
+      if (this._tag === "input" || this._tag === "textarea") {
+        const len = val.length;
+        this._selectionStart = len;
+        this._selectionEnd = len;
+        this._selectionDirection = "none";
+      }
     } else if (name === "disabled") {
       this._disabled = true;
       this.attributes.set("disabled", "");
+      if (this.ownerDocument?._focusedElement === this) {
+        this.ownerDocument._focusedElement = null;
+      }
     } else {
       this.attributes.set(name, val);
     }
@@ -184,6 +330,9 @@ export class SimElement extends SimNode {
     countOp(this);
     if (name === "disabled") this._disabled = false;
     this.attributes.delete(name);
+    if (name === "href" && this._tag === "a" && this.ownerDocument?._focusedElement === this) {
+      this.ownerDocument._focusedElement = null;
+    }
   }
 
   getAttribute(name) {
@@ -206,6 +355,59 @@ export class SimElement extends SimNode {
   // Sets `.value` the way typing does, without counting a mutation or mutating the HTML attribute.
   setValueAsUser(v) {
     this._value = String(v);
+    if (this._tag === "input" || this._tag === "textarea") {
+      const len = this._value.length;
+      this._selectionStart = len;
+      this._selectionEnd = len;
+      this._selectionDirection = "none";
+    }
+  }
+
+  get selectionStart() {
+    if (this._tag !== "input" && this._tag !== "textarea") return undefined;
+    return this._selectionStart;
+  }
+
+  set selectionStart(n) {
+    if (this._tag !== "input" && this._tag !== "textarea") return;
+    const len = this._value.length;
+    const s = Math.max(0, Math.min(len, Number(n) || 0));
+    this._selectionStart = s;
+    if (this._selectionEnd < s) this._selectionEnd = s;
+  }
+
+  get selectionEnd() {
+    if (this._tag !== "input" && this._tag !== "textarea") return undefined;
+    return this._selectionEnd;
+  }
+
+  set selectionEnd(n) {
+    if (this._tag !== "input" && this._tag !== "textarea") return;
+    const len = this._value.length;
+    const e = Math.max(0, Math.min(len, Number(n) || 0));
+    this._selectionEnd = e;
+    if (this._selectionStart > e) this._selectionStart = e;
+  }
+
+  get selectionDirection() {
+    if (this._tag !== "input" && this._tag !== "textarea") return undefined;
+    return this._selectionDirection;
+  }
+
+  set selectionDirection(dir) {
+    if (this._tag !== "input" && this._tag !== "textarea") return;
+    this._selectionDirection = dir === "forward" || dir === "backward" ? dir : "none";
+  }
+
+  setSelectionRange(start, end, dir = "none") {
+    if (this._tag !== "input" && this._tag !== "textarea") return;
+    const len = this._value.length;
+    let s = Math.max(0, Math.min(len, Number(start) || 0));
+    let e = Math.max(0, Math.min(len, Number(end) || 0));
+    if (e < s) s = e;
+    this._selectionStart = s;
+    this._selectionEnd = e;
+    this._selectionDirection = dir === "forward" || dir === "backward" ? dir : "none";
   }
 
   get disabled() {
@@ -215,8 +417,14 @@ export class SimElement extends SimNode {
   set disabled(v) {
     countOp(this);
     this._disabled = Boolean(v);
-    if (this._disabled) this.attributes.set("disabled", "");
-    else this.attributes.delete("disabled");
+    if (this._disabled) {
+      this.attributes.set("disabled", "");
+      if (this.ownerDocument?._focusedElement === this) {
+        this.ownerDocument._focusedElement = null;
+      }
+    } else {
+      this.attributes.delete("disabled");
+    }
   }
 
   get className() {
@@ -243,9 +451,12 @@ export class SimElement extends SimNode {
     const s = String(v);
     for (const c of this.childNodes) c.parentNode = null;
     this.childNodes = [];
-    if (this.tagName === "textarea") {
+    if (this._tag === "textarea") {
       this._value = s;
       this.attributes.set("value", s);
+      this._selectionStart = s.length;
+      this._selectionEnd = s.length;
+      this._selectionDirection = "none";
       return;
     }
     if (s.length > 0) {
@@ -257,66 +468,81 @@ export class SimElement extends SimNode {
   }
 
   addEventListener(type, fn) {
-    if (!this.listeners.has(type)) this.listeners.set(type, []);
-    this.listeners.get(type).push(fn);
+    if (typeof fn !== "function") return;
+    let list = this.listeners.get(type);
+    if (!list) {
+      list = [];
+      this.listeners.set(type, list);
+    }
+    if (!list.includes(fn)) list.push(fn);
   }
 
-  // Dispatches a `type` event at this element: its listeners run with
-  // `eventPhase` AT_TARGET, then, for a bubbling type, each ancestor's up to
-  // `body` with BUBBLING_PHASE, innermost first, with `currentTarget` set to
-  // the node whose listeners are running. Listeners start in order without
-  // waiting for each other, as in a browser. A `click` on a `submit` button
-  // whose default was not prevented then dispatches `submit` at its form.
-  // The returned promise settles when every handler has finished, with
-  // `false` when a listener called `preventDefault()`.
-  async dispatchEvent(type, payload = {}) {
-    if (
-      this._disabled &&
-      ((type === "click" && (this.tagName === "button" || this.tagName === "input" || this.tagName === "textarea")) ||
-        (type === "input" && (this.tagName === "input" || this.tagName === "textarea")))
-    ) {
-      return true;
-    }
-    const ev = new SimEvent(type, this, payload);
-    const running = [];
-    for (const node of eventPath(this, ev.bubbles)) {
-      ev.currentTarget = node;
-      ev.eventPhase = node === this ? AT_TARGET : BUBBLING_PHASE;
-      invokeListeners(node, ev, running);
-    }
-    ev.currentTarget = null;
-    ev.eventPhase = NONE;
-    if (
-      type === "click" &&
-      !ev.defaultPrevented &&
-      this.tagName === "button" &&
-      this.attributes.get("type") === "submit"
-    ) {
-      let cur = this.parentNode;
-      while (cur) {
-        if (cur.tagName === "form") {
-          running.push(cur.dispatchEvent("submit"));
-          break;
-        }
-        cur = cur.parentNode;
-      }
-    }
-    await Promise.all(running);
-    return !ev.defaultPrevented;
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
   }
 
-  // Simulates the user focusing this element: dispatches `focus` at the
-  // element, then `focusin`, which bubbles. The returned promise settles when
-  // the handlers of both have finished.
+  querySelector(selector) {
+    return querySelector(this, selector);
+  }
+
+  querySelectorAll(selector) {
+    return querySelectorAll(this, selector);
+  }
+
+  isFocusable() {
+    return Boolean(this.ownerDocument && this.ownerDocument._isFocusable(this));
+  }
+
+  dispatchEvent(type, init = {}) {
+    return dispatchOnTarget(this, type, init);
+  }
+
+  // Focuses this element following WHATWG focusing steps: no-op if not
+  // focusable or already `activeElement`; otherwise updates `activeElement`
+  // synchronously and dispatches `focus` (non-bubbling) then `focusin` (bubbling).
+  focus(_options) {
+    const doc = this.ownerDocument;
+    if (!doc || !doc._isFocusable(this)) {
+      return Promise.resolve({ focused: false, handlersSettled: Promise.resolve() });
+    }
+    if (doc.activeElement === this) {
+      return Promise.resolve({ focused: false, handlersSettled: Promise.resolve() });
+    }
+    doc._focusedElement = this;
+    return this._dispatchFocusEvents();
+  }
+
+  async _dispatchFocusEvents() {
+    const focusRes = await this.dispatchEvent("focus");
+    focusRes.handlersSettled.catch(() => {});
+    const focusinRes = await this.dispatchEvent("focusin");
+    focusinRes.handlersSettled.catch(() => {});
+    return {
+      focused: true,
+      event: focusinRes.event,
+      defaultPrevented: false,
+      handlersSettled: Promise.all([focusRes.handlersSettled, focusinRes.handlersSettled]),
+    };
+  }
+
+  // Delegates to `focus()` for compatibility with existing callers.
   focusAsUser() {
-    return Promise.all([this.dispatchEvent("focus"), this.dispatchEvent("focusin")]);
+    return this.focus();
   }
 
   cloneNode(deep = false) {
-    const copy = adopt(new SimElement(this.tagName), this.ownerDocument);
+    const copy = adopt(new SimElement(this._tag), this.ownerDocument);
     for (const [k, v] of this.attributes) copy.attributes.set(k, v);
     copy._value = this._value;
     copy._disabled = this._disabled;
+    if (this._tag === "input" || this._tag === "textarea") {
+      copy._selectionStart = this._selectionStart;
+      copy._selectionEnd = this._selectionEnd;
+      copy._selectionDirection = this._selectionDirection;
+    }
     if (deep) {
       for (const c of this.childNodes) {
         const cc = c.cloneNode(true);
@@ -395,36 +621,117 @@ export class SimFragment extends SimNode {
   }
 }
 
+// A simulated document; `domOps` counts every mutation made to the nodes it owns.
+export class SimDocument {
+  constructor() {
+    this.nodeType = 9;
+    this.body = new SimElement("body");
+    this.body.ownerDocument = this;
+    this.domOps = 0;
+    this.listeners = new Map();
+    this._focusedElement = null;
+    this._modalDialogs = [];
+    this._userActivated = false;
+  }
+
+  get activeElement() {
+    const el = this._focusedElement;
+    if (el && this._isFocusable(el, { allowModalDialog: true })) {
+      return el;
+    }
+    this._focusedElement = null;
+    return this.body;
+  }
+
+  _isInert(node) {
+    if (this._modalDialogs.length === 0) return false;
+    const top = this._modalDialogs[this._modalDialogs.length - 1];
+    if (!top) return false;
+    return !top.contains(node);
+  }
+
+  _isFocusable(el, { allowModalDialog = false } = {}) {
+    if (!el || el.nodeType !== 1) return false;
+    if (!el.isConnected) return false;
+    if (this._isInert(el)) return false;
+    const tag = el._tag;
+    if (tag === "button" || tag === "input" || tag === "textarea" || tag === "select") {
+      return !el._disabled;
+    }
+    if (tag === "a") {
+      return el.hasAttribute("href");
+    }
+    if (tag === "dialog") {
+      return allowModalDialog && this._modalDialogs.includes(el);
+    }
+    return false;
+  }
+
+  createElement(tag) {
+    return adopt(new SimElement(tag), this);
+  }
+
+  createTextNode(text) {
+    return adopt(new SimText(text), this);
+  }
+
+  createComment(text) {
+    return adopt(new SimComment(text), this);
+  }
+
+  createDocumentFragment() {
+    const f = new SimFragment();
+    f.ownerDocument = this;
+    return f;
+  }
+
+  // New nodes parsed from markup, as cloning a `<template>` makes them:
+  // one creation counted per node.
+  createTemplate(html) {
+    const frag = parseHtmlFragment(html);
+    own(frag, this, true);
+    return frag;
+  }
+
+  addEventListener(type, fn) {
+    if (typeof fn !== "function") return;
+    let list = this.listeners.get(type);
+    if (!list) {
+      list = [];
+      this.listeners.set(type, list);
+    }
+    if (!list.includes(fn)) list.push(fn);
+  }
+
+  removeEventListener(type, fn) {
+    const list = this.listeners.get(type);
+    if (!list) return;
+    const idx = list.indexOf(fn);
+    if (idx >= 0) list.splice(idx, 1);
+  }
+
+  dispatchEvent(type, init = {}) {
+    return dispatchOnTarget(this, type, init);
+  }
+
+  contains(node) {
+    if (!node) return false;
+    if (node === this) return true;
+    return this.body.contains(node);
+  }
+
+  querySelector(selector) {
+    return querySelector(this, selector);
+  }
+
+  querySelectorAll(selector) {
+    return querySelectorAll(this, selector);
+  }
+}
+
 // Creates a client document; `domOps` counts every mutation made to the nodes it owns.
 export function createSimDocument() {
-  const body = new SimElement("body");
-  const doc = {
-    body,
-    domOps: 0,
-    createElement(tag) {
-      return adopt(new SimElement(tag), doc);
-    },
-    createTextNode(text) {
-      return adopt(new SimText(text), doc);
-    },
-    createComment(text) {
-      return adopt(new SimComment(text), doc);
-    },
-    createDocumentFragment() {
-      const f = new SimFragment();
-      f.ownerDocument = doc;
-      return f;
-    },
-    // New nodes parsed from markup, as cloning a `<template>` makes them:
-    // one creation counted per node.
-    createTemplate(html) {
-      const frag = parseHtmlFragment(html);
-      own(frag, doc, true);
-      return frag;
-    },
-  };
-  body.ownerDocument = doc;
-  return doc;
+  return new SimDocument();
 }
 
 // Gives every node under `node` the owning document, counting one creation
@@ -446,6 +753,7 @@ export function loadSsrBody(doc, html) {
   doc.body.childNodes = frag.childNodes;
   for (const c of doc.body.childNodes) c.parentNode = doc.body;
   frag.childNodes = [];
+  if (doc._focusedElement !== undefined) doc._focusedElement = null;
 }
 
 const NAMED_ENTITIES = { quot: '"', apos: "'", lt: "<", gt: ">", amp: "&" };
@@ -501,7 +809,7 @@ export function parseHtmlFragment(html, doc = null) {
       const closeTag = asciiLower(strTrim(html.slice(lt + 2, gt < 0 ? n : gt)));
       while (stack.length > 1) {
         const top = stack.pop();
-        if (top.tagName === closeTag) break;
+        if (top._tag === closeTag) break;
       }
       i = gt < 0 ? n : gt + 1;
       continue;
@@ -594,8 +902,8 @@ export function serializeSimDOM(root, indent = 0) {
     if (node.nodeType === 1) {
       const attrMap = new Map(node.attributes);
       if (
-        node.tagName === "textarea" ||
-        (node.tagName === "input" &&
+        node._tag === "textarea" ||
+        (node._tag === "input" &&
           node.attributes.get("type") !== "password" &&
           (node.attributes.has("value") || node._value !== ""))
       ) {
@@ -605,25 +913,25 @@ export function serializeSimDOM(root, indent = 0) {
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
         .map(([k, v]) => (k === "disabled" ? "disabled" : `${k}=${JSON.stringify(v)}`));
       const attrPart = attrs.length > 0 ? " " + attrs.join(" ") : "";
-      if (node.tagName === "textarea" || node.tagName === "input") {
-        lines.push(`${pad}<${node.tagName}${attrPart} />`);
+      if (node._tag === "textarea" || node._tag === "input") {
+        lines.push(`${pad}<${node._tag}${attrPart} />`);
         return;
       }
       const meaningfulChildren = node.childNodes.filter((c) => c.nodeType !== 8);
       if (meaningfulChildren.length === 0) {
-        lines.push(`${pad}<${node.tagName}${attrPart} />`);
+        lines.push(`${pad}<${node._tag}${attrPart} />`);
       } else if (meaningfulChildren.length === 1 && meaningfulChildren[0].nodeType === 3) {
         lines.push(
-          `${pad}<${node.tagName}${attrPart}>${meaningfulChildren[0].data}</${node.tagName}>`
+          `${pad}<${node._tag}${attrPart}>${meaningfulChildren[0].data}</${node._tag}>`
         );
       } else {
-        lines.push(`${pad}<${node.tagName}${attrPart}>`);
+        lines.push(`${pad}<${node._tag}${attrPart}>`);
         for (const c of meaningfulChildren) walk(c, depth + 1);
-        lines.push(`${pad}</${node.tagName}>`);
+        lines.push(`${pad}</${node._tag}>`);
       }
     }
   };
-  if (root.nodeType === 1 && root.tagName === "body") {
+  if (root.nodeType === 1 && root._tag === "body") {
     for (const c of root.childNodes) walk(c, indent);
   } else {
     walk(root, indent);
@@ -660,7 +968,7 @@ function parseSimpleSelector(part) {
 
 function matchesSimple(el, sel) {
   if (!el || el.nodeType !== 1) return false;
-  if (sel.tag && el.tagName !== sel.tag) return false;
+  if (sel.tag && sel.tag !== "*" && el._tag !== sel.tag) return false;
   for (const a of sel.attrs) {
     if (!el.hasAttribute(a.name)) return false;
     if (a.value !== null && el.getAttribute(a.name) !== a.value) return false;
@@ -669,7 +977,7 @@ function matchesSimple(el, sel) {
     if (!el.parentNode) return false;
     let count = 0;
     for (const sib of el.parentNode.childNodes) {
-      if (sib.nodeType === 1 && sib.tagName === el.tagName) {
+      if (sib.nodeType === 1 && sib._tag === el._tag) {
         count += 1;
         if (sib === el) break;
       }
@@ -746,6 +1054,28 @@ export function querySelector(root, selector) {
       if (found) return;
     }
   };
-  walk(root);
+  if (root.nodeType === 9) {
+    walk(root.body);
+  } else {
+    walk(root);
+  }
   return found;
+}
+
+export function querySelectorAll(root, selector) {
+  const steps = parseSelectorChain(selector);
+  if (steps.length === 0) return [];
+  const out = [];
+  const walk = (node) => {
+    if (node.nodeType === 1 && node !== root && matchesChain(node, steps, steps.length - 1)) {
+      out.push(node);
+    }
+    for (const c of node.childNodes) walk(c);
+  };
+  if (root.nodeType === 9) {
+    walk(root.body);
+  } else {
+    walk(root);
+  }
+  return out;
 }

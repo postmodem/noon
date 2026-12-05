@@ -488,7 +488,9 @@ impl ClientViews<'_, '_> {
                 for a in &el.attrs {
                     match a {
                         TAttr::Static(..) => {}
-                        TAttr::Dynamic { slot, value, .. } => {
+                        TAttr::Dynamic { slot, value, .. }
+                        | TAttr::SafeImgSrc { slot, value }
+                        | TAttr::SafeLinkHref { slot, value, .. } => {
                             s.entries(&self.slot_entries(t, *slot, &[value]))
                         }
                         TAttr::Disabled { slot, cond } => {
@@ -759,6 +761,18 @@ impl ClientViews<'_, '_> {
                         self.slot_js(t, *slot, cond)
                     )),
                 },
+                TAttr::SafeImgSrc { slot, value } => attrs.push(format!(
+                    "{{ n: \"src\", x: 3, {} }}",
+                    self.slot_js(t, *slot, value)
+                )),
+                TAttr::SafeLinkHref {
+                    slot,
+                    value,
+                    new_tab,
+                } => attrs.push(format!(
+                    "{{ n: \"href\", x: 4, nt: {new_tab}, {} }}",
+                    self.slot_js(t, *slot, value)
+                )),
             }
         }
         parts.push(format!("a: [{}]", attrs.join(", ")));
@@ -779,10 +793,11 @@ impl ClientViews<'_, '_> {
             }
             parts.push(format!("h: {{ {} }}", hs.join(", ")));
         }
-        let link = el.tag == "a"
-            && el.events.contains(&"click")
-            && !el.handlers.iter().any(|h| h.event == "click");
+        let link = el.link_kind == Some(LinkKind::Internal);
         parts.push(format!("ln: {link}"));
+        if let Some(lk) = el.link_kind {
+            parts.push(format!("lk: {}", json_string(lk.as_str())));
+        }
         match &el.content {
             TContent::Children(c) => {
                 let kids = self.nodes_js(t, c, ind + 2);
@@ -1111,7 +1126,7 @@ fn static_markup(n: &TNode) -> Option<(String, Vec<String>)> {
 /// Appends a static element's markup to `out`; false when it has slots or
 /// handlers.
 fn static_element(el: &TElement, out: &mut String) -> bool {
-    if !el.events.is_empty() || !el.handlers.is_empty() {
+    if el.tag == "a" || !el.events.is_empty() || !el.handlers.is_empty() {
         return false;
     }
     out.push_str(&format!("<{}", el.tag));
@@ -1128,7 +1143,9 @@ fn static_element(el: &TElement, out: &mut String) -> bool {
                 Some(false) => {}
                 None => return false,
             },
-            TAttr::Dynamic { .. } => return false,
+            TAttr::Dynamic { .. } | TAttr::SafeImgSrc { .. } | TAttr::SafeLinkHref { .. } => {
+                return false;
+            }
         }
     }
     out.push('>');

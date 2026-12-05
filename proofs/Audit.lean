@@ -91,3 +91,10 @@ open Noon
 #print axioms OrderKey.D.between_ne_invalid
 #print axioms OrderKey.D.between_spec
 #print axioms OrderKey.D.between_pad_zeros
+
+#print axioms SafeUrl.safeUrl_nonempty
+#print axioms SafeUrl.safeUrl_no_ctrl_or_space
+#print axioms SafeUrl.safeUrl_sound
+#print axioms SafeUrl.safeUrl_rejects_dangerous_schemes
+#print axioms SafeUrl.safeUrl_rejects_userinfo
+#print axioms SafeUrl.safeUrl_kind_separation

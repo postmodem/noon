@@ -21,14 +21,16 @@ click alice header button:nth-of-type(1)
 assert requests alice == 1
 stats alice
 dom alice
-assert ssr_parity alice
+connect bob /scripts/$demo.script
+assert ssr_parity bob
 
 # Replaying the last mutation id returns the stored reply with `resync`, and
 # the client loads a fresh snapshot of its route.
 mutate alice UpdateBlockText {"block":"$demo.b2","text":"replayed"} mutation_id=2
 assert requests alice == 2
 stats alice
-assert ssr_parity alice
+refresh bob
+assert ssr_parity bob
 
 # Logout resets the store and loads a snapshot, which redirects to /login.
 click alice aside button

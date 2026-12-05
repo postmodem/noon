@@ -749,6 +749,23 @@ pub enum TList {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkKind {
+    Internal,
+    InternalNewTab,
+    External,
+}
+
+impl LinkKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LinkKind::Internal => "internal",
+            LinkKind::InternalNewTab => "internal_new_tab",
+            LinkKind::External => "external",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub struct TElement {
@@ -758,8 +775,10 @@ pub struct TElement {
     pub attrs: Vec<TAttr>,
     /// Event types with handlers.
     pub events: Vec<&'static str>,
-    /// Event handlers in `events` order (a `Link` has none of its own).
+    /// Event handlers on this element.
     pub handlers: Vec<THandler>,
+    /// Link classification for `<a>` elements, used by client navigation and `noon drive`.
+    pub link_kind: Option<LinkKind>,
     pub content: TContent,
 }
 
@@ -799,6 +818,15 @@ pub enum TAttr {
     },
     /// `disabled` when `cond` holds.
     Disabled { slot: SlotId, cond: Function },
+    /// Dynamic `Img(src:)`: emits `src` only when `safeUrl(value, "image")` holds.
+    SafeImgSrc { slot: SlotId, value: Function },
+    /// Dynamic `Link(href:)`: emits `href`, optional `target="_blank"`, and
+    /// `rel="noopener noreferrer"` only when `safeUrl(value, "link")` holds.
+    SafeLinkHref {
+        slot: SlotId,
+        value: Function,
+        new_tab: bool,
+    },
 }
 
 #[derive(Clone, Debug)]

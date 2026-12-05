@@ -52,11 +52,11 @@ error: missing argument `note` for `NoteCard`
 74 |   NoteCard()
    |   ^^^^^^^^^^ pass `note: <Note>`
 
-error: `Link` requires a `to: Routes::<View>(...)` argument
+error: `Link` requires `to:` or `href:`
   --> tests/fail/bare_calls_arity_and_shadowing.noon:75:3
    |
 75 |   Link()
-   |   ^^^^
+   |   ^^^^ `to: Routes::<View>(...)` for a route, `href:` for an external URL
 
 error: `Input` requires an `aria_label:` prop or an enclosing `Label` element
   --> tests/fail/bare_calls_arity_and_shadowing.noon:76:3
