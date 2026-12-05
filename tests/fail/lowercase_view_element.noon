@@ -1,3 +1,3 @@
-view V
+view V {
   button("Save")
-end
+}

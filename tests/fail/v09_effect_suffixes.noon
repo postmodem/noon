@@ -1,0 +1,78 @@
+synced entity Note {
+  title?: String
+  body: String
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+struct BadFields {
+  flag?: Bool
+  bang!: Int
+}
+
+theme BadTokens {
+  color {
+    bg?: Color.hex("#fff")
+    ink!: Color.hex("#000")
+  }
+}
+
+client resource Ui {
+  count: Int = 0
+}
+
+# `?` on non-Bool function
+function wrong_q?() -> Int {
+  1
+}
+
+# bare on Bool-returning function
+function missing_q(n: Int) -> Bool {
+  n > 0
+}
+
+# `!` on non-mutating function
+function pure_bang!() -> Int {
+  1
+}
+
+client function pure_client_bang!() -> Int {
+  1
+}
+
+server function pure_server_bang!() -> Int {
+  1
+}
+
+# missing `!` on mutating client/server function
+client function missing_client_bang() {
+  Ui.count <- 1
+}
+
+server function missing_server_bang(n: Note) {
+  n.update!(body: "hi")
+}
+
+# `?` / `!` on local, param, tuple label
+function bad_names(bad_param?: Int, other!: Int) -> Int {
+  loc? = 1
+  loc! = 2
+  _t = (good?: 1, bad!: 2)
+  bad_param? + other! + loc? + loc!
+}
+
+# predicate missing `?` and predicate having `-> Bool`
+predicate missing_pred_q() {
+  Note.all().any?()
+}
+
+predicate pred_with_arrow?() -> Bool {
+  Note.all().any?()
+}
+
+# mutation having `->`
+mutation BadMutRet() -> Int {
+  1
+}

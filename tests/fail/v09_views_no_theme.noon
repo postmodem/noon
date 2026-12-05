@@ -1,0 +1,4 @@
+style UsesTheme {
+  bg: Theme.color.bg
+  pad: Theme.space.md
+}

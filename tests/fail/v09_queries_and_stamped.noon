@@ -1,0 +1,53 @@
+synced entity Note {
+  body: String
+  stamped updated_at: Instant
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+client tag Selected on Note
+
+# policy Query rejection
+query AllNotes() {
+  Note.all()
+}
+
+policy AllNotes {
+  allow [Action::Read] for Public
+}
+
+# Relational chain inside derive
+derive BadDeriveChain() {
+  Note.all()
+}
+
+# Non-relational body inside query
+query BadQueryCompute() {
+  xs = AllNotes()
+  xs.length()
+}
+
+# Table.where without .all()
+query BadDirectWhere() {
+  Note.where { n => n.body != "" }
+}
+
+# client tag in query with:/without:
+query BadClientTagWith() {
+  Note.all(with: [Selected])
+}
+
+query BadClientTagWithout() {
+  Note.all(without: [Selected])
+}
+
+# Reading stamped column in function or client function
+function read_stamped(n: Note) -> Instant {
+  n.updated_at
+}
+
+client function client_read_stamped(n: Note) -> Instant {
+  n.updated_at
+}

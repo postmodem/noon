@@ -1,96 +1,96 @@
-synced entity User
+synced entity User {
   email: String
   name: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Project
+scope Project {
   title: String
   code: String
-end
+}
 
-policy Project
-  allow Action::Read, for: Viewer do |user, p|
-    is_member(user, p) && shown(p.code)
-  end
-  allow Action::Update, for: Viewer do |user, p|
-    is_member(user, p) && short(p.title)
-  end
-end
+policy Project {
+  allow [Action::Read] for Viewer { user, p =>
+    is_member?(user, p.id) && shown?(p.code)
+  }
+  allow [Action::Update] for Viewer { user, p =>
+    is_member?(user, p.id) && short?(p.title)
+  }
+}
 
-synced entity Member
-  project: Project
-  user: User
+synced entity Member {
+  project: Id<Project>
+  user: Id<User>
 
-  unique index by_project_user(project, user)
-  index by_user(user)
-end
+  unique index [project, user]
+  index [user]
+}
 
-policy Member
-  allow Action::Read, for: Viewer do |user, m|
+policy Member {
+  allow [Action::Read] for Viewer { user, m =>
     m.user == user.id
-  end
-end
+  }
+}
 
-predicate is_member(user: Viewer, project: Project) -> Bool
-  Member.all
-    .where do |m| m.project == project && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, project: Id<Project>) {
+  Member.all()
+    .where { m => m.project == project && m.user == user.id }
+    .any?()
+}
 
-def shown(code: String) -> Bool
-  !code.starts_with("x-")
-end
+function shown?(code: String) -> Bool {
+  !code.starts_with?("x-")
+}
 
-def short(title: String) -> Bool
-  title.length < 12
-end
+function short?(title: String) -> Bool {
+  title.length() < 12
+}
 
-derive AllProjects
-  Project.all
-end
+query AllProjects() {
+  Project.all()
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  projects = AllProjects
-  Main do
-    projects.each do |p|
+view Home {
+  projects = AllProjects()
+  Main {
+    projects.each { p =>
       P(p.title)
-    end
-  end
-end
+    }
+  }
+}
 
-mutation SetCode(project: Project, code: String)
-  project.update(code: code)
-end
+mutation SetCode(project: Project, code: String) {
+  project.update!(code: code)
+}
 
-seed Demo -> (alice: User, bob: User, alpha: Project, beta: Project, long: Project)
-  alice = ensure User(by: by_email, email: "alice@example.com", name: "Alice")
-  bob = ensure User(by: by_email, email: "bob@example.com", name: "Bob")
-  a = ensure Project(by: id, id: Id.named("a"), title: "Alpha", code: "a-1")
-  b = ensure Project(by: id, id: Id.named("b"), title: "Beta", code: "x-2")
-  c = ensure Project(by: id, id: Id.named("c"), title: "Gamma", code: "c-3")
-  l = ensure Project(by: id, id: Id.named("l"), title: "A rather long title", code: "l-4")
-  ensure Member(by: by_project_user, project: a, user: alice)
-  ensure Member(by: by_project_user, project: b, user: alice)
-  ensure Member(by: by_project_user, project: l, user: alice)
-  ensure Member(by: by_project_user, project: c, user: bob)
+seed Demo() -> (alice: User, bob: User, alpha: Project, beta: Project, long: Project) {
+  alice = ensure User by [email] (email: "alice@example.com", name: "Alice")
+  bob = ensure User by [email] (email: "bob@example.com", name: "Bob")
+  a = ensure Project by [id] (id: Id.named("a"), title: "Alpha", code: "a-1")
+  b = ensure Project by [id] (id: Id.named("b"), title: "Beta", code: "x-2")
+  c = ensure Project by [id] (id: Id.named("c"), title: "Gamma", code: "c-3")
+  l = ensure Project by [id] (id: Id.named("l"), title: "A rather long title", code: "l-4")
+  ensure Member by [project, user] (project: a.id, user: alice.id)
+  ensure Member by [project, user] (project: b.id, user: alice.id)
+  ensure Member by [project, user] (project: l.id, user: alice.id)
+  ensure Member by [project, user] (project: c.id, user: bob.id)
   (alice: alice, bob: bob, alpha: a, beta: b, long: l)
-end
+}

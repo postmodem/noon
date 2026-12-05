@@ -1,4 +1,4 @@
-//! Confinement of server actions: the `reveals:` clause, and which values
+//! Confinement of server actions: the `reveals` clause, and which values
 //! and control decisions depend on secret data (`server` columns and
 //! `server` tables) where they reach client-visible output.
 //!
@@ -9,29 +9,32 @@
 //! computed from it) or implicitly (a branch, loop, or filter it decides).
 //!
 //! - **Sources:** a `server` column read (`row.col`, including through
-//!   `Viewer.current`); a read of the rows of a `server` table (`.get`,
-//!   `.first`, `.count`, `.length`, `.each`, `.get(Component)`, a relational
-//!   chain rooted in or joining it); a chain whose `where`, `order`, `join`,
-//!   `offset`, or `limit` reads secret data (its rows, order, and count).
+//!   `Viewer.current()` and `Viewer.required()`); a read of the rows of a
+//!   `server` table (`.get`, `.first()`, `.count()`, `.length()`, `.each`,
+//!   `.get(Component)`, `.has?(Component)`, a relational chain rooted in or
+//!   joining it); a chain whose `where`, `order`, `join`, `offset`, or `limit`
+//!   reads secret data (its rows, order, and count).
 //! - **Rows:** a row value carries the label of how it was obtained, which
 //!   its id and synced columns share; its `server` columns, and every column
 //!   of a `server` table, add their own source when read.
 //! - **Propagation:** explicit flow through every operation; implicit flow
-//!   from `if`/`unless`/`case`/ternary conditions into both arms and into
-//!   assignments under them, and from a loop's bound or condition into its
-//!   body; after a `return` under a secret condition, the rest of the
-//!   server action or `def` (and the `def`'s result); after a `break` or
-//!   `next` under a secret condition, the rest of the loop in every later
-//!   iteration. A `def` is analyzed per call with its arguments' labels,
-//!   memoized per label signature, to a fixpoint for recursion.
+//!   from `if`/`if Pat = expr`/`match`/ternary conditions and `Option.map`
+//!   into their arms and into assignments under them, and from a loop's bound
+//!   or condition into its body; after a `return` under a secret condition,
+//!   the rest of the server action or function (and the function's result);
+//!   after a `break` or `next` under a secret condition, the rest of the loop
+//!   in every later iteration. A `function` or `server function` is analyzed
+//!   per call with its arguments' labels (and, for `server function`, the
+//!   caller's control context), memoized per label signature, to a fixpoint
+//!   for recursion.
 //! - **Sinks:** the action's result (its value and its variant); the values
-//!   and the running of `spawn`, `update`, `despawn`, `add`, and `remove` on
-//!   synced tables, tags, and components (an `update` of only `server`
+//!   and the running of `spawn`, `update!`, `despawn!`, `add!`, and `remove!`
+//!   on synced tables, tags, and components (an `update!` of only `server`
 //!   columns is a sink only on a table with a `stamped` column, and only
-//!   for whether it runs); the row and the running of `Session.create`,
-//!   `Session.revoke`, and `Session.revoke_all`; the plaintext of
-//!   `Password.verify`.
-//! - **Built-in reveal point:** the hash argument of `Password.verify`; its
+//!   for whether it runs); the row and the running of `Session.create!`,
+//!   `Session.revoke!`, and `Session.revoke_all!`; the plaintext of
+//!   `Password.verify?`.
+//! - **Built-in reveal point:** the hash argument of `Password.verify?`; its
 //!   result carries the label of the control context of the call.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -152,8 +155,8 @@ struct Flow<'t> {
     used: Vec<bool>,
     findings: BTreeMap<SecretSource, Finding>,
     verify: BTreeMap<(u32, u32), (Span, BTreeSet<SecretSource>)>,
-    memo: HashMap<(usize, Vec<Label>), Label>,
-    in_progress: HashMap<(usize, Vec<Label>), Label>,
+    memo: HashMap<(usize, Label, Vec<Label>), Label>,
+    in_progress: HashMap<(usize, Label, Vec<Label>), Label>,
     // The function being analyzed: the action body or a `def`.
     env: Env,
     pc: Label,
@@ -341,22 +344,18 @@ impl<'t> Flow<'t> {
 
     fn stmt(&mut self, s: &Stmt) -> Label {
         match &s.kind {
-            StmtKind::Assign {
-                target, op, value, ..
-            } => {
+            StmtKind::Assign { target, value, .. } => {
                 let mut v = self.expr(value);
                 v.join(&self.pc_eff().implicit());
                 if let ast::AssignTarget::Local(id) = target {
-                    if *op != ast::AssignOp::Assign
-                        && let Some(old) = self.lookup(&id.name)
-                    {
-                        v.join(&old.clone());
-                    }
                     self.assign(&id.name, v);
                 }
                 Label::default()
             }
-            StmtKind::Return(opt) => {
+            StmtKind::Return {
+                commit: _,
+                value: opt,
+            } => {
                 let mut v = match opt {
                     Some(e) => self.expr(e),
                     None => Label::default(),
@@ -373,7 +372,7 @@ impl<'t> Flow<'t> {
                 }
                 Label::default()
             }
-            StmtKind::Break | StmtKind::Continue | StmtKind::Next => {
+            StmtKind::Break | StmtKind::Next => {
                 let pc = self.pc_eff();
                 if !pc.is_empty()
                     && let Some(t) = self.loop_taints.last_mut()
@@ -398,77 +397,6 @@ impl<'t> Flow<'t> {
                 ..
             } => {
                 self.each(collection, &[binding.name.as_str()], body);
-                Label::default()
-            }
-            StmtKind::Every {
-                entity,
-                components,
-                scope,
-                with_filters,
-                without_filters,
-                bindings,
-                body,
-                ..
-            } => {
-                let mut rows = Label::default();
-                for name in std::iter::once(entity)
-                    .chain(components)
-                    .chain(with_filters)
-                    .chain(without_filters)
-                {
-                    if let Some(t) = self.table_by_name(&name.name)
-                        && self.tir.table_visibility(t) == Visibility::ServerOnly
-                    {
-                        rows.join(&Label::source(SecretSource::Table(t), s.span, false));
-                    }
-                }
-                if let Some(sc) = scope {
-                    let l = self.expr(sc);
-                    rows.join(&l);
-                }
-                let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
-                self.run_loop(
-                    |_| rows.clone(),
-                    |f, c| {
-                        f.env.push(HashMap::new());
-                        for n in &names {
-                            f.bind(n, c.clone());
-                        }
-                        f.block(body);
-                        f.env.pop();
-                    },
-                );
-                Label::default()
-            }
-            StmtKind::PostfixIf { stmt, cond, .. } => {
-                let c = self.expr(cond);
-                let (_, env) = self.branch(&c, |f| f.stmt(stmt));
-                join_env(&mut self.env, &env);
-                Label::default()
-            }
-            StmtKind::Spawn {
-                target,
-                args,
-                scope,
-            } => {
-                let t = self.table_by_name(&target.name);
-                let mut values = Label::default();
-                for a in args {
-                    let l = self.expr(&a.value);
-                    if let (Some(t), Some(n)) = (t, &a.name)
-                        && self.is_server_column(t, &n.name)
-                    {
-                        continue;
-                    }
-                    values.join(&l);
-                }
-                if let Some(sc) = scope {
-                    let l = self.expr(sc);
-                    values.join(&l);
-                }
-                if let Some(t) = t {
-                    self.write_sink(s.span, t, values, true);
-                }
                 Label::default()
             }
             StmtKind::Update { target, args } => {
@@ -498,7 +426,7 @@ impl<'t> Flow<'t> {
                 Label::default()
             }
             StmtKind::ClearTag { .. } | StmtKind::Navigate { .. } => Label::default(),
-            StmtKind::RunMutation { args, .. } | StmtKind::Element { args, .. } => {
+            StmtKind::Element { args, .. } => {
                 for a in args {
                     self.expr(&a.value);
                 }
@@ -616,7 +544,7 @@ impl<'t> Flow<'t> {
                 }
                 l
             }
-            ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            ExprKind::List(xs) => {
                 let mut l = Label::default();
                 for x in xs {
                     let v = self.expr(x);
@@ -673,6 +601,21 @@ impl<'t> Flow<'t> {
                 let mut l = self.expr(target);
                 let a = self.args(args);
                 l.join(&a);
+                if method.name == "map"
+                    && matches!(self.tir.expr_types.get(&target.span), Some(Ty::Option(_)))
+                {
+                    let (b, env) = self.branch(&l, |f| {
+                        f.env.push(HashMap::new());
+                        for p in params {
+                            f.bind(&p.name, l.clone());
+                        }
+                        let out = f.expr(body);
+                        f.env.pop();
+                        out
+                    });
+                    join_env(&mut self.env, &env);
+                    return l.joined(&b);
+                }
                 let short_circuits = matches!(method.name.as_str(), "any?" | "all?" | "find");
                 let mut b_acc = Label::default();
                 self.run_loop(
@@ -715,8 +658,32 @@ impl<'t> Flow<'t> {
             }
             ExprKind::EnumVariant { args, .. }
             | ExprKind::CallAction { args, .. }
-            | ExprKind::Ensure { args, .. }
-            | ExprKind::Apply { args, .. } => self.args(args),
+            | ExprKind::Run { args, .. }
+            | ExprKind::Ensure { args, .. } => self.args(args),
+            ExprKind::Spawn { target, args } => {
+                let t = self.table_by_name(&target.name);
+                let mut synced_values = Label::default();
+                let mut all_values = Label::default();
+                for a in args {
+                    let l = self.expr(&a.value);
+                    all_values.join(&l);
+                    if let (Some(t), Some(n)) = (t, &a.name)
+                        && self.is_server_column(t, &n.name)
+                    {
+                        continue;
+                    }
+                    synced_values.join(&l);
+                }
+                if let Some(t) = t {
+                    self.write_sink(e.span, t, synced_values.clone(), true);
+                    if self.tir.table_visibility(t) == Visibility::ServerOnly {
+                        return all_values
+                            .joined(&Label::source(SecretSource::Table(t), e.span, false))
+                            .joined(&self.pc_eff().implicit());
+                    }
+                }
+                synced_values.joined(&self.pc_eff().implicit())
+            }
             ExprKind::Ternary {
                 cond,
                 then_expr,
@@ -731,7 +698,6 @@ impl<'t> Flow<'t> {
             }
             ExprKind::Call { callee, args, .. } => {
                 if let ExprKind::Var(name) = &callee.kind
-                    && self.lookup(name).is_none()
                     && let Some(&d) = self.tir.def_by_name.get(name)
                 {
                     let params = &self.tir.defs[d].params;
@@ -755,30 +721,10 @@ impl<'t> Flow<'t> {
                 let t = self.expr(target);
                 t.joined(&self.expr(index))
             }
-            ExprKind::Get { bang, entity, id } => {
-                let mut l = self.expr(id);
-                if let Some(t) = self.table_by_name(&entity.name)
-                    && !*bang
-                    && self.tir.table_visibility(t) == Visibility::ServerOnly
-                {
-                    l.join(&Label::source(SecretSource::Table(t), e.span, false));
-                }
-                l
-            }
-            ExprKind::Exists(q) | ExprKind::Query(q) => {
-                let mut l = Label::default();
-                if let Some(t) = self.table_by_name(&q.source.target.name)
-                    && self.tir.table_visibility(t) == Visibility::ServerOnly
-                {
-                    l.join(&Label::source(SecretSource::Table(t), e.span, false));
-                }
-                l
-            }
             ExprKind::If {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
                 let c = self.expr(cond);
                 let (vt, et) = self.branch(&c, |f| f.block(then_block));
@@ -789,6 +735,24 @@ impl<'t> Flow<'t> {
                 join_env(&mut self.env, &et);
                 join_env(&mut self.env, &ee);
                 c.implicit().joined(&vt).joined(&ve)
+            }
+            ExprKind::IfLet {
+                pattern,
+                value,
+                body,
+            } => {
+                let v = self.expr(value);
+                let (vt, et) = self.branch(&v, |f| {
+                    f.env.push(HashMap::new());
+                    for n in pattern_names(pattern) {
+                        f.bind(&n, v.clone());
+                    }
+                    let out = f.block(body);
+                    f.env.pop();
+                    out
+                });
+                join_env(&mut self.env, &et);
+                v.implicit().joined(&vt)
             }
             ExprKind::Case {
                 subject,
@@ -823,15 +787,12 @@ impl<'t> Flow<'t> {
                 }
                 value
             }
-            ExprKind::HandlerBlock { .. } | ExprKind::HandlerStmt(_) => Label::default(),
+            ExprKind::HandlerBlock { .. } => Label::default(),
         }
     }
 
     fn field(&mut self, e: &Expr, target: &Expr, field: &ast::Ident) -> Label {
-        if let ExprKind::TypeRef(tn) = &target.kind {
-            if tn == "Session" && field.name == "revoke" {
-                self.session_sink(e.span, "Session.revoke", Label::default());
-            }
+        if let ExprKind::TypeRef(_) = &target.kind {
             return Label::default();
         }
         let l = self.expr(target);
@@ -861,9 +822,9 @@ impl<'t> Flow<'t> {
         method: &ast::Ident,
         args: &[ast::CallArg],
     ) -> Label {
-        // `m.set(k, v)`, `m.remove(k)`, and `xs.push(x)` change a local in place.
+        // `m.set!(k, v)`, `m.remove!(k)`, and `xs.push!(x)` change a local in place.
         let mutates_local = matches!(&target.kind, ExprKind::Var(n) if self.lookup(n).is_some())
-            && (self.tir.map_mut_ops.contains_key(&e.span) || method.name == "push");
+            && (self.tir.map_mut_ops.contains_key(&e.span) || method.name == "push!");
         if mutates_local {
             let a = self.args(args);
             if let ExprKind::Var(name) = &target.kind
@@ -876,7 +837,8 @@ impl<'t> Flow<'t> {
         }
         if let ExprKind::TypeRef(tn) = &target.kind {
             match (tn.as_str(), method.name.as_str()) {
-                ("Password", "verify") => {
+                ("Viewer", "current" | "required") => return Label::default(),
+                ("Password", "verify?") => {
                     let mut plain = Label::default();
                     let mut hash = Label::default();
                     for (i, a) in args.iter().enumerate() {
@@ -900,7 +862,7 @@ impl<'t> Flow<'t> {
                             hash_explicit.insert(s.clone());
                         }
                     }
-                    if !hash_explicit.is_empty() && !self.in_def {
+                    if !hash_explicit.is_empty() {
                         let site = self
                             .verify
                             .entry((e.span.file.0, e.span.start))
@@ -909,17 +871,17 @@ impl<'t> Flow<'t> {
                     }
                     return self.pc_eff().implicit().joined(&hash_implicit);
                 }
-                ("Session", f @ ("create" | "revoke" | "revoke_all")) => {
+                ("Session", f @ ("create!" | "revoke!" | "revoke_all!")) => {
                     let a = self.args(args);
                     let name = match f {
-                        "create" => "Session.create",
-                        "revoke" => "Session.revoke",
-                        _ => "Session.revoke_all",
+                        "create!" => "Session.create!",
+                        "revoke!" => "Session.revoke!",
+                        _ => "Session.revoke_all!",
                     };
                     self.session_sink(e.span, name, a);
                     return Label::default();
                 }
-                (_, m @ ("get" | "get!")) => {
+                (_, m @ ("get" | "must_get")) => {
                     let mut l = self.args(args);
                     if m == "get"
                         && let Some(t) = self.table_by_name(tn)
@@ -933,7 +895,7 @@ impl<'t> Flow<'t> {
             }
         }
         let l = self.expr(target);
-        if method.name == "get"
+        if matches!(method.name.as_str(), "get" | "has?")
             && self.row_table(target).is_some()
             && let [a] = args
             && let ExprKind::TypeRef(cn) = &a.value.kind
@@ -1082,19 +1044,41 @@ impl<'t> Flow<'t> {
         v
     }
 
-    /// The result label of a call to `def` number `d` with argument labels
-    /// `args`.
+    /// The result label of a call to `function` / `server function` number `d`
+    /// with argument labels `args`.
     fn call_def(&mut self, d: usize, args: &[Label]) -> Label {
-        let key = (d, args.to_vec());
+        let info = &self.tir.defs[d];
+        let call_pc = if info.tier == ast::DefTier::Server {
+            self.pc_eff()
+        } else {
+            Label::default()
+        };
+        let key = (d, call_pc.clone(), args.to_vec());
         if let Some(l) = self.memo.get(&key) {
             return l.clone();
         }
         if let Some(l) = self.in_progress.get(&key) {
             return l.clone();
         }
-        let info = &self.tir.defs[d];
+        if self
+            .in_progress
+            .keys()
+            .filter(|(id, _, _)| *id == d)
+            .count()
+            >= 16
+        {
+            let mut l = call_pc.implicit();
+            for a in args {
+                l.join(a);
+            }
+            return l;
+        }
         let Some(decl) = self.defs.get(&info.name).copied() else {
-            return args.iter().fold(Label::default(), |a, b| a.joined(b));
+            let mut l = call_pc.implicit();
+            for a in args {
+                l.join(a);
+            }
+            return l;
         };
         let params: Vec<String> = info.params.iter().map(|(n, _)| n.clone()).collect();
         self.in_progress.insert(key.clone(), Label::default());
@@ -1114,6 +1098,7 @@ impl<'t> Flow<'t> {
                 scope.insert(n.clone(), l.clone());
             }
             self.env = vec![scope];
+            self.pc = call_pc.clone();
             self.in_def = true;
             let v = self.block(&decl.body);
             let r = v.joined(&self.def_ret).joined(&self.exit_taint.implicit());
@@ -1134,6 +1119,7 @@ impl<'t> Flow<'t> {
             result = r;
         }
         if !converged {
+            result.join(&call_pc.implicit());
             for a in args {
                 result.join(a);
             }
@@ -1169,6 +1155,7 @@ impl<'t> Flow<'t> {
             Ty::Scope(i) => Some(TableRef::Scope(*i)),
             Ty::Entity(i) => Some(TableRef::Entity(*i)),
             Ty::Component(i) => Some(TableRef::Component(*i)),
+            Ty::Viewer => self.tir.auth_user.map(TableRef::Entity),
             Ty::Id(t) => Some(*t),
             _ => None,
         }
@@ -1211,7 +1198,7 @@ fn pattern_names(p: &ast::Pattern) -> Vec<String> {
     out
 }
 
-/// Resolves every server action's `reveals:` entries and reports the name
+/// Resolves every server action's `reveals` entries and reports the name
 /// errors of each.
 pub(crate) fn check_reveals(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let mut resolved_all: Vec<(usize, Vec<SecretSource>)> = Vec::new();
@@ -1232,7 +1219,7 @@ pub(crate) fn check_reveals(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) 
             if seen.iter().any(|(s, _)| *s == src) {
                 errors.push(
                     Diagnostic::new(
-                        format!("duplicate `reveals:` entry `{}`", entry.text()),
+                        format!("duplicate `reveals` entry `{}`", entry.text()),
                         entry.span,
                     )
                     .label("remove the repeated entry"),
@@ -1249,7 +1236,7 @@ pub(crate) fn check_reveals(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) 
                 let table = tir.table_name(*t).to_string();
                 errors.push(
                     Diagnostic::new(
-                        format!("`reveals:` entry `{table}` also names `{table}.{c}`"),
+                        format!("`reveals` entry `{table}` also names `{table}.{c}`"),
                         *span,
                     )
                     .label(format!(
@@ -1298,7 +1285,7 @@ fn resolve_entry(
         .collect();
     let unknown = |hint: Option<String>| {
         Diagnostic::new(
-            format!("unknown `reveals:` entry `{}`", entry.text()),
+            format!("unknown `reveals` entry `{}`", entry.text()),
             entry.span,
         )
         .label(hint.unwrap_or_else(|| {
@@ -1320,7 +1307,7 @@ fn resolve_entry(
     let not_server = || {
         Diagnostic::new(
             format!(
-                "`reveals:` entry `{}` is not a `server` column or table",
+                "`reveals` entry `{}` is not a `server` column or table",
                 entry.text()
             ),
             entry.span,
@@ -1355,8 +1342,8 @@ fn resolve_entry(
 }
 
 /// Runs the flow analysis over every server action: reports each secret
-/// source that reaches a sink undeclared, and each unused `reveals:` entry,
-/// and records each action's `Password.verify` reveal points.
+/// source that reaches a sink undeclared, and each unused `reveals` entry,
+/// and records each action's `Password.verify?` reveal points.
 pub(crate) fn check_flows(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
     let results: Vec<(usize, Vec<Vec<SecretSource>>)> = {
         let tir_ref: &TirProgram = tir;
@@ -1427,11 +1414,11 @@ pub(crate) fn check_flows(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         format!("`{name}` decides whether server action `{action}` calls `{fname}`")
                     }
                     (SinkKind::Plaintext, _) => format!(
-                        "`{name}` reaches the plaintext of `Password.verify` in server action `{action}`"
+                        "`{name}` reaches the plaintext of `Password.verify?` in server action `{action}`"
                     ),
                 };
                 errors.push(Diagnostic::new(msg, f.prov.span).label(format!(
-                    "declare it with `reveals: [{name}]` on `{action}`, or remove the flow"
+                    "declare it with `reveals [{name}]` on `{action}`, or remove the flow"
                 )));
             }
             if let Some(clause) = &a.reveals {
@@ -1440,7 +1427,7 @@ pub(crate) fn check_flows(tir: &mut TirProgram, errors: &mut Vec<Diagnostic>) {
                         errors.push(
                             Diagnostic::new(
                                 format!(
-                                    "`reveals:` entry `{}` is not used by server action `{action}`",
+                                    "`reveals` entry `{}` is not used by server action `{action}`",
                                     entry.text()
                                 ),
                                 entry.span,
@@ -1478,7 +1465,11 @@ pub(crate) fn policy_reveal_points(tir: &TirProgram) -> Vec<(String, Vec<String>
                 PolicyTarget::Entity(i) => tir.entities[i].name.clone(),
                 PolicyTarget::Component(i) => tir.components[i].name.clone(),
                 PolicyTarget::Tag(i) => tir.tags[i].name.clone(),
-                PolicyTarget::Query(i) => tir.queries[i].name.clone(),
+                PolicyTarget::Query(i) => tir
+                    .queries
+                    .get(i)
+                    .map(|q| q.name.clone())
+                    .unwrap_or_default(),
                 PolicyTarget::ServerAction(i) => tir.server_actions[i].name.clone(),
             };
             (name, decl)
@@ -1551,6 +1542,7 @@ impl PolicyReader<'_> {
             Ty::Scope(i) => Some(TableRef::Scope(*i)),
             Ty::Entity(i) => Some(TableRef::Entity(*i)),
             Ty::Component(i) => Some(TableRef::Component(*i)),
+            Ty::Viewer => self.tir.auth_user.map(TableRef::Entity),
             _ => None,
         }
     }
@@ -1587,13 +1579,9 @@ impl PolicyReader<'_> {
 
     fn stmt(&mut self, s: &Stmt, out: &mut PolicyReads) {
         match &s.kind {
-            StmtKind::Expr(e) | StmtKind::Assign { value: e, .. } | StmtKind::Return(Some(e)) => {
-                self.expr(e, out)
-            }
-            StmtKind::PostfixIf { stmt, cond, .. } => {
-                self.expr(cond, out);
-                self.stmt(stmt, out);
-            }
+            StmtKind::Expr(e)
+            | StmtKind::Assign { value: e, .. }
+            | StmtKind::Return { value: Some(e), .. } => self.expr(e, out),
             StmtKind::While { cond, body } => {
                 self.expr(cond, out);
                 self.block(body, out);
@@ -1602,31 +1590,6 @@ impl PolicyReader<'_> {
                 collection, body, ..
             } => {
                 self.expr(collection, out);
-                self.block(body, out);
-            }
-            StmtKind::Every {
-                entity,
-                components,
-                scope,
-                with_filters,
-                without_filters,
-                body,
-                ..
-            } => {
-                for name in std::iter::once(entity)
-                    .chain(components)
-                    .chain(with_filters)
-                    .chain(without_filters)
-                {
-                    if let Some(&i) = self.tir.entity_by_name.get(&name.name) {
-                        self.table(TableRef::Entity(i), out);
-                    } else if let Some(&i) = self.tir.component_by_name.get(&name.name) {
-                        self.table(TableRef::Component(i), out);
-                    }
-                }
-                if let Some(sc) = scope {
-                    self.expr(sc, out);
-                }
                 self.block(body, out);
             }
             _ => {}
@@ -1716,14 +1679,14 @@ impl PolicyReader<'_> {
                 ..
             } => {
                 if let ExprKind::TypeRef(tn) = &target.kind
-                    && matches!(method.name.as_str(), "get" | "get!")
+                    && matches!(method.name.as_str(), "get" | "must_get")
                 {
                     if let Some(&i) = tir.entity_by_name.get(tn) {
                         self.table(TableRef::Entity(i), out);
                     } else if let Some(&i) = tir.scope_by_name.get(tn) {
                         self.table(TableRef::Scope(i), out);
                     }
-                } else if method.name == "get"
+                } else if matches!(method.name.as_str(), "get" | "has?")
                     && self.row_table(target).is_some()
                     && let [a] = args.as_slice()
                     && let ExprKind::TypeRef(cn) = &a.value.kind
@@ -1761,12 +1724,6 @@ impl PolicyReader<'_> {
                 }
                 self.expr(body, out);
             }
-            ExprKind::Get { entity, id, .. } => {
-                if let Some(&i) = tir.entity_by_name.get(&entity.name) {
-                    self.table(TableRef::Entity(i), out);
-                }
-                self.expr(id, out);
-            }
             ExprKind::Unary { expr, .. } => self.expr(expr, out),
             ExprKind::Binary { left, right, .. }
             | ExprKind::Index {
@@ -1785,7 +1742,7 @@ impl PolicyReader<'_> {
                 self.expr(then_expr, out);
                 self.expr(else_expr, out);
             }
-            ExprKind::List(xs) | ExprKind::Tuple(xs) => {
+            ExprKind::List(xs) => {
                 for x in xs {
                     self.expr(x, out);
                 }
@@ -1811,13 +1768,16 @@ impl PolicyReader<'_> {
                 cond,
                 then_block,
                 else_block,
-                ..
             } => {
                 self.expr(cond, out);
                 self.block(then_block, out);
                 if let Some(b) = else_block {
                     self.block(b, out);
                 }
+            }
+            ExprKind::IfLet { value, body, .. } => {
+                self.expr(value, out);
+                self.block(body, out);
             }
             ExprKind::Case {
                 subject,
@@ -1844,41 +1804,41 @@ mod tests {
     #[test]
     fn policy_reader_finds_server_get_and_loop_reads() {
         let src = r#"
-server entity Secret
+server entity Secret {
   code: String
-end
+}
 
-synced entity Doc
+synced entity Doc {
   title: String
   server sec_id: Option<Id<Secret>> = None
   server flag: Bool = false
-end
+}
 
-predicate check_doc(d: Doc) -> Bool
-  found = false
-  case d.sec_id
-  when Some(sid)
-    case Secret.get(sid)
-    when Some(_)
-      found = true
-    when None
-    end
-  when None
-  end
+predicate check_doc?(d: Doc) {
+  found <- false
+  match d.sec_id {
+    Some(sid) {
+      match Secret.get(sid) {
+        Some(_) { found <- true }
+        None {}
+      }
+    }
+    None {}
+  }
   xs = [1]
-  xs.each do |_x|
-    if d.flag
-      found = true
-    end
-  end
+  xs.each { _ =>
+    if d.flag {
+      found <- true
+    }
+  }
   found
-end
+}
 
-policy Doc
-  allow Action::Read, for: Public do |d|
-    check_doc(d)
-  end
-end
+policy Doc {
+  allow [Action::Read] for Public { d =>
+    check_doc?(d)
+  }
+}
 "#;
         let prog = crate::parser::parse(crate::source::FileId(0), src).expect("parse");
         let tir = crate::check::check(prog).unwrap_or_else(|e| panic!("check: {e:?}"));

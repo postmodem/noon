@@ -1,37 +1,34 @@
-synced entity User
+synced entity User {
   email: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
-end
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
 
 auth User
 
-predicate bad_pred(user: Viewer) -> Bool
-  _v = Viewer.current
+predicate bad_pred?(user: Viewer) {
+  _v = Viewer.current()
   user.password_hash == ""
-end
+}
 
-def bad_def -> Option<User>
-  Viewer.current
-end
+function bad_fn() -> Option<User> {
+  Viewer.current()
+}
 
-mutation BadMut
-  _v = Viewer.current
-end
+mutation BadMut() {
+  _v = Viewer.current()
+}
 
-route "/home" -> Home
-  loading
-    _v = Viewer.current
+route "/home" to Home {
+  when Route::Loading {
+    _v = Viewer.current()
     P("Loading")
-  end
-  not_found
-    P("Not found")
-  end
-end
+  }
+}
 
-view Home
+view Home {
   P("hi")
-end
+}

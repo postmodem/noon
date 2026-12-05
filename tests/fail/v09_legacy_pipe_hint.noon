@@ -1,0 +1,6 @@
+function old_pipe(xs: [Int]) -> Int {
+  xs.each { |x|
+    _a = x
+  }
+  0
+}

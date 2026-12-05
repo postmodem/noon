@@ -1,153 +1,152 @@
-enum Role
+enum Role {
   Owner
   Writer
   Reader
-end
+}
 
-enum BlockKind
+enum BlockKind {
   SceneHeading
   Action
   Character
   Parenthetical
   Dialogue
   Transition
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Screenplay
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read, for: Viewer do |user, s|
-    is_member(user, s)
-  end
-  allow Action::Insert, for: Viewer
-  allow Action::Update, for: Viewer do |user, s|
-    can_edit(user, s)
-  end
-  allow Action::Delete, for: Viewer do |user, s|
-    is_owner(user, s)
-  end
-  forbid Action::Update, Action::Delete do |s|
+policy Screenplay {
+  allow [Action::Read] for Viewer { user, s =>
+    is_member?(user, s.id)
+  }
+  allow [Action::Insert] for Viewer
+  allow [Action::Update] for Viewer { user, s =>
+    can_edit?(user, s.id)
+  }
+  allow [Action::Delete] for Viewer { user, s =>
+    is_owner?(user, s.id)
+  }
+  forbid [Action::Update, Action::Delete] for Any { s =>
     s.has?(Archived)
-  end
-end
+  }
+}
 
-synced entity Membership
-  screenplay: Screenplay
-  user: User
+synced entity Membership {
+  screenplay: Id<Screenplay>
+  user: Id<User>
   role: Role
 
-  unique index by_script_user(screenplay, user)
-end
+  unique index [screenplay, user]
+}
 
-policy Membership
-  allow Action::Read, for: Viewer do |user, m|
-    m.user == user.id || is_member(user, m.screenplay)
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
-    is_owner(user, m.screenplay)
-  end
-end
+policy Membership {
+  allow [Action::Read] for Viewer { user, m =>
+    m.user == user.id || is_member?(user, m.screenplay)
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Viewer { user, m =>
+    is_owner?(user, m.screenplay)
+  }
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   kind: BlockKind
   text: String
   stamped updated_at: Instant
 
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-synced tag Archived, on: Screenplay
+synced tag Archived on Screenplay
 
-predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .any?()
+}
 
-predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner || m.role == Role::Writer end
-    .any?
-end
+predicate can_edit?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner || m.role == Role::Writer }
+    .any?()
+}
 
-predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner end
-    .any?
-end
+predicate is_owner?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner }
+    .any?()
+}
 
-derive OrderedBlocks(script: Screenplay)
+query OrderedBlocks(script: Screenplay) {
   Block.in(script)
-    .order do |b| b.order_key end
-    .then_order do |b| b.id end
-end
+    .order { b => b.order_key }
+    .then_order { b => b.id }
+}
 
-mutation CreateScreenplay(id: Id<Screenplay>, title: String)
+mutation CreateScreenplay(id: Id<Screenplay>, title: String) {
   spawn Screenplay(id: id, title: title)
-end
+}
 
-mutation UpdateBlockText(block: Block, text: String)
-  block.update(text: text)
-end
+mutation UpdateBlockText(block: Block, text: String) {
+  block.update!(text: text)
+}
 
-mutation AddBlock(script: Screenplay, id: Id<Block>, order_key: OrderKey, text: String)
-  spawn Block(id: id, order_key: order_key, kind: BlockKind::Action, text: text, scope: script)
-end
+mutation AddBlock(script: Screenplay, id: Id<Block>, order_key: OrderKey, text: String) {
+  spawn Block(id: id, order_key: order_key, kind: BlockKind::Action, text: text, scope: script.id)
+}
 
-mutation DespawnBlock(block: Block)
-  block.despawn
-end
+mutation DespawnBlock(block: Block) {
+  block.despawn!()
+}
 
-mutation DespawnScreenplay(script: Screenplay)
-  script.despawn
-end
+mutation DespawnScreenplay(script: Screenplay) {
+  script.despawn!()
+}
 
-mutation ArchiveScreenplay(script: Screenplay)
-  script.add(Archived)
-end
+mutation ArchiveScreenplay(script: Screenplay) {
+  script.add!(Archived)
+}
 
-mutation ReadViaGet(id: Id<Block>) -> Bool
-  case Block.get(id)
-  when Some(_) then true
-  when None then false
-  end
-end
+mutation ReadViaGet(id: Id<Block>) {
+  _found = Block.get(id)
+}
 
-route "/scripts/:script" -> ScriptView(script: Screenplay)
-  loading
+route "/scripts/:script" to ScriptView(script: Screenplay) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view ScriptView(script: Screenplay)
-  Main(Layout::Column) do
+view ScriptView(script: Screenplay) {
+  Main(layout: Layout::Column) {
     H1(script.title)
-    Span("Archived", when: script.has?(Archived))
-    OrderedBlocks(script).each do |b|
+    if script.has?(Archived) {
+      Span("Archived")
+    }
+    OrderedBlocks(script: script).each { b =>
       P(b.text)
-    end
-  end
-end
+    }
+  }
+}

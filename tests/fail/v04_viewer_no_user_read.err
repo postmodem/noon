@@ -1,5 +1,5 @@
-error: `Viewer.current` requires an `allow Action::Read` rule on `policy User`
-  --> tests/fail/v04_viewer_no_user_read.noon:12:8
+error: `Viewer.current()` requires an `allow [Action::Read]` rule on `policy User`
+  --> tests/fail/v04_viewer_no_user_read.noon:12:9
    |
-12 |   case Viewer.current
-   |        ^^^^^^^^^^^^^^ add `allow Action::Read, for: Viewer do |user, u| u.id == user.id end` to `policy User`
+12 |   match Viewer.current() {
+   |         ^^^^^^^^^^^^^^^^ add `allow [Action::Read] for Viewer { user, u => u.id == user.id }` to `policy User`

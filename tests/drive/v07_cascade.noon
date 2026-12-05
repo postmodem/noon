@@ -1,62 +1,62 @@
-scope Board
+scope Board {
   title: String
   hidden: Bool = false
-end
+}
 
-policy Board
-  allow Action::Read, for: Public do |b|
+policy Board {
+  allow [Action::Read] for Public { b =>
     !b.hidden
-  end
-  allow Action::Delete, for: Public
-end
+  }
+  allow [Action::Delete] for Public
+}
 
-synced entity Card
-  board: Board
+synced entity Card {
+  board: Id<Board>
   text: String
 
-  index by_board(board)
-end
+  index [board]
+}
 
-policy Card
-  allow Action::Read, for: Public do |c|
+policy Card {
+  allow [Action::Read] for Public { c =>
     c.text != ""
-  end
-end
+  }
+}
 
-derive AllCards
-  Card.all
-end
+query AllCards() {
+  Card.all()
+}
 
-route "/cards" -> Cards
-  loading
+route "/cards" to Cards {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Cards
-  cards = AllCards
-  Main do
-    cards.each do |c|
+view Cards {
+  cards = AllCards()
+  Main {
+    cards.each { c =>
       P(c.text)
-    end
-  end
-end
+    }
+  }
+}
 
-mutation DeleteBoard(board: Board)
-  board.despawn
-end
+mutation DeleteBoard(board: Board) {
+  board.despawn!()
+}
 
-seed Demo -> (one: Board, two: Board)
-  one = ensure Board(by: id, id: Id.named("one"), title: "One")
-  two = ensure Board(by: id, id: Id.named("two"), title: "Two")
-  ensure Card(by: id, id: Id.named("c1"), board: one, text: "one: a")
-  ensure Card(by: id, id: Id.named("c2"), board: one, text: "one: b")
-  ensure Card(by: id, id: Id.named("c3"), board: one, text: "one: c")
-  ensure Card(by: id, id: Id.named("c4"), board: two, text: "two: a")
-  ensure Card(by: id, id: Id.named("c5"), board: two, text: "two: b")
-  ensure Card(by: id, id: Id.named("c6"), board: two, text: "two: c")
+seed Demo() -> (one: Board, two: Board) {
+  one = ensure Board by [id] (id: Id.named("one"), title: "One")
+  two = ensure Board by [id] (id: Id.named("two"), title: "Two")
+  ensure Card by [id] (id: Id.named("c1"), board: one.id, text: "one: a")
+  ensure Card by [id] (id: Id.named("c2"), board: one.id, text: "one: b")
+  ensure Card by [id] (id: Id.named("c3"), board: one.id, text: "one: c")
+  ensure Card by [id] (id: Id.named("c4"), board: two.id, text: "two: a")
+  ensure Card by [id] (id: Id.named("c5"), board: two.id, text: "two: b")
+  ensure Card by [id] (id: Id.named("c6"), board: two.id, text: "two: c")
   (one: one, two: two)
-end
+}

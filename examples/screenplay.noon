@@ -1,222 +1,222 @@
-enum Role
+enum Role {
   Owner
   Writer
   Reader
-end
+}
 
-enum BlockKind
+enum BlockKind {
   SceneHeading
   Action
   Character
   Parenthetical
   Dialogue
   Transition
-end
+}
 
-enum BadgeTone
+enum BadgeTone {
   Warning
   Pending
   Saved
-end
+}
 
-enum AuthError
+enum AuthError {
   InvalidCredentials
   EmailTaken
   PasswordTooShort
   PasswordTooLong
-end
+}
 
-enum ScreenplayError
+enum ScreenplayError {
   EmptyTitle
   Unauthenticated
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Screenplay
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read, for: Viewer do |user, s|
-    is_member(user, s)
-  end
-  allow Action::Insert, for: Viewer
-  allow Action::Update, for: Viewer do |user, s|
-    can_edit(user, s)
-  end
-  allow Action::Delete, for: Viewer do |user, s|
-    is_owner(user, s)
-  end
-  forbid Action::Update, Action::Delete do |s|
+policy Screenplay {
+  allow [Action::Read] for Viewer { user, s =>
+    is_member?(user, s.id)
+  }
+  allow [Action::Insert] for Viewer
+  allow [Action::Update] for Viewer { user, s =>
+    can_edit?(user, s.id)
+  }
+  allow [Action::Delete] for Viewer { user, s =>
+    is_owner?(user, s.id)
+  }
+  forbid [Action::Update, Action::Delete] for Any { s =>
     s.has?(Archived)
-  end
-end
+  }
+}
 
-synced entity Membership
-  screenplay: Screenplay
-  user: User
+synced entity Membership {
+  screenplay: Id<Screenplay>
+  user: Id<User>
   role: Role
 
-  unique index by_script_user(screenplay, user)
-  index by_user(user)
-end
+  unique index [screenplay, user]
+  index [user]
+}
 
-policy Membership
-  allow Action::Read, for: Viewer do |user, m|
-    m.user == user.id || is_member(user, m.screenplay)
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
-    is_owner(user, m.screenplay)
-  end
-end
+policy Membership {
+  allow [Action::Read] for Viewer { user, m =>
+    m.user == user.id || is_member?(user, m.screenplay)
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Viewer { user, m =>
+    is_owner?(user, m.screenplay)
+  }
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   kind: BlockKind
   text: String
   stamped updated_at: Instant
 
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-synced tag Archived, on: Screenplay
+synced tag Archived on Screenplay
 
-synced component BeatNote, on: Block
+synced component BeatNote on Block {
   summary: String
-end
+}
 
-server component Moderation, on: Block
+server component Moderation on Block {
   flag: Bool = false
   reason: String = ""
-end
+}
 
-client tag Selected, on: Block
+client tag Selected on Block
 
-client resource EditorState
+client resource EditorState {
   show_outline: Bool = true
-end
+}
 
-client resource LoginForm
+client resource LoginForm {
   email: String = ""
   password: String = ""
   error: Option<AuthError> = None
-end
+}
 
-client resource SignUpForm
+client resource SignUpForm {
   email: String = ""
   display_name: String = ""
   password: String = ""
   error: Option<AuthError> = None
-end
+}
 
-client resource NewScriptForm
+client resource NewScriptForm {
   title: String = ""
   error: Option<ScreenplayError> = None
-end
+}
 
-server entity AuditLog
-  actor: User
+server entity AuditLog {
+  actor: Id<User>
   event: String
   created_at: Instant
-end
+}
 
-predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .any?()
+}
 
-predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner || m.role == Role::Writer end
-    .any?
-end
+predicate can_edit?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner || m.role == Role::Writer }
+    .any?()
+}
 
-predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  Membership.all
-    .where do |m| m.screenplay == script && m.user == user.id end
-    .where do |m| m.role == Role::Owner end
-    .any?
-end
+predicate is_owner?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all()
+    .where { m => m.screenplay == script && m.user == user.id }
+    .where { m => m.role == Role::Owner }
+    .any?()
+}
 
-derive AllScreenplays
-  Screenplay.all
-end
+query AllScreenplays() {
+  Screenplay.all()
+}
 
-derive OrderedBlocks(script: Screenplay)
+query OrderedBlocks(script: Screenplay) {
   Block.in(script)
-    .order do |b| b.order_key end
-    .then_order do |b| b.id end
-end
+    .order { b => b.order_key }
+    .then_order { b => b.id }
+}
 
-derive Scenes(script: Screenplay)
-  OrderedBlocks(script)
-    .where do |b| b.kind == BlockKind::SceneHeading end
-end
+query Scenes(script: Screenplay) {
+  OrderedBlocks(script: script)
+    .where { b => b.kind == BlockKind::SceneHeading }
+}
 
-derive ScriptMetrics(script: Screenplay)
-  blocks = OrderedBlocks(script)
-  scenes = Scenes(script)
-  (scenes: scenes.length, blocks: blocks.length)
-end
+derive ScriptMetrics(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  scenes = Scenes(script: script)
+  (scenes: scenes.length(), blocks: blocks.length())
+}
 
-def next_block_kind(kind: BlockKind) -> BlockKind
-  case kind
-  when BlockKind::SceneHeading then BlockKind::Action
-  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
-  when BlockKind::Transition then BlockKind::SceneHeading
-  else kind
-  end
-end
+function next_block_kind(kind: BlockKind) -> BlockKind {
+  match kind {
+    BlockKind::SceneHeading { BlockKind::Action }
+    BlockKind::Character, BlockKind::Parenthetical { BlockKind::Dialogue }
+    BlockKind::Transition { BlockKind::SceneHeading }
+    _ { kind }
+  }
+}
 
-def next_order_key(blocks: [Block], current: Block) -> OrderKey
-  found = false
-  blocks.each do |b|
-    return OrderKey.between(current.order_key, b.order_key) if found
-    found = true if b == current
-  end
+function next_order_key(blocks: [Block], current: Block) -> OrderKey {
+  found <- false
+  blocks.each { b =>
+    if found { return OrderKey.between(current.order_key, b.order_key) }
+    if b == current { found <- true }
+  }
   OrderKey.after(current.order_key)
-end
+}
 
-def auth_error_text(err: AuthError) -> String
-  case err
-  when AuthError::InvalidCredentials then "Invalid email or password."
-  when AuthError::EmailTaken then "An account with that email already exists."
-  when AuthError::PasswordTooShort then "Password must be at least 8 characters."
-  when AuthError::PasswordTooLong then "Password must be at most 128 characters."
-  end
-end
+function auth_error_text(err: AuthError) -> String {
+  match err {
+    AuthError::InvalidCredentials { "Invalid email or password." }
+    AuthError::EmailTaken { "An account with that email already exists." }
+    AuthError::PasswordTooShort { "Password must be at least 8 characters." }
+    AuthError::PasswordTooLong { "Password must be at most 128 characters." }
+  }
+}
 
-mutation UpdateBlockText(block: Block, text: String)
-  block.update(text: text)
-end
+mutation UpdateBlockText(block: Block, text: String) {
+  block.update!(text: text)
+}
 
 mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
-)
+) {
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.length)
-  block.update(text: head)
+  tail = block.text.slice(offset, block.text.length())
+  block.update!(text: head)
   spawn Block(
     id: new_id,
     order_key: new_order_key,
@@ -224,124 +224,135 @@ mutation SplitBlock(
     text: tail,
     scope: block.scope,
   )
-end
+}
 
-mutation ArchiveScreenplay(script: Screenplay)
-  script.add(Archived)
-end
+mutation ArchiveScreenplay(script: Screenplay) {
+  script.add!(Archived)
+}
 
-server action SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError>
-  norm = email.trim.to_lower
-  name = display_name.trim
-  return Err(AuthError::InvalidCredentials) if norm.length == 0 || name.length == 0
-  return Err(AuthError::PasswordTooShort) if password.length < 8
-  return Err(AuthError::PasswordTooLong) if password.length > 128
-  existing = User.where do |u| u.email == norm end.first
-  case existing
-  when Some(_)
-    return Err(AuthError::EmailTaken)
-  when None
-  end
+server action SignUp(email: String, display_name: String, password: String) -> Result<User, AuthError> {
+  norm = email.trim().to_lower()
+  name = display_name.trim()
+  if norm.length() == 0 || name.length() == 0 {
+    return Error(AuthError::InvalidCredentials)
+  }
+  if password.length() < 8 {
+    return Error(AuthError::PasswordTooShort)
+  }
+  if password.length() > 128 {
+    return Error(AuthError::PasswordTooLong)
+  }
+  existing = User.all().where { u => u.email == norm }.first()
+  if Some(_) = existing {
+    return Error(AuthError::EmailTaken)
+  }
   hash = Password.hash(password)
-  uid: Id<User> = Id.new
+  uid: Id<User> = Id.new()
   spawn User(id: uid, email: norm, display_name: name, password_hash: hash)
-  spawn AuditLog(id: Id.new, actor: uid, event: "signup", created_at: Instant.now)
-  created = User.get!(uid)
-  Session.create(created)
+  spawn AuditLog(id: Id.new(), actor: uid, event: "signup", created_at: Instant.now())
+  created = User.must_get(uid)
+  Session.create!(created)
   Ok(created)
-end
+}
 
-policy SignUp
-  allow Action::Call, for: Public
-end
+policy SignUp {
+  allow [Action::Call] for Public
+}
 
-server action Login(email: String, password: String) -> Result<User, AuthError>
-  norm = email.trim.to_lower
-  found = User.where do |u| u.email == norm end.first
-  stored = case found
-  when Some(u) then Some(u.password_hash)
-  when None then None
-  end
-  if !Password.verify(password, stored)
-    case found
-    when Some(u)
-      spawn AuditLog(id: Id.new, actor: u, event: "login_failed", created_at: Instant.now)
-    when None
-    end
-    return Err(AuthError::InvalidCredentials)
-  end
-  case found
-  when Some(u)
-    spawn AuditLog(id: Id.new, actor: u, event: "login", created_at: Instant.now)
-    Session.create(u)
-    Ok(u)
-  when None
-    Err(AuthError::InvalidCredentials)
-  end
-end
+server action Login(email: String, password: String) -> Result<User, AuthError> {
+  norm = email.trim().to_lower()
+  found = User.all().where { u => u.email == norm }.first()
+  stored = found.map { u => u.password_hash }
+  if !Password.verify?(password, stored) {
+    if Some(u) = found {
+      spawn AuditLog(id: Id.new(), actor: u.id, event: "login_failed", created_at: Instant.now())
+    }
+    return commit Error(AuthError::InvalidCredentials)
+  }
+  match found {
+    Some(u) {
+      spawn AuditLog(id: Id.new(), actor: u.id, event: "login", created_at: Instant.now())
+      Session.create!(u)
+      Ok(u)
+    }
+    None {
+      Error(AuthError::InvalidCredentials)
+    }
+  }
+}
 
-policy Login
-  allow Action::Call, for: Public
-end
+policy Login {
+  allow [Action::Call] for Public
+}
 
-server action Logout
-  Session.revoke
-end
+server action Logout() {
+  Session.revoke!()
+}
 
-policy Logout
-  allow Action::Call, for: Viewer
-end
+policy Logout {
+  allow [Action::Call] for Viewer
+}
 
-server action ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError>
-  return Err(AuthError::PasswordTooShort) if new_password.length < 8
-  return Err(AuthError::PasswordTooLong) if new_password.length > 128
-  case Viewer.current
-  when Some(me)
-    if !Password.verify(current_password, Some(me.password_hash))
-      spawn AuditLog(id: Id.new, actor: me, event: "password_change_failed", created_at: Instant.now)
-      return Err(AuthError::InvalidCredentials)
-    end
-    next_hash = Password.hash(new_password)
-    me.update(password_hash: next_hash)
-    spawn AuditLog(id: Id.new, actor: me, event: "password_changed", created_at: Instant.now)
-    Session.revoke_all(me)
-    Session.create(me)
-    Ok(Unit)
-  when None
-    Err(AuthError::InvalidCredentials)
-  end
-end
+server action ChangePassword(current_password: String, new_password: String) -> Result<Unit, AuthError> {
+  if new_password.length() < 8 {
+    return Error(AuthError::PasswordTooShort)
+  }
+  if new_password.length() > 128 {
+    return Error(AuthError::PasswordTooLong)
+  }
+  match Viewer.current() {
+    Some(me) {
+      if !Password.verify?(current_password, Some(me.password_hash)) {
+        spawn AuditLog(id: Id.new(), actor: me.id, event: "password_change_failed", created_at: Instant.now())
+        return commit Error(AuthError::InvalidCredentials)
+      }
+      next_hash = Password.hash(new_password)
+      me.update!(password_hash: next_hash)
+      spawn AuditLog(id: Id.new(), actor: me.id, event: "password_changed", created_at: Instant.now())
+      Session.revoke_all!(me)
+      Session.create!(me)
+      Ok(Unit)
+    }
+    None {
+      Error(AuthError::InvalidCredentials)
+    }
+  }
+}
 
-policy ChangePassword
-  allow Action::Call, for: Viewer
-end
+policy ChangePassword {
+  allow [Action::Call] for Viewer
+}
 
-server action CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError>
-  clean = title.trim
-  return Err(ScreenplayError::EmptyTitle) if clean.length == 0
-  case Viewer.current
-  when Some(me)
-    sid: Id<Screenplay> = Id.new
-    spawn Screenplay(id: sid, title: clean)
-    spawn Membership(id: Id.new, screenplay: sid, user: me, role: Role::Owner)
-    spawn AuditLog(id: Id.new, actor: me, event: "create_screenplay", created_at: Instant.now)
-    Ok(Screenplay.get!(sid))
-  when None
-    Err(ScreenplayError::Unauthenticated)
-  end
-end
+server action CreateScreenplay(title: String) -> Result<Screenplay, ScreenplayError> {
+  clean = title.trim()
+  if clean.length() == 0 {
+    return Error(ScreenplayError::EmptyTitle)
+  }
+  match Viewer.current() {
+    Some(me) {
+      sid: Id<Screenplay> = Id.new()
+      spawn Screenplay(id: sid, title: clean)
+      spawn Membership(id: Id.new(), screenplay: sid, user: me.id, role: Role::Owner)
+      spawn AuditLog(id: Id.new(), actor: me.id, event: "create_screenplay", created_at: Instant.now())
+      Ok(Screenplay.must_get(sid))
+    }
+    None {
+      Error(ScreenplayError::Unauthenticated)
+    }
+  }
+}
 
-policy CreateScreenplay
-  allow Action::Call, for: Viewer
-end
+policy CreateScreenplay {
+  allow [Action::Call] for Viewer
+}
 
-client def select_only(target: Block)
-  Selected.clear
-  target.add(Selected)
-end
+client function select_only!(target: Block) {
+  Selected.clear!()
+  target.add!(Selected)
+}
 
-theme Parchment
-  color
+theme Parchment {
+  color {
     bg: Color.hex("#f6f4ef")
     surface: Color.hex("#ffffff")
     ink: Color.hex("#1c1917")
@@ -352,624 +363,645 @@ theme Parchment
     warn: Color.hex("#92400e")
     ok_bg: Color.hex("#dcfce7")
     ok: Color.hex("#166534")
-  end
-  space
+  }
+  space {
     xs: 4px
     sm: 8px
     md: 16px
     lg: 24px
-  end
-  radius
+  }
+  radius {
     sm: 4px
     md: 8px
-  end
-  font
-    ui: "Inter", Font::SystemSans
-    script: "Courier Prime", "Courier New", Font::Monospace
-  end
-end
+  }
+  font {
+    ui: ["Inter", Font::SystemSans]
+    script: ["Courier Prime", "Courier New", Font::Monospace]
+  }
+  when Media::Dark {
+    color {
+      bg: Color.hex("#141312")
+      surface: Color.hex("#1e1c1a")
+      ink: Color.hex("#f5f2eb")
+      muted: Color.hex("#a39e96")
+      border: Color.hex("#33302c")
+      warn_bg: Color.hex("#451a03")
+      warn: Color.hex("#fcd34d")
+      ok_bg: Color.hex("#052e16")
+      ok: Color.hex("#86efac")
+    }
+  }
+}
 
-theme Parchment, when: Media::Dark
-  color
-    bg: Color.hex("#141312")
-    surface: Color.hex("#1e1c1a")
-    ink: Color.hex("#f5f2eb")
-    muted: Color.hex("#a39e96")
-    border: Color.hex("#33302c")
-    warn_bg: Color.hex("#451a03")
-    warn: Color.hex("#fcd34d")
-    ok_bg: Color.hex("#052e16")
-    ok: Color.hex("#86efac")
-  end
-end
-
-page ScriptPrint
+page ScriptPrint {
   size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
-end
+}
 
-style Workspace
-  bg: color.bg
-  ink: color.ink
-  font: font.ui
-end
+style Workspace {
+  bg: Theme.color.bg
+  ink: Theme.color.ink
+  font: Theme.font.ui
+  when Media::Print {
+    bg: Color.hex("#ffffff")
+  }
+}
 
-style Workspace, when: Media::Print
-  bg: Color.hex("#ffffff")
-end
+style TopBar {
+  bg: Theme.color.surface
+  border_bottom: (width: 1px, line: Line::Solid, color: Theme.color.border)
+  when Media::Print {
+    hide: true
+  }
+}
 
-style TopBar
-  bg: color.surface
-  border_bottom: (1px, Line::Solid, color.border)
-end
+style Sidebar {
+  bg: Theme.color.surface
+  border_right: (width: 1px, line: Line::Solid, color: Theme.color.border)
+  when Media::Print {
+    hide: true
+  }
+}
 
-style TopBar, when: Media::Print
-  hide: true
-end
+style AuthCard {
+  bg: Theme.color.surface
+  border: (width: 1px, line: Line::Solid, color: Theme.color.border)
+  radius: Theme.radius.md
+  pad: Theme.space.lg
+}
 
-style Sidebar
-  bg: color.surface
-  border_right: (1px, Line::Solid, color.border)
-end
+style AuthHeading {
+  font_size: 20px
+  weight: Weight::Semibold
+}
 
-style Sidebar, when: Media::Print
-  hide: true
-end
+style TopBarTitle {
+  font_size: 18px
+  weight: Weight::Semibold
+}
 
-style AuthCard
-  bg: color.surface
-  border: (1px, Line::Solid, color.border)
-  radius: radius.md
-  pad: space.lg
-end
-
-style TextField
-  bg: color.bg
-  ink: color.ink
-  border: (1px, Line::Solid, color.border)
-  radius: radius.sm
-  pad: (y: space.xs, x: space.sm)
-end
-
-style PrimaryButton
-  bg: color.accent
-  ink: color.surface
-  weight: Weight::Medium
-  radius: radius.sm
-  pad: (y: space.xs, x: space.md)
-end
-
-style PrimaryButton, when: State::Disabled
-  opacity: 0.5
-end
-
-style OutlineItem(selected: Bool)
+style MutedLink {
   font_size: 13px
-  radius: radius.sm
-  pad: (y: space.xs, x: space.sm)
-  bg: selected ? color.border : Color::Transparent
-  ink: selected ? color.ink : color.muted
-end
+  ink: Theme.color.muted
+}
 
-style OutlineItem, when: State::Hover
-  bg: color.border
-  ink: color.ink
-end
+style MetaText {
+  font_size: 12px
+  ink: Theme.color.muted
+}
 
-style Badge(tone: BadgeTone)
+style OutlineHeading {
+  font_size: 12px
+  weight: Weight::Semibold
+  ink: Theme.color.muted
+}
+
+style TextField {
+  bg: Theme.color.bg
+  ink: Theme.color.ink
+  border: (width: 1px, line: Line::Solid, color: Theme.color.border)
+  radius: Theme.radius.sm
+  pad: (y: Theme.space.xs, x: Theme.space.sm)
+}
+
+style PrimaryButton {
+  bg: Theme.color.accent
+  ink: Theme.color.surface
+  weight: Weight::Medium
+  radius: Theme.radius.sm
+  pad: (y: Theme.space.xs, x: Theme.space.md)
+  when State::Disabled {
+    opacity: 0.5
+  }
+}
+
+style OutlineItem(selected: Bool) {
+  font_size: 13px
+  radius: Theme.radius.sm
+  pad: (y: Theme.space.xs, x: Theme.space.sm)
+  bg: selected ? Theme.color.border : Color::Transparent
+  ink: selected ? Theme.color.ink : Theme.color.muted
+  when State::Hover {
+    bg: Theme.color.border
+    ink: Theme.color.ink
+  }
+}
+
+style Badge(tone: BadgeTone) {
   font_size: 12px
   weight: Weight::Medium
-  radius: radius.sm
-  pad: (y: 2px, x: space.sm)
-  case tone
-  when BadgeTone::Warning
-    bg: color.warn_bg
-    ink: color.warn
-  when BadgeTone::Pending
-    bg: color.border
-    ink: color.muted
-  when BadgeTone::Saved
-    bg: color.ok_bg
-    ink: color.ok
-  end
-end
+  radius: Theme.radius.sm
+  pad: (y: 2px, x: Theme.space.sm)
+  match tone {
+    BadgeTone::Warning {
+      bg: Theme.color.warn_bg
+      ink: Theme.color.warn
+    }
+    BadgeTone::Pending {
+      bg: Theme.color.border
+      ink: Theme.color.muted
+    }
+    BadgeTone::Saved {
+      bg: Theme.color.ok_bg
+      ink: Theme.color.ok
+    }
+  }
+}
 
-style ScriptPage
-  bg: color.surface
-  border: (1px, Line::Solid, color.border)
-  radius: radius.sm
-  font: font.script
+style ScriptPage {
+  bg: Theme.color.surface
+  border: (width: 1px, line: Line::Solid, color: Theme.color.border)
+  radius: Theme.radius.sm
+  font: Theme.font.script
   font_size: 12pt
   line_height: 1.0
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
-end
+  when Media::Print {
+    width: Size::Fill
+    pad: 0px
+    border: Line::None
+    radius: 0px
+  }
+}
 
-style ScriptPage, when: Media::Print
-  width: Size::Fill
-  pad: 0px
-  border: Line::None
-  radius: 0px
-end
+style ScriptBlock(kind: BlockKind, selected: Bool) {
+  radius: Theme.radius.sm
+  bg: selected ? Theme.color.bg : Color::Transparent
+  match kind {
+    BlockKind::SceneHeading {
+      uppercase: true
+      weight: Weight::Bold
+      pad: (top: 24pt, bottom: 12pt)
+      keep_with_next: true
+    }
+    BlockKind::Action {
+      pad: (bottom: 12pt)
+    }
+    BlockKind::Character {
+      uppercase: true
+      pad: (top: 12pt, left: 2.2in)
+      keep_with_next: true
+    }
+    BlockKind::Parenthetical {
+      pad: (left: 1.6in)
+      max_width: 4.1in
+      keep_with_next: true
+    }
+    BlockKind::Dialogue {
+      pad: (left: 1.0in, bottom: 12pt)
+      max_width: 4.5in
+    }
+    BlockKind::Transition {
+      uppercase: true
+      text_align: TextAlign::Right
+      pad: (top: 12pt, bottom: 12pt)
+      keep_with_next: true
+    }
+  }
+  when Media::Print {
+    bg: Color::Transparent
+  }
+}
 
-style ScriptBlock(kind: BlockKind, selected: Bool)
-  radius: radius.sm
-  bg: selected ? color.bg : Color::Transparent
-  case kind
-  when BlockKind::SceneHeading
-    uppercase: true
-    weight: Weight::Bold
-    pad: (top: 24pt, bottom: 12pt)
-    keep_with_next: true
-  when BlockKind::Action
-    pad: (bottom: 12pt)
-  when BlockKind::Character
-    uppercase: true
-    pad: (top: 12pt, left: 2.2in)
-    keep_with_next: true
-  when BlockKind::Parenthetical
-    pad: (left: 1.6in)
-    max_width: 4.1in
-    keep_with_next: true
-  when BlockKind::Dialogue
-    pad: (left: 1.0in, bottom: 12pt)
-    max_width: 4.5in
-  when BlockKind::Transition
-    uppercase: true
-    text_align: TextAlign::Right
-    pad: (top: 12pt, bottom: 12pt)
-    keep_with_next: true
-  end
-end
-
-style ScriptBlock, when: Media::Print
-  bg: Color::Transparent
-end
-
-style BlockInput
+style BlockInput {
   font: Font::Inherit
   font_size: FontSize::Inherit
   bg: Color::Transparent
   ink: Color::Inherit
   border: Line::None
-end
+  when State::Focus {
+    outline: (width: 2px, line: Line::Solid, color: Theme.color.accent)
+    radius: Theme.radius.sm
+  }
+}
 
-style BlockInput, when: State::Focus
-  outline: (2px, Line::Solid, color.accent)
-  radius: radius.sm
-end
-
-style GhostButton
+style GhostButton {
   bg: Color::Transparent
-  ink: color.muted
+  ink: Theme.color.muted
   font_size: 12px
-  radius: radius.sm
-  pad: (y: space.xs, x: space.sm)
-end
+  radius: Theme.radius.sm
+  pad: (y: Theme.space.xs, x: Theme.space.sm)
+  when State::Hover {
+    bg: Theme.color.border
+    ink: Theme.color.ink
+  }
+  when State::Disabled {
+    opacity: 0.4
+  }
+  when Media::Print {
+    hide: true
+  }
+}
 
-style GhostButton, when: State::Hover
-  bg: color.border
-  ink: color.ink
-end
+route "/" to WorkspaceHome {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading {
+    P("Loading workspace...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Workspace unavailable.", pad: Theme.space.lg)
+  }
+}
 
-style GhostButton, when: State::Disabled
-  opacity: 0.4
-end
+route "/login" to LoginPage {
+  when Route::Authenticated { goto Routes::WorkspaceHome }
+  when Route::Loading {
+    P("Loading...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Not found.", pad: Theme.space.lg)
+  }
+}
 
-style GhostButton, when: Media::Print
-  hide: true
-end
+route "/signup" to SignUpPage {
+  when Route::Authenticated { goto Routes::WorkspaceHome }
+  when Route::Loading {
+    P("Loading...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Not found.", pad: Theme.space.lg)
+  }
+}
 
-route "/" -> WorkspaceHome
-  unauthenticated: Routes.LoginPage
-  loading
-    P("Loading workspace...", pad: space.lg)
-  end
-  not_found
-    P("Workspace unavailable.", pad: space.lg)
-  end
-end
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading {
+    P("Loading script...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Screenplay not found or access denied.", pad: Theme.space.lg)
+  }
+}
 
-route "/login" -> LoginPage
-  authenticated: Routes.WorkspaceHome
-  loading
-    P("Loading...", pad: space.lg)
-  end
-  not_found
-    P("Not found.", pad: space.lg)
-  end
-end
-
-route "/signup" -> SignUpPage
-  authenticated: Routes.WorkspaceHome
-  loading
-    P("Loading...", pad: space.lg)
-  end
-  not_found
-    P("Not found.", pad: space.lg)
-  end
-end
-
-route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
-  unauthenticated: Routes.LoginPage
-  loading
-    P("Loading script...", pad: space.lg)
-  end
-  not_found
-    P("Screenplay not found or access denied.", pad: space.lg)
-  end
-end
-
-view LoginPage
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) do
-    Section(Layout::Column, width: 360px, gap: space.md, style: AuthCard) do
-      H1("Sign in", font_size: 20px, weight: Weight::Semibold)
+view LoginPage {
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) {
+    Section(layout: Layout::Column, width: 360px, gap: Theme.space.md, style: AuthCard) {
+      H1("Sign in", style: AuthHeading)
       Form(
-        Layout::Column,
-        gap: space.sm,
-        on_submit: do
-          return if Login.pending?
-          LoginForm.error = None
-          case call Login(email: LoginForm.email, password: LoginForm.password)
-          when Ok(_)
-            navigate(Routes.WorkspaceHome)
-          when Err(err)
-            LoginForm.error = Some(err)
-          end
-        end,
-      ) do
+        layout: Layout::Column,
+        gap: Theme.space.sm,
+        on_submit: {
+          if Login.pending?() { return }
+          LoginForm.error <- None
+          match call Login(email: LoginForm.email, password: LoginForm.password) {
+            Ok(_) {
+              goto Routes::WorkspaceHome
+            }
+            Error(err) {
+              LoginForm.error <- Some(err)
+            }
+          }
+        },
+      ) {
         Input(
           kind: InputKind::Email,
-          label: "Email",
+          aria_label: "Email",
           value: LoginForm.email,
           style: TextField,
-          on_input: do |v| LoginForm.email = v end,
+          on_input: { v => LoginForm.email <- v },
         )
         Input(
           kind: InputKind::Password,
-          label: "Password",
+          aria_label: "Password",
           value: LoginForm.password,
           style: TextField,
-          on_input: do |v| LoginForm.password = v end,
+          on_input: { v => LoginForm.password <- v },
         )
-        case LoginForm.error
-        when Some(err)
-          P(auth_error_text(err), style: Badge(BadgeTone::Warning))
-        when None
-        end
+        if Some(err) = LoginForm.error {
+          P(auth_error_text(err), style: Badge(tone: BadgeTone::Warning))
+        }
         Button(
-          Login.pending? ? "Signing in..." : "Sign in",
+          Login.pending?() ? "Signing in..." : "Sign in",
           submit: true,
-          disabled: Login.pending?,
+          disabled: Login.pending?(),
           style: PrimaryButton,
         )
-      end
-      Link("Create an account", to: Routes.SignUpPage, font_size: 13px, ink: color.muted)
-    end
-  end
-end
+      }
+      Link("Create an account", to: Routes::SignUpPage, style: MutedLink)
+    }
+  }
+}
 
-view SignUpPage
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) do
-    Section(Layout::Column, width: 360px, gap: space.md, style: AuthCard) do
-      H1("Create account", font_size: 20px, weight: Weight::Semibold)
+view SignUpPage {
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh, align: Align::Center, justify: Justify::Center, style: Workspace) {
+    Section(layout: Layout::Column, width: 360px, gap: Theme.space.md, style: AuthCard) {
+      H1("Create account", style: AuthHeading)
       Form(
-        Layout::Column,
-        gap: space.sm,
-        on_submit: do
-          return if SignUp.pending?
-          SignUpForm.error = None
-          case call SignUp(
+        layout: Layout::Column,
+        gap: Theme.space.sm,
+        on_submit: {
+          if SignUp.pending?() { return }
+          SignUpForm.error <- None
+          match call SignUp(
             email: SignUpForm.email,
             display_name: SignUpForm.display_name,
             password: SignUpForm.password,
-          )
-          when Ok(_)
-            navigate(Routes.WorkspaceHome)
-          when Err(err)
-            SignUpForm.error = Some(err)
-          end
-        end,
-      ) do
+          ) {
+            Ok(_) {
+              goto Routes::WorkspaceHome
+            }
+            Error(err) {
+              SignUpForm.error <- Some(err)
+            }
+          }
+        },
+      ) {
         Input(
           kind: InputKind::Email,
-          label: "Email",
+          aria_label: "Email",
           value: SignUpForm.email,
           style: TextField,
-          on_input: do |v| SignUpForm.email = v end,
+          on_input: { v => SignUpForm.email <- v },
         )
         Input(
           kind: InputKind::Text,
-          label: "Display name",
+          aria_label: "Display name",
           value: SignUpForm.display_name,
           style: TextField,
-          on_input: do |v| SignUpForm.display_name = v end,
+          on_input: { v => SignUpForm.display_name <- v },
         )
         Input(
           kind: InputKind::Password,
-          label: "Password",
+          aria_label: "Password",
           value: SignUpForm.password,
           style: TextField,
-          on_input: do |v| SignUpForm.password = v end,
+          on_input: { v => SignUpForm.password <- v },
         )
-        case SignUpForm.error
-        when Some(err)
-          P(auth_error_text(err), style: Badge(BadgeTone::Warning))
-        when None
-        end
+        if Some(err) = SignUpForm.error {
+          P(auth_error_text(err), style: Badge(tone: BadgeTone::Warning))
+        }
         Button(
-          SignUp.pending? ? "Creating..." : "Create account",
+          SignUp.pending?() ? "Creating..." : "Create account",
           submit: true,
-          disabled: SignUp.pending?,
+          disabled: SignUp.pending?(),
           style: PrimaryButton,
         )
-      end
-      Link("Already have an account?", to: Routes.LoginPage, font_size: 13px, ink: color.muted)
-    end
-  end
-end
+      }
+      Link("Already have an account?", to: Routes::LoginPage, style: MutedLink)
+    }
+  }
+}
 
-view WorkspaceHome
-  scripts = AllScreenplays
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) do
+view WorkspaceHome {
+  scripts = AllScreenplays()
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) {
     Header(
-      Layout::Row,
+      layout: Layout::Row,
       width: Size::Fill,
       align: Align::Center,
       justify: Justify::Between,
-      pad: (y: space.md, x: space.lg),
+      pad: (y: Theme.space.md, x: Theme.space.lg),
       style: TopBar,
-    ) do
-      H1("Screenplays", font_size: 18px, weight: Weight::Semibold)
-      Row(gap: space.sm, align: Align::Center) do
-        case Viewer.current
-        when Some(me)
-          Span(me.display_name, font_size: 13px, ink: color.muted)
-        when None
-        end
+    ) {
+      H1("Screenplays", style: TopBarTitle)
+      Row(gap: Theme.space.sm, align: Align::Center) {
+        if Some(me) = Viewer.current() {
+          Span(me.display_name, style: MutedLink)
+        }
         Button(
           "Sign out",
           style: GhostButton,
-          disabled: Logout.pending?,
-          on_click: do
-            _ = call Logout
-            navigate(Routes.LoginPage)
-          end,
+          disabled: Logout.pending?(),
+          on_click: {
+            _ = call Logout()
+            goto Routes::LoginPage
+          },
         )
-      end
-    end
+      }
+    }
 
-    Section(Layout::Column, pad: space.lg, gap: space.md, max_width: 640px) do
+    Section(layout: Layout::Column, pad: Theme.space.lg, gap: Theme.space.md, max_width: 640px) {
       Form(
-        Layout::Row,
-        gap: space.sm,
-        on_submit: do
-          return if CreateScreenplay.pending?
-          NewScriptForm.error = None
-          case call CreateScreenplay(title: NewScriptForm.title)
-          when Ok(created)
-            NewScriptForm.title = ""
-            navigate(Routes.ScriptWorkspace(created))
-          when Err(err)
-            NewScriptForm.error = Some(err)
-          end
-        end,
-      ) do
+        layout: Layout::Row,
+        gap: Theme.space.sm,
+        on_submit: {
+          if CreateScreenplay.pending?() { return }
+          NewScriptForm.error <- None
+          match call CreateScreenplay(title: NewScriptForm.title) {
+            Ok(created) {
+              NewScriptForm.title <- ""
+              goto Routes::ScriptWorkspace(script: created)
+            }
+            Error(err) {
+              NewScriptForm.error <- Some(err)
+            }
+          }
+        },
+      ) {
         Input(
-          label: "New screenplay title",
+          aria_label: "New screenplay title",
           placeholder: "Title",
           value: NewScriptForm.title,
           style: TextField,
-          on_input: do |v| NewScriptForm.title = v end,
+          on_input: { v => NewScriptForm.title <- v },
         )
         Button(
           "New screenplay",
           submit: true,
-          disabled: CreateScreenplay.pending?,
+          disabled: CreateScreenplay.pending?(),
           style: PrimaryButton,
         )
-      end
-      case NewScriptForm.error
-      when Some(err)
-        case err
-        when ScreenplayError::EmptyTitle
-          P("Title is required.", style: Badge(BadgeTone::Warning))
-        when ScreenplayError::Unauthenticated
-          P("Please sign in.", style: Badge(BadgeTone::Warning))
-        end
-      when None
-      end
-      Column(gap: space.xs) do
-        scripts.each do |s|
-          Link(s.title, to: Routes.ScriptWorkspace(s))
-        end
-      end
-    end
-  end
-end
+      }
+      if Some(err) = NewScriptForm.error {
+        match err {
+          ScreenplayError::EmptyTitle {
+            P("Title is required.", style: Badge(tone: BadgeTone::Warning))
+          }
+          ScreenplayError::Unauthenticated {
+            P("Please sign in.", style: Badge(tone: BadgeTone::Warning))
+          }
+        }
+      }
+      Column(gap: Theme.space.xs) {
+        scripts.each { s =>
+          Link(s.title, to: Routes::ScriptWorkspace(script: s))
+        }
+      }
+    }
+  }
+}
 
-view ScriptWorkspace(script: Screenplay)
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) do
+view ScriptWorkspace(script: Screenplay) {
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh, style: Workspace) {
     Header(
-      Layout::Row,
+      layout: Layout::Row,
       width: Size::Fill,
       align: Align::Center,
       justify: Justify::Between,
-      pad: (y: space.md, x: space.lg),
+      pad: (y: Theme.space.md, x: Theme.space.lg),
       style: TopBar,
-    ) do
-      Row(gap: space.md, align: Align::Center) do
-        H1(script.title, font_size: 18px, weight: Weight::Semibold)
-        ScriptStats(script)
-      end
-      Row(gap: space.sm, align: Align::Center) do
-        case Viewer.current
-        when Some(me)
-          Span(me.display_name, font_size: 12px, ink: color.muted)
-        when None
-        end
-        Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
-        case script.updated_at
-        when Stamped::Pending
-          Span("Saving...", style: Badge(BadgeTone::Pending))
-        when Stamped::Confirmed(_)
-          Span("Saved", style: Badge(BadgeTone::Saved))
-        end
+    ) {
+      Row(gap: Theme.space.md, align: Align::Center) {
+        H1(script.title, style: TopBarTitle)
+        ScriptStats(script: script)
+      }
+      Row(gap: Theme.space.sm, align: Align::Center) {
+        if Some(me) = Viewer.current() {
+          Span(me.display_name, style: MetaText)
+        }
+        if script.has?(Archived) {
+          Span("Archived", style: Badge(tone: BadgeTone::Warning))
+        }
+        match script.updated_at {
+          Stamped::Pending {
+            Span("Saving...", style: Badge(tone: BadgeTone::Pending))
+          }
+          Stamped::Confirmed(_) {
+            Span("Saved", style: Badge(tone: BadgeTone::Saved))
+          }
+        }
         Button(
           "Archive",
           style: GhostButton,
           disabled: script.has?(Archived),
-          on_click: run ArchiveScreenplay(script),
+          on_click: { run ArchiveScreenplay(script: script) },
         )
         Button(
           "Sign out",
           style: GhostButton,
-          disabled: Logout.pending?,
-          on_click: do
-            _ = call Logout
-            navigate(Routes.LoginPage)
-          end,
+          disabled: Logout.pending?(),
+          on_click: {
+            _ = call Logout()
+            goto Routes::LoginPage
+          },
         )
-      end
-    end
+      }
+    }
 
-    Row(width: Size::Fill, grow: 1) do
-      SceneOutline(script, when: EditorState.show_outline)
-      ScriptEditor(script)
-    end
-  end
-end
+    Row(width: Size::Fill, grow: 1) {
+      if EditorState.show_outline {
+        SceneOutline(script: script)
+      }
+      ScriptEditor(script: script)
+    }
+  }
+}
 
-view ScriptStats(script: Screenplay)
-  stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
-end
+view ScriptStats(script: Screenplay) {
+  stats = ScriptMetrics(script: script)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", style: MetaText)
+}
 
-view SceneOutline(script: Screenplay)
-  Aside(Layout::Column, width: 240px, gap: space.xs, pad: space.md, style: Sidebar) do
-    H2("SCENES", font_size: 12px, weight: Weight::Semibold, ink: color.muted)
-    Scenes(script).each do |scene|
+view SceneOutline(script: Screenplay) {
+  Aside(layout: Layout::Column, width: 240px, gap: Theme.space.xs, pad: Theme.space.md, style: Sidebar) {
+    H2("SCENES", style: OutlineHeading)
+    Scenes(script: script).each { scene =>
       Button(
         scene.text,
         width: Size::Fill,
         align: Align::Start,
         style: OutlineItem(selected: scene.has?(Selected)),
-        on_click: select_only(scene),
+        on_click: { select_only!(scene) },
       )
-    end
-  end
-end
+    }
+  }
+}
 
-view ScriptEditor(script: Screenplay)
-  blocks = OrderedBlocks(script)
-  Section(Layout::Column, grow: 1, pad: space.lg, align: Align::Center) do
-    Column(width: Size::Fill, max_width: 8.5in, style: ScriptPage) do
-      blocks.each do |block|
+view ScriptEditor(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  Section(layout: Layout::Column, grow: 1, pad: Theme.space.lg, align: Align::Center) {
+    Column(width: Size::Fill, max_width: 8.5in, style: ScriptPage) {
+      blocks.each { block =>
         BlockRow(script: script, block: block, blocks: blocks)
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}
 
-view BlockRow(script: Screenplay, block: Block, blocks: [Block])
+view BlockRow(script: Screenplay, block: Block, blocks: [Block]) {
   Article(
-    Layout::Column,
+    layout: Layout::Column,
     width: Size::Fill,
     style: ScriptBlock(kind: block.kind, selected: block.has?(Selected)),
-  ) do
+  ) {
     TextArea(
       value: block.text,
-      label: "Block #{block.id}",
+      aria_label: "Block #{block.id}",
       disabled: script.has?(Archived),
       style: BlockInput,
-      on_focus: select_only(block),
-      on_input: do |val|
+      on_focus: { select_only!(block) },
+      on_input: { val =>
         run UpdateBlockText(block: block, text: val)
-      end,
+      },
     )
-    Button(
-      "Split",
-      align_self: Align::End,
-      style: GhostButton,
-      when: !script.has?(Archived),
-      on_click: do
-        new_id: Id<Block> = Id.new
-        key = next_order_key(blocks, block)
-        run SplitBlock(
-          block: block,
-          offset: block.text.length,
-          new_id: new_id,
-          new_order_key: key,
-        )
-      end,
-    )
-  end
-end
+    if !script.has?(Archived) {
+      Button(
+        "Split",
+        align_self: Align::End,
+        style: GhostButton,
+        on_click: {
+          new_id: Id<Block> = Id.new()
+          key = next_order_key(blocks, block)
+          run SplitBlock(
+            block: block,
+            offset: block.text.length(),
+            new_id: new_id,
+            new_order_key: key,
+          )
+        },
+      )
+    }
+  }
+}
 
-seed DemoUsers -> (alice: User, bob: User)
+seed DemoUsers() -> (alice: User, bob: User) {
   alice_hash = Password.hash("alice-dev-pass")
   bob_hash = Password.hash("bob-dev-pass")
 
-  alice = ensure User(
-    by: by_email,
+  alice = ensure User by [email] (
     email: "alice@example.com",
     display_name: "Alice",
     password_hash: alice_hash,
   )
-  bob = ensure User(
-    by: by_email,
+  bob = ensure User by [email] (
     email: "bob@example.com",
     display_name: "Bob",
     password_hash: bob_hash,
   )
   (alice: alice, bob: bob)
-end
+}
 
-seed DemoScreenplay -> (
+seed DemoScreenplay() -> (
   alice: User,
   bob: User,
   script: Screenplay,
   b1: Block,
   b2: Block,
-)
-  users = apply DemoUsers
+) {
+  users = run DemoUsers()
 
-  script = ensure Screenplay(
-    by: id,
+  script = ensure Screenplay by [id] (
     id: Id.named("high-noon"),
     title: "High Noon",
   )
-  ensure Membership(
-    by: by_script_user,
-    screenplay: script,
-    user: users.alice,
+  ensure Membership by [screenplay, user] (
+    screenplay: script.id,
+    user: users.alice.id,
     role: Role::Owner,
   )
-  ensure Membership(
-    by: by_script_user,
-    screenplay: script,
-    user: users.bob,
+  ensure Membership by [screenplay, user] (
+    screenplay: script.id,
+    user: users.bob.id,
     role: Role::Reader,
   )
 
-  k1 = OrderKey.first
+  k1 = OrderKey.first()
   k2 = OrderKey.after(k1)
-  b1 = ensure Block(
-    by: id,
+  b1 = ensure Block by [id] (
     id: Id.named("b1"),
-    scope: script,
+    scope: script.id,
     order_key: k1,
     kind: BlockKind::SceneHeading,
     text: "INT. CAFE - DAY",
   )
-  b2 = ensure Block(
-    by: id,
+  b2 = ensure Block by [id] (
     id: Id.named("b2"),
-    scope: script,
+    scope: script.id,
     order_key: k2,
     kind: BlockKind::Action,
     text: "Rain taps the window.",
   )
-  b1.add(BeatNote(summary: "Opening atmosphere"))
+  b1.add!(BeatNote(summary: "Opening atmosphere"))
 
   (alice: users.alice, bob: users.bob, script: script, b1: b1, b2: b2)
-end
+}

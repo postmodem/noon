@@ -554,6 +554,10 @@ impl<'a> Interp<'a> {
                 };
                 return Ok(Flow::Return(v));
             }
+            Stmt::ReturnCommit(e) => {
+                let v = self.expr(e, frame)?;
+                return Ok(Flow::Return(v));
+            }
             Stmt::Trap(name) => return trap(name),
             Stmt::Expr(e) => {
                 self.expr(e, frame)?;
@@ -798,7 +802,18 @@ impl<'a> Interp<'a> {
                 Value::Variant(_, mut fs) => fs.swap_remove(*f),
                 other => panic!("variant field of {other:?}"),
             },
-            Op::RowField(name) => a[0].row().col(name).cloned().unwrap_or(Value::None),
+            Op::RowField(name) => {
+                if name == "entity_id"
+                    && matches!(a[0].row().table, crate::tir::TableRef::Component(_))
+                {
+                    a[0].row()
+                        .col("entity_id")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Str(a[0].row().id.clone()))
+                } else {
+                    a[0].row().col(name).cloned().unwrap_or(Value::None)
+                }
+            }
             Op::RowStamped(name) => match a[0].row().col(name) {
                 None | Some(Value::None) => Value::Pending,
                 Some(Value::Some(v)) => Value::Confirmed(v.clone()),
@@ -1182,7 +1197,7 @@ pub fn js_literal(tir: &TirProgram, ty: &Type, v: &Value) -> Option<String> {
             let (tag, t) = if matches!(v, Value::Ok(_)) {
                 ("Ok", ok)
             } else {
-                ("Err", err)
+                ("Error", err)
             };
             format!(
                 "({{ __tag: \"{tag}\", value: {} }})",
@@ -1423,6 +1438,7 @@ fn fold_stmts(tir: &TirProgram, prog: &NirProgram, stmts: &mut [Stmt], fold_cons
                     fold_expr(tir, prog, e, fold_consts);
                 }
             }
+            Stmt::ReturnCommit(e) => fold_expr(tir, prog, e, fold_consts),
             Stmt::If(c, t, f) => {
                 fold_expr(tir, prog, c, fold_consts);
                 fold_stmts(tir, prog, t, fold_consts);
@@ -1534,11 +1550,12 @@ mod tests {
 
     #[test]
     fn folds_constants_through_the_interpreter() {
-        let src = "AA = 7 * 6\nBB = \"#{AA} #{1.5e-7} #{-0.0}\"\nCC = [1, 2].map do |x| x * 10 end\nDD = \"ΑΣ\".to_lower\n";
+        let src = "AA = 7 * 6\nBB = \"#{AA} #{1.5e-7} #{-0.0}\"\nCC = [1, 2].map { x => x * 10 }\nDD = \"ΑΣ\".to_lower()\nEE = Some(3).map { x => x + 1 }\n";
         assert_eq!(const_literal(src, "AA"), "42");
         assert_eq!(const_literal(src, "BB"), "\"42 1.5e-7 0\"");
         assert_eq!(const_literal(src, "CC"), "[10, 20]");
         assert_eq!(const_literal(src, "DD"), "\"ας\"");
+        assert_eq!(const_literal(src, "EE"), "4");
     }
 
     #[test]

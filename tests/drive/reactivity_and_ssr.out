@@ -7,24 +7,24 @@ mutate alice SplitBlock -> ok
 assert ssr_parity alice -> ok
 tags alice Selected: [b1]
 dom alice:
-  <main class="n4 n9">
-    <header class="n5 n7 n8">
+  <main class="n0 n9">
+    <header class="n1 n7 n8">
       <h1>Midday</h1>
       <span>1 scenes, 3 blocks</span>
     </header>
-    <div class="n5 n9">
-      <aside class="n4 n6">
+    <div class="n1 n9">
+      <aside class="n0 n6">
         <h2>SCENES</h2>
-        <button class="n1 n2" type="button">INT. CAFE</button>
+        <button class="n3 n4" type="button">INT. CAFE</button>
       </aside>
-      <section class="n4">
-        <article class="n1 n2">
+      <section class="n0">
+        <article class="n3 n4">
           <textarea aria-label="Block b1" value="INT. CAFE" />
         </article>
-        <article class="n0 n3">
+        <article class="n2 n5">
           <textarea aria-label="Block b3" value=" - DAY" />
         </article>
-        <article class="n0 n3">
+        <article class="n2 n5">
           <textarea aria-label="Block b2" value="Steam curls upward." />
         </article>
       </section>

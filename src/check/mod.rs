@@ -9,10 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::ast::{
     self, ColumnModifier, PolicyAction, PolicyAudience, PolicyEffect, StorageTier, TagTier,
 };
-use crate::diag::{
-    Diagnostic, did_you_mean, empty_parens_call_diag, empty_parens_decl_diag,
-    empty_parens_variant_diag,
-};
+use crate::diag::{Diagnostic, did_you_mean, empty_parens_decl_diag, empty_parens_variant_diag};
 use crate::source::Span;
 use crate::style;
 use crate::tir::*;
@@ -28,9 +25,18 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     style::check_styles(&mut tir, &items, &mut errors);
     check_predicates(&mut tir, &items, &mut errors);
     check_policies(&mut tir, &items, &mut errors);
-    check_defs(&mut tir, &items, &mut errors);
-    check_derives(&mut tir, &items, &mut errors);
-    check_queries(&mut tir, &items, &mut errors);
+    // Check shared pure functions first, then unified `query` + `derive` DAG
+    // (which can infer return types), then `client function` and `server function`
+    // (which can call `query`/`derive`), then transitive closure & effect-suffix rules.
+    check_defs_for_tiers(&mut tir, &items, &[ast::DefTier::Shared], &mut errors);
+    check_derives_and_queries(&mut tir, &items, &mut errors);
+    check_defs_for_tiers(
+        &mut tir,
+        &items,
+        &[ast::DefTier::Client, ast::DefTier::Server],
+        &mut errors,
+    );
+    finalize_defs(&mut tir, &items, &mut errors);
     check_mutations(&mut tir, &items, &mut errors);
     check_server_actions(&mut tir, &items, &mut errors);
     check_seeds(&mut tir, &items, &mut errors);
@@ -46,6 +52,19 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
         Ok(tir)
     } else {
         Err(errors)
+    }
+}
+
+pub(crate) fn reject_effect_suffix(ident: &ast::Ident, what: &str, errors: &mut Vec<Diagnostic>) {
+    if ident.name.ends_with('?') || ident.name.ends_with('!') {
+        let suffix = ident.name.chars().last().unwrap();
+        errors.push(
+            Diagnostic::new(
+                format!("{what} `{}` cannot end in `{suffix}`", ident.name),
+                ident.span,
+            )
+            .label("`?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods"),
+        );
     }
 }
 
@@ -266,20 +285,23 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
             }
             ast::ItemKind::Query(q) => {
                 if register_type(&q.name, errors) {
-                    let idx = tir.queries.len();
-                    tir.queries.push(QueryInfo {
+                    let idx = tir.derives.len();
+                    tir.derives.push(DeriveInfo {
                         name: q.name.name.clone(),
+                        kind: DeriveKind::Relational,
                         params: Vec::new(),
                         ret: Ty::Error,
+                        deps: Vec::new(),
                         reads_tables: HashSet::new(),
+                        direct_read_tables: HashSet::new(),
                         read_columns: BTreeMap::new(),
                         called_defs: BTreeSet::new(),
                         called_queries: BTreeSet::new(),
                         uses_viewer: false,
-                        has_policy: false,
+                        uses_client: false,
                         span: item.span,
                     });
-                    tir.query_by_name.insert(q.name.name.clone(), idx);
+                    tir.derive_by_name.insert(q.name.name.clone(), idx);
                 }
             }
             ast::ItemKind::Def(d) => {
@@ -287,13 +309,21 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                     let idx = tir.defs.len();
                     tir.defs.push(DefInfo {
                         name: d.name.name.clone(),
-                        client: d.client,
+                        tier: d.tier,
                         params: Vec::new(),
                         ret: Ty::Unit,
                         read_tables: HashSet::new(),
                         read_columns: BTreeMap::new(),
+                        writes_tables: BTreeSet::new(),
                         called_defs: BTreeSet::new(),
                         called_queries: BTreeSet::new(),
+                        uses_password_hash: false,
+                        uses_password_verify: false,
+                        uses_session: false,
+                        uses_viewer: false,
+                        uses_despawn: false,
+                        mutates_non_local: false,
+                        reads_db_or_crypto_or_session: false,
                         span: item.span,
                     });
                     tir.def_by_name.insert(d.name.name.clone(), idx);
@@ -319,8 +349,10 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                         params: Vec::new(),
                         ret: Ty::Unit,
                         has_policy: false,
+                        allows_viewer_required: false,
                         uses_password: false,
                         uses_session: false,
+                        called_defs: BTreeSet::new(),
                         reveals: Vec::new(),
                         verify_reveals: Vec::new(),
                         span: item.span,
@@ -349,7 +381,15 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
             }
             ast::ItemKind::View(v) => {
-                if register_type(&v.name, errors) {
+                if crate::parser::is_view_element_name(&v.name.name) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("cannot redeclare built-in view element `{}`", v.name.name),
+                            v.name.span,
+                        )
+                        .label("choose a different `view` name"),
+                    );
+                } else if register_type(&v.name, errors) {
                     let idx = tir.views.len();
                     tir.views.push(ViewInfo {
                         name: v.name.name.clone(),
@@ -415,6 +455,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                         let mut seen_f = HashSet::new();
                         let mut fields = Vec::new();
                         for f in &v.fields {
+                            reject_effect_suffix(&f.name, "enum variant field", errors);
                             if !seen_f.insert(f.name.name.clone()) {
                                 errors.push(Diagnostic::new(
                                     format!("duplicate field `{}`", f.name.name),
@@ -438,6 +479,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                     let mut seen = HashSet::new();
                     let mut fields = Vec::new();
                     for f in &s.fields {
+                        reject_effect_suffix(&f.name, "struct field", errors);
                         if !seen.insert(f.name.name.clone()) {
                             errors.push(Diagnostic::new(
                                 format!("duplicate field `{}` in `{}`", f.name.name, s.name.name),
@@ -518,7 +560,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                         } else {
                             errors.push(
                                 Diagnostic::new(format!("unknown scope `{}`", sc.name), sc.span)
-                                    .label("declare it with `scope Name ... end`"),
+                                    .label("declare it with `scope Name { ... }`"),
                             );
                             None
                         }
@@ -561,6 +603,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                     let mut seen = HashSet::new();
                     let mut fields = Vec::new();
                     for f in &r.fields {
+                        reject_effect_suffix(&f.name, "client resource field", errors);
                         if !seen.insert(f.name.name.clone()) {
                             errors.push(Diagnostic::new(
                                 format!("duplicate field `{}` in `{}`", f.name.name, r.name.name),
@@ -586,33 +629,38 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
             }
             ast::ItemKind::Predicate(p) => {
-                if let Some(ep) = p.empty_parens {
-                    errors.push(empty_parens_decl_diag(
-                        "zero-parameter `predicate`",
-                        &p.name.name,
-                        ep,
-                    ));
+                if p.name.name.ends_with('!') {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("predicate `{}` cannot end in `!`", p.name.name),
+                            p.name.span,
+                        )
+                        .label("predicates are read-only; use trailing `?` instead of `!`"),
+                    );
+                } else if !p.name.name.ends_with('?') {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("predicate `{}` must end in `?`", p.name.name),
+                            p.name.span,
+                        )
+                        .label("add trailing `?` to read-only `Bool`-returning predicate"),
+                    );
+                }
+                if let Some(ret_ty) = &p.ret {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`predicate {}` cannot declare a return type", p.name.name),
+                            ret_ty.span,
+                        )
+                        .label("`predicate` always returns `Bool`; omit `-> Bool`"),
+                    );
                 }
                 if let Some(&idx) = tir.predicate_by_name.get(&p.name.name) {
                     let params = resolve_params(tir, &p.params, errors);
-                    let ret = resolve_type(tir, &p.ret, errors);
-                    if !ret.is_error() && ret != Ty::Bool {
-                        errors.push(
-                            Diagnostic::new("predicate must return `Bool`", p.ret.span)
-                                .label("change return type to `-> Bool`"),
-                        );
-                    }
                     tir.predicates[idx].params = params;
                 }
             }
             ast::ItemKind::Derive(d) => {
-                if let Some(ep) = d.empty_parens {
-                    errors.push(empty_parens_decl_diag(
-                        "zero-parameter `derive`",
-                        &d.name.name,
-                        ep,
-                    ));
-                }
                 if let Some(&idx) = tir.derive_by_name.get(&d.name.name) {
                     let params = resolve_params(tir, &d.params, errors);
                     let ret = d
@@ -625,33 +673,18 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
             }
             ast::ItemKind::Query(q) => {
-                if let Some(ep) = q.empty_parens {
-                    errors.push(empty_parens_decl_diag(
-                        "zero-parameter `query`",
-                        &q.name.name,
-                        ep,
-                    ));
-                }
-                if let Some(&idx) = tir.query_by_name.get(&q.name.name) {
+                if let Some(&idx) = tir.derive_by_name.get(&q.name.name) {
                     let params = resolve_params(tir, &q.params, errors);
                     let ret = q
                         .ret
                         .as_ref()
                         .map(|t| resolve_type(tir, t, errors))
                         .unwrap_or(Ty::Error);
-                    tir.queries[idx].params = params;
-                    tir.queries[idx].ret = ret;
+                    tir.derives[idx].params = params;
+                    tir.derives[idx].ret = ret;
                 }
             }
             ast::ItemKind::Def(d) => {
-                if let Some(ep) = d.empty_parens {
-                    let kind = if d.client {
-                        "zero-parameter `client def`"
-                    } else {
-                        "zero-parameter `def`"
-                    };
-                    errors.push(empty_parens_decl_diag(kind, &d.name.name, ep));
-                }
                 if let Some(&idx) = tir.def_by_name.get(&d.name.name) {
                     let params = resolve_params(tir, &d.params, errors);
                     let ret = d
@@ -664,32 +697,22 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
             }
             ast::ItemKind::Mutation(m) => {
-                if let Some(ep) = m.empty_parens {
-                    errors.push(empty_parens_decl_diag(
-                        "zero-parameter `mutation`",
-                        &m.name.name,
-                        ep,
-                    ));
+                if let Some(ret_ty) = &m.ret {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`mutation {}` cannot declare a return type", m.name.name),
+                            ret_ty.span,
+                        )
+                        .label("mutations do not return values to callers; omit `-> ...`"),
+                    );
                 }
                 if let Some(&idx) = tir.mutation_by_name.get(&m.name.name) {
                     let params = resolve_params(tir, &m.params, errors);
-                    let ret = m
-                        .ret
-                        .as_ref()
-                        .map(|t| resolve_type(tir, t, errors))
-                        .unwrap_or(Ty::Unit);
                     tir.mutations[idx].params = params;
-                    tir.mutations[idx].ret = ret;
+                    tir.mutations[idx].ret = Ty::Unit;
                 }
             }
             ast::ItemKind::ServerAction(a) => {
-                if let Some(ep) = a.empty_parens {
-                    errors.push(empty_parens_decl_diag(
-                        "zero-parameter `server action`",
-                        &a.name.name,
-                        ep,
-                    ));
-                }
                 if let Some(&idx) = tir.server_action_by_name.get(&a.name.name) {
                     let params = resolve_params(tir, &a.params, errors);
                     let ret = a
@@ -702,18 +725,11 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 }
             }
             ast::ItemKind::Seed(s) => {
-                if let Some(ep) = s.empty_parens {
-                    let kind = if s.is_bootstrap {
-                        "zero-parameter `bootstrap seed`"
-                    } else {
-                        "zero-parameter `seed`"
-                    };
-                    errors.push(empty_parens_decl_diag(kind, &s.name.name, ep));
-                }
                 if let Some(&idx) = tir.seed_by_name.get(&s.name.name) {
                     let mut seen = HashSet::new();
                     let mut params = Vec::new();
                     for p in &s.params {
+                        reject_effect_suffix(&p.name, "parameter", errors);
                         if !seen.insert(p.name.name.clone()) {
                             errors.push(Diagnostic::new(
                                 format!("duplicate parameter `{}`", p.name.name),
@@ -721,7 +737,7 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                             ));
                         }
                         let ty = resolve_type(tir, &p.ty, errors);
-                        params.push((p.name.name.clone(), ty, p.default.is_some()));
+                        params.push((p.name.name.clone(), ty, false));
                     }
                     let ret = s
                         .ret
@@ -801,14 +817,31 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 } else {
                     Some(PolicyTarget::Tag(idx))
                 }
-            } else if let Some(&idx) = tir.query_by_name.get(tname) {
-                Some(PolicyTarget::Query(idx))
+            } else if let Some(&idx) = tir.derive_by_name.get(tname) {
+                if tir.derives[idx].kind == DeriveKind::Relational {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`policy` is not allowed on `query` `{tname}`"),
+                            pol.target.span,
+                        )
+                        .label("queries inherit the policies of the tables they read; declare policies on those tables instead"),
+                    );
+                } else {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`policy` is not allowed on `derive` `{tname}`"),
+                            pol.target.span,
+                        )
+                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, or `server action`"),
+                    );
+                }
+                None
             } else if let Some(&idx) = tir.server_action_by_name.get(tname) {
                 Some(PolicyTarget::ServerAction(idx))
             } else {
                 errors.push(
                     Diagnostic::new(format!("unknown policy target `{tname}`"), pol.target.span)
-                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, `query`, or `server action`"),
+                        .label("policies target a `scope`, `synced entity`, `synced component`, `synced tag`, or `server action`"),
                 );
                 None
             };
@@ -829,8 +862,21 @@ fn collect_declarations(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                         PolicyTarget::Entity(i) => tir.entities[i].has_policy = true,
                         PolicyTarget::Component(i) => tir.components[i].has_policy = true,
                         PolicyTarget::Tag(i) => tir.tags[i].has_policy = true,
-                        PolicyTarget::Query(i) => tir.queries[i].has_policy = true,
-                        PolicyTarget::ServerAction(i) => tir.server_actions[i].has_policy = true,
+                        PolicyTarget::Query(_) => {}
+                        PolicyTarget::ServerAction(i) => {
+                            tir.server_actions[i].has_policy = true;
+                            let has_viewer_allow = pol.rules.iter().any(|r| {
+                                r.effect == PolicyEffect::Allow
+                                    && r.audience == PolicyAudience::User
+                                    && r.actions.contains(&PolicyAction::Call)
+                            });
+                            let has_public_rule = pol
+                                .rules
+                                .iter()
+                                .any(|r| r.audience == PolicyAudience::Public);
+                            tir.server_actions[i].allows_viewer_required =
+                                has_viewer_allow && !has_public_rule;
+                        }
                     }
                     tir.policies.insert(target, pol.clone());
                 }
@@ -889,7 +935,7 @@ fn validate_schemas(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     s.span,
                 )
                 .label(format!(
-                    "add top-level `policy {} ... end` (all scopes are default-deny)",
+                    "add top-level `policy {} {{ ... }}` (all scopes are default-deny)",
                     s.name
                 )),
             );
@@ -906,7 +952,7 @@ fn validate_schemas(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     e.span,
                 )
                 .label(format!(
-                    "add top-level `policy {} ... end` or scope the entity with `, in: Scope`",
+                    "add top-level `policy {} {{ ... }}` or scope the entity with `in Scope`",
                     e.name
                 )),
             );
@@ -923,7 +969,7 @@ fn validate_schemas(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
                     a.span,
                 )
                 .label(format!(
-                    "add `policy {}` with `allow Action::Call, for: ...`",
+                    "add `policy {}` with `allow [Action::Call] for ...`",
                     a.name
                 )),
             );
@@ -1048,6 +1094,7 @@ fn resolve_columns(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for c in cols {
+        reject_effect_suffix(&c.name, "column", errors);
         if matches!(c.name.name.as_str(), "id" | "scope") {
             errors.push(
                 Diagnostic::new(
@@ -1077,21 +1124,51 @@ fn resolve_columns(
         }
         let ty = resolve_type(tir, &c.ty, errors);
         if !ty.is_error() && !is_valid_column_type(tir, &ty, false) {
-            let hint = if matches!(ty, Ty::Map(_, _)) {
-                "store relational key-value data in an `entity` table"
-            } else {
-                "use primitives, `Instant`, `OrderKey`, `Id<T>`, entity links, unit `enum`, or `Option<T>`"
-            };
-            errors.push(
-                Diagnostic::new(
-                    format!(
-                        "type `{}` cannot be stored as a table column",
-                        ty.display(tir)
-                    ),
-                    c.ty.span,
-                )
-                .label(hint),
-            );
+            match &ty {
+                Ty::Scope(_) | Ty::Entity(_) => {
+                    let tname = ty.display(tir);
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "foreign-key column `{}` cannot use bare table type `{tname}`",
+                                c.name.name
+                            ),
+                            c.ty.span,
+                        )
+                        .label(format!("use `Id<{tname}>` for a foreign-key column")),
+                    );
+                }
+                Ty::Option(inner) if matches!(inner.as_ref(), Ty::Scope(_) | Ty::Entity(_)) => {
+                    let tname = inner.display(tir);
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "foreign-key column `{}` cannot use bare table type `Option<{tname}>`",
+                                c.name.name
+                            ),
+                            c.ty.span,
+                        )
+                        .label(format!("use `Option<Id<{tname}>>` for a foreign-key column")),
+                    );
+                }
+                _ => {
+                    let hint = if matches!(ty, Ty::Map(_, _)) {
+                        "store relational key-value data in an `entity` table"
+                    } else {
+                        "use primitives, `Instant`, `OrderKey`, `Id<T>`, unit `enum`, or `Option<T>`"
+                    };
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "type `{}` cannot be stored as a table column",
+                                ty.display(tir)
+                            ),
+                            c.ty.span,
+                        )
+                        .label(hint),
+                    );
+                }
+            }
         }
         if c.modifier == ColumnModifier::Stamped && c.default.is_some() {
             errors.push(
@@ -1118,15 +1195,9 @@ fn resolve_columns(
 
 fn is_valid_column_type(tir: &TirProgram, ty: &Ty, inside_option: bool) -> bool {
     match ty {
-        Ty::Int
-        | Ty::Float
-        | Ty::Bool
-        | Ty::String
-        | Ty::Instant
-        | Ty::OrderKey
-        | Ty::Id(_)
-        | Ty::Scope(_)
-        | Ty::Entity(_) => true,
+        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Instant | Ty::OrderKey | Ty::Id(_) => {
+            true
+        }
         Ty::Enum(idx) => tir.enums[*idx].is_unit,
         Ty::Option(inner) if !inside_option => is_valid_column_type(tir, inner, true),
         _ => false,
@@ -1140,19 +1211,13 @@ fn resolve_indexes(
     is_scoped: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Vec<IndexInfo> {
-    let mut seen_names = HashSet::new();
+    let mut seen_cols: HashSet<Vec<String>> = HashSet::new();
     let col_names: HashSet<&str> = cols.iter().map(|c| c.name.as_str()).collect();
     let mut out = Vec::new();
     for idx in indexes {
-        if !seen_names.insert(idx.name.name.clone()) {
-            errors.push(Diagnostic::new(
-                format!("duplicate index `{}` on `{table_name}`", idx.name.name),
-                idx.name.span,
-            ));
-        }
         if idx.columns.is_empty() {
             errors.push(Diagnostic::new(
-                format!("index `{}` must name at least one column", idx.name.name),
+                format!("index on `{table_name}` must name at least one column"),
                 idx.span,
             ));
         }
@@ -1163,7 +1228,7 @@ fn resolve_indexes(
                 || (is_scoped && c.name == "scope");
             if !valid {
                 let mut d = Diagnostic::new(
-                    format!("unknown column `{}` in index `{}`", c.name, idx.name.name),
+                    format!("unknown column `{}` in index on `{table_name}`", c.name),
                     c.span,
                 );
                 if let Some(sugg) = did_you_mean(&c.name, col_names.iter().copied(), 2) {
@@ -1172,6 +1237,15 @@ fn resolve_indexes(
                 errors.push(d);
             }
             names.push(c.name.clone());
+        }
+        if !names.is_empty() && !seen_cols.insert(names.clone()) {
+            errors.push(Diagnostic::new(
+                format!(
+                    "duplicate index on `{table_name}` for `[{}]`",
+                    names.join(", ")
+                ),
+                idx.span,
+            ));
         }
         out.push(IndexInfo {
             name: idx.name.name.clone(),
@@ -1223,6 +1297,7 @@ pub(crate) fn resolve_params(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for p in params {
+        reject_effect_suffix(&p.name, "parameter", errors);
         if !seen.insert(p.name.name.clone()) {
             errors.push(Diagnostic::new(
                 format!("duplicate parameter `{}`", p.name.name),
@@ -1470,6 +1545,7 @@ pub(crate) fn resolve_type(
             }
             let mut out = Vec::new();
             for (n, fty) in fields {
+                reject_effect_suffix(n, "tuple field", errors);
                 out.push((n.name.clone(), resolve_type(tir, fty, errors)));
             }
             Ty::NamedTuple(out)
@@ -1686,7 +1762,7 @@ fn collect_const_refs_in_expr(
             collect_const_refs_in_expr(target, map, out);
             collect_const_refs_in_expr(index, map, out);
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             for x in xs {
                 collect_const_refs_in_expr(x, map, out);
             }
@@ -1700,13 +1776,16 @@ fn collect_const_refs_in_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             collect_const_refs_in_expr(cond, map, out);
             collect_const_refs_in_block(then_block, map, out);
             if let Some(eb) = else_block {
                 collect_const_refs_in_block(eb, map, out);
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            collect_const_refs_in_expr(value, map, out);
+            collect_const_refs_in_block(body, map, out);
         }
         ast::ExprKind::Case {
             subject,
@@ -1738,20 +1817,7 @@ fn collect_const_refs_in_block(
             ast::StmtKind::Assign { value, .. } => {
                 collect_const_refs_in_expr(value, map, out);
             }
-            ast::StmtKind::Return(Some(e)) => collect_const_refs_in_expr(e, map, out),
-            ast::StmtKind::PostfixIf {
-                stmt: inner, cond, ..
-            } => {
-                collect_const_refs_in_expr(cond, map, out);
-                collect_const_refs_in_block(
-                    &ast::Block {
-                        stmts: vec![inner.as_ref().clone()],
-                        span: inner.span,
-                    },
-                    map,
-                    out,
-                );
-            }
+            ast::StmtKind::Return { value: Some(e), .. } => collect_const_refs_in_expr(e, map, out),
             _ => {}
         }
     }
@@ -1853,8 +1919,6 @@ fn check_policies(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Di
                 && tir.tags[idx].tier == TagTier::Synced
             {
                 PolicyTarget::Tag(idx)
-            } else if let Some(&idx) = tir.query_by_name.get(tname) {
-                PolicyTarget::Query(idx)
             } else if let Some(&idx) = tir.server_action_by_name.get(tname) {
                 PolicyTarget::ServerAction(idx)
             } else {
@@ -1873,9 +1937,7 @@ fn check_policy_decl(
     target: PolicyTarget,
     errors: &mut Vec<Diagnostic>,
 ) {
-    let is_query = matches!(target, PolicyTarget::Query(_));
     let is_action = matches!(target, PolicyTarget::ServerAction(_));
-    let is_param_target = is_query || is_action;
     for rule in &policy.rules {
         // Check duplicate actions and empty `()` within one rule.
         let mut seen_actions = HashSet::new();
@@ -1902,7 +1964,7 @@ fn check_policy_decl(
                     "`server action` policies support only `Action::Call`",
                     rule.span,
                 )
-                .label("use `allow Action::Call, ...` or `forbid Action::Call ...`"),
+                .label("use `allow [Action::Call] for ...` or `forbid [Action::Call] for ...`"),
             );
         } else if !is_action && rule.actions.contains(&PolicyAction::Call) {
             errors.push(
@@ -1914,30 +1976,25 @@ fn check_policy_decl(
                     "use `Action::Read`, `Action::Insert`, `Action::Update`, or `Action::Delete`",
                 ),
             );
-        } else if is_query && rule.actions.iter().any(|&a| a != PolicyAction::Read) {
-            errors.push(
-                Diagnostic::new("`query` policies support only `Action::Read`", rule.span)
-                    .label("use `allow Action::Read, ...` or `forbid Action::Read ...`"),
-            );
         }
 
         match (rule.effect, rule.audience) {
             (PolicyEffect::Allow, PolicyAudience::Any) => {
                 errors.push(
-                    Diagnostic::new("`allow` rule requires an explicit principal", rule.span)
-                        .label("write `, for: Viewer` or `, for: Public`"),
+                    Diagnostic::new("`allow` cannot use `for Any`", rule.span)
+                        .label("use `for Viewer` or `for Public` on `allow`"),
                 );
             }
             (PolicyEffect::Forbid, PolicyAudience::Public) => {
                 errors.push(
-                    Diagnostic::new("`forbid` cannot use `for: Public`", rule.span)
-                        .label("use `forbid Action::* do ... end` or `forbid Action::*, for: Viewer do ... end`"),
+                    Diagnostic::new("`forbid` cannot use `for Public`", rule.span)
+                        .label("use `for Any` or `for Viewer` on `forbid`"),
                 );
             }
-            (PolicyEffect::Forbid, _) if !rule.has_do => {
+            (PolicyEffect::Forbid, _) if !rule.has_block => {
                 errors.push(
-                    Diagnostic::new("`forbid` rule requires a `do ... end` condition", rule.span)
-                        .label("add `do |row| <Bool> end` or `do |user, row| <Bool> end`"),
+                    Diagnostic::new("`forbid` rule requires a `{ ... }` condition", rule.span)
+                        .label("add `{ row => <Bool> }` or `{ user, row => <Bool> }`"),
                 );
             }
             _ => {}
@@ -1946,18 +2003,19 @@ fn check_policy_decl(
         if rule.audience == PolicyAudience::User && tir.auth_user.is_none() {
             errors.push(
                 Diagnostic::new(
-                    "`for: Viewer` policy requires an `auth` declaration",
+                    "`for Viewer` policy requires an `auth` declaration",
                     rule.span,
                 )
                 .label("declare `auth <UserEntity>` at top level"),
             );
         }
 
-        if rule.has_do {
-            // Check duplicate parameter names in `do |a, b|`.
+        if rule.has_block {
+            // Check duplicate parameter names in `{ a, b => ... }` (allowing `_` discards).
             let mut seen_p = HashSet::new();
             for p in &rule.params {
-                if !seen_p.insert(p.name.as_str()) {
+                reject_effect_suffix(p, "policy parameter", errors);
+                if p.name != "_" && !seen_p.insert(p.name.as_str()) {
                     errors.push(Diagnostic::new(
                         format!("duplicate policy parameter `{}`", p.name),
                         p.span,
@@ -1965,7 +2023,7 @@ fn check_policy_decl(
                 }
             }
 
-            let expected_arity = match (is_param_target, rule.audience) {
+            let expected_arity = match (is_action, rule.audience) {
                 (true, PolicyAudience::User) => 1,
                 (true, PolicyAudience::Public | PolicyAudience::Any) => 0,
                 (false, PolicyAudience::User) => 2,
@@ -1973,11 +2031,11 @@ fn check_policy_decl(
             };
 
             if rule.params.len() != expected_arity {
-                let hint = match (is_param_target, expected_arity) {
-                    (true, 1) => "write `do |user| <Bool> end`",
-                    (true, 0) => "omit `|...|` and write `do <Bool> end`",
-                    (false, 2) => "write `do |user, row| <Bool> end`",
-                    _ => "write `do |row| <Bool> end`",
+                let hint = match (is_action, expected_arity) {
+                    (true, 1) => "write `{ user => <Bool> }`",
+                    (true, 0) => "write `{ <Bool> }` without parameters",
+                    (false, 2) => "write `{ user, row => <Bool> }`",
+                    _ => "write `{ row => <Bool> }`",
                 };
                 errors.push(
                     Diagnostic::new(
@@ -1995,34 +2053,6 @@ fn check_policy_decl(
             if let Some(cond) = &rule.condition {
                 let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Policy, errors);
                 match target {
-                    PolicyTarget::Query(q_idx) => {
-                        let qparams = checker.tir.queries[q_idx].params.clone();
-                        let qparam_names: HashSet<String> =
-                            qparams.iter().map(|(n, _)| n.clone()).collect();
-                        for (name, ty) in qparams {
-                            checker.bind_param(name, ty, rule.span);
-                        }
-                        if let Some(viewer_p) = rule.params.first() {
-                            if qparam_names.contains(&viewer_p.name) {
-                                checker.error(
-                                    format!(
-                                        "policy parameter `{}` cannot shadow query parameter `{}`",
-                                        viewer_p.name, viewer_p.name
-                                    ),
-                                    viewer_p.span,
-                                    Some(
-                                        "choose a distinct binding name for the `Viewer` parameter",
-                                    ),
-                                );
-                            } else {
-                                checker.bind_policy_param(
-                                    viewer_p.name.clone(),
-                                    Ty::Viewer,
-                                    viewer_p.span,
-                                );
-                            }
-                        }
-                    }
                     PolicyTarget::ServerAction(a_idx) => {
                         let aparams = checker.tir.server_actions[a_idx].params.clone();
                         let aparam_names: HashSet<String> =
@@ -2030,7 +2060,9 @@ fn check_policy_decl(
                         for (name, ty) in aparams {
                             checker.bind_param(name, ty, rule.span);
                         }
-                        if let Some(viewer_p) = rule.params.first() {
+                        if let Some(viewer_p) = rule.params.first()
+                            && viewer_p.name != "_"
+                        {
                             if aparam_names.contains(&viewer_p.name) {
                                 checker.error(
                                     format!(
@@ -2064,17 +2096,21 @@ fn check_policy_decl(
                             }
                         };
                         if expected_arity == 2 {
-                            checker.bind_policy_param(
-                                rule.params[0].name.clone(),
-                                Ty::Viewer,
-                                rule.params[0].span,
-                            );
-                            checker.bind_policy_param(
-                                rule.params[1].name.clone(),
-                                row_ty,
-                                rule.params[1].span,
-                            );
-                        } else if expected_arity == 1 {
+                            if rule.params[0].name != "_" {
+                                checker.bind_policy_param(
+                                    rule.params[0].name.clone(),
+                                    Ty::Viewer,
+                                    rule.params[0].span,
+                                );
+                            }
+                            if rule.params[1].name != "_" {
+                                checker.bind_policy_param(
+                                    rule.params[1].name.clone(),
+                                    row_ty,
+                                    rule.params[1].span,
+                                );
+                            }
+                        } else if expected_arity == 1 && rule.params[0].name != "_" {
                             checker.bind_policy_param(
                                 rule.params[0].name.clone(),
                                 row_ty,
@@ -2100,16 +2136,27 @@ fn check_policy_decl(
     }
 }
 
-fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+fn check_defs_for_tiers(
+    tir: &mut TirProgram,
+    items: &[ast::Item],
+    tiers: &[ast::DefTier],
+    errors: &mut Vec<Diagnostic>,
+) {
     for item in items {
         if let ast::ItemKind::Def(d) = &item.kind
+            && tiers.contains(&d.tier)
             && let Some(&idx) = tir.def_by_name.get(&d.name.name)
         {
             let params = tir.defs[idx].params.clone();
             let ret = tir.defs[idx].ret.clone();
-            let def_kind = if d.client { "client def" } else { "def" };
+            let def_kind = match d.tier {
+                ast::DefTier::Shared => "function",
+                ast::DefTier::Client => "client function",
+                ast::DefTier::Server => "server function",
+            };
+            let is_server = d.tier == ast::DefTier::Server;
             for ((pname, pty), ast_p) in params.iter().zip(d.params.iter()) {
-                if !pty.is_error() && is_server_only_type(tir, pty) {
+                if !is_server && !pty.is_error() && is_server_only_type(tir, pty) {
                     errors.push(
                         Diagnostic::new(
                             format!(
@@ -2119,20 +2166,23 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
                             ),
                             ast_p.ty.span,
                         )
-                        .label("pure `def` and `client def` signatures cannot use server-only types"),
+                        .label("`function` and `client function` signatures cannot use server-only types"),
                     );
                 }
                 if contains_viewer_type(tir, pty) {
                     errors.push(
                         Diagnostic::new(
-                            format!("`Viewer` cannot be used in parameter `{pname}` of `def {}`", d.name.name),
+                            format!(
+                                "`Viewer` cannot be used in parameter `{pname}` of `{def_kind} {}`",
+                                d.name.name
+                            ),
                             d.name.span,
                         )
-                        .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings; pass the `auth` user entity type instead"),
+                        .label("`Viewer` is only valid in `predicate` parameters and `policy` `for Viewer` bindings; pass the `auth` user entity type instead"),
                     );
                 }
             }
-            if !ret.is_error() && is_server_only_type(tir, &ret) {
+            if !is_server && !ret.is_error() && is_server_only_type(tir, &ret) {
                 let ret_span = d.ret.as_ref().map(|t| t.span).unwrap_or(d.name.span);
                 errors.push(
                     Diagnostic::new(
@@ -2143,22 +2193,27 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
                         ),
                         ret_span,
                     )
-                    .label("pure `def` and `client def` signatures cannot use server-only types"),
+                    .label(
+                        "`function` and `client function` signatures cannot use server-only types",
+                    ),
                 );
             }
             if contains_viewer_type(tir, &ret) {
                 errors.push(
                     Diagnostic::new(
-                        format!("`Viewer` cannot be used in the return type of `def {}`", d.name.name),
+                        format!(
+                            "`Viewer` cannot be used in the return type of `{def_kind} {}`",
+                            d.name.name
+                        ),
                         d.name.span,
                     )
-                    .label("`Viewer` is only valid in `predicate` parameters and `policy` `for: Viewer` bindings"),
+                    .label("`Viewer` is only valid in `predicate` parameters and `policy` `for Viewer` bindings"),
                 );
             }
-            let ctx_kind = if d.client {
-                expr::ContextKind::LocalDef
-            } else {
-                expr::ContextKind::Def
+            let ctx_kind = match d.tier {
+                ast::DefTier::Shared => expr::ContextKind::Def,
+                ast::DefTier::Client => expr::ContextKind::LocalDef,
+                ast::DefTier::Server => expr::ContextKind::ServerDef,
             };
             let mut checker = expr::ExprChecker::new(tir, ctx_kind, errors);
             checker.expected_return = Some(ret.clone());
@@ -2175,7 +2230,7 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
             {
                 checker.error(
                     format!(
-                        "`def {}` returns `{}`, expected `{}`",
+                        "`{def_kind} {}` returns `{}`, expected `{}`",
                         d.name.name,
                         body_ty.display(checker.tir),
                         ret.display(checker.tir)
@@ -2186,34 +2241,279 @@ fn check_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagno
             }
             let def_reads = checker.read_tables.clone();
             let def_read_cols = checker.read_columns.clone();
+            let def_writes = checker.written_tables.clone();
             let def_called_defs = checker.called_defs.clone();
             let def_called_queries = checker.called_queries.clone();
+            let def_called_derives = checker.called_derives.clone();
+            let uses_password_hash = checker.uses_password_hash;
+            let uses_password_verify = checker.uses_password_verify;
+            let uses_session = checker.uses_session;
+            let uses_viewer = checker.uses_viewer;
+            let uses_despawn = checker.uses_despawn;
+            let mutates_non_local = checker.mutates_non_local;
             drop(checker);
+            let mut all_called_queries = def_called_queries;
+            let mut query_uses_viewer = false;
+            for &d_idx in &def_called_derives {
+                if tir.derives[d_idx].kind == DeriveKind::Relational {
+                    all_called_queries.insert(d_idx);
+                    if tir.derives[d_idx].uses_viewer {
+                        query_uses_viewer = true;
+                    }
+                }
+            }
+            let reads_db_or_crypto_or_session = !def_reads.is_empty()
+                || !def_writes.is_empty()
+                || !all_called_queries.is_empty()
+                || uses_password_hash
+                || uses_password_verify
+                || uses_session;
             tir.defs[idx].read_tables = def_reads;
             tir.defs[idx].read_columns = def_read_cols;
+            tir.defs[idx].writes_tables = def_writes;
             tir.defs[idx].called_defs = def_called_defs;
-            tir.defs[idx].called_queries = def_called_queries;
+            tir.defs[idx].called_queries = all_called_queries;
+            tir.defs[idx].uses_password_hash = uses_password_hash;
+            tir.defs[idx].uses_password_verify = uses_password_verify;
+            tir.defs[idx].uses_session = uses_session;
+            tir.defs[idx].uses_viewer = uses_viewer || query_uses_viewer;
+            tir.defs[idx].uses_despawn = uses_despawn;
+            tir.defs[idx].mutates_non_local = mutates_non_local;
+            tir.defs[idx].reads_db_or_crypto_or_session = reads_db_or_crypto_or_session;
         }
     }
 }
 
-fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
-    let n = tir.derives.len();
-    let mut deps: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
-    let mut ast_by_idx: Vec<Option<&ast::DeriveDecl>> = vec![None; n];
-
-    for item in items {
-        if let ast::ItemKind::Derive(d) = &item.kind
-            && let Some(&idx) = tir.derive_by_name.get(&d.name.name)
-        {
-            ast_by_idx[idx] = Some(d);
-            let mut found = Vec::new();
-            collect_derive_refs_in_block(&d.body, &tir.derive_by_name, &mut found);
-            deps[idx] = found;
+fn finalize_defs(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
+    // Fixed-point transitive propagation across `called_defs`.
+    let n = tir.defs.len();
+    loop {
+        let mut changed = false;
+        for i in 0..n {
+            let callees: Vec<usize> = tir.defs[i].called_defs.iter().copied().collect();
+            for c in callees {
+                if c == i {
+                    continue;
+                }
+                let c_reads: Vec<TableRef> = tir.defs[c].read_tables.iter().copied().collect();
+                for t in c_reads {
+                    if tir.defs[i].read_tables.insert(t) {
+                        changed = true;
+                    }
+                }
+                let c_writes: Vec<TableRef> = tir.defs[c].writes_tables.iter().copied().collect();
+                for t in c_writes {
+                    if tir.defs[i].writes_tables.insert(t) {
+                        changed = true;
+                    }
+                }
+                let c_queries: Vec<usize> = tir.defs[c].called_queries.iter().copied().collect();
+                for q in c_queries {
+                    if tir.defs[i].called_queries.insert(q) {
+                        changed = true;
+                    }
+                }
+                if tir.defs[c].uses_password_hash && !tir.defs[i].uses_password_hash {
+                    tir.defs[i].uses_password_hash = true;
+                    changed = true;
+                }
+                if tir.defs[c].uses_password_verify && !tir.defs[i].uses_password_verify {
+                    tir.defs[i].uses_password_verify = true;
+                    changed = true;
+                }
+                if tir.defs[c].uses_session && !tir.defs[i].uses_session {
+                    tir.defs[i].uses_session = true;
+                    changed = true;
+                }
+                if tir.defs[c].uses_viewer && !tir.defs[i].uses_viewer {
+                    tir.defs[i].uses_viewer = true;
+                    changed = true;
+                }
+                if tir.defs[c].uses_despawn && !tir.defs[i].uses_despawn {
+                    tir.defs[i].uses_despawn = true;
+                    changed = true;
+                }
+                if tir.defs[c].mutates_non_local && !tir.defs[i].mutates_non_local {
+                    tir.defs[i].mutates_non_local = true;
+                    changed = true;
+                }
+                if tir.defs[c].reads_db_or_crypto_or_session
+                    && !tir.defs[i].reads_db_or_crypto_or_session
+                {
+                    tir.defs[i].reads_db_or_crypto_or_session = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
         }
     }
 
-    // Cycle detection via DFS, then canonical Kahn topological order by derive name.
+    // Reject direct or mutual recursion among `server function`s that perform DB reads/writes,
+    // `Password.*`, or `Session.*!`.
+    let mut state = vec![0u8; n];
+    let mut stack: Vec<usize> = Vec::new();
+    let mut reported_rec: HashSet<usize> = HashSet::new();
+    for i in 0..n {
+        if tir.defs[i].tier == ast::DefTier::Server && state[i] == 0 {
+            detect_server_def_cycles(i, tir, &mut state, &mut stack, &mut reported_rec, errors);
+        }
+    }
+
+    // Enforce `?` / bare / `!` effect-suffix triad and crypto-before-write on `server function`.
+    for item in items {
+        if let ast::ItemKind::Def(d) = &item.kind
+            && let Some(&idx) = tir.def_by_name.get(&d.name.name)
+        {
+            let info = &tir.defs[idx];
+            let name = &d.name.name;
+            let ends_q = name.ends_with('?');
+            let ends_b = name.ends_with('!');
+            if info.mutates_non_local {
+                if !ends_b {
+                    let hint = if ends_q {
+                        format!(
+                            "mutating functions end in `!` only, not `?` (rename to `{}!`)",
+                            name.trim_end_matches('?')
+                        )
+                    } else {
+                        format!("add trailing `!` to state-mutating function `{name}!`")
+                    };
+                    errors.push(
+                        Diagnostic::new(
+                            format!("state-mutating function `{name}` must end in `!`"),
+                            d.name.span,
+                        )
+                        .label(hint),
+                    );
+                }
+            } else if info.ret == Ty::Bool {
+                if !ends_q {
+                    let base = name.trim_end_matches('!');
+                    let hint = if ends_b {
+                        format!(
+                            "remove `!` and add `?` on read-only `Bool`-returning function `{base}?`"
+                        )
+                    } else {
+                        format!("add trailing `?` to read-only `Bool`-returning function `{base}?`")
+                    };
+                    errors.push(
+                        Diagnostic::new(
+                            format!("read-only `Bool` function `{name}` must end in `?`"),
+                            d.name.span,
+                        )
+                        .label(hint),
+                    );
+                }
+            } else if !info.ret.is_error() {
+                if ends_b {
+                    let base = name.trim_end_matches('!');
+                    errors.push(
+                        Diagnostic::new(
+                            format!("read-only function `{name}` cannot end in `!`"),
+                            d.name.span,
+                        )
+                        .label(format!("remove `!` from read-only function `{base}`")),
+                    );
+                } else if ends_q {
+                    let base = name.trim_end_matches('?');
+                    errors.push(
+                        Diagnostic::new(
+                            format!("non-`Bool` function `{name}` cannot end in `?`"),
+                            d.name.span,
+                        )
+                        .label(format!("remove `?` from non-`Bool` function `{base}`")),
+                    );
+                }
+            }
+
+            if d.tier == ast::DefTier::Server {
+                let _ = check_crypto_before_write_block(tir, &d.body, false, false, errors);
+            }
+        }
+    }
+}
+
+fn detect_server_def_cycles(
+    u: usize,
+    tir: &TirProgram,
+    state: &mut [u8],
+    stack: &mut Vec<usize>,
+    reported: &mut HashSet<usize>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    state[u] = 1;
+    stack.push(u);
+    for &v in &tir.defs[u].called_defs {
+        if tir.defs[v].tier != ast::DefTier::Server {
+            continue;
+        }
+        if state[v] == 1 {
+            let pos = stack.iter().position(|&x| x == v).unwrap_or(0);
+            let cycle = &stack[pos..];
+            if cycle
+                .iter()
+                .any(|&idx| tir.defs[idx].reads_db_or_crypto_or_session)
+                && reported.insert(v)
+            {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "recursive `server function` `{}` cannot perform database, `Password`, or `Session` operations",
+                            tir.defs[v].name
+                        ),
+                        tir.defs[v].span,
+                    )
+                    .label("keep `server function` call graphs acyclic when performing DB, `Password`, or `Session` effects"),
+                );
+            }
+        } else if state[v] == 0 {
+            detect_server_def_cycles(v, tir, state, stack, reported, errors);
+        }
+    }
+    stack.pop();
+    state[u] = 2;
+}
+
+fn check_derives_and_queries(
+    tir: &mut TirProgram,
+    items: &[ast::Item],
+    errors: &mut Vec<Diagnostic>,
+) {
+    #[derive(Clone, Copy)]
+    enum DeclRef<'a> {
+        Query(&'a ast::QueryDecl),
+        Derive(&'a ast::DeriveDecl),
+    }
+
+    let n = tir.derives.len();
+    let mut deps: Vec<Vec<(usize, Span)>> = vec![Vec::new(); n];
+    let mut ast_by_idx: Vec<Option<DeclRef<'_>>> = vec![None; n];
+
+    for item in items {
+        match &item.kind {
+            ast::ItemKind::Query(q) => {
+                if let Some(&idx) = tir.derive_by_name.get(&q.name.name) {
+                    ast_by_idx[idx] = Some(DeclRef::Query(q));
+                    let mut found = Vec::new();
+                    collect_derive_refs_in_block(&q.body, &tir.derive_by_name, &mut found);
+                    deps[idx] = found;
+                }
+            }
+            ast::ItemKind::Derive(d) => {
+                if let Some(&idx) = tir.derive_by_name.get(&d.name.name) {
+                    ast_by_idx[idx] = Some(DeclRef::Derive(d));
+                    let mut found = Vec::new();
+                    collect_derive_refs_in_block(&d.body, &tir.derive_by_name, &mut found);
+                    deps[idx] = found;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Cycle detection via DFS, then canonical Kahn topological order by name.
     let mut state = vec![0u8; n];
     let mut dfs_order = Vec::with_capacity(n);
     for i in 0..n {
@@ -2225,19 +2525,40 @@ fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Dia
     tir.derive_order = order.clone();
 
     for idx in order {
-        let Some(d) = ast_by_idx[idx].as_ref() else {
+        let Some(decl) = ast_by_idx[idx].as_ref() else {
             continue;
         };
-        let is_relational = d.body.stmts.len() == 1
-            && matches!(
-                &d.body.stmts[0].kind,
-                ast::StmtKind::Expr(e) if expr::is_relational_derive_expr(e, tir)
-            );
-        tir.derives[idx].kind = if is_relational {
+        let (is_query, name, ast_params, ast_ret, body) = match decl {
+            DeclRef::Query(q) => (true, &q.name, &q.params, &q.ret, &q.body),
+            DeclRef::Derive(d) => (false, &d.name, &d.params, &d.ret, &d.body),
+        };
+        let kind_word = if is_query { "query" } else { "derive" };
+        tir.derives[idx].kind = if is_query {
             DeriveKind::Relational
         } else {
             DeriveKind::Compute
         };
+
+        if is_query {
+            let valid_rel = body.stmts.len() == 1
+                && matches!(
+                    &body.stmts[0].kind,
+                    ast::StmtKind::Expr(e) if expr::is_relational_derive_expr(e, tir)
+                );
+            if !valid_rel {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "`query {}` body must be a single SQL-lowered relational chain",
+                            name.name
+                        ),
+                        body.span,
+                    )
+                    .label("use `derive` for pure reactive computations"),
+                );
+            }
+        }
+
         let mut unique_dep_pairs: Vec<(String, usize)> = deps[idx]
             .iter()
             .map(|(d_idx, _)| (tir.derives[*d_idx].name.clone(), *d_idx))
@@ -2249,58 +2570,63 @@ fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Dia
             .map(|(_, d_idx)| d_idx)
             .collect();
 
+        let kind_plural = if kind_word == "query" {
+            "queries"
+        } else {
+            "derives"
+        };
         let params = tir.derives[idx].params.clone();
-        for ((pname, pty), ast_p) in params.iter().zip(d.params.iter()) {
+        for ((pname, pty), ast_p) in params.iter().zip(ast_params.iter()) {
             if !pty.is_error() && is_server_only_type(tir, pty) {
                 errors.push(
                     Diagnostic::new(
                         format!(
-                            "`derive {}` parameter `{pname}` cannot use server-only type `{}`",
-                            d.name.name,
+                            "`{kind_word} {}` parameter `{pname}` cannot use server-only type `{}`",
+                            name.name,
                             pty.display(tir)
                         ),
                         ast_p.ty.span,
                     )
-                    .label("derives run on synced and client data only"),
+                    .label(format!("{kind_plural} cannot expose server-only types")),
                 );
             }
             if contains_viewer_type(tir, pty) {
                 errors.push(
                     Diagnostic::new(
                         format!(
-                            "`Viewer` cannot be used in parameter `{pname}` of `derive {}`",
-                            d.name.name
+                            "`Viewer` cannot be used in parameter `{pname}` of `{kind_word} {}`",
+                            name.name
                         ),
-                        d.name.span,
+                        name.span,
                     )
-                    .label("use `Viewer.current` or pass the `auth` user entity type instead"),
+                    .label("use `Viewer.current()` or pass the `auth` user entity type instead"),
                 );
             }
         }
-        let declared_ret = if d.ret.is_some() {
+        let declared_ret = if ast_ret.is_some() {
             let rt = tir.derives[idx].ret.clone();
             if !rt.is_error() && is_server_only_type(tir, &rt) {
-                let ret_span = d.ret.as_ref().map(|t| t.span).unwrap_or(d.name.span);
+                let ret_span = ast_ret.as_ref().map(|t| t.span).unwrap_or(name.span);
                 errors.push(
                     Diagnostic::new(
                         format!(
-                            "`derive {}` cannot return server-only type `{}`",
-                            d.name.name,
+                            "`{kind_word} {}` cannot return server-only type `{}`",
+                            name.name,
                             rt.display(tir)
                         ),
                         ret_span,
                     )
-                    .label("derives run on synced and client data only"),
+                    .label(format!("{kind_plural} cannot expose server-only types")),
                 );
             }
             if contains_viewer_type(tir, &rt) {
                 errors.push(
                     Diagnostic::new(
                         format!(
-                            "`Viewer` cannot be used in the return type of `derive {}`",
-                            d.name.name
+                            "`Viewer` cannot be used in the return type of `{kind_word} {}`",
+                            name.name
                         ),
-                        d.name.span,
+                        name.span,
                     )
                     .label("return the `auth` user entity type instead"),
                 );
@@ -2309,16 +2635,16 @@ fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Dia
         } else {
             None
         };
-        let ctx_kind = if is_relational {
-            expr::ContextKind::DeriveRelational
+        let ctx_kind = if is_query {
+            expr::ContextKind::Query
         } else {
             expr::ContextKind::DeriveCompute
         };
         let mut checker = expr::ExprChecker::new(tir, ctx_kind, errors);
-        for (name, ty) in params {
-            checker.bind_param(name, ty, d.name.span);
+        for (pname, ty) in params {
+            checker.bind_param(pname, ty, name.span);
         }
-        let got = checker.check_block(&d.body, declared_ret.as_ref());
+        let got = checker.check_block(body, declared_ret.as_ref());
         checker.finish_scope_checks();
         if let Some(exp) = &declared_ret
             && !exp.is_error()
@@ -2328,12 +2654,12 @@ fn check_derives(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Dia
         {
             checker.error(
                 format!(
-                    "`derive {}` has type `{}`, expected `{}`",
-                    d.name.name,
+                    "`{kind_word} {}` has type `{}`, expected `{}`",
+                    name.name,
                     got.display(checker.tir),
                     exp.display(checker.tir)
                 ),
-                d.body.span,
+                body.span,
                 None,
             );
         }
@@ -2403,7 +2729,9 @@ fn collect_derive_refs_in_block(
     for stmt in &block.stmts {
         match &stmt.kind {
             ast::StmtKind::Assign { value, .. } => collect_derive_refs_in_expr(value, map, out),
-            ast::StmtKind::Return(Some(e)) => collect_derive_refs_in_expr(e, map, out),
+            ast::StmtKind::Return { value: Some(e), .. } => {
+                collect_derive_refs_in_expr(e, map, out)
+            }
             ast::StmtKind::While { cond, body } => {
                 collect_derive_refs_in_expr(cond, map, out);
                 collect_derive_refs_in_block(body, map, out);
@@ -2420,14 +2748,6 @@ fn collect_derive_refs_in_block(
                 }
                 collect_derive_refs_in_block(body, map, out);
             }
-            ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-                collect_derive_refs_in_expr(cond, map, out);
-                let blk = ast::Block {
-                    stmts: vec![(**stmt).clone()],
-                    span: stmt.span,
-                };
-                collect_derive_refs_in_block(&blk, map, out);
-            }
             ast::StmtKind::Expr(e) => collect_derive_refs_in_expr(e, map, out),
             _ => {}
         }
@@ -2443,43 +2763,6 @@ fn collect_derive_refs_in_expr(
         ast::ExprKind::TypeRef(name) => {
             if let Some(&idx) = map.get(name) {
                 out.push((idx, expr.span));
-            }
-        }
-        ast::ExprKind::Query(q) => {
-            if let Some(&idx) = map.get(&q.source.target.name) {
-                out.push((idx, q.source.target.span));
-            }
-            if let Some(args) = &q.source.target_args {
-                for a in args {
-                    collect_derive_refs_in_expr(&a.value, map, out);
-                }
-            }
-            if let Some(sc) = &q.source.scope {
-                collect_derive_refs_in_expr(sc, map, out);
-            }
-            for st in &q.stages {
-                match st {
-                    ast::QueryStage::Where { cond, .. } => {
-                        collect_derive_refs_in_expr(cond, map, out);
-                    }
-                    ast::QueryStage::Join { on, .. } => {
-                        collect_derive_refs_in_expr(on, map, out);
-                    }
-                    ast::QueryStage::OrderBy { keys, .. } => {
-                        for k in keys {
-                            collect_derive_refs_in_expr(&k.expr, map, out);
-                        }
-                    }
-                    ast::QueryStage::Limit { count, .. } => {
-                        collect_derive_refs_in_expr(count, map, out);
-                    }
-                    ast::QueryStage::Select { fields, .. } => {
-                        for (_, e) in fields {
-                            collect_derive_refs_in_expr(e, map, out);
-                        }
-                    }
-                    ast::QueryStage::First { .. } => {}
-                }
             }
         }
         ast::ExprKind::Call { callee, args, .. } => {
@@ -2527,7 +2810,7 @@ fn collect_derive_refs_in_expr(
             collect_derive_refs_in_expr(left, map, out);
             collect_derive_refs_in_expr(right, map, out);
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             for x in xs {
                 collect_derive_refs_in_expr(x, map, out);
             }
@@ -2541,13 +2824,16 @@ fn collect_derive_refs_in_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             collect_derive_refs_in_expr(cond, map, out);
             collect_derive_refs_in_block(then_block, map, out);
             if let Some(eb) = else_block {
                 collect_derive_refs_in_block(eb, map, out);
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            collect_derive_refs_in_expr(value, map, out);
+            collect_derive_refs_in_block(body, map, out);
         }
         ast::ExprKind::Case {
             subject,
@@ -2570,110 +2856,6 @@ fn collect_derive_refs_in_expr(
             }
         }
         _ => {}
-    }
-}
-
-fn check_queries(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagnostic>) {
-    for item in items {
-        if let ast::ItemKind::Query(q) = &item.kind
-            && let Some(&idx) = tir.query_by_name.get(&q.name.name)
-        {
-            let params = tir.queries[idx].params.clone();
-            for ((pname, pty), ast_p) in params.iter().zip(q.params.iter()) {
-                if !pty.is_error() && is_server_only_type(tir, pty) {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`query {}` parameter `{pname}` cannot use server-only type `{}`",
-                                q.name.name,
-                                pty.display(tir)
-                            ),
-                            ast_p.ty.span,
-                        )
-                        .label("queries cannot expose server-only types"),
-                    );
-                }
-                if contains_viewer_type(tir, pty) {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`Viewer` cannot be used in parameter `{pname}` of `query {}`",
-                                q.name.name
-                            ),
-                            q.name.span,
-                        )
-                        .label("use `Viewer.current` inside the query or pass the `auth` user entity type"),
-                    );
-                }
-            }
-            let declared_ret = if q.ret.is_some() {
-                let rt = tir.queries[idx].ret.clone();
-                if !rt.is_error() && is_server_only_type(tir, &rt) {
-                    let ret_span = q.ret.as_ref().map(|t| t.span).unwrap_or(q.name.span);
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`query {}` cannot return server-only type `{}`",
-                                q.name.name,
-                                rt.display(tir)
-                            ),
-                            ret_span,
-                        )
-                        .label("queries cannot expose server-only types"),
-                    );
-                }
-                if contains_viewer_type(tir, &rt) {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "`Viewer` cannot be used in the return type of `query {}`",
-                                q.name.name
-                            ),
-                            q.name.span,
-                        )
-                        .label("return the `auth` user entity type instead"),
-                    );
-                }
-                Some(rt)
-            } else {
-                None
-            };
-            let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Query, errors);
-            for (name, ty) in params {
-                checker.bind_param(name, ty, q.name.span);
-            }
-            let got = checker.check_block(&q.body, declared_ret.as_ref());
-            checker.finish_scope_checks();
-            if let Some(exp) = &declared_ret
-                && !exp.is_error()
-                && !got.is_error()
-                && got != Ty::Never
-                && &got != exp
-            {
-                checker.error(
-                    format!(
-                        "`query {}` returns `{}`, expected `{}`",
-                        q.name.name,
-                        got.display(checker.tir),
-                        exp.display(checker.tir)
-                    ),
-                    q.body.span,
-                    None,
-                );
-            }
-            let reads = checker.read_tables.clone();
-            let read_cols = checker.read_columns.clone();
-            let called_defs = checker.called_defs.clone();
-            let called_queries = checker.called_queries.clone();
-            let uses_viewer = checker.uses_viewer;
-            drop(checker);
-            tir.queries[idx].ret = declared_ret.unwrap_or(got);
-            tir.queries[idx].reads_tables = reads;
-            tir.queries[idx].read_columns = read_cols;
-            tir.queries[idx].called_defs = called_defs;
-            tir.queries[idx].called_queries = called_queries;
-            tir.queries[idx].uses_viewer = uses_viewer;
-        }
     }
 }
 
@@ -2808,14 +2990,16 @@ fn check_server_actions(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
             }
 
             let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::ServerAction, errors);
+            checker.current_server_action = Some(idx);
             checker.expected_return = Some(ret.clone());
             for (name, ty) in params {
                 checker.bind_param(name, ty, a.name.span);
             }
             let body_ty = checker.check_block(&a.body, Some(&ret));
             checker.finish_scope_checks();
-            let uses_password = checker.uses_password;
-            let uses_session = checker.uses_session;
+            let mut uses_password = checker.uses_password;
+            let mut uses_session = checker.uses_session;
+            let called_defs = checker.called_defs.clone();
             if ret != Ty::Unit
                 && !body_ty.is_error()
                 && body_ty != Ty::Never
@@ -2834,8 +3018,17 @@ fn check_server_actions(tir: &mut TirProgram, items: &[ast::Item], errors: &mut 
                 );
             }
             drop(checker);
+            for &d_idx in &called_defs {
+                if tir.defs[d_idx].uses_password_hash || tir.defs[d_idx].uses_password_verify {
+                    uses_password = true;
+                }
+                if tir.defs[d_idx].uses_session {
+                    uses_session = true;
+                }
+            }
             tir.server_actions[idx].uses_password = uses_password;
             tir.server_actions[idx].uses_session = uses_session;
+            tir.server_actions[idx].called_defs = called_defs;
 
             // Enforce crypto-before-write invariant so async `Password.*` never executes
             // inside an open SQLite `BEGIN IMMEDIATE` transaction.
@@ -2868,21 +3061,6 @@ fn check_seeds(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagn
                         .label("seed parameters must be scalars, handles, `Id<T>`, records, enums, `Option`, or lists"),
                     );
                 }
-                if let Some(def_expr) = &p_ast.default {
-                    let mut c = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
-                    let got = c.check_expr(def_expr, Some(pty));
-                    if !got.is_error() && !pty.is_error() && got != *pty {
-                        c.error(
-                            format!(
-                                "default for seed parameter `{pname}` has type `{}`, expected `{}`",
-                                got.display(c.tir),
-                                pty.display(c.tir)
-                            ),
-                            def_expr.span,
-                            None,
-                        );
-                    }
-                }
             }
 
             if let Some(bad) = forbidden_seed_type(tir, &ret, true) {
@@ -2908,9 +3086,10 @@ fn check_seeds(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagn
             }
             let body_ty = checker.check_block(&s.body, Some(&ret));
             checker.finish_scope_checks();
-            let written_tables = checker.written_tables.clone();
+            let mut written_tables = checker.written_tables.clone();
             let applied_seeds = checker.applied_seeds.clone();
-            let uses_password = checker.uses_password;
+            let mut uses_password = checker.uses_password;
+            let called_defs = checker.called_defs.clone();
             if ret != Ty::Unit
                 && !body_ty.is_error()
                 && body_ty != Ty::Never
@@ -2929,6 +3108,14 @@ fn check_seeds(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<Diagn
                 );
             }
             drop(checker);
+
+            for &d_idx in &called_defs {
+                let d_info = &tir.defs[d_idx];
+                written_tables.extend(d_info.writes_tables.iter().copied());
+                if d_info.uses_password_hash {
+                    uses_password = true;
+                }
+            }
 
             tir.seeds[idx].direct_writes = written_tables;
             tir.seeds[idx].uses_password_hash_direct = uses_password;
@@ -3003,7 +3190,7 @@ fn dfs_seed_dag(
             cycle_names.push(tir.seeds[v].name.as_str());
             errors.push(
                 Diagnostic::new(format!("seed cycle: {}", cycle_names.join(" -> ")), sp)
-                    .label("seed `apply` graph must be acyclic"),
+                    .label("seed `run` graph must be acyclic"),
             );
         } else if state[v] == 0 {
             dfs_seed_dag(v, adj, tir, state, stack, order, errors);
@@ -3106,7 +3293,7 @@ fn check_crypto_before_write_stmt(
             let (w, d) = check_crypto_before_write_expr(tir, value, wrote, is_seed, errors);
             (w, d)
         }
-        ast::StmtKind::Return(opt) => {
+        ast::StmtKind::Return { value: opt, .. } => {
             let w = if let Some(e) = opt {
                 check_crypto_before_write_expr(tir, e, wrote, is_seed, errors).0
             } else {
@@ -3114,7 +3301,7 @@ fn check_crypto_before_write_stmt(
             };
             (w, true)
         }
-        ast::StmtKind::Break | ast::StmtKind::Continue | ast::StmtKind::Next => (wrote, false),
+        ast::StmtKind::Break | ast::StmtKind::Next => (wrote, false),
         ast::StmtKind::While { cond, body } => {
             let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
             let (body_w, body_div) =
@@ -3139,24 +3326,6 @@ fn check_crypto_before_write_stmt(
                 let _ = check_crypto_before_write_block(tir, body, true, is_seed, errors);
             }
             (w1 || (body_w && !body_div), false)
-        }
-        ast::StmtKind::PostfixIf {
-            stmt: inner, cond, ..
-        } => {
-            let (w1, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
-            let (w2, d2) = check_crypto_before_write_stmt(tir, inner, w1, is_seed, errors);
-            (w1 || (w2 && !d2), false)
-        }
-        ast::StmtKind::Spawn { args, scope, .. } => {
-            let mut w = wrote;
-            for a in args {
-                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
-            }
-            if let Some(sc) = scope {
-                w = check_crypto_before_write_expr(tir, sc, w, is_seed, errors).0;
-            }
-            let _ = w;
-            (true, false)
         }
         ast::StmtKind::Update { target, args } => {
             let mut w = check_crypto_before_write_expr(tir, target, wrote, is_seed, errors).0;
@@ -3214,15 +3383,23 @@ fn check_crypto_before_write_expr(
     }
 
     match &expr.kind {
-        ast::ExprKind::Ensure { args, .. } => {
+        ast::ExprKind::Spawn { args, .. } => {
             let mut w = wrote;
-            for a in args.iter().skip(1) {
+            for a in args {
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
             let _ = w;
             (true, false)
         }
-        ast::ExprKind::Apply { name, args, .. } => {
+        ast::ExprKind::Ensure { args, .. } => {
+            let mut w = wrote;
+            for a in args {
+                w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
+            }
+            let _ = w;
+            (true, false)
+        }
+        ast::ExprKind::Run { name, args, .. } => {
             let mut w = wrote;
             for a in args {
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
@@ -3239,7 +3416,7 @@ fn check_crypto_before_write_expr(
                             expr.span,
                         )
                         .label(
-                            "hash passwords and apply user-hashing seeds before writing to the database",
+                            "hash passwords and run user-hashing seeds before writing to the database",
                         ),
                     );
                 }
@@ -3247,13 +3424,7 @@ fn check_crypto_before_write_expr(
             }
             (w, false)
         }
-        ast::ExprKind::Field { target, field } => {
-            if let ast::ExprKind::TypeRef(tn) = &target.kind
-                && tn == "Session"
-                && field.name == "revoke"
-            {
-                return (true, false);
-            }
+        ast::ExprKind::Field { target, .. } => {
             check_crypto_before_write_expr(tir, target, wrote, is_seed, errors)
         }
         ast::ExprKind::MethodCall {
@@ -3263,7 +3434,7 @@ fn check_crypto_before_write_expr(
             ..
         } => {
             if let ast::ExprKind::TypeRef(tn) = &target.kind {
-                if tn == "Password" && matches!(method.name.as_str(), "hash" | "verify") {
+                if tn == "Password" && matches!(method.name.as_str(), "hash" | "verify?") {
                     let mut w = wrote;
                     for a in args {
                         w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
@@ -3275,7 +3446,7 @@ fn check_crypto_before_write_expr(
                                     "cannot call `Password.hash` after a database write",
                                     expr.span,
                                 )
-                                .label("hash passwords and apply user-hashing seeds before writing to the database"),
+                                .label("hash passwords and run user-hashing seeds before writing to the database"),
                             );
                         } else {
                             errors.push(
@@ -3283,14 +3454,14 @@ fn check_crypto_before_write_expr(
                                     "`Password` calls cannot appear after database or session writes in a `server action`",
                                     expr.span,
                                 )
-                                .label("compute `Password.hash` or `Password.verify` before writing to the database or session"),
+                                .label("compute `Password.hash` or `Password.verify?` before writing to the database or session"),
                             );
                         }
                     }
                     return (w, false);
                 }
                 if tn == "Session"
-                    && matches!(method.name.as_str(), "create" | "revoke" | "revoke_all")
+                    && matches!(method.name.as_str(), "create!" | "revoke!" | "revoke_all!")
                 {
                     let mut w = wrote;
                     for a in args {
@@ -3324,6 +3495,42 @@ fn check_crypto_before_write_expr(
             for a in args {
                 w = check_crypto_before_write_expr(tir, &a.value, w, is_seed, errors).0;
             }
+            if let ast::ExprKind::Var(name) = &callee.kind
+                && let Some(&d_idx) = tir.def_by_name.get(name)
+            {
+                let d_info = &tir.defs[d_idx];
+                if d_info.tier == ast::DefTier::Server {
+                    if w && is_seed && d_info.uses_password_hash {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot call `server function {}` (uses `Password.hash`) after a database write",
+                                    d_info.name
+                                ),
+                                expr.span,
+                            )
+                            .label("call password-hashing helpers before writing to the database"),
+                        );
+                    } else if w
+                        && !is_seed
+                        && (d_info.uses_password_hash || d_info.uses_password_verify)
+                    {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "cannot call `server function {}` (uses `Password`) after database or session writes",
+                                    d_info.name
+                                ),
+                                expr.span,
+                            )
+                            .label("compute `Password.hash` or `Password.verify?` before writing to the database or session"),
+                        );
+                    }
+                    if !d_info.writes_tables.is_empty() || d_info.uses_session {
+                        w = true;
+                    }
+                }
+            }
             (w, false)
         }
         ast::ExprKind::EnumVariant { args, .. } => {
@@ -3356,7 +3563,7 @@ fn check_crypto_before_write_expr(
             let (w2, _) = check_crypto_before_write_expr(tir, index, w1, is_seed, errors);
             (w2, false)
         }
-        ast::ExprKind::List(xs) | ast::ExprKind::Tuple(xs) => {
+        ast::ExprKind::List(xs) => {
             let mut w = wrote;
             for x in xs {
                 w = check_crypto_before_write_expr(tir, x, w, is_seed, errors).0;
@@ -3383,7 +3590,6 @@ fn check_crypto_before_write_expr(
             cond,
             then_block,
             else_block,
-            ..
         } => {
             let (w0, _) = check_crypto_before_write_expr(tir, cond, wrote, is_seed, errors);
             let (wt, dt) = check_crypto_before_write_block(tir, then_block, w0, is_seed, errors);
@@ -3393,6 +3599,11 @@ fn check_crypto_before_write_expr(
             } else {
                 (w0 || (wt && !dt), false)
             }
+        }
+        ast::ExprKind::IfLet { value, body, .. } => {
+            let (w0, _) = check_crypto_before_write_expr(tir, value, wrote, is_seed, errors);
+            let (wt, dt) = check_crypto_before_write_block(tir, body, w0, is_seed, errors);
+            (w0 || (wt && !dt), false)
         }
         ast::ExprKind::Case {
             subject,
@@ -3492,11 +3703,11 @@ fn check_client_viewer_policy(tir: &TirProgram, errors: &mut Vec<Diagnostic>) {
     if !has_read_allow {
         errors.push(
             Diagnostic::new(
-                format!("`Viewer.current` requires an `allow Action::Read` rule on `policy {uname}`"),
+                format!("`Viewer.current()` requires an `allow [Action::Read]` rule on `policy {uname}`"),
                 span,
             )
             .label(format!(
-                "add `allow Action::Read, for: Viewer do |user, u| u.id == user.id end` to `policy {uname}`"
+                "add `allow [Action::Read] for Viewer {{ user, u => u.id == user.id }}` to `policy {uname}`"
             )),
         );
     }
@@ -3626,7 +3837,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                             format!("route path parameter `:{pp}` is missing from parameter list"),
                             r.path_span,
                         )
-                        .label(format!("add `{pp}: <Type>` after `-> {}`", r.view.name)),
+                        .label(format!("add `{pp}: <Type>` after `to {}`", r.view.name)),
                     );
                 }
             }
@@ -3668,6 +3879,21 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                         }
                     }
                 }
+                let has_entity_or_scope_param = params
+                    .iter()
+                    .any(|(_, ty)| matches!(ty, Ty::Scope(_) | Ty::Entity(_)));
+                if has_entity_or_scope_param && r.not_found.is_none() {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "route `{}` has a `scope` or `entity` parameter and requires `when Route::NotFound`",
+                                r.path
+                            ),
+                            item.span,
+                        )
+                        .label("add `when Route::NotFound { ... }` inside the `route` block"),
+                    );
+                }
                 let r_idx = tir.routes.len();
                 tir.routes.push(RouteInfo {
                     path: r.path.clone(),
@@ -3675,6 +3901,8 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                     view_idx,
                     params,
                     auth_gate: None,
+                    has_loading: r.loading.is_some(),
+                    has_not_found: r.not_found.is_some(),
                     span: item.span,
                 });
                 if tir.route_by_view.insert(view_idx, r_idx).is_some() {
@@ -3730,34 +3958,54 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
             if has_unauth && has_auth {
                 errors.push(
                     Diagnostic::new(
-                        "route cannot declare both `unauthenticated:` and `authenticated:`",
+                        "route cannot declare both `when Route::Unauthenticated` and `when Route::Authenticated`",
                         r.auth_gates[1].span,
                     )
-                    .label("keep only one auth redirect clause per route"),
+                    .label("keep only one auth redirect overlay per route"),
                 );
                 continue;
             }
             if r.auth_gates.len() > 1 {
                 let label = if has_unauth {
-                    "duplicate `unauthenticated:` clause on `route`"
+                    "duplicate `when Route::Unauthenticated` overlay on `route`"
                 } else {
-                    "duplicate `authenticated:` clause on `route`"
+                    "duplicate `when Route::Authenticated` overlay on `route`"
                 };
                 errors.push(Diagnostic::new(label, r.auth_gates[1].span));
                 continue;
             }
             let gate = &r.auth_gates[0];
             let target_route_idx = match &gate.target.kind {
-                ast::ExprKind::Field { target, field } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") => {
-                    if let Some(&tv_idx) = tir.view_by_name.get(&field.name) {
+                ast::ExprKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    empty_parens,
+                } if enum_name.name == "Routes" => {
+                    if let Some(ep) = empty_parens {
+                        errors.push(empty_parens_variant_diag(
+                            &format!("Routes::{}", variant.name),
+                            *ep,
+                        ));
+                        None
+                    } else if !args.is_empty() {
+                        errors.push(
+                            Diagnostic::new(
+                                "route auth redirect target must be a zero-parameter `Routes::<View>`",
+                                gate.target.span,
+                            )
+                            .label("use `Routes::<View>` targeting a route with no `:param` segments"),
+                        );
+                        None
+                    } else if let Some(&tv_idx) = tir.view_by_name.get(&variant.name) {
                         if let Some(&tr_idx) = tir.route_by_view.get(&tv_idx) {
                             if !tir.routes[tr_idx].params.is_empty() {
                                 errors.push(
                                     Diagnostic::new(
-                                        "route auth redirect target must be a zero-parameter `Routes.<View>`",
+                                        "route auth redirect target must be a zero-parameter `Routes::<View>`",
                                         gate.target.span,
                                     )
-                                    .label("use `Routes.<View>` targeting a route with no `:param` segments"),
+                                    .label("use `Routes::<View>` targeting a route with no `:param` segments"),
                                 );
                                 None
                             } else {
@@ -3765,38 +4013,54 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                             }
                         } else {
                             errors.push(Diagnostic::new(
-                                format!("view `{}` has no `route` declaration", field.name),
-                                field.span,
+                                format!("view `{}` has no `route` declaration", variant.name),
+                                variant.span,
                             ));
                             None
                         }
                     } else {
                         errors.push(Diagnostic::new(
-                            format!("unknown route view `Routes.{}`", field.name),
-                            field.span,
+                            format!("unknown route view `Routes::{}`", variant.name),
+                            variant.span,
                         ));
                         None
                     }
                 }
-                ast::ExprKind::MethodCall {
-                    target,
-                    method,
-                    empty_parens: Some(ep),
-                    ..
-                } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") => {
-                    errors.push(empty_parens_call_diag(
-                        &format!("Routes.{}", method.name),
-                        *ep,
-                    ));
+                ast::ExprKind::Field { target, field } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
+                {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Routes.{}` is not valid route syntax", field.name),
+                            gate.target.span,
+                        )
+                        .label(format!(
+                            "use `Routes::{}` instead of `Routes.{}`",
+                            field.name, field.name
+                        )),
+                    );
+                    None
+                }
+                ast::ExprKind::MethodCall { target, method, .. } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
+                {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Routes.{}` is not valid route syntax", method.name),
+                            gate.target.span,
+                        )
+                        .label(format!(
+                            "use `Routes::{}` instead of `Routes.{}`",
+                            method.name, method.name
+                        )),
+                    );
                     None
                 }
                 _ => {
                     errors.push(
                         Diagnostic::new(
-                            "route auth redirect target must be a zero-parameter `Routes.<View>`",
+                            "route auth redirect target must be a zero-parameter `Routes::<View>`",
                             gate.target.span,
                         )
-                        .label("use `Routes.<View>` targeting a route with no `:param` segments"),
+                        .label("use `Routes::<View>` targeting a route with no `:param` segments"),
                     );
                     None
                 }
@@ -3861,7 +4125,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                         ),
                         r.span,
                     )
-                    .label("use `Viewer.current` inside the view instead"),
+                    .label("use `Viewer.current()` inside the view instead"),
                 );
             }
         }
@@ -3877,7 +4141,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                         ),
                         v.span,
                     )
-                    .label("use `Viewer.current` or pass the `auth` user entity type instead"),
+                    .label("use `Viewer.current()` or pass the `auth` user entity type instead"),
                 );
             }
         }
@@ -3886,8 +4150,12 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
     // Check `loading` and `not_found` static view blocks on every route.
     for item in items {
         if let ast::ItemKind::Route(r) = &item.kind {
-            view::check_static_route_block(tir, &r.loading, errors);
-            view::check_static_route_block(tir, &r.not_found, errors);
+            if let Some(b) = &r.loading {
+                view::check_static_route_block(tir, b, errors);
+            }
+            if let Some(b) = &r.not_found {
+                view::check_static_route_block(tir, b, errors);
+            }
         }
     }
 
@@ -4155,155 +4423,158 @@ mod tests {
     #[test]
     fn checks_full_screenplay_program_cleanly() {
         let src = r##"
-enum Role
+enum Role {
   Owner
   Writer
   Reader
-end
+}
 
-enum BlockKind
+enum BlockKind {
   SceneHeading
   Action
   Character
   Parenthetical
   Dialogue
   Transition
-end
+}
 
-enum BadgeTone
+enum BadgeTone {
   Warning
   Pending
   Saved
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
-end
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
 
 auth User
 
-scope Screenplay
+scope Screenplay {
   title: String
   stamped updated_at: Instant
-end
+}
 
-policy Screenplay
-  allow Action::Read,   for: Viewer do |user, s| is_member(user, s) end
-  allow Action::Insert, for: Viewer
-  allow Action::Update, for: Viewer do |user, s| can_edit(user, s) end
-  allow Action::Delete, for: Viewer do |user, s| is_owner(user, s) end
-  forbid Action::Update, Action::Delete do |s| s.has?(Archived) end
-end
+policy Screenplay {
+  allow [Action::Read] for Viewer { user, s => member?(user, s.id) }
+  allow [Action::Insert] for Viewer
+  allow [Action::Update] for Viewer { user, s => can_edit?(user, s.id) }
+  allow [Action::Delete] for Viewer { user, s => owner?(user, s.id) }
+  forbid [Action::Update, Action::Delete] for Any { s => s.has?(Archived) }
+}
 
-synced entity Membership
-  screenplay: Screenplay
-  user: User
+synced entity Membership {
+  screenplay: Id<Screenplay>
+  user: Id<User>
   role: Role
 
-  unique index by_script_user(screenplay, user)
-end
+  unique index [screenplay, user]
+}
 
-policy Membership
-  allow Action::Read, for: Viewer do |user, m|
-    m.user == user.id || is_member(user, m.screenplay)
-  end
-  allow Action::Insert, Action::Update, Action::Delete, for: Viewer do |user, m|
-    is_owner(user, m.screenplay)
-  end
-end
+policy Membership {
+  allow [Action::Read] for Viewer { user, m =>
+    m.user == user.id || member?(user, m.screenplay)
+  }
+  allow [Action::Insert, Action::Update, Action::Delete] for Viewer { user, m =>
+    owner?(user, m.screenplay)
+  }
+}
 
-synced entity Block, in: Screenplay
+synced entity Block in Screenplay {
   order_key: OrderKey
   kind: BlockKind
   text: String
   stamped updated_at: Instant
 
-  index by_script_order(order_key, id)
-end
+  index [order_key, id]
+}
 
-synced tag Archived, on: Screenplay
+synced tag Archived on Screenplay
 
-synced component BeatNote, on: Block
+synced component BeatNote on Block {
   summary: String
-end
+}
 
-server component Moderation, on: Block
+server component Moderation on Block {
   flag: Bool = false
   reason: String = ""
-end
+}
 
-client tag Selected, on: Block
+client tag Selected on Block
 
-client resource EditorState
+client resource EditorState {
   show_outline: Bool = true
-end
+}
 
-server entity AuditLog
-  actor: User
+server entity AuditLog {
+  actor: Id<User>
   event: String
   created_at: Instant
-end
+}
 
-predicate is_member(user: Viewer, script: Screenplay) -> Bool
-  Membership.any? do |m| m.screenplay == script && m.user == user.id end
-end
+predicate member?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all().where { m => m.screenplay == script && m.user == user.id }.any?()
+}
 
-predicate can_edit(user: Viewer, script: Screenplay) -> Bool
-  Membership.any? do |m|
+predicate can_edit?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all().where { m =>
     m.screenplay == script && m.user == user.id &&
       (m.role == Role::Owner || m.role == Role::Writer)
-  end
-end
+  }.any?()
+}
 
-predicate is_owner(user: Viewer, script: Screenplay) -> Bool
-  Membership.any? do |m|
+predicate owner?(user: Viewer, script: Id<Screenplay>) {
+  Membership.all().where { m =>
     m.screenplay == script && m.user == user.id && m.role == Role::Owner
-  end
-end
+  }.any?()
+}
 
-derive OrderedBlocks(script: Screenplay)
-  Block.in(script).order do |b| b.order_key end
-end
+query OrderedBlocks(script: Screenplay) {
+  Block.in(script).order { b => b.order_key }
+}
 
-derive Scenes(script: Screenplay)
-  OrderedBlocks(script).where do |b| b.kind == BlockKind::SceneHeading end
-end
+query BlocksWithNotes(script: Screenplay) {
+  Block.in(script, with: [BeatNote]).order { b => b.order_key }
+}
 
-derive ScriptMetrics(script: Screenplay)
-  blocks = OrderedBlocks(script)
-  scenes = Scenes(script)
-  (scenes: scenes.length, blocks: blocks.length)
-end
+query Scenes(script: Screenplay) {
+  OrderedBlocks(script: script).where { b => b.kind == BlockKind::SceneHeading }
+}
 
-def next_block_kind(kind: BlockKind) -> BlockKind
-  case kind
-  when BlockKind::SceneHeading then BlockKind::Action
-  when BlockKind::Character, BlockKind::Parenthetical then BlockKind::Dialogue
-  when BlockKind::Transition then BlockKind::SceneHeading
-  else
-    kind
-  end
-end
+derive ScriptMetrics(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  scenes = Scenes(script: script)
+  (scenes: scenes.length(), blocks: blocks.length())
+}
 
-mutation UpdateBlockText(block: Block, text: String)
-  block.update(text: text)
-end
+function next_block_kind(kind: BlockKind) -> BlockKind {
+  match kind {
+    BlockKind::SceneHeading { BlockKind::Action }
+    BlockKind::Character, BlockKind::Parenthetical { BlockKind::Dialogue }
+    BlockKind::Transition { BlockKind::SceneHeading }
+    _ { kind }
+  }
+}
+
+mutation UpdateBlockText(block: Block, text: String) {
+  block.update!(text: text)
+}
 
 mutation SplitBlock(
   block: Block,
   offset: Int,
   new_id: Id<Block>,
   new_order_key: OrderKey,
-)
+) {
   head = block.text.slice(0, offset)
-  tail = block.text.slice(offset, block.text.length)
-  block.update(text: head)
+  tail = block.text.slice(offset, block.text.length())
+  block.update!(text: head)
   spawn Block(
     id: new_id,
     scope: block.scope,
@@ -4311,167 +4582,189 @@ mutation SplitBlock(
     kind: next_block_kind(block.kind),
     text: tail,
   )
-end
+}
 
-mutation ArchiveScreenplay(script: Screenplay)
-  script.add(Archived)
-end
+mutation ArchiveScreenplay(script: Screenplay) {
+  script.add!(Archived)
+}
 
-client def select_only(target: Block)
-  Selected.clear
-  target.add(Selected)
-end
+client function select_only!(target: Block) {
+  Selected.clear!()
+  target.add!(Selected)
+}
 
-theme Parchment
-  color
+theme Parchment {
+  color {
     bg: Color.hex("#f6f4ef")
-    surface: Color(255, 255, 255)
+    surface: Color.rgb(255, 255, 255)
     ink: Color.hex("#1c1917")
     muted: Color.hex("#6b6560")
     border: Color.hex("#e2ddd5")
     accent: Color.hex("#b45309")
-  end
-  space
+  }
+  space {
     xs: 4px
     sm: 8px
     md: 16px
     lg: 24px
-  end
-  radius
+  }
+  radius {
     sm: 4px
     md: 8px
-  end
-  font
-    ui: "Inter", Font::SystemSans
-    script: "Courier Prime", "Courier New", Font::Monospace
-  end
-end
+  }
+  font {
+    ui: ["Inter", Font::SystemSans]
+    script: ["Courier Prime", "Courier New", Font::Monospace]
+  }
+  when Media::Dark {
+    color {
+      bg: Color.hex("#141312")
+      surface: Color.hex("#1e1c1a")
+      ink: Color.hex("#f5f2eb")
+    }
+  }
+}
 
-theme Parchment, when: Media::Dark
-  color
-    bg: Color.hex("#141312")
-    surface: Color.hex("#1e1c1a")
-    ink: Color.hex("#f5f2eb")
-  end
-end
-
-page ScriptPrint
+page ScriptPrint {
   size: Paper::Letter
   pad: (top: 1in, right: 1in, bottom: 1in, left: 1.5in)
-end
+}
 
-style Badge(tone: BadgeTone)
+style TitleText {
+  font_size: 18px
+  weight: Weight::Semibold
+}
+
+style SectionHeading {
+  font_size: 12px
+  weight: Weight::Semibold
+}
+
+style MutedMeta {
+  font_size: 12px
+  ink: Theme.color.muted
+}
+
+style Badge(tone: BadgeTone) {
   font_size: 12px
   weight: Weight::Medium
-  radius: radius.sm
-  pad: (y: 2px, x: space.sm)
-  case tone
-  when BadgeTone::Warning
-    bg: color.accent
-    ink: color.surface
-  when BadgeTone::Pending
-    bg: color.border
-    ink: color.muted
-  when BadgeTone::Saved
-    bg: color.surface
-    ink: color.ink
-  end
-end
+  radius: Theme.radius.sm
+  pad: (y: 2px, x: Theme.space.sm)
+  match tone {
+    BadgeTone::Warning {
+      bg: Theme.color.accent
+      ink: Theme.color.surface
+    }
+    BadgeTone::Pending {
+      bg: Theme.color.border
+      ink: Theme.color.muted
+    }
+    BadgeTone::Saved {
+      bg: Theme.color.surface
+      ink: Theme.color.ink
+    }
+  }
+}
 
-style OutlineItem(selected: Bool)
-  bg: selected ? color.border : Color::Transparent
-end
+style OutlineItem(selected: Bool) {
+  bg: selected ? Theme.color.border : Color::Transparent
+  when State::Hover {
+    bg: Theme.color.border
+    ink: Theme.color.ink
+  }
+  when Media::Print {
+    hide: true
+  }
+}
 
-style OutlineItem, when: State::Hover
-  bg: color.border
-  ink: color.ink
-end
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Loading {
+    P("Loading script...", pad: Theme.space.lg)
+  }
+  when Route::NotFound {
+    P("Screenplay not found or access denied.", pad: Theme.space.lg)
+  }
+}
 
-style OutlineItem, when: Media::Print
-  hide: true
-end
+view ScriptWorkspace(script: Screenplay) {
+  Main(layout: Layout::Column, width: Size::Fill, min_height: 100vh) {
+    Header(layout: Layout::Row, width: Size::Fill, align: Align::Center, justify: Justify::Between, pad: (y: Theme.space.md, x: Theme.space.lg)) {
+      Row(gap: Theme.space.md, align: Align::Center) {
+        H1(script.title, style: TitleText)
+        ScriptStats(script: script)
+      }
+      Row(gap: Theme.space.sm, align: Align::Center) {
+        if script.has?(Archived) {
+          Span("Archived", style: Badge(tone: BadgeTone::Warning))
+        }
+        match script.updated_at {
+          Stamped::Pending { Span("Saving...", style: Badge(tone: BadgeTone::Pending)) }
+          Stamped::Confirmed(_) { Span("Saved", style: Badge(tone: BadgeTone::Saved)) }
+        }
+        Button("Archive", align_self: Align::End, on_click: { run ArchiveScreenplay(script: script) })
+      }
+    }
+    Row(width: Size::Fill, grow: 1) {
+      if EditorState.show_outline {
+        SceneOutline(script: script)
+      }
+      ScriptEditor(script: script)
+    }
+  }
+}
 
-route "/scripts/:script" -> ScriptWorkspace(script: Screenplay)
-  loading
-    P("Loading script...", pad: space.lg)
-  end
-  not_found
-    P("Screenplay not found or access denied.", pad: space.lg)
-  end
-end
+view ScriptStats(script: Screenplay) {
+  stats = ScriptMetrics(script: script)
+  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", style: MutedMeta)
+}
 
-view ScriptWorkspace(script: Screenplay)
-  Main(Layout::Column, width: Size::Fill, min_height: 100vh) do
-    Header(Layout::Row, width: Size::Fill, align: Align::Center, justify: Justify::Between, pad: (y: space.md, x: space.lg)) do
-      Row(gap: space.md, align: Align::Center) do
-        H1(script.title, font_size: 18px, weight: Weight::Semibold)
-        ScriptStats(script)
-      end
-      Row(gap: space.sm, align: Align::Center) do
-        Span("Archived", style: Badge(BadgeTone::Warning), when: script.has?(Archived))
-        case script.updated_at
-        when Stamped::Pending then Span("Saving...", style: Badge(BadgeTone::Pending))
-        when Stamped::Confirmed(_) then Span("Saved", style: Badge(BadgeTone::Saved))
-        end
-        Button("Archive", align_self: Align::End, on_click: run ArchiveScreenplay(script))
-      end
-    end
-    Row(width: Size::Fill, grow: 1) do
-      SceneOutline(script, when: EditorState.show_outline)
-      ScriptEditor(script)
-    end
-  end
-end
-
-view ScriptStats(script: Screenplay)
-  stats = ScriptMetrics(script)
-  Span("#{stats.scenes} scenes, #{stats.blocks} blocks", font_size: 12px, ink: color.muted)
-end
-
-view SceneOutline(script: Screenplay)
-  Aside(Layout::Column, width: 240px, gap: space.xs) do
-    H2("SCENES", font_size: 12px, weight: Weight::Semibold)
-    Scenes(script).each do |scene|
+view SceneOutline(script: Screenplay) {
+  Aside(layout: Layout::Column, width: 240px, gap: Theme.space.xs) {
+    H2("SCENES", style: SectionHeading)
+    Scenes(script: script).each { scene =>
       Button(
         scene.text,
         width: Size::Fill,
         align: Align::Start,
         style: OutlineItem(selected: scene.has?(Selected)),
-        on_click: select_only(scene),
+        on_click: { select_only!(scene) },
       )
-    end
-  end
-end
+    }
+  }
+}
 
-view ScriptEditor(script: Screenplay)
-  Section(Layout::Column, grow: 1) do
-    OrderedBlocks(script).each do |block|
+view ScriptEditor(script: Screenplay) {
+  Section(layout: Layout::Column, grow: 1) {
+    OrderedBlocks(script: script).each { block =>
       TextArea(
         value: block.text,
-        label: "Block text",
-        on_input: do |val|
+        aria_label: "Block text",
+        on_input: { val =>
           run UpdateBlockText(block: block, text: val)
-        end,
+        },
       )
-    end
-    every Block, BeatNote, in: script, order: |b| b.order_key do |block, note|
-      Article do
-        P(block.text)
-        Span(note.summary, ink: color.muted)
-      end
-    end
-  end
-end
+    }
+    BlocksWithNotes(script: script).each { block =>
+      if Some(note) = block.get(BeatNote) {
+        Article {
+          P(block.text)
+          Span(note.summary, style: MutedMeta)
+        }
+      }
+    }
+  }
+}
 "##;
         let prog = parser::parse(FileId(0), src).expect("parse screenplay");
         let tir = check(prog).unwrap_or_else(|errs| {
             panic!("expected clean check, got: {errs:#?}");
         });
         assert_eq!(tir.scopes.len(), 1);
-        assert_eq!(tir.derives.len(), 3);
+        assert_eq!(tir.derives.len(), 4);
         assert_eq!(tir.derives[0].kind, DeriveKind::Relational);
         assert_eq!(tir.derives[1].kind, DeriveKind::Relational);
-        assert_eq!(tir.derives[2].kind, DeriveKind::Compute);
+        assert_eq!(tir.derives[2].kind, DeriveKind::Relational);
+        assert_eq!(tir.derives[3].kind, DeriveKind::Compute);
         assert_eq!(tir.views.len(), 4);
         assert_eq!(tir.routes.len(), 1);
     }

@@ -11,17 +11,13 @@ pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 pub enum Kw {
     Auth,
     Break,
-    Case,
-    Def,
     Derive,
-    Do,
     Else,
-    Elsif,
-    End,
     Enum,
-    Every,
     False,
+    Function,
     If,
+    Match,
     Mutation,
     Next,
     Policy,
@@ -32,10 +28,8 @@ pub enum Kw {
     Scope,
     Struct,
     Style,
-    Then,
     Theme,
     True,
-    Unless,
     View,
     When,
     While,
@@ -46,17 +40,13 @@ impl Kw {
         match self {
             Kw::Auth => "auth",
             Kw::Break => "break",
-            Kw::Case => "case",
-            Kw::Def => "def",
             Kw::Derive => "derive",
-            Kw::Do => "do",
             Kw::Else => "else",
-            Kw::Elsif => "elsif",
-            Kw::End => "end",
             Kw::Enum => "enum",
-            Kw::Every => "every",
             Kw::False => "false",
+            Kw::Function => "function",
             Kw::If => "if",
+            Kw::Match => "match",
             Kw::Mutation => "mutation",
             Kw::Next => "next",
             Kw::Policy => "policy",
@@ -67,10 +57,8 @@ impl Kw {
             Kw::Scope => "scope",
             Kw::Struct => "struct",
             Kw::Style => "style",
-            Kw::Then => "then",
             Kw::Theme => "theme",
             Kw::True => "true",
-            Kw::Unless => "unless",
             Kw::View => "view",
             Kw::When => "when",
             Kw::While => "while",
@@ -88,14 +76,12 @@ pub enum StrPiece {
 #[derive(Clone, Debug, PartialEq)]
 pub enum TokenKind {
     Kw(Kw),
-    /// `snake_case` identifier (optional trailing `?`).
+    /// `snake_case` identifier (optional trailing `?` or `!`).
     Ident(String),
     /// `PascalCase` type/declaration identifier (including built-in `H1`..`H6`).
     TypeIdent(String),
     /// `UPPER_CASE` top-level constant identifier.
     ConstIdent(String),
-    /// Built-in `get!` method token (`Table.get!(id)`).
-    GetBang,
     Int(u64),
     Float(f64),
     Dim {
@@ -110,13 +96,16 @@ pub enum TokenKind {
     RParen,
     LBracket,
     RBracket,
+    LBrace,
+    RBrace,
     Comma,
     Colon,
     ColonColon,
     Question,
     Dot,
-    Pipe,
     Arrow,
+    FatArrow,
+    LeftArrow,
 
     // Operators
     Plus,
@@ -134,11 +123,6 @@ pub enum TokenKind {
     GtEq,
     AndAnd,
     OrOr,
-    PlusEq,
-    MinusEq,
-    StarEq,
-    SlashEq,
-    PercentEq,
 
     Newline,
     InterpEnd,
@@ -158,7 +142,7 @@ pub fn int_too_large(span: Span) -> Diagnostic {
     )
 }
 
-/// Lexes a complete `.noon` file into tokens with statement-terminating newlines filtered.
+/// Lexes a complete `.noon` file into tokens with raw `Newline` tokens preserved.
 pub fn lex(file: FileId, text: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     if let Some(p) = text.find('\0') {
         return Err(vec![
@@ -174,7 +158,7 @@ pub fn lex(file: FileId, text: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     if !scanner.errors.is_empty() {
         return Err(scanner.errors);
     }
-    Ok(filter_newlines(raw))
+    Ok(raw)
 }
 
 const MAX_INTERP_DEPTH: usize = 64;
@@ -354,7 +338,7 @@ impl<'a> Scanner<'a> {
                 self.pos += 2;
                 self.errors.push(
                     Diagnostic::new("unexpected `|>`", self.span(start, self.pos))
-                        .label("use method chaining such as `.where do |x| ... end`"),
+                        .label("use method chaining such as `.where { x => ... }`"),
                 );
                 return None;
             }
@@ -369,6 +353,14 @@ impl<'a> Scanner<'a> {
             (b'-', Some(b'>'), _) => {
                 self.pos += 2;
                 TokenKind::Arrow
+            }
+            (b'=', Some(b'>'), _) => {
+                self.pos += 2;
+                TokenKind::FatArrow
+            }
+            (b'<', Some(b'-'), _) => {
+                self.pos += 2;
+                TokenKind::LeftArrow
             }
             (b':', Some(b':'), _) => {
                 self.pos += 2;
@@ -390,25 +382,17 @@ impl<'a> Scanner<'a> {
                 self.pos += 2;
                 TokenKind::GtEq
             }
-            (b'+', Some(b'='), _) => {
+            (b'+' | b'-' | b'*' | b'/' | b'%', Some(b'='), _) => {
+                let op_ch = b as char;
                 self.pos += 2;
-                TokenKind::PlusEq
-            }
-            (b'-', Some(b'='), _) => {
-                self.pos += 2;
-                TokenKind::MinusEq
-            }
-            (b'*', Some(b'='), _) => {
-                self.pos += 2;
-                TokenKind::StarEq
-            }
-            (b'/', Some(b'='), _) => {
-                self.pos += 2;
-                TokenKind::SlashEq
-            }
-            (b'%', Some(b'='), _) => {
-                self.pos += 2;
-                TokenKind::PercentEq
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("compound assignment `{op_ch}=` is not supported"),
+                        self.span(start, self.pos),
+                    )
+                    .label(format!("use `x <- x {op_ch} ...` instead of `{op_ch}=`")),
+                );
+                return None;
             }
             (b'(', _, _) => {
                 self.pos += 1;
@@ -425,6 +409,14 @@ impl<'a> Scanner<'a> {
             (b']', _, _) => {
                 self.pos += 1;
                 TokenKind::RBracket
+            }
+            (b'{', _, _) => {
+                self.pos += 1;
+                TokenKind::LBrace
+            }
+            (b'}', _, _) => {
+                self.pos += 1;
+                TokenKind::RBrace
             }
             (b',', _, _) => {
                 self.pos += 1;
@@ -444,7 +436,11 @@ impl<'a> Scanner<'a> {
             }
             (b'|', _, _) => {
                 self.pos += 1;
-                TokenKind::Pipe
+                self.errors.push(
+                    Diagnostic::new("unexpected `|`", self.span(start, self.pos))
+                        .label("use `{ x => ... }` instead of `|x|`, or `||` for logical or"),
+                );
+                return None;
             }
             (b'+', _, _) => {
                 self.pos += 1;
@@ -487,22 +483,6 @@ impl<'a> Scanner<'a> {
                 self.errors.push(
                     Diagnostic::new("unexpected `;`", self.span(start, self.pos))
                         .label("newlines terminate statements; remove `;`"),
-                );
-                return None;
-            }
-            (b'{', _, _) => {
-                self.pos += 1;
-                self.errors.push(
-                    Diagnostic::new("unexpected `{`", self.span(start, self.pos))
-                        .label("use `do ... end` blocks instead of braces"),
-                );
-                return None;
-            }
-            (b'}', _, _) => {
-                self.pos += 1;
-                self.errors.push(
-                    Diagnostic::new("unexpected `}`", self.span(start, self.pos))
-                        .label("use `do ... end` blocks instead of braces"),
                 );
                 return None;
             }
@@ -621,12 +601,13 @@ impl<'a> Scanner<'a> {
         let num_raw = &self.text[start..num_end];
         let num_clean: String = num_raw.chars().filter(|&c| c != '_').collect();
 
-        // Check for immediate dimension unit suffix.
+        // Check for immediate alphabetic dimension unit suffix (`%` is fused in the parser).
         if let Some((unit, unit_len)) = self.match_dim_suffix() {
+            let unit_start = self.pos;
             self.pos += unit_len;
             match num_clean.parse::<f64>() {
                 Ok(v) if v.is_finite() => {
-                    let raw = self.text[start..self.pos].to_string();
+                    let raw = format!("{num_clean}{}", &self.text[unit_start..self.pos]);
                     return Some(Token {
                         kind: TokenKind::Dim {
                             value: if v == 0.0 { 0.0 } else { v },
@@ -647,7 +628,7 @@ impl<'a> Scanner<'a> {
             }
         }
 
-        // Reject unknown unit suffixes attached directly to a number (e.g. `12em`).
+        // Reject unknown unit suffixes attached directly to a number (e.g. `12cm`).
         if self
             .peek()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -662,7 +643,7 @@ impl<'a> Scanner<'a> {
                     format!("unknown dimension unit `{suffix}`"),
                     self.span(start, self.pos),
                 )
-                .label("valid units are `px`, `pt`, `in`, `rem`, `vh`, and `%`"),
+                .label("valid units are `px`, `pt`, `in`, `rem`, `em`, `ch`, `vh`, `vw`, and `%`"),
             );
             return None;
         }
@@ -699,23 +680,15 @@ impl<'a> Scanner<'a> {
 
     fn match_dim_suffix(&self) -> Option<(DimUnit, usize)> {
         let rest = &self.text[self.pos..];
-        if rest.starts_with('%') {
-            // Treat `<num>%` as a dimension literal unless immediately followed by an expression starter (`10%3`).
-            let next = self.peek_at(1);
-            let starts_operand = next.is_some_and(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, b'_' | b'(' | b'[' | b'"')
-            });
-            if !starts_operand {
-                return Some((DimUnit::Percent, 1));
-            }
-            return None;
-        }
         for (lit, unit) in [
             ("rem", DimUnit::Rem),
             ("px", DimUnit::Px),
             ("pt", DimUnit::Pt),
             ("in", DimUnit::In),
+            ("em", DimUnit::Em),
+            ("ch", DimUnit::Ch),
             ("vh", DimUnit::Vh),
+            ("vw", DimUnit::Vw),
         ] {
             if rest.starts_with(lit) {
                 let after = self.bytes.get(self.pos + lit.len()).copied();
@@ -734,36 +707,8 @@ impl<'a> Scanner<'a> {
         }
         let base = &self.text[start..self.pos];
 
-        // Check for trailing `!` (`get!` only).
-        if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
-            self.pos += 1;
-            if base == "get" {
-                return Some(Token {
-                    kind: TokenKind::GetBang,
-                    span: self.span(start, self.pos),
-                    space_before,
-                });
-            }
-            self.errors.push(
-                Diagnostic::new(
-                    format!("unexpected `!` in `{base}!`"),
-                    self.span(start, self.pos),
-                )
-                .label("`!` is only permitted on built-in `get!`"),
-            );
-            return None;
-        }
-
-        // Check for trailing `?` (permitted on `snake_case` boolean methods/predicates).
-        let has_q = if self.peek() == Some(b'?') {
-            self.pos += 1;
-            true
-        } else {
-            false
-        };
-        let full = &self.text[start..self.pos];
-
-        if !has_q && let Some(kw) = lookup_keyword(full) {
+        // Hard reserved keywords never absorb trailing `!` or `?` (`if!ok`, `return!ok`, `true? 1 : 2`).
+        if let Some(kw) = lookup_keyword(base) {
             return Some(Token {
                 kind: TokenKind::Kw(kw),
                 span: self.span(start, self.pos),
@@ -771,8 +716,64 @@ impl<'a> Scanner<'a> {
             });
         }
 
+        // Check for trailing `?` / `!` effect suffixes (and reject double/compound suffixes).
+        let mut has_suffix = false;
+        if self.peek() == Some(b'?') {
+            if self.peek_at(1) == Some(b'!') && self.peek_at(2) != Some(b'=') {
+                self.pos += 2;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("invalid suffix `?!` on `{base}?!`"),
+                        self.span(start, self.pos),
+                    )
+                    .label("mutating functions end in `!` only, never `?!`"),
+                );
+                return None;
+            }
+            if self.peek_at(1) == Some(b'?') {
+                self.pos += 2;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("invalid suffix `??` on `{base}??`"),
+                        self.span(start, self.pos),
+                    )
+                    .label("use a single trailing `?`"),
+                );
+                return None;
+            }
+            self.pos += 1;
+            has_suffix = true;
+        } else if self.peek() == Some(b'!') && self.peek_at(1) != Some(b'=') {
+            if self.peek_at(1) == Some(b'?') {
+                self.pos += 2;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("invalid suffix `!?` on `{base}!?`"),
+                        self.span(start, self.pos),
+                    )
+                    .label("mutating functions end in `!` only, never `?!`"),
+                );
+                return None;
+            }
+            if self.peek_at(1) == Some(b'!') && self.peek_at(2) != Some(b'=') {
+                self.pos += 2;
+                self.errors.push(
+                    Diagnostic::new(
+                        format!("invalid suffix `!!` on `{base}!!`"),
+                        self.span(start, self.pos),
+                    )
+                    .label("use a single trailing `!`"),
+                );
+                return None;
+            }
+            self.pos += 1;
+            has_suffix = true;
+        }
+
+        let full = &self.text[start..self.pos];
+
         // Built-in heading elements `H1`..`H6` lex as `TypeIdent` rather than `ConstIdent`.
-        if !has_q && matches!(base, "H1" | "H2" | "H3" | "H4" | "H5" | "H6") {
+        if !has_suffix && matches!(base, "H1" | "H2" | "H3" | "H4" | "H5" | "H6") {
             return Some(Token {
                 kind: TokenKind::TypeIdent(full.to_string()),
                 span: self.span(start, self.pos),
@@ -787,7 +788,7 @@ impl<'a> Scanner<'a> {
 
         // Total disjoint partition:
         // 1. UPPER_CASE: ^[A-Z][A-Z0-9_]+$ with no lowercase letters
-        if first.is_ascii_uppercase() && !has_lower && base.len() >= 2 && !has_q {
+        if first.is_ascii_uppercase() && !has_lower && base.len() >= 2 && !has_suffix {
             return Some(Token {
                 kind: TokenKind::ConstIdent(full.to_string()),
                 span: self.span(start, self.pos),
@@ -796,7 +797,10 @@ impl<'a> Scanner<'a> {
         }
 
         // 2. PascalCase: ^[A-Z]$ or ^[A-Z][A-Za-z0-9]*[a-z][A-Za-z0-9]*$ (no `_`)
-        if first.is_ascii_uppercase() && !has_underscore && !has_q && (base.len() == 1 || has_lower)
+        if first.is_ascii_uppercase()
+            && !has_underscore
+            && !has_suffix
+            && (base.len() == 1 || has_lower)
         {
             return Some(Token {
                 kind: TokenKind::TypeIdent(full.to_string()),
@@ -805,7 +809,7 @@ impl<'a> Scanner<'a> {
             });
         }
 
-        // 3. snake_case: ^[a-z_][a-z0-9_]*[?]?$
+        // 3. snake_case: ^[a-z_][a-z0-9_]*[?!]?$
         if (first.is_ascii_lowercase() || first == b'_') && !has_upper {
             return Some(Token {
                 kind: TokenKind::Ident(full.to_string()),
@@ -814,8 +818,8 @@ impl<'a> Scanner<'a> {
             });
         }
 
-        let hint = if has_q {
-            "trailing `?` is only allowed on `snake_case` boolean names"
+        let hint = if has_suffix {
+            "trailing `?` and `!` are only allowed on `snake_case` function/method names"
         } else if first.is_ascii_uppercase() {
             "use `PascalCase` for types/declarations or `UPPER_CASE` for constants"
         } else {
@@ -1014,7 +1018,7 @@ impl<'a> Scanner<'a> {
                         last.span = self.span(close_brace, close_brace + 1);
                     }
                     pieces.push(StrPiece::Interp(
-                        filter_newlines(sub_tokens),
+                        sub_tokens,
                         self.span(open_interp, close_brace + 1),
                     ));
                 }
@@ -1042,17 +1046,13 @@ fn lookup_keyword(s: &str) -> Option<Kw> {
     Some(match s {
         "auth" => Kw::Auth,
         "break" => Kw::Break,
-        "case" => Kw::Case,
-        "def" => Kw::Def,
         "derive" => Kw::Derive,
-        "do" => Kw::Do,
         "else" => Kw::Else,
-        "elsif" => Kw::Elsif,
-        "end" => Kw::End,
         "enum" => Kw::Enum,
-        "every" => Kw::Every,
         "false" => Kw::False,
+        "function" => Kw::Function,
         "if" => Kw::If,
+        "match" => Kw::Match,
         "mutation" => Kw::Mutation,
         "next" => Kw::Next,
         "policy" => Kw::Policy,
@@ -1063,185 +1063,13 @@ fn lookup_keyword(s: &str) -> Option<Kw> {
         "scope" => Kw::Scope,
         "struct" => Kw::Struct,
         "style" => Kw::Style,
-        "then" => Kw::Then,
         "theme" => Kw::Theme,
         "true" => Kw::True,
-        "unless" => Kw::Unless,
         "view" => Kw::View,
         "when" => Kw::When,
         "while" => Kw::While,
         _ => return None,
     })
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Delim {
-    Paren,
-    Bracket,
-    Block,
-}
-
-fn continues_after(kind: &TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Plus
-            | TokenKind::Minus
-            | TokenKind::Star
-            | TokenKind::Slash
-            | TokenKind::Percent
-            | TokenKind::Lt
-            | TokenKind::LtEq
-            | TokenKind::Gt
-            | TokenKind::GtEq
-            | TokenKind::EqEq
-            | TokenKind::BangEq
-            | TokenKind::AndAnd
-            | TokenKind::OrOr
-            | TokenKind::Question
-            | TokenKind::Comma
-            | TokenKind::Eq
-            | TokenKind::PlusEq
-            | TokenKind::MinusEq
-            | TokenKind::StarEq
-            | TokenKind::SlashEq
-            | TokenKind::PercentEq
-            | TokenKind::Arrow
-    )
-}
-
-fn starts_prefix_if_after(kind: &TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::LParen
-            | TokenKind::LBracket
-            | TokenKind::Comma
-            | TokenKind::Colon
-            | TokenKind::Question
-            | TokenKind::Pipe
-            | TokenKind::Eq
-            | TokenKind::PlusEq
-            | TokenKind::MinusEq
-            | TokenKind::StarEq
-            | TokenKind::SlashEq
-            | TokenKind::PercentEq
-            | TokenKind::Arrow
-            | TokenKind::Plus
-            | TokenKind::Minus
-            | TokenKind::Star
-            | TokenKind::Slash
-            | TokenKind::Percent
-            | TokenKind::Lt
-            | TokenKind::LtEq
-            | TokenKind::Gt
-            | TokenKind::GtEq
-            | TokenKind::EqEq
-            | TokenKind::BangEq
-            | TokenKind::AndAnd
-            | TokenKind::OrOr
-            | TokenKind::Bang
-            | TokenKind::Kw(
-                Kw::Do
-                    | Kw::Then
-                    | Kw::Else
-                    | Kw::Elsif
-                    | Kw::When
-                    | Kw::If
-                    | Kw::Unless
-                    | Kw::Case
-                    | Kw::While
-            )
-    )
-}
-
-fn filter_newlines(raw: Vec<Token>) -> Vec<Token> {
-    let mut next_non_nl: Vec<Option<usize>> = vec![None; raw.len()];
-    let mut next_idx: Option<usize> = None;
-    for i in (0..raw.len()).rev() {
-        next_non_nl[i] = next_idx;
-        if raw[i].kind != TokenKind::Newline {
-            next_idx = Some(i);
-        }
-    }
-
-    let mut out = Vec::with_capacity(raw.len());
-    let mut stack: Vec<Delim> = Vec::new();
-    let mut prev_meaningful: Option<TokenKind> = None;
-    let mut prev_was_newline = false;
-    let mut type_angle_depth: usize = 0;
-    let mut prev_was_type_close = false;
-
-    for i in 0..raw.len() {
-        let tok = &raw[i];
-        if tok.kind == TokenKind::Newline {
-            let inside_group = matches!(stack.last(), Some(Delim::Paren | Delim::Bracket));
-            let after_cont =
-                !prev_was_type_close && prev_meaningful.as_ref().is_some_and(continues_after);
-            let next_meaningful = next_non_nl[i].map(|j| &raw[j].kind);
-            let before_cont = matches!(
-                next_meaningful,
-                Some(
-                    TokenKind::Dot
-                        | TokenKind::Question
-                        | TokenKind::Colon
-                        | TokenKind::Eof
-                        | TokenKind::InterpEnd
-                )
-            );
-            let dup = matches!(
-                out.last().map(|t: &Token| &t.kind),
-                None | Some(TokenKind::Newline)
-            );
-            if !inside_group && !after_cont && !before_cont && !dup {
-                out.push(tok.clone());
-            }
-            prev_was_newline = true;
-            continue;
-        }
-
-        let mut closed_type = false;
-        match &tok.kind {
-            TokenKind::Lt if matches!(prev_meaningful, Some(TokenKind::TypeIdent(_))) => {
-                type_angle_depth += 1;
-            }
-            TokenKind::Gt if type_angle_depth > 0 => {
-                type_angle_depth -= 1;
-                closed_type = true;
-            }
-            TokenKind::LParen => stack.push(Delim::Paren),
-            TokenKind::RParen if stack.last() == Some(&Delim::Paren) => {
-                stack.pop();
-            }
-            TokenKind::LBracket => stack.push(Delim::Bracket),
-            TokenKind::RBracket if stack.last() == Some(&Delim::Bracket) => {
-                stack.pop();
-            }
-            TokenKind::Kw(Kw::Do | Kw::Case | Kw::While) => {
-                stack.push(Delim::Block);
-            }
-            TokenKind::Kw(Kw::If | Kw::Unless) => {
-                let is_prefix = prev_meaningful.is_none()
-                    || prev_was_newline
-                    || prev_meaningful.as_ref().is_some_and(starts_prefix_if_after);
-                if is_prefix {
-                    stack.push(Delim::Block);
-                }
-            }
-            TokenKind::Kw(Kw::End)
-                if prev_meaningful != Some(TokenKind::Colon)
-                    && stack.last() == Some(&Delim::Block) =>
-            {
-                stack.pop();
-            }
-            _ => {}
-        }
-
-        prev_was_type_close = closed_type;
-        prev_meaningful = Some(tok.kind.clone());
-        prev_was_newline = false;
-        out.push(tok.clone());
-    }
-
-    out
 }
 
 #[cfg(test)]
@@ -1257,8 +1085,8 @@ mod tests {
     }
 
     #[test]
-    fn identifier_casing_partition_and_headings() {
-        let ks = kinds("MAX_PAGES V2 H1 H6 Screenplay X block_id has? get! :: ?");
+    fn identifier_casing_partition_and_effect_suffixes() {
+        let ks = kinds("MAX_PAGES V2 H1 H6 Screenplay X block_id has? push! :: ? <- => -> {}");
         assert_eq!(
             ks,
             vec![
@@ -1270,58 +1098,121 @@ mod tests {
                 TokenKind::TypeIdent("X".into()),
                 TokenKind::Ident("block_id".into()),
                 TokenKind::Ident("has?".into()),
-                TokenKind::GetBang,
+                TokenKind::Ident("push!".into()),
                 TokenKind::ColonColon,
                 TokenKind::Question,
+                TokenKind::LeftArrow,
+                TokenKind::FatArrow,
+                TokenKind::Arrow,
+                TokenKind::LBrace,
+                TokenKind::RBrace,
                 TokenKind::Eof,
             ]
         );
     }
 
     #[test]
-    fn rejects_invalid_casing_and_foreign_idioms() {
+    fn keywords_do_not_absorb_bang_or_question() {
+        assert_eq!(
+            kinds("if!ok return!ok while!done true? 1 : 2 found!=false ok?!=true"),
+            vec![
+                TokenKind::Kw(Kw::If),
+                TokenKind::Bang,
+                TokenKind::Ident("ok".into()),
+                TokenKind::Kw(Kw::Return),
+                TokenKind::Bang,
+                TokenKind::Ident("ok".into()),
+                TokenKind::Kw(Kw::While),
+                TokenKind::Bang,
+                TokenKind::Ident("done".into()),
+                TokenKind::Kw(Kw::True),
+                TokenKind::Question,
+                TokenKind::Int(1),
+                TokenKind::Colon,
+                TokenKind::Int(2),
+                TokenKind::Ident("found".into()),
+                TokenKind::BangEq,
+                TokenKind::Kw(Kw::False),
+                TokenKind::Ident("ok?".into()),
+                TokenKind::BangEq,
+                TokenKind::Kw(Kw::True),
+                TokenKind::Eof,
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_casing_double_suffixes_and_foreign_idioms() {
         assert!(lex(FileId(0), "camelCase").is_err());
         assert!(lex(FileId(0), "Foo_Bar").is_err());
+        assert!(lex(FileId(0), "User?").is_err());
+        assert!(lex(FileId(0), "User!").is_err());
+        assert!(lex(FileId(0), "save?!").is_err());
+        assert!(lex(FileId(0), "save!?").is_err());
+        assert!(lex(FileId(0), "save!!").is_err());
+        assert!(lex(FileId(0), "save??").is_err());
         assert!(lex(FileId(0), "x = 1;").is_err());
         assert!(lex(FileId(0), "@server_assigned").is_err());
         assert!(lex(FileId(0), "// c comment").is_err());
         assert!(lex(FileId(0), "/* block */").is_err());
         assert!(lex(FileId(0), "a |> b").is_err());
-        assert!(lex(FileId(0), "foo!").is_err());
         assert!(lex(FileId(0), "a === b").is_err());
+        assert!(lex(FileId(0), "|x|").is_err());
+        assert!(lex(FileId(0), "x += 1").is_err());
     }
 
     #[test]
-    fn hash_comments_and_percent_dimensions() {
-        let ks = kinds("# top comment\n50% # half width\n12pt 1.5in 10 % 3 10%3");
-        assert!(matches!(
+    fn dimensions_strip_underscores_and_percent_stays_operator() {
+        let ks = kinds("1_000px 12.5em 40ch 50vw 100vh 50% 10 % 3 10%3");
+        assert_eq!(
             ks[0],
             TokenKind::Dim {
-                unit: DimUnit::Percent,
-                ..
+                value: 1000.0,
+                raw: "1000px".into(),
+                unit: DimUnit::Px,
             }
-        ));
-        assert_eq!(ks[1], TokenKind::Newline);
-        assert!(matches!(
+        );
+        assert_eq!(
+            ks[1],
+            TokenKind::Dim {
+                value: 12.5,
+                raw: "12.5em".into(),
+                unit: DimUnit::Em,
+            }
+        );
+        assert_eq!(
             ks[2],
             TokenKind::Dim {
-                unit: DimUnit::Pt,
-                ..
+                value: 40.0,
+                raw: "40ch".into(),
+                unit: DimUnit::Ch,
             }
-        ));
-        assert!(matches!(
+        );
+        assert_eq!(
             ks[3],
             TokenKind::Dim {
-                unit: DimUnit::In,
-                ..
+                value: 50.0,
+                raw: "50vw".into(),
+                unit: DimUnit::Vw,
             }
-        ));
-        assert_eq!(ks[4], TokenKind::Int(10));
-        assert_eq!(ks[5], TokenKind::Percent);
-        assert_eq!(ks[6], TokenKind::Int(3));
+        );
+        assert_eq!(
+            ks[4],
+            TokenKind::Dim {
+                value: 100.0,
+                raw: "100vh".into(),
+                unit: DimUnit::Vh,
+            }
+        );
+        // `%` is always lexed as `TokenKind::Percent`; parser fuses `%` in dimension contexts.
+        assert_eq!(ks[5], TokenKind::Int(50));
+        assert_eq!(ks[6], TokenKind::Percent);
         assert_eq!(ks[7], TokenKind::Int(10));
         assert_eq!(ks[8], TokenKind::Percent);
         assert_eq!(ks[9], TokenKind::Int(3));
+        assert_eq!(ks[10], TokenKind::Int(10));
+        assert_eq!(ks[11], TokenKind::Percent);
+        assert_eq!(ks[12], TokenKind::Int(3));
     }
 
     #[test]
@@ -1336,20 +1227,20 @@ mod tests {
     }
 
     #[test]
-    fn delimiter_stack_handles_postfix_if_and_while_inside_do_in_parens() {
-        let src = "Button(\n  on_click: do\n    a = 1 if ok\n    while x > 0\n      x -= 1\n    end\n    b = 2\n  end,\n)\n";
+    fn preserves_raw_newlines() {
+        let src = "a\n\nb\n";
         let ks = kinds(src);
-        let nl_count = ks.iter().filter(|k| **k == TokenKind::Newline).count();
-        // Newlines after `do`, `a = 1 if ok`, `while x > 0`, `x -= 1`, `end`, `b = 2` are kept.
-        assert_eq!(nl_count, 6, "tokens: {ks:?}");
-    }
-
-    #[test]
-    fn suppresses_newline_before_dot_question_and_colon() {
-        let src = "Block.in(script)\n  .order do |b| b.order_key end\n\na\n  ? b\n  : c\n";
-        let ks = kinds(src);
-        let nl_count = ks.iter().filter(|k| **k == TokenKind::Newline).count();
-        assert_eq!(nl_count, 1, "tokens: {ks:?}");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Ident("a".into()),
+                TokenKind::Newline,
+                TokenKind::Newline,
+                TokenKind::Ident("b".into()),
+                TokenKind::Newline,
+                TokenKind::Eof,
+            ]
+        );
     }
 
     #[test]

@@ -21,12 +21,12 @@ note: `CONST_A` declared here
    | ---------------------
 
 error: ambiguous route path `/items/:b`; conflicts with `/items/:a`
-  --> tests/fail/v06_const_and_route_errors.noon:32:7
+  --> tests/fail/v06_const_and_route_errors.noon:29:7
    |
-32 | route "/items/:b" -> ItemB(b: User)
+29 | route "/items/:b" to ItemB(b: User) {
    |       ^^^^^^^^^^^ routes cannot share the same static and `:param` segment positions
 note: first declared here
   --> tests/fail/v06_const_and_route_errors.noon:23:7
    |
-23 | route "/items/:a" -> ItemA(a: User)
+23 | route "/items/:a" to ItemA(a: User) {
    |       -----------

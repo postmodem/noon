@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v08_confinement_writes.noon
--- schema_version ad77618dd938c6c6, statements 34, stmt_table_sha256 2b0b52e208c7fca26cb639004e66bf6e83477b6829a0edd9f7351fb56b4a7246
+-- noon 0.9.0 certificate for v08_confinement_writes.noon
+-- schema_version 6a18f21d699b26b4, statements 34, stmt_table_sha256 f2ed474cd0862cd409faa6a8f70c7e2000804496214c24dfed538cc700851cb7
 import Noon
 open Noon
 
@@ -115,15 +115,15 @@ def s5 : StmtEntry := {
   policyOf := [] }
 
 def s6 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s7 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
@@ -474,7 +474,7 @@ def cert : Certificate := {
   stmts := [
   [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19, s20, s21, s22, s23, s24, s25, s26, s27, s28, s29, s30, s31, s32, s33]]
   decisions := []
-  routes := [⟨[47], [0, 15, 6, 7, 16], ⟨[], []⟩⟩]
+  routes := [⟨[47], [0, 15, 7, 6, 16], ⟨[], []⟩⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

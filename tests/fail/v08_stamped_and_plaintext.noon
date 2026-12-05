@@ -1,47 +1,48 @@
-synced entity User
+synced entity User {
   handle: String
   server password_hash: String = ""
   server recovery_phrase: String = ""
   server flagged: Bool = false
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-synced entity Doc
+synced entity Doc {
   title: String
   stamped touched_at: Instant
   server reviewed: Bool = false
-end
+}
 
-policy Doc
-  allow Action::Read, for: Public
-end
+policy Doc {
+  allow [Action::Read] for Public
+}
 
-server action Review(doc: Doc)
-  case Viewer.current
-  when Some(me)
-    doc.update(reviewed: true) if me.flagged
-  when None
-  end
-end
+server action Review(doc: Doc) {
+  match Viewer.current() {
+    Some(me) {
+      if me.flagged { doc.update!(reviewed: true) }
+    }
+    None {}
+  }
+}
 
-policy Review
-  allow Action::Call, for: Viewer
-end
+policy Review {
+  allow [Action::Call] for Viewer
+}
 
-server action CheckPhrase -> Bool
-  case Viewer.current
-  when Some(me) then Password.verify(me.recovery_phrase, Some(me.password_hash))
-  when None then false
-  end
-end
+server action CheckPhrase() -> Bool {
+  match Viewer.current() {
+    Some(me) { Password.verify?(me.recovery_phrase, Some(me.password_hash)) }
+    None { false }
+  }
+}
 
-policy CheckPhrase
-  allow Action::Call, for: Viewer
-end
+policy CheckPhrase {
+  allow [Action::Call] for Viewer
+}

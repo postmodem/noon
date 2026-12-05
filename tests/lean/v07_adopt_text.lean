@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v07_adopt_text.noon
--- schema_version 14522fa44b7678a4, statements 14, stmt_table_sha256 baac4532c35d0273cb97f3c9efc65418fb089360262f25d1d6e4bd5a2e1ba3ed
+-- noon 0.9.0 certificate for v07_adopt_text.noon
+-- schema_version 14522fa44b7678a4, statements 14, stmt_table_sha256 4b7ad5908903e6287bd5f7173f327cfad3e655836efcb305451c04d500bf8005
 import Noon
 open Noon
 
@@ -57,15 +57,15 @@ def s3 : StmtEntry := {
   policyOf := [] }
 
 def s4 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s5 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }

@@ -1,0 +1,35 @@
+error: unexpected `def`
+ --> tests/fail/v09_legacy_migration_hints.noon:7:1
+  |
+7 | def old_def(x: Bool) -> Int {
+  | ^^^ use `function` to declare a function
+
+error: `elsif` is not supported
+  --> tests/fail/v09_legacy_migration_hints.noon:14:5
+   |
+14 |   } elsif !x {
+   |     ^^^^^ use `else if` instead of `elsif`
+
+error: `unless` is not supported
+  --> tests/fail/v09_legacy_migration_hints.noon:22:3
+   |
+22 |   unless x {
+   |   ^^^^^^ use `if !...` instead of `unless`
+
+error: `case` is not supported
+  --> tests/fail/v09_legacy_migration_hints.noon:29:3
+   |
+29 |   case x {
+   |   ^^^^ use `match expr { Pat { ... } }` instead of `case`
+
+error: `do ... end` blocks are not supported
+  --> tests/fail/v09_legacy_migration_hints.noon:36:11
+   |
+36 |   xs.each do
+   |           ^^ use `.each { item => ... }` instead of `do |item| ... end`
+
+error: `every` is not supported
+  --> tests/fail/v09_legacy_migration_hints.noon:43:3
+   |
+43 |   every Home { _ =>
+   |   ^^^^^ define a `query` and iterate with `.each { x => ... }`

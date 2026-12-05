@@ -1,83 +1,77 @@
-error: synced column `User.leaked_ref` cannot use server-only type `Option<Secret>`
+error: synced column `User.leaked_ref` cannot use server-only type `Option<Id<Secret>>`
  --> tests/fail/v08_tier_boundaries.noon:8:15
   |
-8 |   leaked_ref: Option<Secret> = None
-  |               ^^^^^^^^^^^^^^ mark the column `server` or use a synced type
+8 |   leaked_ref: Option<Id<Secret>> = None
+  |               ^^^^^^^^^^^^^^^^^^ mark the column `server` or use a synced type
 
-error: `def bad_def` parameter `s` cannot use server-only type `Secret`
-  --> tests/fail/v08_tier_boundaries.noon:16:16
+error: `function bad_fn` parameter `s` cannot use server-only type `Secret`
+  --> tests/fail/v08_tier_boundaries.noon:16:20
    |
-16 | def bad_def(s: Secret) -> Secret
-   |                ^^^^^^ pure `def` and `client def` signatures cannot use server-only types
+16 | function bad_fn(s: Secret) -> Secret {
+   |                    ^^^^^^ `function` and `client function` signatures cannot use server-only types
 
-error: `def bad_def` cannot return server-only type `Secret`
-  --> tests/fail/v08_tier_boundaries.noon:16:27
+error: `function bad_fn` cannot return server-only type `Secret`
+  --> tests/fail/v08_tier_boundaries.noon:16:31
    |
-16 | def bad_def(s: Secret) -> Secret
-   |                           ^^^^^^ pure `def` and `client def` signatures cannot use server-only types
-
-error: `client def bad_client_def` parameter `s` cannot use server-only type `Secret`
-  --> tests/fail/v08_tier_boundaries.noon:21:30
-   |
-21 | client def bad_client_def(s: Secret) -> Secret
-   |                              ^^^^^^ pure `def` and `client def` signatures cannot use server-only types
-
-error: `client def bad_client_def` cannot return server-only type `Secret`
-  --> tests/fail/v08_tier_boundaries.noon:21:41
-   |
-21 | client def bad_client_def(s: Secret) -> Secret
-   |                                         ^^^^^^ pure `def` and `client def` signatures cannot use server-only types
+16 | function bad_fn(s: Secret) -> Secret {
+   |                               ^^^^^^ `function` and `client function` signatures cannot use server-only types
 
 error: `derive BadDerive` parameter `s` cannot use server-only type `Secret`
   --> tests/fail/v08_tier_boundaries.noon:26:21
    |
-26 | derive BadDerive(s: Secret) -> Option<Secret>
-   |                     ^^^^^^ derives run on synced and client data only
+26 | derive BadDerive(s: Secret) -> Option<Secret> {
+   |                     ^^^^^^ derives cannot expose server-only types
 
 error: `derive BadDerive` cannot return server-only type `Option<Secret>`
   --> tests/fail/v08_tier_boundaries.noon:26:32
    |
-26 | derive BadDerive(s: Secret) -> Option<Secret>
-   |                                ^^^^^^^^^^^^^^ derives run on synced and client data only
+26 | derive BadDerive(s: Secret) -> Option<Secret> {
+   |                                ^^^^^^^^^^^^^^ derives cannot expose server-only types
 
 error: `query BadQuery` parameter `s` cannot use server-only type `Secret`
   --> tests/fail/v08_tier_boundaries.noon:31:19
    |
-31 | query BadQuery(s: Secret) -> Option<Secret>
+31 | query BadQuery(s: Secret) -> [User] {
    |                   ^^^^^^ queries cannot expose server-only types
 
-error: `query BadQuery` cannot return server-only type `Option<Secret>`
-  --> tests/fail/v08_tier_boundaries.noon:31:30
+error: `client function bad_client_fn` parameter `s` cannot use server-only type `Secret`
+  --> tests/fail/v08_tier_boundaries.noon:21:34
    |
-31 | query BadQuery(s: Secret) -> Option<Secret>
-   |                              ^^^^^^^^^^^^^^ queries cannot expose server-only types
+21 | client function bad_client_fn(s: Secret) -> Secret {
+   |                                  ^^^^^^ `function` and `client function` signatures cannot use server-only types
+
+error: `client function bad_client_fn` cannot return server-only type `Secret`
+  --> tests/fail/v08_tier_boundaries.noon:21:45
+   |
+21 | client function bad_client_fn(s: Secret) -> Secret {
+   |                                             ^^^^^^ `function` and `client function` signatures cannot use server-only types
 
 error: `Password` calls cannot appear after database or session writes in a `server action`
   --> tests/fail/v08_tier_boundaries.noon:39:11
    |
 39 |       h = Password.hash(x)
-   |           ^^^^^^^^^^^^^^^^ compute `Password.hash` or `Password.verify` before writing to the database or session
+   |           ^^^^^^^^^^^^^^^^ compute `Password.hash` or `Password.verify?` before writing to the database or session
 
 error: route parameter `s` cannot use server-only type `Secret`
   --> tests/fail/v08_tier_boundaries.noon:71:37
    |
-71 | route "/secret/:s" -> SecretView(s: Secret)
+71 | route "/secret/:s" to SecretView(s: Secret) {
    |                                     ^^^^^^ route parameters cannot expose server-only types
 
 error: duplicate route path parameter `:id`
-  --> tests/fail/v08_tier_boundaries.noon:80:7
+  --> tests/fail/v08_tier_boundaries.noon:77:7
    |
-80 | route "/dup/:id/:id" -> DupView(id: String)
+77 | route "/dup/:id/:id" to DupView(id: String) {
    |       ^^^^^^^^^^^^^^ each `:param` name in a route path must be unique
 
 error: route path has an empty parameter segment `:`
-  --> tests/fail/v08_tier_boundaries.noon:89:7
+  --> tests/fail/v08_tier_boundaries.noon:80:7
    |
-89 | route "/bad/:" -> EmptyView
+80 | route "/bad/:" to EmptyView {
    |       ^^^^^^^^ name the route parameter after `:`
 
 error: view parameter `s` cannot use server-only type `Secret`
   --> tests/fail/v08_tier_boundaries.noon:53:6
    |
-53 | view SecretView(s: Secret)
+53 | view SecretView(s: Secret) {
    |      ^^^^^^^^^^ views cannot access server-only tables or columns

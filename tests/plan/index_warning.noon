@@ -1,30 +1,30 @@
-synced entity Task
+synced entity Task {
   title: String
   priority: Int
-end
+}
 
-policy Task
-  allow Action::Read, for: Public
-end
+policy Task {
+  allow [Action::Read] for Public
+}
 
-derive TasksByPriority
-  Task.all
-    .order(desc: true) do |t| t.priority end
-end
+query TasksByPriority() {
+  Task.all()
+    .order(desc: true) { t => t.priority }
+}
 
-route "/tasks" -> TaskList
-  loading
+route "/tasks" to TaskList {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view TaskList
-  Main(Layout::Column) do
-    TasksByPriority.each do |t|
+view TaskList {
+  Main(layout: Layout::Column) {
+    TasksByPriority().each { t =>
       P(t.title)
-    end
-  end
-end
+    }
+  }
+}

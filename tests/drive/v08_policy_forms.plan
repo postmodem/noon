@@ -1,8 +1,8 @@
-schema_version: 06d1954f71bfd840
+schema_version: 1d3fcd8a4033c83d
 tables: 1 scopes, 5 entities, 1 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle, level]
-statement table: 53 statements
+statement table: 54 statements
 
 server actions (3):
   - NoCards(board: Board) -> Int (policy: Public)
@@ -111,15 +111,15 @@ route / -> Home
        index: FULL SCAN
        maintenance: keyed, policy point check; requery on write to Flag
        policy statements (row by row):
-         sql: SELECT t."id", t."memo", t."reason" FROM "flag" AS t ORDER BY t."id" COLLATE BINARY ASC
+         sql: SELECT t."id", t."memo", t."reason" FROM "flag" AS t WHERE t."memo" = ? ORDER BY t."id" COLLATE BINARY ASC
     2. Note
        sql: SELECT t."id", t."title", (NOT (t."done" = 1)) AS ok_1 FROM "note" AS t ORDER BY t."title" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, title]
        index: FULL SCAN
        maintenance: keyed, policy point check
   index warnings: 2
-    - table `Memo` lacks an index covering its filter/sort order (consider `index by_text(text)`)
-    - table `Note` lacks an index covering its filter/sort order (consider `index by_title(title)`)
+    - table `Memo` lacks an index covering its filter/sort order (consider `index [text]`)
+    - table `Note` lacks an index covering its filter/sort order (consider `index [title]`)
 
 route /boards/:board -> BoardView
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
@@ -141,10 +141,11 @@ route /boards/:board -> BoardView
        maintenance: keyed (_scope), policy point check; requery on write to Board
   index warnings: 0
 
-derives (4):
+derives (5):
   - CardCount: incremental (relational count)
   - Cards: incremental (relational filter/sort)
+  - CardsWithDetail: incremental (relational filter/sort)
   - Memos: incremental (relational filter/sort)
   - Notes: incremental (relational filter/sort)
 
-css: 1 atomic rules, 237 bytes
+css: 1 atomic rules, 248 bytes

@@ -1,7 +1,7 @@
-server entity AuditLog
+server entity AuditLog {
   event: String
-end
+}
 
-derive AllAudits
-  AuditLog.all
-end
+query AllAudits() {
+  AuditLog.all()
+}

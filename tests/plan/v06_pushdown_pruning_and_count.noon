@@ -1,137 +1,141 @@
-enum Status
+enum Status {
   Open
   Review
   Closed
-end
+}
 
-synced entity User
+synced entity User {
   name: String
-end
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-synced entity Project
+synced entity Project {
   title: String
   secret_note: String
-  index by_title(title)
-end
+  index [title]
+}
 
-policy Project
-  allow Action::Read, for: Public
-end
+policy Project {
+  allow [Action::Read] for Public
+}
 
-synced entity Task
-  project: Project
+synced entity Task {
+  project: Id<Project>
   title: String
   status: Status
   archived: Bool = false
   assignee: Option<String> = None
   priority: Int = 0
-  index by_project(project)
-  index by_status(status)
-  index by_status_prio(status, priority)
-end
+  index [project]
+  index [status]
+  index [status, priority]
+}
 
-policy Task
-  allow Action::Read, for: Public
-end
+policy Task {
+  allow [Action::Read] for Public
+}
 
-synced component Details, on: Task
+synced component Details on Task {
   summary: String
   long_body: String
-end
+}
 
-synced component Flagged, on: Task
+synced component Flagged on Task {
   reason: String
-end
+}
 
-synced component UnusedComp, on: Task
+synced component UnusedComp on Task {
   blob: String
-end
+}
 
-synced entity PrivateNote
-  owner: User
+synced entity PrivateNote {
+  owner: Id<User>
   body: String
-end
+}
 
-policy PrivateNote
-  allow Action::Read, for: Viewer do |viewer, n|
+policy PrivateNote {
+  allow [Action::Read] for Viewer { viewer, n =>
     n.owner == viewer.id
-  end
-end
+  }
+}
 
-client resource Filters
+client resource Filters {
   min_priority: Int = 0
-end
+}
 
-def read_summary(t: Task) -> String
-  case t.get(Details)
-  when Some(d) then d.summary
-  when None then ""
-  end
-end
+function read_summary(t: Task) -> String {
+  match t.get(Details) {
+    Some(d) { d.summary }
+    None { "" }
+  }
+}
 
-derive ProjectTasks(p: Project)
-  Task.all
-    .where do |t| t.project == p && !t.archived && t.priority >= Filters.min_priority end
-    .order do |t| t.title end
-end
+query ProjectTasks(p: Project) {
+  Task.all()
+    .where { t => t.project == p.id && !t.archived }
+    .order { t => t.title }
+}
 
-derive ActiveStatusTasks
-  Task.all
-    .where do |t| t.status == Status::Open || t.status == Status::Review end
-    .order(desc: true) do |t| t.priority end
-end
+derive VisibleProjectTasks(p: Project) {
+  ProjectTasks(p: p).filter { t => t.priority >= Filters.min_priority }
+}
 
-derive ClosedCount -> Int
-  Task.all
-    .where do |t| t.status == Status::Closed end
-    .count
-end
+query ActiveStatusTasks() {
+  Task.all()
+    .where { t => t.status == Status::Open || t.status == Status::Review }
+    .order(desc: true) { t => t.priority }
+}
 
-derive MyNoteCount -> Int
-  PrivateNote.all.count
-end
+query ClosedCount() -> Int {
+  Task.all()
+    .where { t => t.status == Status::Closed }
+    .count()
+}
 
-route "/projects/:p" -> ProjectDetail(p: Project)
-  loading
+query MyNoteCount() -> Int {
+  PrivateNote.all().count()
+}
+
+route "/projects/:p" to ProjectDetail(p: Project) {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-route "/dashboard" -> Dashboard
-  loading
+route "/dashboard" to Dashboard {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view ProjectDetail(p: Project)
-  tasks = ProjectTasks(p)
-  Main(Layout::Column) do
+view ProjectDetail(p: Project) {
+  tasks = VisibleProjectTasks(p: p)
+  Main(layout: Layout::Column) {
     H1(p.title)
-    tasks.each do |t|
+    tasks.each { t =>
       flag_mark = t.get(Flagged) != None ? "*" : ""
       P("#{t.title}: #{read_summary(t)}#{flag_mark}")
-    end
-  end
-end
+    }
+  }
+}
 
-view Dashboard
-  active = ActiveStatusTasks
-  Main(Layout::Column) do
-    H1("Closed: #{ClosedCount} Notes: #{MyNoteCount}")
-    active.each do |t|
+view Dashboard {
+  active = ActiveStatusTasks()
+  Main(layout: Layout::Column) {
+    H1("Closed: #{ClosedCount()} Notes: #{MyNoteCount()}")
+    active.each { t =>
       P(t.title)
-    end
-  end
-end
+    }
+  }
+}

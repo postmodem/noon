@@ -1,0 +1,121 @@
+error: column `title?` cannot end in `?`
+ --> tests/fail/v09_effect_suffixes.noon:2:3
+  |
+2 |   title?: String
+  |   ^^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: struct field `flag?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:11:3
+   |
+11 |   flag?: Bool
+   |   ^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: struct field `bang!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:12:3
+   |
+12 |   bang!: Int
+   |   ^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: parameter `bad_param?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:59:20
+   |
+59 | function bad_names(bad_param?: Int, other!: Int) -> Int {
+   |                    ^^^^^^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: parameter `other!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:59:37
+   |
+59 | function bad_names(bad_param?: Int, other!: Int) -> Int {
+   |                                     ^^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: predicate `missing_pred_q` must end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:67:11
+   |
+67 | predicate missing_pred_q() {
+   |           ^^^^^^^^^^^^^^ add trailing `?` to read-only `Bool`-returning predicate
+
+error: `predicate pred_with_arrow?` cannot declare a return type
+  --> tests/fail/v09_effect_suffixes.noon:71:33
+   |
+71 | predicate pred_with_arrow?() -> Bool {
+   |                                 ^^^^ `predicate` always returns `Bool`; omit `-> Bool`
+
+error: `mutation BadMutRet` cannot declare a return type
+  --> tests/fail/v09_effect_suffixes.noon:76:25
+   |
+76 | mutation BadMutRet() -> Int {
+   |                         ^^^ mutations do not return values to callers; omit `-> ...`
+
+error: theme token `bg?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:17:5
+   |
+17 |     bg?: Color.hex("#fff")
+   |     ^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: theme token `ink!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:18:5
+   |
+18 |     ink!: Color.hex("#000")
+   |     ^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: local variable `loc?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:60:3
+   |
+60 |   loc? = 1
+   |   ^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: local variable `loc!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:61:3
+   |
+61 |   loc! = 2
+   |   ^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: tuple field `good?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:62:9
+   |
+62 |   _t = (good?: 1, bad!: 2)
+   |         ^^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: tuple field `bad!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:62:19
+   |
+62 |   _t = (good?: 1, bad!: 2)
+   |                   ^^^^ `?` and `!` suffixes are only valid on `predicate`, `function`, and built-in methods
+
+error: non-`Bool` function `wrong_q?` cannot end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:27:10
+   |
+27 | function wrong_q?() -> Int {
+   |          ^^^^^^^^ remove `?` from non-`Bool` function `wrong_q`
+
+error: read-only `Bool` function `missing_q` must end in `?`
+  --> tests/fail/v09_effect_suffixes.noon:32:10
+   |
+32 | function missing_q(n: Int) -> Bool {
+   |          ^^^^^^^^^ add trailing `?` to read-only `Bool`-returning function `missing_q?`
+
+error: read-only function `pure_bang!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:37:10
+   |
+37 | function pure_bang!() -> Int {
+   |          ^^^^^^^^^^ remove `!` from read-only function `pure_bang`
+
+error: read-only function `pure_client_bang!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:41:17
+   |
+41 | client function pure_client_bang!() -> Int {
+   |                 ^^^^^^^^^^^^^^^^^ remove `!` from read-only function `pure_client_bang`
+
+error: read-only function `pure_server_bang!` cannot end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:45:17
+   |
+45 | server function pure_server_bang!() -> Int {
+   |                 ^^^^^^^^^^^^^^^^^ remove `!` from read-only function `pure_server_bang`
+
+error: state-mutating function `missing_client_bang` must end in `!`
+  --> tests/fail/v09_effect_suffixes.noon:50:17
+   |
+50 | client function missing_client_bang() {
+   |                 ^^^^^^^^^^^^^^^^^^^ add trailing `!` to state-mutating function `missing_client_bang!`
+
+note: 1 more error not shown

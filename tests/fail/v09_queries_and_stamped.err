@@ -1,0 +1,47 @@
+error: `policy` is not allowed on `query` `AllNotes`
+  --> tests/fail/v09_queries_and_stamped.noon:17:8
+   |
+17 | policy AllNotes {
+   |        ^^^^^^^^ queries inherit the policies of the tables they read; declare policies on those tables instead
+
+error: cannot read `stamped` column `Note.updated_at` directly inside `function`/`client function`
+  --> tests/fail/v09_queries_and_stamped.noon:48:5
+   |
+48 |   n.updated_at
+   |     ^^^^^^^^^^ pass the `Stamped<T>` or confirmed `T` value as a parameter instead of reading a `stamped` column inside `function`/`client function`
+
+error: cannot filter by `client tag Selected` in this context
+  --> tests/fail/v09_queries_and_stamped.noon:39:19
+   |
+39 |   Note.all(with: [Selected])
+   |                   ^^^^^^^^ filter by `client tag` in a `derive` using `.filter { x => x.has?(Tag) }`
+
+error: cannot filter by `client tag Selected` in this context
+  --> tests/fail/v09_queries_and_stamped.noon:43:22
+   |
+43 |   Note.all(without: [Selected])
+   |                      ^^^^^^^^ filter by `client tag` in a `derive` using `.filter { x => x.has?(Tag) }`
+
+error: relational queries are only valid in `query`, `policy`, `predicate`, `server action`, `server function`, `seed`, and `backfill`
+  --> tests/fail/v09_queries_and_stamped.noon:23:3
+   |
+23 |   Note.all()
+   |   ^^^^^^^^^^ extract a top-level `query` for SQL-lowered relational chains
+
+error: cannot call `.where` directly on `Note`
+  --> tests/fail/v09_queries_and_stamped.noon:34:8
+   |
+34 |   Note.where { n => n.body != "" }
+   |        ^^^^^ start relational chains with `Note.all()`
+
+error: `query BadQueryCompute` body must be a single SQL-lowered relational chain
+  --> tests/fail/v09_queries_and_stamped.noon:28:3
+   |
+28 |   xs = AllNotes()
+   |   ^^^^^^^^^^^^^^^ use `derive` for pure reactive computations
+
+error: cannot read `stamped` column `Note.updated_at` directly inside `function`/`client function`
+  --> tests/fail/v09_queries_and_stamped.noon:52:5
+   |
+52 |   n.updated_at
+   |     ^^^^^^^^^^ pass the `Stamped<T>` or confirmed `T` value as a parameter instead of reading a `stamped` column inside `function`/`client function`

@@ -1,0 +1,46 @@
+view Home {
+  P("hi")
+}
+
+route "/" to Home {}
+
+def old_def(x: Bool) -> Int {
+  1
+}
+
+function old_elsif(x: Bool) -> Int {
+  if x {
+    1
+  } elsif !x {
+    2
+  } else {
+    3
+  }
+}
+
+function old_unless(x: Bool) -> Int {
+  unless x {
+    1
+  }
+  0
+}
+
+function old_case(x: Option<Int>) -> Int {
+  case x {
+    Some(v) { v }
+    None { 0 }
+  }
+}
+
+function old_do_end(xs: [Int]) -> Int {
+  xs.each do
+    _a = 1
+  end
+  0
+}
+
+view OldEvery {
+  every Home { _ =>
+    P("x")
+  }
+}

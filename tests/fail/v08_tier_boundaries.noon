@@ -1,96 +1,81 @@
-server entity Secret
+server entity Secret {
   token: String
-end
+}
 
-synced entity User
+synced entity User {
   handle: String
   # 1. Non-server column of a synced entity cannot hold a server-only type.
-  leaked_ref: Option<Secret> = None
-end
+  leaked_ref: Option<Id<Secret>> = None
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-# 2. Pure `def` cannot accept or return server-only types (Q3).
-def bad_def(s: Secret) -> Secret
+# 2. Pure `function` cannot accept or return server-only types.
+function bad_fn(s: Secret) -> Secret {
   s
-end
+}
 
-# 3. `client def` cannot accept or return server-only types.
-client def bad_client_def(s: Secret) -> Secret
+# 3. `client function` cannot accept or return server-only types.
+client function bad_client_fn(s: Secret) -> Secret {
   s
-end
+}
 
 # 4. `derive` cannot accept or return server-only types.
-derive BadDerive(s: Secret) -> Option<Secret>
+derive BadDerive(s: Secret) -> Option<Secret> {
   Some(s)
-end
+}
 
 # 5. `query` cannot accept or return server-only types.
-query BadQuery(s: Secret) -> Option<Secret>
-  Some(s)
-end
+query BadQuery(s: Secret) -> [User] {
+  User.all()
+}
 
 # 6. `MethodBlock` crypto-after-write in a `server action`.
-server action CryptoInMap(u: User, xs: [String]) -> [String]
-  xs.map do |x|
-    if true
+server action CryptoInMap(u: User, xs: [String]) -> [String] {
+  xs.map { x =>
+    if true {
       h = Password.hash(x)
-      u.update(handle: h)
+      u.update!(handle: h)
       h
-    else
+    } else {
       ""
-    end
-  end
-end
+    }
+  }
+}
 
-policy CryptoInMap
-  allow Action::Call, for: Public
-end
+policy CryptoInMap {
+  allow [Action::Call] for Public
+}
 
 # 7. Route with server-only param, duplicate `:id`, and empty `/:`.
-view SecretView(s: Secret)
-  Main do
+view SecretView(s: Secret) {
+  Main {
     P("hi")
-  end
-end
+  }
+}
 
-view DupView(id: String)
-  Main do
+view DupView(id: String) {
+  Main {
     P(id)
-  end
-end
+  }
+}
 
-view EmptyView
-  Main do
+view EmptyView {
+  Main {
     P("empty")
-  end
-end
+  }
+}
 
-route "/secret/:s" -> SecretView(s: Secret)
-  loading
-    P("Loading")
-  end
-  not_found
+route "/secret/:s" to SecretView(s: Secret) {
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-route "/dup/:id/:id" -> DupView(id: String)
-  loading
-    P("Loading")
-  end
-  not_found
-    P("Missing")
-  end
-end
+route "/dup/:id/:id" to DupView(id: String) {
+}
 
-route "/bad/:" -> EmptyView
-  loading
-    P("Loading")
-  end
-  not_found
-    P("Missing")
-  end
-end
+route "/bad/:" to EmptyView {
+}

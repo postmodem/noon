@@ -1,0 +1,29 @@
+error: invalid suffix `?!` on `double_qb?!`
+ --> tests/fail/v09_effect_suffixes_lex.noon:9:17
+  |
+9 | client function double_qb?!() -> Bool {
+  |                 ^^^^^^^^^^^ mutating functions end in `!` only, never `?!`
+
+error: invalid suffix `!?` on `double_bq!?`
+  --> tests/fail/v09_effect_suffixes_lex.noon:13:17
+   |
+13 | client function double_bq!?() -> Bool {
+   |                 ^^^^^^^^^^^ mutating functions end in `!` only, never `?!`
+
+error: invalid identifier casing `BadQuery?`
+  --> tests/fail/v09_effect_suffixes_lex.noon:17:7
+   |
+17 | query BadQuery?() {
+   |       ^^^^^^^^^ trailing `?` and `!` are only allowed on `snake_case` function/method names
+
+error: invalid identifier casing `BadAction!`
+  --> tests/fail/v09_effect_suffixes_lex.noon:21:15
+   |
+21 | server action BadAction!() {
+   |               ^^^^^^^^^^ trailing `?` and `!` are only allowed on `snake_case` function/method names
+
+error: invalid identifier casing `BadAction!`
+  --> tests/fail/v09_effect_suffixes_lex.noon:25:8
+   |
+25 | policy BadAction! {
+   |        ^^^^^^^^^^ trailing `?` and `!` are only allowed on `snake_case` function/method names

@@ -1,30 +1,24 @@
-synced entity Item
+synced entity Item {
   name: String
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+}
 
-server action NeedAuth
-  Session.revoke
-end
+server action NeedAuth() {
+  Session.revoke!()
+}
 
-policy NeedAuth
-  allow Action::Call, for: Public
-end
+policy NeedAuth {
+  allow [Action::Call] for Public
+}
 
-route "/home" -> Home
-  unauthenticated: Routes.Home
-  loading
-    P("Loading")
-  end
-  not_found
-    P("Not found")
-  end
-end
+route "/home" to Home {
+  when Route::Unauthenticated { goto Routes::Home }
+}
 
-view Home
-  _v = Viewer.current
+view Home {
+  _v = Viewer.current()
   P("hi")
-end
+}

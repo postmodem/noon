@@ -1,17 +1,17 @@
-error: `reveals:` is only valid on a `server action`
-  --> tests/fail/v08_reveals_elsewhere.noon:12:31
+error: `reveals` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:12:35
    |
-12 | def label(u: User) -> String, reveals: [User.banned]
-   |                               ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
+12 | function label(u: User) -> String reveals [User.banned] {
+   |                                   ^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
 
-error: `reveals:` is only valid on a `server action`
-  --> tests/fail/v08_reveals_elsewhere.noon:16:43
+error: `reveals` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:16:42
    |
-16 | mutation Rename(u: User, handle: String), reveals: [User.banned]
-   |                                           ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
+16 | mutation Rename(u: User, handle: String) reveals [User.banned] {
+   |                                          ^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
 
-error: `reveals:` is only valid on a `server action`
-  --> tests/fail/v08_reveals_elsewhere.noon:20:27
+error: `reveals` is only valid on a `server action`
+  --> tests/fail/v08_reveals_elsewhere.noon:20:28
    |
-20 | query Everyone -> [User], reveals: [User.banned]
-   |                           ^^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause
+20 | query Everyone() -> [User] reveals [User.banned] {
+   |                            ^^^^^^^^^^^^^^^^^^^^^ only a `server action` declares what it reveals; remove the clause

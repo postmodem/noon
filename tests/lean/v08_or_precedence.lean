@@ -1,5 +1,5 @@
--- noon 0.8.1 certificate for v08_or_precedence.noon
--- schema_version 407bb9d763b53761, statements 24, stmt_table_sha256 d85540a551799ce72df79948b7f998b113cbb4e9bd1bbad11d7a58e2cf93629c
+-- noon 0.9.0 certificate for v08_or_precedence.noon
+-- schema_version 1d329ee1e5c8e624, statements 24, stmt_table_sha256 5b873ab2b53fd6f2190454f223de75b7fac7ae8a441bb258f20b9eebeeedafcf
 import Noon
 open Noon
 
@@ -101,15 +101,15 @@ def s5 : StmtEntry := {
   policyOf := [] }
 
 def s6 : StmtEntry := {
-  stmt := .tx .commit
-  text := [67, 79, 77, 77, 73, 84]
+  stmt := .tx .rollback
+  text := [82, 79, 76, 76, 66, 65, 67, 75]
   labels := []
   join := none
   policyOf := [] }
 
 def s7 : StmtEntry := {
-  stmt := .tx .rollback
-  text := [82, 79, 76, 76, 66, 65, 67, 75]
+  stmt := .tx .commit
+  text := [67, 79, 77, 77, 73, 84]
   labels := []
   join := none
   policyOf := [] }
@@ -331,7 +331,7 @@ def cert : Certificate := {
     [61, 32, 105, 100, 79, 102, 40, 40, 95, 95, 118, 105, 101, 119, 101, 114, 32, 63, 32, 95, 95, 118, 105, 101, 119, 101, 114, 46, 105, 100, 32, 58, 32, 110, 117, 108, 108, 41, 41, 41, 41]]⟩, ⟨.question ⟨7, .read, false⟩, (.and .viewerPresent (.and .viewerPresent (.cmp (.subj 8) .eq .viewer))), [111], List.flatten [
     [40, 40, 95, 95, 118, 105, 101, 119, 101, 114, 32, 33, 61, 61, 32, 110, 117, 108, 108, 41, 32, 38, 38, 32, 40, 95, 95, 118, 105, 101, 119, 101, 114, 32, 33, 61, 61, 32, 110, 117, 108, 108, 41, 32, 38, 38, 32, 40, 105, 100, 79, 102, 40, 111, 46, 111, 119, 110, 101, 114, 41, 32, 61, 61],
     [61, 32, 105, 100, 79, 102, 40, 40, 95, 95, 118, 105, 101, 119, 101, 114, 32, 63, 32, 95, 95, 118, 105, 101, 119, 101, 114, 46, 105, 100, 32, 58, 32, 110, 117, 108, 108, 41, 41, 41, 41]]⟩]
-  routes := [⟨[47, 98, 111, 97, 114, 100, 115, 47, 58, 98, 111, 97, 114, 100], [0, 15, 6, 7, 16, 21, 17], ⟨[], []⟩⟩]
+  routes := [⟨[47, 98, 111, 97, 114, 100, 115, 47, 58, 98, 111, 97, 114, 100], [0, 15, 7, 6, 16, 21, 17], ⟨[], []⟩⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

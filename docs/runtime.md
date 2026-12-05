@@ -10,16 +10,16 @@ Both production (`noon run`) and deterministic simulation (`noon drive`) execute
 the same compiled `server.mjs` and `client.mjs` behind a 6-interface `Host`:
 `sql`, `clock`, `rng`, `net`, `crypto`, and `dom`.
 
-The compiler lowers every function body, derive, policy rule, view, and
+The compiler lowers every function body, query, derive, policy rule, view, and
 routing function to NIR, a typed first-order IR, and `server.mjs` and
 `client.mjs` print it. A reference interpreter of NIR in the compiler folds
 constant expressions and is the oracle the emitted code is tested against
 (`docs/testing.md`).
 
-Each pure `def` compiles to one function over hydrated rows, emitted
-byte-for-byte identically for SSR views, compute derives, and the client, plus a
+Each pure `function` compiles to one function over hydrated rows, emitted
+byte-for-byte identically for SSR views, derives, and the client, plus a
 server variant that reads through `Host.sql` for mutations, server actions,
-policies, queries, and seeds.
+server functions, policies, queries, and seeds.
 
 ## Statement table and `Host.sql`
 
@@ -42,7 +42,7 @@ policies, queries, and seeds.
   session seeding) use it; `server.mjs` never does, and the drive counters do
   not count it.
 - Emitted code reads driver rows by index. A row that becomes a value (an
-  entity handle passed to a `def`, a returned row) is built by its table's
+  entity handle passed to a `function`, a returned row) is built by its table's
   constructor (`__row_<Table>`) with fixed fields in declaration order; no
   emitted code spreads a driver row or reads one by column name. Snapshot rows
   keep their wire shape.
@@ -69,22 +69,22 @@ policies, queries, and seeds.
 - Every policy question lowers through one translation from the policy's rules
   to a SQL boolean: `(allow₁ OR …) AND NOT (forbid₁ OR …)` with rules filtered
   by action. The viewer id binds as a parameter that is `NULL` for a public
-  request; each `for: Viewer` rule is guarded with `? IS NOT NULL` unless its
+  request; each `for Viewer` rule is guarded with `? IS NOT NULL` unless its
   body is one `EXISTS` comparing a column with the viewer id. Equality with a
   nullable side uses `IS`/`IS NOT`, so no rule is `NULL`.
-- A predicate call inlines its relational `.any?` chain as
+- A predicate call inlines its relational `.any?()` chain as
   `EXISTS (SELECT 1 FROM <t> AS pN WHERE <every conjunct> LIMIT 1)` correlated
   to the row; `has?(Tag)` and `get(Component)` presence are `EXISTS` on the
   tag or component table; literals print inline. Scoped entities inherit their
   scope's question over `_scope` (`read` for `read`, `update` otherwise), and
   tags and components inherit their target's.
 - A route slice that needs a read decision after the hoisted guards adds the
-  question to its `WHERE`. When the question is one `.any?` chain on a table
+  question to its `WHERE`. When the question is one `.any?()` chain on a table
   with a unique index containing both the column matching the slice row and
   the column compared with the viewer id, the slice joins from that table
   (`FROM membership AS p1 JOIN screenplay AS t ON t.id = p1.screenplay WHERE
   p1.user = ?`), and `noon plan` prints the index on each side
-  (`INDEX idx_membership_by_user (seek) + PRIMARY KEY (screenplay.id)`, or
+  (`INDEX idx_membership_user (seek) + PRIMARY KEY (screenplay.id)`, or
   `SCAN membership` without one). A policy `EXISTS` or join whose table has
   no index led by one of its bound equality columns adds an `index warnings`
   entry.
@@ -93,14 +93,14 @@ policies, queries, and seeds.
   (`read_ok`, `update_ok`, …). A question about a row image (an inserted row, an
   update's new image) runs in JavaScript when it needs no other table, and as
   one `SELECT <question> AS ok` otherwise.
-- A rule atom the translation cannot express (a call to a `def` that reads no
-  table, string functions) is a residual, evaluated in JavaScript over the
+- A rule atom the translation cannot express (a call to a `function` that reads
+  no table, string functions) is a residual, evaluated in JavaScript over the
   row: the slice or point statement selects every column the residuals read
-  plus each SQL atom (an `.any?` `EXISTS`, a comparison) as a boolean column,
+  plus each SQL atom (an `.any?()` `EXISTS`, a comparison) as a boolean column,
   and each row is decided by evaluating every rule body in declaration order
   with Noon's short-circuit semantics, then `(allow₁ || …) && !(forbid₁ ||
   …)`. A residual never issues a statement. A question with an atom that is
-  neither (one that reads another row, or a `def` that reads a table) is
+  neither (one that reads another row, or a `function` that reads a table) is
   answered by the general row-at-a-time definition of the whole question.
 
 ## Transaction memory
@@ -113,7 +113,7 @@ policies, queries, and seeds.
   transaction writes a table the question reads.
 - An update re-checks a write question on the new image only when the question
   reads a column the update assigns.
-- A `.despawn` first runs one `SELECT` per synced child table its delete
+- A `.despawn!()` first runs one `SELECT` per synced child table its delete
   cascades to (recursively, by the parent key), collecting the child rows'
   images.
 - Each write to a synced table records `(table, old image, new image)` in the
@@ -203,7 +203,9 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   this for Noon values, so the encoders use it. `Int`, `Instant`, and `Float`
   columns are numbers; `Bool` columns and tag and component presence flags
   are `true`/`false`; `String`, `OrderKey`, and `Id<T>` columns are strings;
-  unit enums are variant names; `Option<T>` is `null` or the value.
+  unit enums are variant names; `Option<T>` is `null` or the value;
+  `Result<T, E>` encodes as `{"__tag":"Ok","value":…}` or
+  `{"__tag":"Error","value":…}`.
 - A snapshot (`GET <route>` with `Accept: application/vnd.noon+json`) and the
   SSR init payload are the same object, with keys in this order:
 
@@ -234,16 +236,16 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 ## Instants
 
 - Each server request reads `Host.clock` once, on entry. Session expiry and
-  renewal, `Instant.now`, `stamped` column values (on insert, on update, and
-  in the image a policy checks), `Id.new` timestamps, and session creation and
-  expiry in that request all use this request instant.
-- A server action that suspends (`Password.hash`, `Password.verify`) before
+  renewal, `Instant.now()`, `stamped` column values (on insert, on update, and
+  in the image a policy checks), `Id.new()` timestamps, and session creation
+  and expiry in that request all use this request instant.
+- A server action that suspends (`Password.hash`, `Password.verify?`) before
   opening its write transaction reads `Host.clock` a second time, at its first
   use of the instant after the suspension and at the latest when the
   transaction opens; that reading is the transaction instant from then on.
 - Each client event-handler dispatch reads `Host.clock` once, on entry; every
-  `Instant.now` and `Id.new` in that run and in the `client def`s it calls use
-  it.
+  `Instant.now()` and `Id.new()` in that run and in the `client function`s it
+  calls use it.
 - Seeds, backfills, and migrations read the clock once per run.
 
 ## SQLite lowering (`src/rir.rs`)
@@ -265,17 +267,17 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 - String and unit `enum` sorting uses `COLLATE BINARY` with explicit `NULLS
   FIRST` or `NULLS LAST` (default `NULLS LAST` for nullable keys) and `id
   COLLATE BINARY ASC` as a deterministic tie-breaker. Unordered table slices
-  and `every` loops default to `id COLLATE BINARY ASC`.
+  default to `id COLLATE BINARY ASC`.
 - Joined `synced component` slices select `(comp.entity_id IS NOT NULL)` as an
   exact presence flag and normalize SQLite `0`/`1` `Bool` columns on both server
   reads and client snapshots. Type-directed `(TableRef, col)` read tracking
   prunes unused entity and component columns transitively across views,
-  derives, queries, predicates, and `def`s.
+  derives, queries, predicates, and `function`s.
 - Pushable relational `.where` predicates (including route-parameter FK filters
   and NULL-safe `Option<T>` / `Bool` comparisons) lower into parameterized
-  SQLite `WHERE` clauses for both route slices and server-side `query`/`derive`
+  SQLite `WHERE` clauses for both route slices and server-side `query`
   calls (never applying SQL `LIMIT`/`OFFSET`/`COUNT(*)` ahead of unpushed
-  residual predicates). Routes reading a table solely via `.count` emit scalar
+  residual predicates). Routes reading a table solely via `.count()` emit scalar
   `SELECT COUNT(*) AS count` slices (`wire: [count]`, transferring zero rows)
   and cache them in `ClientStore.aggregates` (cleared on `session_changed`).
 - `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
@@ -295,25 +297,25 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   `strSlice`, and `strIndexOf` take the UTF-16 path for a string with no
   surrogates. `escapeHtml` is one `replace` pass behind a `/[&<>"']/` test.
 - `NoonMap` is a B-tree of order 32 ordered by the canonical key comparator:
-  `.get`, `.has?`, `.set`, and `.remove` cost O(log n) key comparisons, and
-  `.keys`, `.values`, `.entries`, `==`, and wire encoding walk the leaves in
-  key order without comparing keys. Emitted code updates maps only through
+  `.get`, `.has?`, `.set!`, and `.remove!` cost O(log n) key comparisons, and
+  `.keys()`, `.values()`, `.entries()`, `==`, and wire encoding walk the leaves
+  in key order without comparing keys. Emitted code updates maps only through
   `setOwned` and `removeOwned` (in place) and `copy`: the compiler's ownership
   pass copies a map once before updating it exactly when another live
   binding, container, constant, effect, or the caller's argument may hold it,
-  and applies the same rule to `[T].push` (copying with `slice`). It counts
+  and applies the same rule to `[T].push!` (copying with `slice`). It counts
   copies and key comparisons in `NoonMap.copies` and `NoonMap.comparisons`
   for tests, and implements duplicate-key wire validation, recursive
   `__projectVal` server-column stripping, and recursive `hydrateWireVal`
   hydration.
 - `NoonRegex` executes compiler-emitted PikeVM bytecode (`__NOON_REGEXES`)
   over Unicode scalar code points in guaranteed linear time.
-- `NoonCaseTable` implements `.to_lower` / `.to_upper` over the Unicode 17.0
+- `NoonCaseTable` implements `.to_lower()` / `.to_upper()` over the Unicode 17.0
   case table (`__NOON_CASE`, generated into `src/emit/case_table.js`) that the
   emitter embeds only in modules that call them; `strTrim` removes the fixed
-  `.trim` set. No emitted or shipped runtime module calls `toLowerCase`,
+  `.trim()` set. No emitted or shipped runtime module calls `toLowerCase`,
   `toUpperCase`, or `trim`.
-- `OrderKey.first` / `.after` / `.before` / `.between` implement the
+- `OrderKey.first()` / `.after` / `.before` / `.between` implement the
   logarithmic-growth key arithmetic of `docs/language.md`; every non-empty
   base-62 string stays a valid input.
 
@@ -328,9 +330,9 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   index_list`/`index_info`, `PRAGMA foreign_key_list`) against the
   compiler-embedded expected catalog snapshot.
 - **SQL functions:** Before applying migrations, `migrateUp` registers the
-  deterministic, direct-only SQL functions that lowered `fill:` / `using:`
+  deterministic, direct-only SQL functions that lowered `fill` / `using`
   expressions call: `noon_trim(x)` (`strTrim`) and, when a migration calls
-  `.to_lower` or `.to_upper`, `noon_lower(x)` and `noon_upper(x)` over
+  `.to_lower()` or `.to_upper()`, `noon_lower(x)` and `noon_upper(x)` over
   `server.mjs`'s `migrationCaseTable` (the case table, embedded only then;
   otherwise `null`). Each maps `NULL` to `NULL`.
 - **SQLite 12-step table rebuilds:** Migrations requiring table rebuilds
@@ -367,8 +369,8 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
 
 ## HTTP, SSR, CSRF & XSS
 
-- `client.mjs` and the deterministic `@layer reset, base, state, media,
-  print;` stylesheet `app.css` are served at content-hashed URLs,
+- `client.mjs` and the deterministic `@layer reset, layout, base, inline,
+  state, print;` stylesheet `app.css` are served at content-hashed URLs,
   `/_noon/client.<h>.mjs` and `/_noon/app.<h>.css`, where `<h>` is the first
   16 hex characters of the SHA-256 of the file's bytes. The compiler computes
   both paths and exports them from `server.mjs` as `assetPaths`. Hashed assets
@@ -384,13 +386,14 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   declaration the program names, directly or through an included
   declaration; the runtime part is scoped in one function that returns the
   names the program uses. `noon drive` imports the same `client.mjs`.
-- `GET <route>` evaluates optional route auth gates (`unauthenticated:` /
-  `authenticated:`) before loading data. Gate redirects return HTTP `302`
-  with `Location` for HTML requests, or HTTP `200` `{ status: "redirect",
-  location }` for `Accept: application/vnd.noon+json`. Otherwise `GET <route>`
-  runs hoisted route guards and shredded SQL slices inside one read
-  transaction, emitting either snapshot JSON (including projected `viewer` when
-  signed in) or SSR HTML.
+- `GET <route>` evaluates optional route auth overlays
+  (`when Route::Unauthenticated` / `when Route::Authenticated`) before loading
+  data. Gate redirects return HTTP `302` with `Location` for HTML requests, or
+  HTTP `200` `{ status: "redirect", location }` for
+  `Accept: application/vnd.noon+json`. Otherwise `GET <route>` runs hoisted
+  route guards and shredded SQL slices inside one read transaction, emitting
+  either snapshot JSON (including projected `viewer` when signed in) or SSR
+  HTML.
 - The SSR document shell is
   `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/_noon/app.<h>.css"><script type="module" src="/_noon/client.<h>.mjs"></script></head><body>\u2026markup\u2026<script id="__noon_init" type="application/json">\u2026</script></body></html>`.
   The module script is deferred, so it runs after the init payload is parsed,
@@ -473,7 +476,7 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   in bounded batches on session writes (`pruneExpiredSessions`), and oldest
   `noon_clients` rows beyond the configured cap are pruned periodically
   (`pruneStaleClients`).
-- `Password.hash` and `Password.verify` use RFC 7914 `scrypt` (`N=65536, r=8,
+- `Password.hash` and `Password.verify?` use RFC 7914 `scrypt` (`N=65536, r=8,
   p=2`, 32-byte key, 16-byte salt, PHC string format, NFKC normalization,
   256-byte cap, bounded concurrency semaphore of 4 with a bounded wait queue
   that returns HTTP `503` + `Retry-After` when saturated, constant-time
@@ -493,16 +496,22 @@ Every `server action` request carries `(schema_version, action, args, path)`:
    missing or denied), before checking `policy ActionName` (`403` `denied`).
    The viewer statement and any sliding renewal run before the action.
 3. Password crypto executes outside SQLite locks (enforced statically before
-   any write or `Session.*` call). The write transaction (`BEGIN IMMEDIATE`)
-   opens lazily on the first write or `Session.*` call; if the action suspended
-   before opening the transaction, `ensureTx` re-fetches the viewer, re-resolves
-   entity/scope arguments, and re-checks `policy ActionName` inside the
-   transaction before any write commits.
-4. Returning `Ok(...)` or `Err(...)` commits database writes and projects
-   returned values through fail-closed wire projectors (stripping all `server`
-   columns). Traps, policy denials, and unhandled SQLite constraint errors
-   roll back cleanly (`409` on `UNIQUE`/foreign-key constraint conflict; `500`
-   reports only Noon trap codes or `"internal error"`, never raw internal
+   any write or `Session.*!` call, including across `server function` calls).
+   The write transaction (`BEGIN IMMEDIATE`) opens lazily on the first write or
+   `Session.*!` call; if the action suspended before opening the transaction,
+   `ensureTx` re-fetches the viewer, re-resolves entity/scope arguments, and
+   re-checks `policy ActionName` inside the transaction before any write
+   commits.
+4. Returning `Ok(...)` (or completing a `Unit` action normally) commits
+   database writes, streams synced row deltas, emits `Session.*!` cookie
+   headers, and projects returned values through fail-closed wire projectors
+   (stripping all `server` columns). Returning `Error(...)` without `commit`
+   rolls back open writes and discards pending synced row deltas and
+   `Session.*!` cookie headers; returning `commit Error(...)` explicitly
+   commits writes, streams deltas, and emits session headers before returning
+   `Error(...)`. Traps, policy denials, and unhandled SQLite constraint errors
+   always roll back cleanly (`409` on `UNIQUE`/foreign-key constraint conflict;
+   `500` reports only Noon trap codes or `"internal error"`, never raw internal
    error messages).
 5. Session changes emit a consolidated `Set-Cookie` header (plus
    `Clear-Site-Data: "cache", "storage"` on revoke over `--secure-cookies`)
@@ -546,11 +555,11 @@ applies to it:
   sources it reads and their columns or fields.
 - `renderRouteSSR` renders from the route load's slice rows through a
   `SliceReader` (rows by table in slice order, rows by id, the viewer, and
-  server-computed counts); it builds no `ClientStore`. Relational derives run
+  server-computed counts); it builds no `ClientStore`. `query` declarations run
   their evaluator over the slice rows, with no sort when every route's slice
-  of the source table is ordered like the derive; compute derives run their
-  body; each derive instance is evaluated once per render. Client tags are
-  empty, no server action is pending, and client resources hold their
+  of the source table is ordered like the query; `derive` declarations run
+  their body; each query/derive instance is evaluated once per render. Client
+  tags are empty, no server action is pending, and client resources hold their
   defaults.
 - A view prints as string concatenation: each run of static markup (tags,
   folded class strings, literal text and attributes, escaped at compile time)
@@ -560,9 +569,8 @@ applies to it:
   string parts are escaped. Zero-parameter styles and parameterized styles
   with constant arguments fold into the markup; other parameterized styles
   index their class table.
-- Every region (`when:`, `if`, `unless`, `case`, postfix `if`/`unless`, a
-  child view with `when:`) and every list (`.each`, `every`) ends with an
-  empty comment `<!---->`, unless the region always renders exactly one
+- Every region (`if`, `if Pat =`, `match`) and every list (`.each`) ends with
+  an empty comment `<!---->`, unless the region always renders exactly one
   element. Adjacent text (static text or a text hole next to another) is
   separated by an empty comment, so each text slot parses to its own node.
 - A `TextArea` value is written with one extra line feed first when it
@@ -615,7 +623,7 @@ applies to it:
   focused element itself. A handler reads its instance's parameters, loop
   row, and bindings as they are when it runs. `Form` `on_submit:` prevents
   the default submission. An internal `Link` click is followed as a page
-  load when the request queue is empty, and becomes a queued `navigate`
+  load when the request queue is empty, and becomes a queued navigation (`goto`)
   otherwise.
 - No update calls `focus()`, reads `activeElement`, or rebuilds a node that
   still exists, so focus, selection, and composition stay on their node.
@@ -628,30 +636,31 @@ of the loaded route) and holds a row in its table while any instance holds
 it. Route loads and reply frames apply in batches: `u` upserts rows by id,
 `r` removes ids, `all` replaces an instance's rows, `n` sets a count, and
 `viewer` replaces the viewer; table changes are computed from the resulting
-rows and reach incremental `derive` nodes as row-level deltas (unaffected
-downstream derives do zero recomputations and emit zero deltas), flushed once
-per batch. A relational derive keeps its rows in a sorted array maintained by
-binary search on its order (sort keys, then `id`): one search and one splice
+rows and reach incremental `query` and `derive` nodes as row-level deltas
+(unaffected downstream nodes do zero recomputations and emit zero deltas),
+flushed once per batch. A `query` keeps its rows in a sorted array maintained
+by binary search on its order (sort keys, then `id`): one search and one splice
 per row change, never a full re-sort. The array changes in place, so a value
-a handler read before an `await` holds the current rows after it. A compute
-derive recomputes only when a derive, table, client tag, client resource, or
-the viewer that its body reads changes. Unreferenced parameterized derives are
-swept after route snapshots and bounded by LRU eviction (`maxDerives`).
+a handler read before an `await` holds the current rows after it. A `derive`
+recomputes only when a query, derive, client tag, client resource, pending
+action, or the viewer that its body reads changes. Unreferenced parameterized
+queries and derives are swept after route snapshots and bounded by LRU eviction
+(`maxDerives`).
 
 Each client has one request queue for mutations (`run`), server actions
-(`call`), snapshot loads, and navigations, served in issue order with at most
-one request in flight. Mutation and server action envelopes carry `path`,
-the client's current route path. `run` queues the mutation and returns at
-once. A reply's frames apply when it arrives with nothing else queued;
+(`call`), snapshot loads, and navigations (`goto`), served in issue order with
+at most one request in flight. Mutation and server action envelopes carry
+`path`, the client's current route path. `run` queues the mutation and returns
+at once. A reply's frames apply when it arrives with nothing else queued;
 otherwise they are held, and every held frame set applies in arrival order in
 one batch when the queue drains. `call` resolves once its reply's frames have
-applied (`Name.pending?` is true until then) and is canceled when the action
-fails. `navigate` is a queue item: it runs after every earlier reply,
-discards held frames, and cancels the calls waiting on them. A successful
-mutation or action never triggers a snapshot load; `resync` and
-`session_changed` (after `ClientStore.resetAll()`) queue one, which is
-skipped when a navigation is queued behind it. `route: "not_found"` mounts
-the route's `not_found` block. `SimDOM` implements the same DOM
+applied (`Name.pending?()` is true until then) and is canceled when the action
+fails. `goto` is a queue item: it runs after every earlier reply, discards held
+frames, and cancels the calls waiting on them. A successful mutation or action
+never triggers a snapshot load; `resync` and `session_changed` (after
+`ClientStore.resetAll()`) queue one, which is skipped when a navigation is
+queued behind it. `route: "not_found"` mounts the route's `when Route::NotFound`
+block. `SimDOM` implements the same DOM
 surface headlessly for `noon drive` and verifies `assert ssr_parity` against
 fresh SSR HTML. Each client's `SimDOM` document counts the mutations the client
 runtime makes, and the driver counts each client's requests, body bytes,

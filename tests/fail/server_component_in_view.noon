@@ -1,18 +1,18 @@
-synced entity Item
+synced entity Item {
   title: String
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+}
 
-server component Moderation, on: Item
+server component Moderation on Item {
   flag: Bool = false
-end
+}
 
-view ItemRow(item: Item)
-  case item.get(Moderation)
-  when Some(m) then P(m.flag.to_s)
-  when None then P("ok")
-  end
-end
+view ItemRow(item: Item) {
+  match item.get(Moderation) {
+    Some(m) { P(m.flag.to_s()) }
+    None { P("ok") }
+  }
+}

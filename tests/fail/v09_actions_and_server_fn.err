@@ -1,0 +1,89 @@
+error: `Viewer.required()` is only allowed directly inside a `server action` with a `for Viewer` policy
+  --> tests/fail/v09_actions_and_server_fn.noon:30:3
+   |
+30 |   Viewer.required()
+   |   ^^^^^^^^^^^^^^^^^ use `Viewer.current()` or pass the user as a parameter
+
+error: `server function pure_sfn` can only be called from `server action`, `server function`, or `seed`
+  --> tests/fail/v09_actions_and_server_fn.noon:83:3
+   |
+83 |   pure_sfn()
+   |   ^^^^^^^^^^ server functions carry server authority and cannot run in client, query, policy, mutation, or backfill contexts
+
+error: `server function pure_sfn` can only be called from `server action`, `server function`, or `seed`
+  --> tests/fail/v09_actions_and_server_fn.noon:79:27
+   |
+79 |   Note.all().where { _ => pure_sfn() > 0 }
+   |                           ^^^^^^^^^^ server functions carry server authority and cannot run in client, query, policy, mutation, or backfill contexts
+
+error: `Viewer.required()` is only allowed directly inside a `server action` with a `for Viewer` policy
+  --> tests/fail/v09_actions_and_server_fn.noon:26:3
+   |
+26 |   Viewer.required()
+   |   ^^^^^^^^^^^^^^^^^ use `Viewer.current()` or pass the user as a parameter
+
+error: `return commit` is only valid in a `Result`-returning `server action`
+  --> tests/fail/v09_actions_and_server_fn.noon:35:3
+   |
+35 |   return commit Error(MyErr::Bad)
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `return ...` instead
+
+error: `server function pure_sfn` can only be called from `server action`, `server function`, or `seed`
+  --> tests/fail/v09_actions_and_server_fn.noon:87:3
+   |
+87 |   pure_sfn()
+   |   ^^^^^^^^^^ server functions carry server authority and cannot run in client, query, policy, mutation, or backfill contexts
+
+error: `server function pure_sfn` can only be called from `server action`, `server function`, or `seed`
+  --> tests/fail/v09_actions_and_server_fn.noon:75:8
+   |
+75 |   _x = pure_sfn()
+   |        ^^^^^^^^^^ server functions carry server authority and cannot run in client, query, policy, mutation, or backfill contexts
+
+error: `Viewer.required()` is not allowed in `server action PublicAction` because its policy allows unauthenticated callers
+  --> tests/fail/v09_actions_and_server_fn.noon:40:8
+   |
+40 |   _u = Viewer.required()
+   |        ^^^^^^^^^^^^^^^^^ narrow `policy ServerAction` to `for Viewer` or use `Viewer.current()`
+
+error: `return commit` requires an `Error(...)` expression directly
+  --> tests/fail/v09_actions_and_server_fn.noon:41:3
+   |
+41 |   return commit Ok(1)
+   |   ^^^^^^^^^^^^^^^^^^^ write `return commit Error(...)`
+
+error: cannot call `server function uses_session!` in a seed because it uses `Session`
+  --> tests/fail/v09_actions_and_server_fn.noon:97:3
+   |
+97 |   uses_session!()
+   |   ^^^^^^^^^^^^^^^
+
+error: cannot call `server function uses_verify?` in a seed because it uses `Password.verify?`
+  --> tests/fail/v09_actions_and_server_fn.noon:98:8
+   |
+98 |   _v = uses_verify?("pw")
+   |        ^^^^^^^^^^^^^^^^^^
+
+error: cannot call `server function uses_viewer` in a seed because it reads `Viewer.current()`
+  --> tests/fail/v09_actions_and_server_fn.noon:99:9
+   |
+99 |   _me = uses_viewer()
+   |         ^^^^^^^^^^^^^
+
+error: cannot call `server function uses_hash` in `bootstrap seed` because it uses `Password.hash`
+   --> tests/fail/v09_actions_and_server_fn.noon:104:8
+    |
+104 |   _h = uses_hash("pw")
+    |        ^^^^^^^^^^^^^^^ bootstrap seeds populate reference data, not hardcoded credentials
+
+error: cannot call `server function uses_despawn!` in `bootstrap seed` because it uses `.despawn!()`
+   --> tests/fail/v09_actions_and_server_fn.noon:105:3
+    |
+105 |   uses_despawn!(n)
+    |   ^^^^^^^^^^^^^^^^ bootstrap seeds must be non-destructive
+
+error: `server function pure_sfn` can only be called from `server action`, `server function`, or `seed`
+  --> tests/fail/v09_actions_and_server_fn.noon:91:8
+   |
+91 |   _x = pure_sfn()
+   |        ^^^^^^^^^^ server functions carry server authority and cannot run in client, query, policy, mutation, or backfill contexts

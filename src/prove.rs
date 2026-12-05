@@ -836,58 +836,61 @@ mod tests {
     #[test]
     fn v08_report_reveal_points_exclude_unasked_actions() {
         let src = r#"
-scope S
+scope S {
   title: String
-end
+}
 
-synced entity E, in: S
+synced entity E in S {
   title: String
   server secret: String = ""
-end
+}
 
-policy S
-  allow Action::Read, for: Public
-end
+policy S {
+  allow [Action::Read] for Public
+}
 
-policy E
-  allow Action::Read, for: Public
-  allow Action::Delete, for: Public do |e|
+policy E {
+  allow [Action::Read] for Public
+  allow [Action::Delete] for Public { e =>
     e.secret == "x"
-  end
-end
+  }
+}
 
-derive AllE(s: S)
+query AllE(s: S) {
   E.in(s)
-end
+}
 
-mutation Del(e: E)
-  e.despawn
-end
+mutation Del(e: E) {
+  e.despawn!()
+}
 
-route "/s/:s" -> Home(s: S)
-  loading
+route "/s/:s" to Home(s: S) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home(s: S)
-  es = AllE(s)
-  Main do
-    es.each do |e|
+view Home(s: S) {
+  es = AllE(s: s)
+  Main {
+    es.each { e =>
       P(e.title)
-    end
-  end
-end
+    }
+  }
+}
 "#;
         let dir = TempDir::new().unwrap();
         let entry = dir.path().join("test.noon");
         std::fs::write(&entry, src).unwrap();
         let mut sources = crate::source::SourceMap::new();
-        let (program, _) = crate::loader::load_program(&mut sources, &entry, None)
-            .unwrap_or_else(|_| panic!("load test.noon"));
+        let (program, _) =
+            crate::loader::load_program(&mut sources, &entry, None).unwrap_or_else(|e| match e {
+                crate::loader::LoadError::Diagnostics(ds) => panic!("load test.noon: {ds:?}"),
+                _ => panic!("load test.noon io error"),
+            });
         let tir = crate::check::check(program).unwrap_or_else(|e| panic!("check test.noon: {e:?}"));
         let vir = crate::vir::build(&tir);
         let nir = crate::nir_lower::lower(&tir, &vir).unwrap_or_else(|_| panic!("lower test.noon"));

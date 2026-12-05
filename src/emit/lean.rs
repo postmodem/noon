@@ -430,6 +430,14 @@ impl Lean<'_> {
             Ty::Int | Ty::Instant => ".int".into(),
             Ty::Float => ".real".into(),
             Ty::Bool => ".bool".into(),
+            Ty::Id(TableRef::Scope(s)) => format!(
+                "(.ref {})",
+                self.n(&sql_table_name(&self.tir.scopes[*s].name))
+            ),
+            Ty::Id(TableRef::Entity(e)) => format!(
+                "(.ref {})",
+                self.n(&sql_table_name(&self.tir.entities[*e].name))
+            ),
             Ty::Id(_) => ".id".into(),
             Ty::Scope(s) => format!(
                 "(.ref {})",
@@ -848,10 +856,10 @@ impl Lean<'_> {
                     }
                     _ => return None,
                 },
-                Ty::Entity(_) | Ty::Scope(_) => {
+                Ty::Entity(_) | Ty::Scope(_) | Ty::Id(TableRef::Entity(_) | TableRef::Scope(_)) => {
                     let table = match pty {
-                        Ty::Entity(e) => TableRef::Entity(*e),
-                        Ty::Scope(s) => TableRef::Scope(*s),
+                        Ty::Entity(e) | Ty::Id(TableRef::Entity(e)) => TableRef::Entity(*e),
+                        Ty::Scope(s) | Ty::Id(TableRef::Scope(s)) => TableRef::Scope(*s),
                         _ => unreachable!(),
                     };
                     let tname = self.n(&sql_table_name(tir.table_name(table)));
@@ -860,6 +868,16 @@ impl Lean<'_> {
                             Vb::Row(r, _) => format!("(.row {r})"),
                             Vb::Viewer => return None,
                         },
+                        ast::ExprKind::Field { target, field } if field.name == "id" => {
+                            if let ast::ExprKind::Var(v) = &target.kind
+                                && let Some(Vb::Row(r, t)) = cx.env.get(v)
+                                && *t == table
+                            {
+                                format!("(.row {r})")
+                            } else {
+                                format!("(.idOf {} {tname})", self.nt(&arg.value, cx)?)
+                            }
+                        }
                         _ => format!("(.idOf {} {tname})", self.nt(&arg.value, cx)?),
                     };
                     env.insert(pname.clone(), Vb::Row(nargs.len(), table));
@@ -2515,7 +2533,7 @@ mod tests {
             let idx = tir.entities[m]
                 .indexes
                 .iter_mut()
-                .find(|i| i.name == "by_script_user")
+                .find(|i| i.columns == ["screenplay", "user"])
                 .unwrap();
             idx.columns.push("role".into());
             let rir = crate::rir::build(&tir);
@@ -2544,8 +2562,8 @@ mod tests {
             "ddl_extra_unique",
             1,
             emit(&screenplay, &mut |p| {
-                let from = "CREATE INDEX IF NOT EXISTS \"idx_membership_by_user\"";
-                let to = "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_membership_by_user\"";
+                let from = "CREATE INDEX IF NOT EXISTS \"idx_membership_user\"";
+                let to = "CREATE UNIQUE INDEX IF NOT EXISTS \"idx_membership_user\"";
                 let found = p.ddl.contains(from);
                 p.ddl = p.ddl.replacen(from, to, 1);
                 found

@@ -2,63 +2,63 @@ connect alice / -> ok
 assert ssr_parity alice -> ok
 dom alice:
   <main>
-    <div class="n3">
-      <h1 class="n5 n9 n10 n2">Clients</h1>
+    <div class="n0">
+      <h1 class="n5 n9 n10 n4">Clients</h1>
       <p>n=1 active=1 math=2/2/3/3 pend=pending conf=1700000000000 first=alpha|default-field:7|250:1700000000000:true</p>
-      <a class="n0 n1 n8 n6 n11 n7" href="/">Home</a>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Add</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Ping</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Clear</button>
-      <div class="n4" />
+      <a class="n2 n3 n8 n6 n11 n7" href="/">Home</a>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Add</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Ping</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Clear</button>
+      <div class="n1" />
       <button type="button">alpha:true</button>
-      <p class="n5 n9 n10 n2">footer:ready</p>
+      <p class="n5 n9 n10 n4">footer:ready</p>
     </div>
   </main>
 assert ssr_parity alice -> ok
 dom alice:
   <main>
-    <div class="n3">
-      <h1 class="n5 n9 n10 n2">Clients</h1>
+    <div class="n0">
+      <h1 class="n5 n9 n10 n4">Clients</h1>
       <p>n=2 active=1 math=3/3/4/4 pend=pending conf=1700000000000 first=beta|default-field:7|250:1700000000000:true</p>
-      <a class="n0 n1 n8 n6 n11 n7" href="/">Home</a>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Add</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Ping</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Clear</button>
-      <div class="n4" />
+      <a class="n2 n3 n8 n6 n11 n7" href="/">Home</a>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Add</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Ping</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Clear</button>
+      <div class="n1" />
       <button type="button">beta:true</button>
       <button type="button">Drop beta</button>
       <button type="button">alpha:true</button>
-      <p class="n5 n9 n10 n2">footer:ready</p>
+      <p class="n5 n9 n10 n4">footer:ready</p>
     </div>
   </main>
 assert ssr_parity alice -> ok
 dom alice:
   <main>
-    <div class="n3">
-      <h1 class="n5 n9 n10 n2">Clients</h1>
+    <div class="n0">
+      <h1 class="n5 n9 n10 n4">Clients</h1>
       <p>n=1 active=1 math=2/2/3/3 pend=pending conf=1700000000000 first=alpha|default-field:7|250:1700000000000:true</p>
-      <a class="n0 n1 n8 n6 n11 n7" href="/">Home</a>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Add</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Ping</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Clear</button>
-      <div class="n4" />
+      <a class="n2 n3 n8 n6 n11 n7" href="/">Home</a>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Add</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Ping</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Clear</button>
+      <div class="n1" />
       <button type="button">alpha:true</button>
-      <p class="n5 n9 n10 n2">footer:ready</p>
+      <p class="n5 n9 n10 n4">footer:ready</p>
     </div>
   </main>
 tags alice Confirmed: [c1]
 tags alice Confirmed: []
 dom alice:
   <main>
-    <div class="n3">
-      <h1 class="n5 n9 n10 n2">Clients</h1>
+    <div class="n0">
+      <h1 class="n5 n9 n10 n4">Clients</h1>
       <p>n=1 active=1 math=2/2/3/3 pend=pending conf=1700000000000 first=alpha|default-field:7|250:1700000000000:true</p>
-      <a class="n0 n1 n8 n6 n11 n7" href="/">Home</a>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Add</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Ping</button>
-      <button class="n0 n1 n8 n6 n11 n7" type="button">Clear</button>
-      <div class="n4" />
+      <a class="n2 n3 n8 n6 n11 n7" href="/">Home</a>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Add</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Ping</button>
+      <button class="n2 n3 n8 n6 n11 n7" type="button">Clear</button>
+      <div class="n1" />
       <button type="button">alpha:true</button>
-      <p class="n5 n9 n10 n2">footer:cleared</p>
+      <p class="n5 n9 n10 n4">footer:cleared</p>
     </div>
   </main>

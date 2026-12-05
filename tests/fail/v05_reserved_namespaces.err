@@ -1,53 +1,53 @@
 error: table name `NoonMeta` is reserved for system tables
  --> tests/fail/v05_reserved_namespaces.noon:1:7
   |
-1 | scope NoonMeta
+1 | scope NoonMeta {
   |       ^^^^^^^^ names mapping to `noon*` or `sqlite*` are reserved
 
 error: table name `NoonClients` is reserved for system tables
  --> tests/fail/v05_reserved_namespaces.noon:5:15
   |
-5 | synced entity NoonClients
+5 | synced entity NoonClients {
   |               ^^^^^^^^^^^ names mapping to `noon*` or `sqlite*` are reserved
 
 error: table name `SqliteTemp` is reserved for system tables
  --> tests/fail/v05_reserved_namespaces.noon:9:15
   |
-9 | synced entity SqliteTemp
+9 | synced entity SqliteTemp {
   |               ^^^^^^^^^^ names mapping to `noon*` or `sqlite*` are reserved
 
 error: table name `NoonData` is reserved for system tables
   --> tests/fail/v05_reserved_namespaces.noon:13:18
    |
-13 | synced component NoonData, on: SqliteTemp
+13 | synced component NoonData on SqliteTemp {
    |                  ^^^^^^^^ names mapping to `noon*` or `sqlite*` are reserved
 
 error: table name `SqliteFlag` is reserved for system tables
   --> tests/fail/v05_reserved_namespaces.noon:17:12
    |
-17 | synced tag SqliteFlag, on: SqliteTemp
+17 | synced tag SqliteFlag on SqliteTemp
    |            ^^^^^^^^^^ names mapping to `noon*` or `sqlite*` are reserved
 
 error: `scope NoonMeta` requires a `policy` declaration
  --> tests/fail/v05_reserved_namespaces.noon:1:1
   |
-1 | scope NoonMeta
-  | ^^^^^^^^^^^^^^ add top-level `policy NoonMeta ... end` (all scopes are default-deny)
+1 | scope NoonMeta {
+  | ^^^^^^^^^^^^^^^^ add top-level `policy NoonMeta { ... }` (all scopes are default-deny)
 
 error: global `synced entity NoonClients` requires a `policy` declaration
  --> tests/fail/v05_reserved_namespaces.noon:5:1
   |
-5 | synced entity NoonClients
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^ add top-level `policy NoonClients ... end` or scope the entity with `, in: Scope`
+5 | synced entity NoonClients {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^ add top-level `policy NoonClients { ... }` or scope the entity with `in Scope`
 
 error: global `synced entity SqliteTemp` requires a `policy` declaration
  --> tests/fail/v05_reserved_namespaces.noon:9:1
   |
-9 | synced entity SqliteTemp
-  | ^^^^^^^^^^^^^^^^^^^^^^^^ add top-level `policy SqliteTemp ... end` or scope the entity with `, in: Scope`
+9 | synced entity SqliteTemp {
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^ add top-level `policy SqliteTemp { ... }` or scope the entity with `in Scope`
 
-error: cannot use compound assignment on discard `_`
+error: cannot use `<-` with discard target `_`
   --> tests/fail/v05_reserved_namespaces.noon:20:3
    |
-20 |   _ += 1
-   |   ^ use `_ = <expr>` to discard a value
+20 |   _ <- 1
+   |   ^^^^^^ use `_ = ...` to discard a value

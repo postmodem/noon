@@ -1,191 +1,192 @@
-enum LookupError
+enum LookupError {
   Missing
-end
+}
 
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
   server verified: Bool = false
   server score: Int = 0
   server note: String = ""
   server password_hash: String = ""
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-server entity Report
+server entity Report {
   reason: String
-end
+}
 
-synced entity Post
+synced entity Post {
   title: String
   server hidden: Bool = false
-end
+}
 
-server entity Flag
-  post: Post
-end
+server entity Flag {
+  post: Id<Post>
+}
 
-predicate flagged(p: Post) -> Bool
-  Flag.all.any? do |f| f.post == p.id end
-end
+predicate flagged?(p: Post) {
+  Flag.all().where { f => f.post == p.id }.any?()
+}
 
-policy Post
-  allow Action::Read, for: Public do |p|
-    !p.hidden && !flagged(p)
-  end
-end
+policy Post {
+  allow [Action::Read] for Public { p =>
+    !p.hidden && !flagged?(p)
+  }
+}
 
-synced entity Tip
+synced entity Tip {
   text: String
   server featured: Bool = false
-end
+}
 
-predicate any_featured -> Bool
-  Tip.all.where do |t| t.featured end.any?
-end
+predicate any_featured?() {
+  Tip.all().where { t => t.featured }.any?()
+}
 
-policy Tip
-  allow Action::Read, for: Public do |t|
-    any_featured && t.text != ""
-  end
-end
+policy Tip {
+  allow [Action::Read] for Public { t =>
+    any_featured?() && t.text != ""
+  }
+}
 
-derive Tips
-  Tip.all.order do |t| t.text end
-end
+query Tips() {
+  Tip.all().order { t => t.text }
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view Home
-  tips = Tips
-  Main(Layout::Column) do
-    tips.each do |t|
+view Home {
+  tips = Tips()
+  Main(layout: Layout::Column) {
+    tips.each { t =>
       P(t.text)
-    end
-  end
-end
+    }
+  }
+}
 
-def bucket(score: Int) -> String
-  if score > 100
+function bucket(score: Int) -> String {
+  if score > 100 {
     return "high"
-  end
+  }
   "low"
-end
+}
 
-server action Peek(handle: String) -> Result<String, LookupError>, reveals: [User.password_hash]
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then Ok(u.password_hash)
-  when None then Err(LookupError::Missing)
-  end
-end
+server action Peek(handle: String) -> Result<String, LookupError> reveals [User.password_hash] {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { Ok(u.password_hash) }
+    None { Error(LookupError::Missing) }
+  }
+}
 
-policy Peek
-  allow Action::Call, for: Public
-end
+policy Peek {
+  allow [Action::Call] for Public
+}
 
-server action MyNote -> Option<String>, reveals: [User.note]
-  case Viewer.current
-  when Some(me) then Some(me.note)
-  when None then None
-  end
-end
+server action MyNote() -> Option<String> reveals [User.note] {
+  match Viewer.current() {
+    Some(me) { Some(me.note) }
+    None { None }
+  }
+}
 
-policy MyNote
-  allow Action::Call, for: Viewer
-end
+policy MyNote {
+  allow [Action::Call] for Viewer
+}
 
-server action Explain(handle: String) -> Result<Unit, String>, reveals: [User.note]
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then Err("note: #{u.note}")
-  when None then Ok(Unit)
-  end
-end
+server action Explain(handle: String) -> Result<Unit, String> reveals [User.note] {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { Error("note: #{u.note}") }
+    None { Ok(Unit) }
+  }
+}
 
-policy Explain
-  allow Action::Call, for: Public
-end
+policy Explain {
+  allow [Action::Call] for Public
+}
 
-server action CheckPhrase -> Bool, reveals: [User.note]
-  case Viewer.current
-  when Some(me) then Password.verify(me.note, Some(me.password_hash))
-  when None then false
-  end
-end
+server action CheckPhrase() -> Bool reveals [User.note] {
+  match Viewer.current() {
+    Some(me) { Password.verify?(me.note, Some(me.password_hash)) }
+    None { false }
+  }
+}
 
-policy CheckPhrase
-  allow Action::Call, for: Viewer
-end
+policy CheckPhrase {
+  allow [Action::Call] for Viewer
+}
 
-server action CheckHandle(handle: String) -> Bool, reveals: [User.banned]
-  found = User.where do |u| u.handle == handle end.first
-  case found
-  when Some(u)
-    if u.banned then false else true end
-  when None then false
-  end
-end
+server action CheckHandle(handle: String) -> Bool reveals [User.banned] {
+  found = User.all().where { u => u.handle == handle }.first()
+  match found {
+    Some(u) {
+      if u.banned { false } else { true }
+    }
+    None { false }
+  }
+}
 
-policy CheckHandle
-  allow Action::Call, for: Public
-end
+policy CheckHandle {
+  allow [Action::Call] for Public
+}
 
-server action VerifiedHandles -> [String], reveals: [User.verified]
-  User.where do |u| u.verified end.map do |u| u.handle end
-end
+server action VerifiedHandles() -> [String] reveals [User.verified] {
+  User.all().where { u => u.verified }.map { u => u.handle }
+}
 
-policy VerifiedHandles
-  allow Action::Call, for: Public
-end
+policy VerifiedHandles {
+  allow [Action::Call] for Public
+}
 
-server action ReportCount -> Int, reveals: [Report]
-  Report.all.count
-end
+server action ReportCount() -> Int reveals [Report] {
+  Report.all().count()
+}
 
-policy ReportCount
-  allow Action::Call, for: Public
-end
+policy ReportCount {
+  allow [Action::Call] for Public
+}
 
-server action MyBucket -> String, reveals: [User.score]
-  case Viewer.current
-  when Some(me) then bucket(me.score)
-  when None then ""
-  end
-end
+server action MyBucket() -> String reveals [User.score] {
+  match Viewer.current() {
+    Some(me) { bucket(me.score) }
+    None { "" }
+  }
+}
 
-policy MyBucket
-  allow Action::Call, for: Viewer
-end
+policy MyBucket {
+  allow [Action::Call] for Viewer
+}
 
-server action CheckPassword(password: String) -> Bool
-  case Viewer.current
-  when Some(me) then Password.verify(password, Some(me.password_hash))
-  when None then false
-  end
-end
+server action CheckPassword(password: String) -> Bool {
+  match Viewer.current() {
+    Some(me) { Password.verify?(password, Some(me.password_hash)) }
+    None { false }
+  }
+}
 
-policy CheckPassword
-  allow Action::Call, for: Viewer
-end
+policy CheckPassword {
+  allow [Action::Call] for Viewer
+}
 
-server action Greeting(handle: String) -> String
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then "hello #{u.handle}"
-  when None then "nobody"
-  end
-end
+server action Greeting(handle: String) -> String {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { "hello #{u.handle}" }
+    None { "nobody" }
+  }
+}
 
-policy Greeting
-  allow Action::Call, for: Public
-end
+policy Greeting {
+  allow [Action::Call] for Public
+}

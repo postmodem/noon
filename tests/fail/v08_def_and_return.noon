@@ -1,67 +1,67 @@
-synced entity User
+synced entity User {
   handle: String
   server score: Int = 0
   server hidden: Bool = false
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-synced entity Visit
-  user: User
-end
+synced entity Visit {
+  user: Id<User>
+}
 
-policy Visit
-  allow Action::Read, for: Public
-end
+policy Visit {
+  allow [Action::Read] for Public
+}
 
-def bucket(score: Int) -> String
-  if score > 100
+function bucket(score: Int) -> String {
+  if score > 100 {
     return "high"
-  end
+  }
   "low"
-end
+}
 
-def double(n: Int) -> Int
+function double(n: Int) -> Int {
   n * 2
-end
+}
 
-server action MyBucket -> String
-  case Viewer.current
-  when Some(me) then bucket(me.score)
-  when None then ""
-  end
-end
+server action MyBucket() -> String {
+  match Viewer.current() {
+    Some(me) { bucket(me.score) }
+    None { "" }
+  }
+}
 
-policy MyBucket
-  allow Action::Call, for: Viewer
-end
+policy MyBucket {
+  allow [Action::Call] for Viewer
+}
 
-server action MyDouble -> Int
-  case Viewer.current
-  when Some(me) then double(me.score)
-  when None then 0
-  end
-end
+server action MyDouble() -> Int {
+  match Viewer.current() {
+    Some(me) { double(me.score) }
+    None { 0 }
+  }
+}
 
-policy MyDouble
-  allow Action::Call, for: Viewer
-end
+policy MyDouble {
+  allow [Action::Call] for Viewer
+}
 
-server action RecordVisit
-  me = case Viewer.current
-  when Some(u) then u
-  when None then return Unit
-  end
-  return Unit if me.hidden
-  spawn Visit(id: Id.new, user: me)
-end
+server action RecordVisit() {
+  me = match Viewer.current() {
+    Some(u) { u }
+    None { return Unit }
+  }
+  if me.hidden { return Unit }
+  spawn Visit(id: Id.new(), user: me)
+}
 
-policy RecordVisit
-  allow Action::Call, for: Viewer
-end
+policy RecordVisit {
+  allow [Action::Call] for Viewer
+}

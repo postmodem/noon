@@ -37,7 +37,7 @@ error: unknown declaration `mod`; Noon loads other files with `require "path"`
 error: migrations are loaded automatically from `migrations/`; do not `require` them
  --> tests/fail/v06_require_parse_errors.noon:8:1
   |
-8 | migration 0001, name: "bad"
+8 | migration 0001 "bad" {}
   | ^^^^^^^^^ place migration files in `migrations/NNNN_name.noon`
 
 error: `require` declarations must appear at the top of the file

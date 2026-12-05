@@ -85,6 +85,8 @@ pub fn emit_ssr_views(js: &mut JsEmitter<'_>) -> String {
             s.nodes(&t.nodes);
             s.flush();
             out.push_str(&s.out);
+        } else {
+            out.push_str("      __out += \"<p>Not Found</p>\";\n");
         }
         out.push_str("      return __out;\n    }\n");
 

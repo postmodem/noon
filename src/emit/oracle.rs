@@ -329,7 +329,7 @@ impl<'a> JsEmitter<'a> {
             .items
             .iter()
             .filter_map(|it| match &it.kind {
-                ast::ItemKind::Def(d) if !d.client => Some(d),
+                ast::ItemKind::Def(d) if d.tier == ast::DefTier::Shared => Some(d),
                 _ => None,
             })
             .collect();

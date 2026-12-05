@@ -326,13 +326,21 @@ pub struct QueryInfo {
 #[derive(Clone, Debug)]
 pub struct DefInfo {
     pub name: String,
-    pub client: bool,
+    pub tier: ast::DefTier,
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub read_tables: HashSet<TableRef>,
     pub read_columns: BTreeMap<TableRef, BTreeSet<String>>,
+    pub writes_tables: BTreeSet<TableRef>,
     pub called_defs: BTreeSet<usize>,
     pub called_queries: BTreeSet<usize>,
+    pub uses_password_hash: bool,
+    pub uses_password_verify: bool,
+    pub uses_session: bool,
+    pub uses_viewer: bool,
+    pub uses_despawn: bool,
+    pub mutates_non_local: bool,
+    pub reads_db_or_crypto_or_session: bool,
     pub span: Span,
 }
 
@@ -350,11 +358,13 @@ pub struct ServerActionInfo {
     pub params: Vec<(String, Ty)>,
     pub ret: Ty,
     pub has_policy: bool,
+    pub allows_viewer_required: bool,
     pub uses_password: bool,
     pub uses_session: bool,
-    /// The resolved `reveals:` entries in the order written.
+    pub called_defs: BTreeSet<usize>,
+    /// The resolved `reveals` entries in the order written.
     pub reveals: Vec<SecretSource>,
-    /// The secret sources of each `Password.verify` hash argument that holds
+    /// The secret sources of each `Password.verify?` hash argument that holds
     /// secret data, by call site in source order.
     pub verify_reveals: Vec<Vec<SecretSource>>,
     pub span: Span,
@@ -406,6 +416,8 @@ pub struct RouteInfo {
     pub view_idx: usize,
     pub params: Vec<(String, Ty)>,
     pub auth_gate: Option<RouteAuthGateInfo>,
+    pub has_loading: bool,
+    pub has_not_found: bool,
     pub span: Span,
 }
 
@@ -570,6 +582,8 @@ pub struct CheckedStyle {
     pub params: Vec<(String, Ty)>,
     pub base_entries: Vec<ast::StyleEntry>,
     pub overlays: Vec<CheckedStyleOverlay>,
+    /// CSS property names set unconditionally in the base style body (used to detect inline-vs-style collisions).
+    pub unconditional_css_props: BTreeSet<String>,
     pub span: Span,
 }
 
@@ -773,12 +787,14 @@ impl TirProgram {
     }
 }
 
-/// Returns true for the 17 compile-time-only built-in names (`Color`, `Public`, and 15 enums).
+/// Returns true for the 19 compile-time-only built-in names (`Color`, `Public`, `Any`, `Route`, and 15 enums).
 pub fn is_compile_time_builtin(name: &str) -> bool {
     matches!(
         name,
         "Color"
             | "Public"
+            | "Any"
+            | "Route"
             | "Action"
             | "State"
             | "Media"
@@ -798,6 +814,7 @@ pub fn is_compile_time_builtin(name: &str) -> bool {
 }
 
 /// Returns true for every reserved `PascalCase` built-in name across all declaration kinds.
+/// Built-in HTML view elements live in a separate view-element namespace and collide only with `view` names.
 pub fn is_reserved_pascal_name(name: &str) -> bool {
     matches!(
         name,
@@ -817,12 +834,12 @@ pub fn is_reserved_pascal_name(name: &str) -> bool {
             | "Result"
             | "Stamped"
             | "Routes"
+            | "Theme"
             | "Password"
             | "Session"
             | "Some"
             | "None"
             | "Ok"
-            | "Err"
+            | "Error"
     ) || is_compile_time_builtin(name)
-        || crate::parser::is_view_element_name(name)
 }

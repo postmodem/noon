@@ -1,4 +1,4 @@
-schema_version: b05775bfb4c2b9b0
+schema_version: 0b37556d695f3cf6
 tables: 1 scopes, 3 entities, 2 components, 2 tags
 auth: User (noon_sessions)
 viewer wire: [id]
@@ -9,7 +9,7 @@ reveal points: none
 route /scripts/:script -> ScriptWorkspace
   statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
   hoisted guards (1):
-    - Screenplay.read (script) via is_member
+    - Screenplay.read (script) via is_member?
       sql: SELECT EXISTS (SELECT 1 FROM "screenplay" AS t WHERE t."id" = ? AND EXISTS (SELECT 1 FROM "membership" AS p1 WHERE p1."screenplay" = t."id" AND p1."user" = ? LIMIT 1)) AS ok
   read-revocation deps: Membership, Screenplay
   write-policy deps: Archived, Membership, Screenplay
@@ -23,7 +23,7 @@ route /scripts/:script -> ScriptWorkspace
     2. Block
        sql: SELECT t."id", t."order_key", t."kind", t."text" FROM "block" AS t WHERE t."_scope" = ? ORDER BY t."order_key" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
        wire: [id, order_key, kind, text]
-       index: INDEX idx_block_by_script_order (seek + ordered)
+       index: INDEX idx_block_order_key__id (seek + ordered)
        maintenance: keyed (_scope)
   index warnings: 0
 
@@ -32,4 +32,4 @@ derives (3):
   - Scenes: incremental (relational filter/sort) [deps: OrderedBlocks]
   - ScriptMetrics: incremental (compute over derives) [deps: OrderedBlocks, Scenes]
 
-css: 26 atomic rules, 1287 bytes
+css: 26 atomic rules, 1328 bytes

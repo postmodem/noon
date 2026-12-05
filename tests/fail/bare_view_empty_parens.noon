@@ -1,46 +1,40 @@
-synced entity Note
+synced entity Note {
   body: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+}
 
-derive AllNotes
-  Note.all
-end
+query AllNotes() {
+  Note.all()
+}
 
-style Ghost
+style Ghost {
   bg: Color::Transparent
-end
+}
 
-view SiteFooter
+view SiteFooter {
   Spacer()
-end
+}
 
-route "/" -> SiteFooter
-  loading
-    P("...")
-  end
-  not_found
-    P("404")
-  end
-end
+route "/" to SiteFooter {
+}
 
-view Page
-  Column(Layout::Column()) do
+view Page {
+  Main(layout: Layout::Column()) {
     SiteFooter()
     P("hi", style: Ghost())
-    Link("home", to: Routes.SiteFooter())
-    Label do
+    Link("home", to: Routes::SiteFooter())
+    Label {
       Input()
-    end
-    AllNotes().each() do |n|
+    }
+    AllNotes.each() { n =>
       P(n.body)
-    end
-    Button("go", on_click: do
-      _id: Id<Note> = Id.new()
-      _ts = Instant.now()
-    end)
-  end
-end
+    }
+    Button("go", on_click: {
+      _id: Id<Note> = Id.new
+      _ts = Instant.now
+    })
+  }
+}

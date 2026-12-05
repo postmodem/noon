@@ -1,124 +1,119 @@
-enum Role
+enum Role {
   Owner
   Editor
   Reader
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   display_name: String
   server password_hash: String
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
 auth User
 
-scope Workspace
+scope Workspace {
   title: String
   by: String
   stamped updated_at: Instant
-end
+}
 
-policy Workspace
-  allow Action::Read, Action::Update, for: Public
-end
+policy Workspace {
+  allow [Action::Read, Action::Update] for Public
+}
 
-synced entity Member, in: Workspace
-  user: User
+synced entity Member in Workspace {
+  user: Id<User>
   role: Role
-  unique index by_user(user)
-end
+  unique index [user]
+}
 
-policy Member
-  allow Action::Read, for: Public
-end
+policy Member {
+  allow [Action::Read] for Public
+}
 
-server action Login(email: String, password: String) -> Bool
-  u = User.all.where do |x| x.email == email end.first
-  h = case u
-  when Some(row) then Some(row.password_hash)
-  when None then None
-  end
-  ok = Password.verify(password, h)
-  case u
-  when Some(row)
-    if ok
-      Session.create(row)
-      true
-    else
-      false
-    end
-  when None then false
-  end
-end
+server action Login(email: String, password: String) -> Bool {
+  u = User.all().where { x => x.email == email }.first()
+  h = u.map { row => row.password_hash }
+  ok = Password.verify?(password, h)
+  match u {
+    Some(row) {
+      if ok {
+        Session.create!(row)
+        true
+      } else {
+        false
+      }
+    }
+    None { false }
+  }
+}
 
-policy Login
-  allow Action::Call, for: Public
-end
+policy Login {
+  allow [Action::Call] for Public
+}
 
-mutation RenameWorkspace(ws: Workspace, title: String)
-  ws.update(title: title)
-end
+mutation RenameWorkspace(ws: Workspace, title: String) {
+  ws.update!(title: title)
+}
 
-bootstrap seed BaseWorkspace(label: String = "main") -> Workspace
-  ensure Workspace(
-    by: id,
+bootstrap seed BaseWorkspace(label: String) -> Workspace {
+  ensure Workspace by [id] (
     id: Id.named(label),
     title: "HQ",
     by: "System",
   )
-end
+}
 
-seed DemoUsers -> (alice: User, bob: User)
+seed DemoUsers() -> (alice: User, bob: User) {
   ah = Password.hash("alice-secret")
   bh = Password.hash("bob-secret")
-  alice = ensure User(
-    by: by_email,
+  alice = ensure User by [email] (
     email: "alice@example.com",
     display_name: "Alice",
     password_hash: ah,
   )
-  bob = ensure User(
-    by: by_email,
+  bob = ensure User by [email] (
     email: "bob@example.com",
     display_name: "Bob",
     password_hash: bh,
   )
   (alice: alice, bob: bob)
-end
+}
 
-seed DemoApp -> (alice: User, bob: User, ws: Workspace, label: String)
-  users = apply DemoUsers
-  ws = apply BaseWorkspace
-  ensure Member(by: by_user, scope: ws, user: users.alice, role: Role::Owner)
-  ensure Member(by: by_user, scope: ws, user: users.bob, role: Role::Reader)
+seed DemoApp() -> (alice: User, bob: User, ws: Workspace, label: String) {
+  users = run DemoUsers()
+  ws = run BaseWorkspace(label: "main")
+  ensure Member by [user] (scope: ws.id, user: users.alice.id, role: Role::Owner)
+  ensure Member by [user] (scope: ws.id, user: users.bob.id, role: Role::Reader)
   (alice: users.alice, bob: users.bob, ws: ws, label: "cost: $10 \"quoted\"")
-end
+}
 
-derive WorkspaceMembers(ws: Workspace)
-  Member.in(ws).order do |m| m.role end
-end
+query WorkspaceMembers(ws: Workspace) {
+  Member.in(ws).order { m => m.role }
+}
 
-route "/ws/:ws" -> WsView(ws: Workspace)
-  loading
+route "/ws/:ws" to WsView(ws: Workspace) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found")
-  end
-end
+  }
+}
 
-view WsView(ws: Workspace)
-  members = WorkspaceMembers(ws)
-  Main do
+view WsView(ws: Workspace) {
+  members = WorkspaceMembers(ws: ws)
+  Main {
     H1(ws.title)
     P(ws.by)
-    members.each(key: |m| m.id) do |m|
-      P(m.role.to_s)
-    end
-  end
-end
+    members.each(key: { m => m.id }) { m =>
+      P(m.role.to_s())
+    }
+  }
+}

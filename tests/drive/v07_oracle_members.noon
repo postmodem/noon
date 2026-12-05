@@ -1,94 +1,92 @@
-synced entity User
+synced entity User {
   email: String
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-synced entity Note
-  owner: User
+synced entity Note {
+  owner: Id<User>
   text: String
 
-  index by_owner(owner)
-end
+  index [owner]
+}
 
-policy Note
-  allow Action::Read, for: Public
-  allow Action::Update, for: Viewer do |user, n|
+policy Note {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Viewer { user, n =>
     n.owner == user.id
-  end
-end
+  }
+}
 
-synced tag Pinned, on: Note
+synced tag Pinned on Note
 
-policy Pinned
-  allow Action::Read, for: Viewer do |user, n|
+policy Pinned {
+  allow [Action::Read] for Viewer { user, n =>
     n.owner == user.id
-  end
-  allow Action::Insert, Action::Delete, for: Viewer do |user, n|
+  }
+  allow [Action::Insert, Action::Delete] for Viewer { user, n =>
     n.owner == user.id
-  end
-end
+  }
+}
 
-synced component Secret, on: Note
+synced component Secret on Note {
   word: String
-end
+}
 
-policy Secret
-  allow Action::Read, for: Viewer do |_, s|
+policy Secret {
+  allow [Action::Read] for Viewer { _, s =>
     s.word != "hidden"
-  end
-end
+  }
+}
 
-derive AllNotes
-  Note.all
-end
+query AllNotes() {
+  Note.all()
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  notes = AllNotes
-  Main do
-    notes.each do |n|
+view Home {
+  notes = AllNotes()
+  Main {
+    notes.each { n =>
       P(n.text)
-      if n.has?(Pinned)
+      if n.has?(Pinned) {
         P("pinned")
-      end
-      case n.get(Secret)
-      when Some(s)
+      }
+      if Some(s) = n.get(Secret) {
         P(s.word)
-      when None
-      end
-    end
-  end
-end
+      }
+    }
+  }
+}
 
-mutation Pin(note: Note)
-  note.add(Pinned)
-end
+mutation Pin(note: Note) {
+  note.add!(Pinned)
+}
 
-mutation Unpin(note: Note)
-  note.remove(Pinned)
-end
+mutation Unpin(note: Note) {
+  note.remove!(Pinned)
+}
 
-seed Demo -> (alice: User, bob: User, a: Note, b: Note)
-  alice = ensure User(by: by_email, email: "alice@example.com")
-  bob = ensure User(by: by_email, email: "bob@example.com")
-  a = ensure Note(by: id, id: Id.named("a"), owner: alice, text: "Alice's note")
-  b = ensure Note(by: id, id: Id.named("b"), owner: bob, text: "Bob's note")
+seed Demo() -> (alice: User, bob: User, a: Note, b: Note) {
+  alice = ensure User by [email] (email: "alice@example.com")
+  bob = ensure User by [email] (email: "bob@example.com")
+  a = ensure Note by [id] (id: Id.named("a"), owner: alice.id, text: "Alice's note")
+  b = ensure Note by [id] (id: Id.named("b"), owner: bob.id, text: "Bob's note")
   (alice: alice, bob: bob, a: a, b: b)
-end
+}

@@ -1,0 +1,11 @@
+error: unexpected `|`
+ --> tests/fail/v09_legacy_pipe_hint.noon:2:13
+  |
+2 |   xs.each { |x|
+  |             ^ use `{ x => ... }` instead of `|x|`, or `||` for logical or
+
+error: unexpected `|`
+ --> tests/fail/v09_legacy_pipe_hint.noon:2:15
+  |
+2 |   xs.each { |x|
+  |               ^ use `{ x => ... }` instead of `|x|`, or `||` for logical or

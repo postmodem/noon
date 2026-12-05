@@ -1,13 +1,13 @@
-synced entity Note
+synced entity Note {
   body: String
   stamped updated_at: Instant
-end
+}
 
-policy Note
-  allow Action::Read, Action::Update, for: Public
-end
+policy Note {
+  allow [Action::Read, Action::Update] for Public
+}
 
-mutation TouchNote(note: Note, ts: Instant)
+mutation TouchNote(note: Note, ts: Instant) {
   _prev = note.updated_at
-  note.update(updated_at: ts)
-end
+  note.update!(updated_at: ts)
+}

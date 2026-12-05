@@ -1,5 +1,5 @@
 //! Static schema-folding prover ($S_0 \to S_k \equiv S_{\text{program}}$),
-//! SQL-lowerable `fill:`/`using:` checker & SQL emitter, and intermediate-schema
+//! SQL-lowerable `fill`/`using` checker & SQL emitter, and intermediate-schema
 //! `backfill` verification & JS emission.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -16,8 +16,8 @@ use crate::rir::{
 use crate::source::Span;
 use crate::sqlterm::q_ident;
 use crate::tir::{
-    ColumnInfo, ComponentInfo, ConstInfo, DefInfo, EntityInfo, EnumInfo, EnumVariantInfo,
-    IndexInfo, ScopeInfo, TableRef, TagInfo, TirProgram, Ty,
+    ColumnInfo, ComponentInfo, ConstInfo, EntityInfo, EnumInfo, EnumVariantInfo, IndexInfo,
+    ScopeInfo, TableRef, TagInfo, TirProgram, Ty,
 };
 
 use super::{
@@ -62,7 +62,10 @@ impl ColTy {
     }
 
     pub fn is_fk(&self) -> bool {
-        matches!(self.unwrap_option().0, ColTy::Scope(_) | ColTy::Entity(_))
+        matches!(
+            self.unwrap_option().0,
+            ColTy::Id(_) | ColTy::Scope(_) | ColTy::Entity(_)
+        )
     }
 
     pub fn has_sqlite_check(&self) -> bool {
@@ -402,10 +405,10 @@ impl SchemaState {
             ),
             ColTy::Float => format!("{qc} REAL{null_clause}"),
             ColTy::Bool => format!("{qc} INTEGER{null_clause} CHECK({qc} IN (0, 1))"),
-            ColTy::String | ColTy::OrderKey | ColTy::Id(_) => {
+            ColTy::String | ColTy::OrderKey => {
                 format!("{qc} TEXT{null_clause}")
             }
-            ColTy::Scope(t) | ColTy::Entity(t) => {
+            ColTy::Id(t) | ColTy::Scope(t) | ColTy::Entity(t) => {
                 let target = sql_table_name(t);
                 format!(
                     "{qc} TEXT{null_clause} REFERENCES {}(\"id\") ON DELETE CASCADE",
@@ -596,7 +599,7 @@ impl SchemaState {
                         check_kind,
                     },
                 );
-                if let ColTy::Scope(t) | ColTy::Entity(t) = inner {
+                if let ColTy::Id(t) | ColTy::Scope(t) | ColTy::Entity(t) = inner {
                     fks.push(FkCatalogSnapshot {
                         from_col: col.name.clone(),
                         target_table: sql_table_name(t),
@@ -1016,7 +1019,7 @@ pub fn fold_migrations(
                     let mapping = if let Some((target_enum, target_var)) = map_to {
                         if target_enum.name != enum_name.name {
                             errors.push(Diagnostic::new(
-                                format!("`map_to:` must reference enum `{}`", enum_name.name),
+                                format!("`map_to` must reference enum `{}`", enum_name.name),
                                 target_enum.span,
                             ));
                             continue;
@@ -1026,7 +1029,7 @@ pub fn fold_migrations(
                         {
                             errors.push(Diagnostic::new(
                                 format!(
-                                    "`map_to: {}::{}` must name a distinct remaining variant",
+                                    "`map_to {}::{}` must name a distinct remaining variant",
                                     enum_name.name, target_var.name
                                 ),
                                 target_var.span,
@@ -1038,7 +1041,7 @@ pub fn fold_migrations(
                         errors.push(
                             Diagnostic::new(
                                 format!(
-                                    "`drop_enum_variant {}::{}` requires `map_to: {}::<New>` because columns reference `{}`",
+                                    "`drop_enum_variant {}::{}` requires `map_to {}::<New>` because columns reference `{}`",
                                     enum_name.name, old_variant.name, enum_name.name, enum_name.name
                                 ),
                                 step.span,
@@ -1107,7 +1110,7 @@ pub fn fold_migrations(
                         if ed.tier == StorageTier::Server {
                             errors.push(Diagnostic::new(
                                 format!(
-                                    "`server entity {}` cannot be scoped `in: {}`",
+                                    "`server entity {}` cannot be scoped `in {}`",
                                     ed.name.name, sc.name
                                 ),
                                 sc.span,
@@ -1118,7 +1121,10 @@ pub fn fold_migrations(
                             Some(t) if t.kind == TableKind::Scope => Some(sc.name.clone()),
                             _ => {
                                 errors.push(Diagnostic::new(
-                                    format!("unknown scope `{}` in `create_entity`", sc.name),
+                                    format!(
+                                        "unknown scope `{}` in `create synced entity`",
+                                        sc.name
+                                    ),
                                     sc.span,
                                 ));
                                 continue;
@@ -1164,8 +1170,15 @@ pub fn fold_migrations(
                         continue;
                     }
                     let Some(target_tbl) = state.tables.get(&cd.target.name) else {
+                        let tier_kw = match cd.tier {
+                            StorageTier::Synced => "synced",
+                            StorageTier::Server => "server",
+                        };
                         errors.push(Diagnostic::new(
-                            format!("unknown target `{}` in `create_component`", cd.target.name),
+                            format!(
+                                "unknown target `{}` in `create {tier_kw} component`",
+                                cd.target.name
+                            ),
                             cd.target.span,
                         ));
                         continue;
@@ -1228,7 +1241,7 @@ pub fn fold_migrations(
                     }
                     let Some(target_tbl) = state.tables.get(&td.target.name) else {
                         errors.push(Diagnostic::new(
-                            format!("unknown target `{}` in `create_tag`", td.target.name),
+                            format!("unknown target `{}` in `create synced tag`", td.target.name),
                             td.target.span,
                         ));
                         continue;
@@ -1578,12 +1591,12 @@ pub fn fold_migrations(
                                     errors.push(
                                         Diagnostic::new(
                                             format!(
-                                                "`add_column {}.{}` requires an explicit `fill:` value for non-`Option` column",
+                                                "`add_column {}.{}` requires an explicit `fill` value for non-`Option` column",
                                                 table.name, col.name.name
                                             ),
                                             step.span,
                                         )
-                                        .label("pass `, fill: <expr>` or `, fill: |r| <expr>`"),
+                                        .label("pass `fill <expr>` or `fill { r => <expr> }`"),
                                     );
                                     continue;
                                 }
@@ -1672,17 +1685,18 @@ pub fn fold_migrations(
                         .iter()
                         .find(|idx| idx.columns.iter().any(|c| c == &col.name))
                     {
+                        let cols_display = idx.columns.join(", ");
                         errors.push(
                             Diagnostic::new(
                                 format!(
-                                    "cannot `drop_column {}.{}`: still referenced by index `{}`",
-                                    table.name, col.name, idx.name
+                                    "cannot `drop_column {}.{}`: still referenced by index `[{cols_display}]`",
+                                    table.name, col.name
                                 ),
                                 col.span,
                             )
                             .label(format!(
-                                "run `drop_index {}.{}` first",
-                                table.name, idx.name
+                                "run `drop_index {} [{cols_display}]` first",
+                                table.name
                             )),
                         );
                         continue;
@@ -1747,20 +1761,44 @@ pub fn fold_migrations(
                         continue;
                     };
                     c.name = new.name.clone();
-                    for idx in &mut tbl.indexes {
-                        for ic in &mut idx.columns {
-                            if ic == &old.name {
-                                *ic = new.name.clone();
-                            }
-                        }
-                    }
+                    let is_scoped = tbl.is_scoped_entity();
                     let sql_tbl = tbl.sql_name();
-                    steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
+                    let mut stmts = vec![plain_sql(format!(
                         "ALTER TABLE {} RENAME COLUMN {} TO {};",
                         q_ident(&sql_tbl),
                         q_ident(&old.name),
                         q_ident(&new.name)
-                    ))]));
+                    ))];
+                    for idx in &mut tbl.indexes {
+                        let mut touched = false;
+                        for ic in &mut idx.columns {
+                            if ic == &old.name {
+                                *ic = new.name.clone();
+                                touched = true;
+                            }
+                        }
+                        if touched {
+                            let old_idx_name = idx.name.clone();
+                            idx.name = idx.columns.join("__");
+                            let u_kw = if idx.unique { "UNIQUE " } else { "" };
+                            let sql_cols: Vec<String> = idx
+                                .resolved_sql_columns(is_scoped)
+                                .into_iter()
+                                .map(|col_name| q_ident(&col_name))
+                                .collect();
+                            stmts.push(plain_sql(format!(
+                                "DROP INDEX IF EXISTS {};",
+                                q_ident(&format!("idx_{sql_tbl}_{old_idx_name}"))
+                            )));
+                            stmts.push(plain_sql(format!(
+                                "CREATE {u_kw}INDEX IF NOT EXISTS {} ON {}({});",
+                                q_ident(&format!("idx_{sql_tbl}_{}", idx.name)),
+                                q_ident(&sql_tbl),
+                                sql_cols.join(", ")
+                            )));
+                        }
+                    }
+                    steps_out.push(CompiledStep::Sql(stmts));
                 }
                 MigrationStepKind::AlterColumn {
                     table,
@@ -1877,7 +1915,7 @@ pub fn fold_migrations(
                                 errors.push(
                                     Diagnostic::new(
                                         format!(
-                                            "`alter_column {}.{}` from `{}` to `{}` requires `using: |r| ...`",
+                                            "`alter_column {}.{}` from `{}` to `{}` requires `using {{ r => ... }}`",
                                             table.name,
                                             col.name,
                                             old_col.ty.display(),
@@ -1973,9 +2011,24 @@ pub fn fold_migrations(
                         ));
                         continue;
                     }
-                    if tbl.indexes.iter().any(|i| i.name == name.name) {
+                    let derived_name = ast::derive_index_name(columns);
+                    let cols_display = columns
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if tbl.indexes.iter().any(|i| {
+                        i.name == derived_name
+                            || i.columns
+                                .iter()
+                                .map(String::as_str)
+                                .eq(columns.iter().map(|c| c.name.as_str()))
+                    }) {
                         errors.push(Diagnostic::new(
-                            format!("index `{}.{}` already exists", table.name, name.name),
+                            format!(
+                                "index `[{cols_display}]` already exists on `{}`",
+                                table.name
+                            ),
                             name.span,
                         ));
                         continue;
@@ -1985,10 +2038,7 @@ pub fn fold_migrations(
                     let mut col_names = Vec::new();
                     if columns.is_empty() {
                         errors.push(Diagnostic::new(
-                            format!(
-                                "index `{}.{}` must list at least one column",
-                                table.name, name.name
-                            ),
+                            format!("index on `{}` must list at least one column", table.name),
                             name.span,
                         ));
                         ok = false;
@@ -2000,8 +2050,8 @@ pub fn fold_migrations(
                         if !valid {
                             errors.push(Diagnostic::new(
                                 format!(
-                                    "unknown column `{}` in index `{}.{}`",
-                                    c.name, table.name, name.name
+                                    "unknown column `{}` in index `[{cols_display}]` on `{}`",
+                                    c.name, table.name
                                 ),
                                 c.span,
                             ));
@@ -2014,7 +2064,7 @@ pub fn fold_migrations(
                         continue;
                     }
                     let idx = IdxSchema {
-                        name: name.name.clone(),
+                        name: derived_name,
                         unique: *unique,
                         columns: col_names,
                     };
@@ -2034,7 +2084,11 @@ pub fn fold_migrations(
                     tbl.indexes.push(idx);
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(create_sql)]));
                 }
-                MigrationStepKind::DropIndex { table, name } => {
+                MigrationStepKind::DropIndex {
+                    table,
+                    name,
+                    columns,
+                } => {
                     let Some(tbl) = state.tables.get_mut(&table.name) else {
                         errors.push(Diagnostic::new(
                             format!("unknown table `{}` in `drop_index`", table.name),
@@ -2042,21 +2096,33 @@ pub fn fold_migrations(
                         ));
                         continue;
                     };
-                    let Some(pos) = tbl.indexes.iter().position(|i| i.name == name.name) else {
+                    let derived_name = ast::derive_index_name(columns);
+                    let cols_display = columns
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let Some(pos) = tbl.indexes.iter().position(|i| {
+                        i.columns
+                            .iter()
+                            .map(String::as_str)
+                            .eq(columns.iter().map(|c| c.name.as_str()))
+                            || i.name == derived_name
+                    }) else {
                         errors.push(Diagnostic::new(
                             format!(
-                                "unknown index `{}.{}` in `drop_index`",
-                                table.name, name.name
+                                "unknown index `[{cols_display}]` on `{}` in `drop_index`",
+                                table.name
                             ),
                             name.span,
                         ));
                         continue;
                     };
                     let sql_tbl = tbl.sql_name();
-                    tbl.indexes.remove(pos);
+                    let removed = tbl.indexes.remove(pos);
                     steps_out.push(CompiledStep::Sql(vec![plain_sql(format!(
                         "DROP INDEX IF EXISTS {};",
-                        q_ident(&format!("idx_{sql_tbl}_{}", name.name))
+                        q_ident(&format!("idx_{sql_tbl}_{}", removed.name))
                     ))]));
                 }
                 MigrationStepKind::SetAuth(ent) => {
@@ -2145,12 +2211,12 @@ pub fn fold_migrations(
             }
         }
 
-        // Enforce no `.despawn` inside `backfill` in a migration that rebuilds tables.
+        // Enforce no `.despawn!()` inside `backfill` in a migration that rebuilds tables.
         if has_rebuild {
             for sp in backfill_despawn_spans {
                 errors.push(
                     Diagnostic::new(
-                        "cannot call `.despawn` inside `backfill` in a migration that rebuilds tables",
+                        "cannot call `.despawn!()` inside `backfill` in a migration that rebuilds tables",
                         sp,
                     )
                     .label("move the `backfill` into a separate migration where `PRAGMA foreign_keys = ON`"),
@@ -2466,17 +2532,26 @@ fn resolve_migration_type(
                     return Some(ColTy::Enum(other.to_string()));
                 }
                 if let Some(tbl) = state.tables.get(other) {
-                    return match tbl.kind {
-                        TableKind::Scope => Some(ColTy::Scope(other.to_string())),
-                        TableKind::Entity => Some(ColTy::Entity(other.to_string())),
+                    match tbl.kind {
+                        TableKind::Scope | TableKind::Entity => {
+                            errors.push(
+                                Diagnostic::new(
+                                    format!(
+                                        "bare table type `{other}` cannot be used as a column type"
+                                    ),
+                                    ty.span,
+                                )
+                                .label(format!("use `Id<{other}>` for a foreign-key column")),
+                            );
+                        }
                         _ => {
                             errors.push(Diagnostic::new(
                                 format!("cannot use `{other}` as a column type"),
                                 ty.span,
                             ));
-                            None
                         }
-                    };
+                    }
+                    return None;
                 }
                 errors.push(Diagnostic::new(
                     format!("unknown column type `{other}` in migration"),
@@ -2499,9 +2574,16 @@ fn resolve_migration_type(
             }
             "Id" if args.len() == 1 => {
                 if let ast::TypeKind::Named(tn) = &args[0].kind
-                    && state.tables.contains_key(tn)
+                    && let Some(tbl) = state.tables.get(tn)
                 {
-                    return Some(ColTy::Id(tn.clone()));
+                    if matches!(tbl.kind, TableKind::Scope | TableKind::Entity) {
+                        return Some(ColTy::Id(tn.clone()));
+                    }
+                    errors.push(Diagnostic::new(
+                        format!("`Id<{tn}>` requires a `scope` or `entity` table"),
+                        args[0].span,
+                    ));
+                    return None;
                 }
                 errors.push(Diagnostic::new(
                     "unknown table in `Id<...>` column type",
@@ -2534,12 +2616,16 @@ fn resolve_migration_indexes(
     is_scoped: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Vec<IdxSchema> {
-    let mut seen = HashSet::new();
+    let mut seen_names = HashSet::new();
+    let mut seen_cols: HashSet<Vec<String>> = HashSet::new();
     let mut out = Vec::new();
     for idx in decls {
-        if !seen.insert(idx.name.name.clone()) {
+        let derived_name = ast::derive_index_name(&idx.columns);
+        let raw_cols: Vec<String> = idx.columns.iter().map(|c| c.name.clone()).collect();
+        let cols_display = raw_cols.join(", ");
+        if !seen_names.insert(derived_name.clone()) || !seen_cols.insert(raw_cols) {
             errors.push(Diagnostic::new(
-                format!("duplicate index `{}` on `{table_name}`", idx.name.name),
+                format!("duplicate index `[{cols_display}]` on `{table_name}`"),
                 idx.name.span,
             ));
             continue;
@@ -2553,8 +2639,8 @@ fn resolve_migration_indexes(
             if !valid {
                 errors.push(Diagnostic::new(
                     format!(
-                        "unknown column `{}` in index `{table_name}.{}`",
-                        c.name, idx.name.name
+                        "unknown column `{}` in index `[{cols_display}]` on `{table_name}`",
+                        c.name
                     ),
                     c.span,
                 ));
@@ -2565,7 +2651,7 @@ fn resolve_migration_indexes(
         }
         if ok {
             out.push(IdxSchema {
-                name: idx.name.name.clone(),
+                name: derived_name,
                 unique: idx.unique,
                 columns: cnames,
             });
@@ -2597,7 +2683,7 @@ fn validate_migration_const_default(
     }
 }
 
-/// Trap conditions collected while lowering a `fill:` or `using:` expression, in Noon
+/// Trap conditions collected while lowering a `fill` or `using` expression, in Noon
 /// evaluation order (operands left to right, inner before outer). Each condition is
 /// conjoined with the branch conditions under which its operation is evaluated.
 /// `uses_case_table` records whether the lowered SQL calls `noon_lower` or `noon_upper`.
@@ -2659,7 +2745,7 @@ impl TrapGuards {
     }
 }
 
-/// Lowers an inline `fill:` or `using:` expression to a dialect-free SQL expression (§2.3),
+/// Lowers an inline `fill` or `using` expression to a dialect-free SQL expression (§2.3),
 /// with the guard query that reproduces its traps over the existing rows of `pre_tbl`.
 /// Sets `uses_case_table` when the SQL calls `noon_lower` or `noon_upper`.
 #[allow(clippy::too_many_arguments)]
@@ -2695,7 +2781,7 @@ fn lower_sql_fill(
     if !sql_ty_compatible(&got_ty, expected_ty) {
         errors.push(Diagnostic::new(
             format!(
-                "`{clause}:` expression has type `{}`, expected `{}`",
+                "`{clause}` expression has type `{}`, expected `{}`",
                 got_ty.display(),
                 expected_ty.display()
             ),
@@ -2743,8 +2829,8 @@ fn lower_sql_expr(
 ) -> Option<(ColTy, String)> {
     let cannot_lower = |errors: &mut Vec<Diagnostic>, span: Span| -> Option<(ColTy, String)> {
         errors.push(
-            Diagnostic::new(format!("expression in `{clause}:` cannot lower to SQL"), span)
-                .label("add the column as `Option<T>`, populate it in a `backfill ... end` block, then narrow with `alter_column`"),
+            Diagnostic::new(format!("expression in `{clause}` cannot lower to SQL"), span)
+                .label("add the column as `Option<T>`, populate it in a `backfill { ... }` block, then narrow with `alter_column`"),
         );
         None
     };
@@ -2782,10 +2868,10 @@ fn lower_sql_expr(
                             ColTy::Float => {
                                 errors.push(
                                     Diagnostic::new(
-                                        format!("expression in `{clause}:` cannot lower to SQL"),
+                                        format!("expression in `{clause}` cannot lower to SQL"),
                                         *interp_span,
                                     )
-                                    .label("`Float` text differs in SQL; compute it in a `backfill ... end` block"),
+                                    .label("`Float` text differs in SQL; compute it in a `backfill { ... }` block"),
                                 );
                                 return None;
                             }
@@ -2814,29 +2900,39 @@ fn lower_sql_expr(
                 None
             }
         },
-        ExprKind::Call { callee, args, .. } => {
-            if let ExprKind::TypeRef(name) = &callee.kind
-                && name == "Some"
-                && args.len() == 1
-                && args[0].name.is_none()
-            {
-                let inner_exp = match expected {
-                    Some(ColTy::Option(i)) => Some(i.as_ref()),
-                    _ => None,
-                };
-                let (inner_ty, sql) = lower_sql_expr(
-                    state,
-                    pre_tbl,
-                    row_param,
-                    &args[0].value,
-                    inner_exp,
-                    clause,
-                    indep_consts,
-                    env,
-                    g,
-                    errors,
-                )?;
-                return Some((ColTy::Option(Box::new(inner_ty)), sql));
+        ExprKind::Call {
+            callee,
+            args,
+            empty_parens,
+        } => {
+            if let ExprKind::TypeRef(name) = &callee.kind {
+                if name == "None" && args.is_empty() {
+                    let sp = empty_parens.unwrap_or(expr.span);
+                    errors.push(
+                        Diagnostic::new("unexpected `()` on `None`", sp)
+                            .label("write `None` without `()`"),
+                    );
+                    return None;
+                }
+                if name == "Some" && args.len() == 1 && args[0].name.is_none() {
+                    let inner_exp = match expected {
+                        Some(ColTy::Option(i)) => Some(i.as_ref()),
+                        _ => None,
+                    };
+                    let (inner_ty, sql) = lower_sql_expr(
+                        state,
+                        pre_tbl,
+                        row_param,
+                        &args[0].value,
+                        inner_exp,
+                        clause,
+                        indep_consts,
+                        env,
+                        g,
+                        errors,
+                    )?;
+                    return Some((ColTy::Option(Box::new(inner_ty)), sql));
+                }
             }
             cannot_lower(errors, expr.span)
         }
@@ -2844,7 +2940,7 @@ fn lower_sql_expr(
             enum_name,
             variant,
             args,
-            ..
+            empty_parens,
         } if args.is_empty() => {
             let Some(vars) = state.enums.get(&enum_name.name) else {
                 return cannot_lower(errors, expr.span);
@@ -2854,6 +2950,22 @@ fn lower_sql_expr(
                     format!("unknown variant `{}::{}`", enum_name.name, variant.name),
                     variant.span,
                 ));
+                return None;
+            }
+            if let Some(ep) = empty_parens {
+                errors.push(
+                    Diagnostic::new(
+                        format!(
+                            "unexpected `()` on unit variant `{}::{}`",
+                            enum_name.name, variant.name
+                        ),
+                        *ep,
+                    )
+                    .label(format!(
+                        "write `{}::{}` without `()`",
+                        enum_name.name, variant.name
+                    )),
+                );
                 return None;
             }
             Some((
@@ -2902,7 +3014,7 @@ fn lower_sql_expr(
                     if let Some(sc) = &pre_tbl.parent
                         && pre_tbl.kind == TableKind::Entity
                     {
-                        return Some((ColTy::Scope(sc.clone()), q_ident("_scope")));
+                        return Some((ColTy::Id(sc.clone()), q_ident("_scope")));
                     }
                     errors.push(Diagnostic::new(
                         format!("`{}` is not a scoped entity", pre_tbl.name),
@@ -2920,8 +3032,48 @@ fn lower_sql_expr(
                 return None;
             }
 
-            // Scalar methods: `Int.to_f`, `Float.to_i`, `String.trim`, `String.to_lower`,
-            // `String.to_upper`; the string methods call the migrator's SQL functions.
+            // Bare zero-arg method calls without `()` emit a teaching hint.
+            let (t_ty, _) = lower_sql_expr(
+                state,
+                pre_tbl,
+                row_param,
+                target,
+                None,
+                clause,
+                indep_consts,
+                env,
+                g,
+                errors,
+            )?;
+            if matches!(
+                (t_ty, field.name.as_str()),
+                (ColTy::Int, "to_f")
+                    | (ColTy::Float, "to_i")
+                    | (ColTy::String, "trim" | "to_lower" | "to_upper")
+            ) {
+                errors.push(
+                    Diagnostic::new(
+                        format!("missing `()` on method call `.{}`", field.name),
+                        field.span,
+                    )
+                    .label(format!("add `()` to call `.{}()`", field.name)),
+                );
+                return None;
+            }
+            cannot_lower(errors, expr.span)
+        }
+        ExprKind::MethodCall {
+            target,
+            method,
+            args,
+            ..
+        } => {
+            if !args.is_empty() {
+                return cannot_lower(errors, expr.span);
+            }
+            // Scalar methods: `Int.to_f()`, `Float.to_i()`, `String.trim()`,
+            // `String.to_lower()`, `String.to_upper()`; the string methods call
+            // the migrator's SQL functions.
             let (t_ty, t_sql) = lower_sql_expr(
                 state,
                 pre_tbl,
@@ -2934,7 +3086,7 @@ fn lower_sql_expr(
                 g,
                 errors,
             )?;
-            match (t_ty, field.name.as_str()) {
+            match (t_ty, method.name.as_str()) {
                 (ColTy::Int, "to_f") => Some((ColTy::Float, format!("CAST({t_sql} AS REAL)"))),
                 (ColTy::Float, "to_i") => {
                     let sql = format!("CAST({t_sql} AS INTEGER)");
@@ -3139,7 +3291,6 @@ fn lower_sql_expr(
         }
         ExprKind::If {
             cond,
-            negate,
             then_block,
             else_block,
         } => {
@@ -3158,7 +3309,7 @@ fn lower_sql_expr(
             if ct != ColTy::Bool {
                 return cannot_lower(errors, cond.span);
             }
-            let cond_sql = if *negate { format!("(NOT ({cs}))") } else { cs };
+            let cond_sql = cs;
             let Some(then_e) = single_block_expr(then_block) else {
                 return cannot_lower(errors, then_block.span);
             };
@@ -3260,9 +3411,16 @@ fn lower_sql_expr(
                             }
                             conds.push(format!("({subj_sql}) = {}", sql_quote_str(s)));
                         }
-                        PatternKind::PreludeUnit { name, .. } if name == "None" => {
+                        PatternKind::PreludeUnit { name, empty_parens } if name == "None" => {
                             if !subj_ty.is_option() {
                                 return cannot_lower(errors, pat.span);
+                            }
+                            if let Some(ep) = empty_parens {
+                                errors.push(
+                                    Diagnostic::new("unexpected `()` on `None`", *ep)
+                                        .label("write `None` without `()`"),
+                                );
+                                return None;
                             }
                             conds.push(format!("({subj_sql}) IS NULL"));
                         }
@@ -3283,10 +3441,38 @@ fn lower_sql_expr(
                             variant,
                             fields,
                             positional,
-                            ..
+                            empty_parens,
                         } if fields.is_empty() && positional.is_none() => {
                             if subj_ty != ColTy::Enum(enum_name.name.clone()) {
                                 return cannot_lower(errors, pat.span);
+                            }
+                            if let Some(vars) = state.enums.get(&enum_name.name)
+                                && !vars.iter().any(|v| v == &variant.name)
+                            {
+                                errors.push(Diagnostic::new(
+                                    format!(
+                                        "unknown variant `{}::{}`",
+                                        enum_name.name, variant.name
+                                    ),
+                                    variant.span,
+                                ));
+                                return None;
+                            }
+                            if let Some(ep) = empty_parens {
+                                errors.push(
+                                    Diagnostic::new(
+                                        format!(
+                                            "unexpected `()` on unit variant `{}::{}`",
+                                            enum_name.name, variant.name
+                                        ),
+                                        *ep,
+                                    )
+                                    .label(format!(
+                                        "write `{}::{}` without `()`",
+                                        enum_name.name, variant.name
+                                    )),
+                                );
+                                return None;
                             }
                             conds.push(format!("({subj_sql}) = {}", sql_quote_str(&variant.name)));
                         }
@@ -3394,6 +3580,9 @@ fn lower_sql_expr(
             }
 
             let final_ty = out_ty?;
+            if when_clauses.is_empty() {
+                return fallback_sql.map(|s| (final_ty, s));
+            }
             let else_part = fallback_sql
                 .map(|s| format!(" ELSE {s}"))
                 .unwrap_or_default();
@@ -3406,7 +3595,7 @@ fn lower_sql_expr(
     }
 }
 
-/// The SQL condition under which a `case` arm runs: arm `taken` of the non-wildcard arms
+/// The SQL condition under which a `match` arm runs: arm `taken` of the non-wildcard arms
 /// `when_conds` (first match wins), or the fallback arm when `taken` is `None`.
 fn case_branch_path(when_conds: &[String], taken: Option<usize>) -> Option<String> {
     match taken {
@@ -3449,8 +3638,8 @@ struct SchemaIndepPartition {
     schema_dep_names: HashSet<String>,
 }
 
-/// Partitions top-level `UPPER_CASE` constants and pure `def`s in `app_tir` into
-/// schema-independent (usable in `backfill` and `fill:`/`using:`) vs schema-dependent.
+/// Partitions top-level `UPPER_CASE` constants and pure shared `function`s in `app_tir` into
+/// schema-independent (usable in `backfill` and `fill`/`using`) vs schema-dependent.
 fn partition_schema_independent(app_tir: &TirProgram) -> SchemaIndepPartition {
     let mut schema_types: HashSet<String> = HashSet::new();
     for s in &app_tir.scopes {
@@ -3504,7 +3693,7 @@ fn partition_schema_independent(app_tir: &TirProgram) -> SchemaIndepPartition {
                     }
                 }
             }
-            ast::ItemKind::Def(d) if !d.client => {
+            ast::ItemKind::Def(d) if d.tier == ast::DefTier::Shared => {
                 if let Some(&idx) = app_tir.def_by_name.get(&d.name.name) {
                     let info = &app_tir.defs[idx];
                     let sig_dep = info
@@ -3523,13 +3712,13 @@ fn partition_schema_independent(app_tir: &TirProgram) -> SchemaIndepPartition {
         }
     }
 
-    // Transitively mark any `def` whose body calls a schema-dependent `def` or const.
+    // Transitively mark any `function` whose body calls a schema-dependent `function` or const.
     let mut changed = true;
     while changed {
         changed = false;
         for item in &app_tir.ast.items {
             if let ast::ItemKind::Def(d) = &item.kind
-                && !d.client
+                && d.tier == ast::DefTier::Shared
                 && indep_defs.contains(&d.name.name)
                 && block_refs_any_name(&d.body, &schema_dep_names)
             {
@@ -3597,7 +3786,7 @@ fn block_refs_schema(block: &ast::Block, schema_types: &HashSet<String>) -> bool
 fn stmt_refs_schema(stmt: &ast::Stmt, schema_types: &HashSet<String>) -> bool {
     match &stmt.kind {
         ast::StmtKind::Assign { value, .. } => expr_refs_schema(value, schema_types),
-        ast::StmtKind::Return(Some(e)) | ast::StmtKind::Expr(e) => {
+        ast::StmtKind::Return { value: Some(e), .. } | ast::StmtKind::Expr(e) => {
             expr_refs_schema(e, schema_types)
         }
         ast::StmtKind::While { cond, body } => {
@@ -3606,11 +3795,7 @@ fn stmt_refs_schema(stmt: &ast::Stmt, schema_types: &HashSet<String>) -> bool {
         ast::StmtKind::Each {
             collection, body, ..
         } => expr_refs_schema(collection, schema_types) || block_refs_schema(body, schema_types),
-        ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-            expr_refs_schema(cond, schema_types) || stmt_refs_schema(stmt, schema_types)
-        }
-        ast::StmtKind::Spawn { .. }
-        | ast::StmtKind::Update { .. }
+        ast::StmtKind::Update { .. }
         | ast::StmtKind::Despawn { .. }
         | ast::StmtKind::SetComponent { .. }
         | ast::StmtKind::Remove { .. }
@@ -3669,9 +3854,7 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
         ExprKind::Index { target, index } => {
             expr_refs_schema(target, schema_types) || expr_refs_schema(index, schema_types)
         }
-        ExprKind::List(xs) | ExprKind::Tuple(xs) => {
-            xs.iter().any(|x| expr_refs_schema(x, schema_types))
-        }
+        ExprKind::List(xs) => xs.iter().any(|x| expr_refs_schema(x, schema_types)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_schema(x, schema_types)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
             StrPart::Expr(e, _) => expr_refs_schema(e, schema_types),
@@ -3681,13 +3864,15 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
             cond,
             then_block,
             else_block,
-            ..
         } => {
             expr_refs_schema(cond, schema_types)
                 || block_refs_schema(then_block, schema_types)
                 || else_block
                     .as_ref()
                     .is_some_and(|eb| block_refs_schema(eb, schema_types))
+        }
+        ExprKind::IfLet { value, body, .. } => {
+            expr_refs_schema(value, schema_types) || block_refs_schema(body, schema_types)
         }
         ExprKind::Case {
             subject,
@@ -3702,7 +3887,10 @@ fn expr_refs_schema(expr: &Expr, schema_types: &HashSet<String>) -> bool {
                     .as_ref()
                     .is_some_and(|eb| block_refs_schema(eb, schema_types))
         }
-        ExprKind::Get { .. } | ExprKind::Ensure { .. } => true,
+        ExprKind::Run { args, .. } => args
+            .iter()
+            .any(|a| expr_refs_schema(&a.value, schema_types)),
+        ExprKind::Spawn { .. } | ExprKind::Ensure { .. } => true,
         _ => false,
     }
 }
@@ -3714,16 +3902,15 @@ fn block_refs_any_name(block: &ast::Block, names: &HashSet<String>) -> bool {
 fn stmt_refs_any_name(stmt: &ast::Stmt, names: &HashSet<String>) -> bool {
     match &stmt.kind {
         ast::StmtKind::Assign { value, .. } => expr_refs_any_name(value, names),
-        ast::StmtKind::Return(Some(e)) | ast::StmtKind::Expr(e) => expr_refs_any_name(e, names),
+        ast::StmtKind::Return { value: Some(e), .. } | ast::StmtKind::Expr(e) => {
+            expr_refs_any_name(e, names)
+        }
         ast::StmtKind::While { cond, body } => {
             expr_refs_any_name(cond, names) || block_refs_any_name(body, names)
         }
         ast::StmtKind::Each {
             collection, body, ..
         } => expr_refs_any_name(collection, names) || block_refs_any_name(body, names),
-        ast::StmtKind::PostfixIf { stmt, cond, .. } => {
-            expr_refs_any_name(cond, names) || stmt_refs_any_name(stmt, names)
-        }
         _ => false,
     }
 }
@@ -3750,11 +3937,31 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
             expr_refs_any_name(target, names)
                 || args.iter().any(|a| expr_refs_any_name(&a.value, names))
         }
+        ExprKind::MethodBlock {
+            target, args, body, ..
+        } => {
+            expr_refs_any_name(target, names)
+                || args.iter().any(|a| expr_refs_any_name(&a.value, names))
+                || expr_refs_any_name(body, names)
+        }
+        ExprKind::Each {
+            collection, body, ..
+        } => expr_refs_any_name(collection, names) || block_refs_any_name(body, names),
+        ExprKind::EnumVariant { args, .. } => {
+            args.iter().any(|a| expr_refs_any_name(&a.value, names))
+        }
         ExprKind::Call { callee, args, .. } => {
             expr_refs_any_name(callee, names)
                 || args.iter().any(|a| expr_refs_any_name(&a.value, names))
         }
-        ExprKind::List(xs) | ExprKind::Tuple(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
+        ExprKind::Index { target, index } => {
+            expr_refs_any_name(target, names) || expr_refs_any_name(index, names)
+        }
+        ExprKind::CallAction { args, .. }
+        | ExprKind::Run { args, .. }
+        | ExprKind::Spawn { args, .. }
+        | ExprKind::Ensure { args, .. } => args.iter().any(|a| expr_refs_any_name(&a.value, names)),
+        ExprKind::List(xs) => xs.iter().any(|x| expr_refs_any_name(x, names)),
         ExprKind::NamedTuple(fs) => fs.iter().any(|(_, x)| expr_refs_any_name(x, names)),
         ExprKind::Str(ps) => ps.iter().any(|p| match p {
             StrPart::Expr(e, _) => expr_refs_any_name(e, names),
@@ -3764,13 +3971,15 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
             cond,
             then_block,
             else_block,
-            ..
         } => {
             expr_refs_any_name(cond, names)
                 || block_refs_any_name(then_block, names)
                 || else_block
                     .as_ref()
                     .is_some_and(|eb| block_refs_any_name(eb, names))
+        }
+        ExprKind::IfLet { value, body, .. } => {
+            expr_refs_any_name(value, names) || block_refs_any_name(body, names)
         }
         ExprKind::Case {
             subject,
@@ -3788,7 +3997,7 @@ fn expr_refs_any_name(expr: &Expr, names: &HashSet<String>) -> bool {
 }
 
 /// Builds a synthetic `TirProgram` representing intermediate schema $S_i$ (plus schema-independent
-/// constants and pure `def`s from `app_tir`) for typechecking and emitting `backfill` blocks.
+/// constants and pure shared `function`s from `app_tir`) for typechecking and emitting `backfill` blocks.
 fn build_intermediate_tir(
     state: &SchemaState,
     app_tir: &TirProgram,
@@ -4017,7 +4226,7 @@ fn build_intermediate_tir(
         .as_ref()
         .and_then(|u| tir.entity_by_name.get(u).copied());
 
-    // 4. Copy schema-independent constants & pure `def`s from `app_tir`.
+    // 4. Copy schema-independent constants & pure shared `function`s from `app_tir`.
     for (cname, (cty, _)) in indep_consts {
         let idx = tir.consts.len();
         tir.consts.push(ConstInfo {
@@ -4031,17 +4240,9 @@ fn build_intermediate_tir(
         if let Some(&app_idx) = app_tir.def_by_name.get(dname) {
             let info = &app_tir.defs[app_idx];
             let idx = tir.defs.len();
-            tir.defs.push(DefInfo {
-                name: info.name.clone(),
-                client: false,
-                params: info.params.clone(),
-                ret: info.ret.clone(),
-                read_tables: info.read_tables.clone(),
-                read_columns: info.read_columns.clone(),
-                called_defs: info.called_defs.clone(),
-                called_queries: info.called_queries.clone(),
-                span: info.span,
-            });
+            let mut def = info.clone();
+            def.tier = ast::DefTier::Shared;
+            tir.defs.push(def);
             tir.def_by_name.insert(info.name.clone(), idx);
         }
     }
@@ -4169,17 +4370,26 @@ pub fn first_schema_divergence(folded: &SchemaState, target: &SchemaState) -> Op
             ttbl.indexes.iter().map(|i| (i.name.as_str(), i)).collect();
         for (iname, tidx) in &tidxs {
             let Some(fidx) = fidxs.get(iname) else {
-                return Some(format!("missing index `{tname}.{iname}`"));
+                return Some(format!(
+                    "missing index `{tname} [{}]`",
+                    tidx.columns.join(", ")
+                ));
             };
             if fidx.unique != tidx.unique
                 || fidx.resolved_sql_columns(is_scoped) != tidx.resolved_sql_columns(is_scoped)
             {
-                return Some(format!("index `{tname}.{iname}` definition mismatch"));
+                return Some(format!(
+                    "index `{tname} [{}]` definition mismatch",
+                    tidx.columns.join(", ")
+                ));
             }
         }
-        for iname in fidxs.keys() {
+        for (iname, fidx) in &fidxs {
             if !tidxs.contains_key(iname) {
-                return Some(format!("extra index `{tname}.{iname}`"));
+                return Some(format!(
+                    "extra index `{tname} [{}]`",
+                    fidx.columns.join(", ")
+                ));
             }
         }
     }

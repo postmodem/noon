@@ -1,0 +1,107 @@
+error: cannot redeclare built-in view element `Row`
+  --> tests/fail/v09_views_styles_routes.noon:39:6
+   |
+39 | view Row {
+   |      ^^^ choose a different `view` name
+
+error: theme token `Theme.space.md` is not allowed in `page`
+  --> tests/fail/v09_views_styles_routes.noon:25:8
+   |
+25 |   pad: Theme.space.md
+   |        ^^^^^^^^^^^^^^ CSS `@page` cannot resolve `:root` custom properties; use a dimension literal such as `1in` or `12pt`
+
+error: positional `Color(...)` is not supported
+  --> tests/fail/v09_views_styles_routes.noon:30:7
+   |
+30 |   bg: Color(10, 20, 30)
+   |       ^^^^^^^^^^^^^^^^^ use `Color.rgb(r, g, b)` or `Color.rgba(r, g, b, a)`
+
+error: route `/notes/:note` has a `scope` or `entity` parameter and requires `when Route::NotFound`
+  --> tests/fail/v09_views_styles_routes.noon:48:1
+   |
+48 | route "/notes/:note" to NotePage(note: Note) {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ add `when Route::NotFound { ... }` inside the `route` block
+
+error: visual style property `bg` is not allowed inline on `P`
+  --> tests/fail/v09_views_styles_routes.noon:53:13
+   |
+53 |   P("text", bg: Theme.color.bg, ink: Theme.color.ink, font: Theme.font.ui, size: 14px)
+   |             ^^ move `bg:` into a `style` block
+
+error: visual style property `ink` is not allowed inline on `P`
+  --> tests/fail/v09_views_styles_routes.noon:53:33
+   |
+53 |   P("text", bg: Theme.color.bg, ink: Theme.color.ink, font: Theme.font.ui, size: 14px)
+   |                                 ^^^ move `ink:` into a `style` block
+
+error: visual style property `font` is not allowed inline on `P`
+  --> tests/fail/v09_views_styles_routes.noon:53:55
+   |
+53 |   P("text", bg: Theme.color.bg, ink: Theme.color.ink, font: Theme.font.ui, size: 14px)
+   |                                                       ^^^^ move `font:` into a `style` block
+
+error: visual style property `size` is not allowed inline on `P`
+  --> tests/fail/v09_views_styles_routes.noon:53:76
+   |
+53 |   P("text", bg: Theme.color.bg, ink: Theme.color.ink, font: Theme.font.ui, size: 14px)
+   |                                                                            ^^^^ move `font_size:` into a `style` block
+
+error: inline `pad:` on `Box` conflicts with `padding` set unconditionally in style `PadBox`
+  --> tests/fail/v09_views_styles_routes.noon:55:22
+   |
+55 |   Box(style: PadBox, pad: 8px, width: 100px) {
+   |                      ^^^ remove inline `pad:` or remove `padding` from style `PadBox`
+
+error: inline `width:` on `Box` conflicts with `width` set unconditionally in style `PadBox`
+  --> tests/fail/v09_views_styles_routes.noon:55:32
+   |
+55 |   Box(style: PadBox, pad: 8px, width: 100px) {
+   |                                ^^^^^ remove inline `width:` or remove `width` from style `PadBox`
+
+error: `Column` already sets `Layout::Column`; remove `layout:`
+  --> tests/fail/v09_views_styles_routes.noon:59:10
+   |
+59 |   Column(layout: Layout::Row) {
+   |          ^^^^^^
+
+error: `Row` already sets `Layout::Row`; remove `layout:`
+  --> tests/fail/v09_views_styles_routes.noon:62:7
+   |
+62 |   Row(layout: Layout::Column) {
+   |       ^^^^^^
+
+error: `Wrap` already sets `Layout::Wrap`; remove `layout:`
+  --> tests/fail/v09_views_styles_routes.noon:65:8
+   |
+65 |   Wrap(layout: Layout::Wrap) {
+   |        ^^^^^^
+
+error: `Grid` already sets `Layout::Grid`; remove `layout:`
+  --> tests/fail/v09_views_styles_routes.noon:68:8
+   |
+68 |   Grid(layout: Layout::Grid) {
+   |        ^^^^^^
+
+error: `label:` prop is not supported
+  --> tests/fail/v09_views_styles_routes.noon:72:20
+   |
+72 |   Input(value: "", label: "Email")
+   |                    ^^^^^ use `aria_label:` for screen-reader labels or wrap in `Label { ... }`
+
+error: `disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `Box`
+  --> tests/fail/v09_views_styles_routes.noon:74:7
+   |
+74 |   Box(disabled: true) {
+   |       ^^^^^^^^
+
+error: `disabled:` is only valid on `Button`, `Input`, and `TextArea`, not `P`
+  --> tests/fail/v09_views_styles_routes.noon:75:12
+   |
+75 |     P("x", disabled: true)
+   |            ^^^^^^^^
+
+error: view body expression has type `Int`, expected `String`
+  --> tests/fail/v09_views_styles_routes.noon:79:5
+   |
+79 |     42
+   |     ^^ use string interpolation `"#{val}"` or `.to_s()`

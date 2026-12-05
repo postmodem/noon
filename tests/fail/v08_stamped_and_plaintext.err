@@ -1,11 +1,11 @@
 error: `User.flagged` decides whether server action `Review` writes `Doc`
-  --> tests/fail/v08_stamped_and_plaintext.noon:29:35
+  --> tests/fail/v08_stamped_and_plaintext.noon:29:10
    |
-29 |     doc.update(reviewed: true) if me.flagged
-   |                                   ^^^^^^^^^^ declare it with `reveals: [User.flagged]` on `Review`, or remove the flow
+29 |       if me.flagged { doc.update!(reviewed: true) }
+   |          ^^^^^^^^^^ declare it with `reveals [User.flagged]` on `Review`, or remove the flow
 
-error: `User.recovery_phrase` reaches the plaintext of `Password.verify` in server action `CheckPhrase`
-  --> tests/fail/v08_stamped_and_plaintext.noon:40:38
+error: `User.recovery_phrase` reaches the plaintext of `Password.verify?` in server action `CheckPhrase`
+  --> tests/fail/v08_stamped_and_plaintext.noon:41:33
    |
-40 |   when Some(me) then Password.verify(me.recovery_phrase, Some(me.password_hash))
-   |                                      ^^^^^^^^^^^^^^^^^^ declare it with `reveals: [User.recovery_phrase]` on `CheckPhrase`, or remove the flow
+41 |     Some(me) { Password.verify?(me.recovery_phrase, Some(me.password_hash)) }
+   |                                 ^^^^^^^^^^^^^^^^^^ declare it with `reveals [User.recovery_phrase]` on `CheckPhrase`, or remove the flow

@@ -1,150 +1,146 @@
-enum Problem
+enum Problem {
   Refused
-end
+}
 
-synced entity User
+synced entity User {
   email: String
   level: Int = 0
 
-  unique index by_email(email)
-end
+  unique index [email]
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-  allow Action::Update, for: Viewer do |user, u|
+  }
+  allow [Action::Update] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
 auth User
 
-scope Doc
+scope Doc {
   title: String
   weight: Int = 1
-end
+}
 
-policy Doc
-  allow Action::Read, for: Viewer do |user, d|
-    is_member(user, d) && balanced(d.weight)
-  end
-  allow Action::Insert, for: Viewer do |user, d|
+policy Doc {
+  allow [Action::Read] for Viewer { user, d =>
+    is_member?(user, d.id) && balanced?(d.weight)
+  }
+  allow [Action::Insert] for Viewer { user, d =>
     user.level > d.weight - 1
-  end
-  allow Action::Update, for: Viewer do |user, d|
-    is_member(user, d)
-  end
-end
+  }
+  allow [Action::Update] for Viewer { user, d =>
+    is_member?(user, d.id)
+  }
+}
 
-synced entity Member
-  doc: Doc
-  user: User
+synced entity Member {
+  doc: Id<Doc>
+  user: Id<User>
 
-  unique index by_doc_user(doc, user)
-  index by_user(user)
-end
+  unique index [doc, user]
+  index [user]
+}
 
-policy Member
-  allow Action::Read, for: Viewer do |user, m|
+policy Member {
+  allow [Action::Read] for Viewer { user, m =>
     m.user == user.id
-  end
-end
+  }
+}
 
-predicate is_member(user: Viewer, doc: Doc) -> Bool
-  Member.all
-    .where do |m| m.doc == doc && m.user == user.id end
-    .any?
-end
+predicate is_member?(user: Viewer, doc: Id<Doc>) {
+  Member.all()
+    .where { m => m.doc == doc && m.user == user.id }
+    .any?()
+}
 
-def balanced(weight: Int) -> Bool
+function balanced?(weight: Int) -> Bool {
   10 / weight > 0
-end
+}
 
-derive AllDocs
-  Doc.all
-end
+query AllDocs() {
+  Doc.all()
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    AllDocs.each do |d|
+view Home {
+  Main {
+    AllDocs().each { d =>
       P(d.title)
-    end
-  end
-end
+    }
+  }
+}
 
-mutation SetWeight(doc: Doc, title: String, weight: Int)
-  doc.update(title: title, weight: weight)
-end
+mutation SetWeight(doc: Doc, title: String, weight: Int) {
+  doc.update!(title: title, weight: weight)
+}
 
-mutation PromoteAndCreate(me: User, level: Int, id: Id<Doc>, title: String)
-  me.update(level: level)
+mutation PromoteAndCreate(me: User, level: Int, id: Id<Doc>, title: String) {
+  me.update!(level: level)
   spawn Doc(id: id, title: title)
-end
+}
 
-server action Purge(doc_id: Id<Doc>)
-  case Doc.get(doc_id)
-  when Some(d)
-    d.despawn
-  when None
-  end
-end
+server action Purge(doc_id: Id<Doc>) {
+  if Some(d) = Doc.get(doc_id) {
+    d.despawn!()
+  }
+}
 
-policy Purge
-  allow Action::Call, for: Viewer
-end
+policy Purge {
+  allow [Action::Call] for Viewer
+}
 
-server action RenameOrFail(doc: Doc, title: String) -> Result<Unit, Problem>
-  doc.update(title: title)
-  Err(Problem::Refused)
-end
+server action RenameOrFail(doc: Doc, title: String) -> Result<Unit, Problem> {
+  doc.update!(title: title)
+  return commit Error(Problem::Refused)
+}
 
-policy RenameOrFail
-  allow Action::Call, for: Viewer
-end
+policy RenameOrFail {
+  allow [Action::Call] for Viewer
+}
 
-server action Leave(member_id: Id<Member>)
-  case Member.get(member_id)
-  when Some(m)
-    m.despawn
-  when None
-  end
-end
+server action Leave(member_id: Id<Member>) {
+  if Some(m) = Member.get(member_id) {
+    m.despawn!()
+  }
+}
 
-policy Leave
-  allow Action::Call, for: Viewer
-end
+policy Leave {
+  allow [Action::Call] for Viewer
+}
 
-route "/docs/:doc" -> DocPage(doc: Doc)
-  loading
+route "/docs/:doc" to DocPage(doc: Doc) {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Gone")
-  end
-end
+  }
+}
 
-view DocPage(doc: Doc)
-  Main do
+view DocPage(doc: Doc) {
+  Main {
     P(doc.title)
-  end
-end
+  }
+}
 
-seed Demo -> (alice: User, bob: User, mine: Doc, theirs: Doc, membership: Member)
-  alice = ensure User(by: by_email, email: "alice@example.com")
-  bob = ensure User(by: by_email, email: "bob@example.com")
-  mine = ensure Doc(by: id, id: Id.named("mine"), title: "Mine")
-  theirs = ensure Doc(by: id, id: Id.named("theirs"), title: "Theirs")
-  membership = ensure Member(by: by_doc_user, doc: mine, user: alice)
-  ensure Member(by: by_doc_user, doc: theirs, user: bob)
+seed Demo() -> (alice: User, bob: User, mine: Doc, theirs: Doc, membership: Member) {
+  alice = ensure User by [email] (email: "alice@example.com")
+  bob = ensure User by [email] (email: "bob@example.com")
+  mine = ensure Doc by [id] (id: Id.named("mine"), title: "Mine")
+  theirs = ensure Doc by [id] (id: Id.named("theirs"), title: "Theirs")
+  membership = ensure Member by [doc, user] (doc: mine.id, user: alice.id)
+  ensure Member by [doc, user] (doc: theirs.id, user: bob.id)
   (alice: alice, bob: bob, mine: mine, theirs: theirs, membership: membership)
-end
+}

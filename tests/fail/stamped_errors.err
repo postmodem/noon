@@ -1,14 +1,14 @@
 error: `ServerField` is not supported
-  --> tests/fail/stamped_errors.noon:10:18
+  --> tests/fail/stamped_errors.noon:10:23
    |
-10 | def old_types(a: ServerField<Instant>, b: ServerField) -> Int
-   |                  ^^^^^^^^^^^^^^^^^^^^ use `Stamped<T>` instead
+10 | function old_types(a: ServerField<Instant>, b: ServerField) -> Int {
+   |                       ^^^^^^^^^^^^^^^^^^^^ use `Stamped<T>` instead
 
 error: `ServerField` is not supported
-  --> tests/fail/stamped_errors.noon:10:43
+  --> tests/fail/stamped_errors.noon:10:48
    |
-10 | def old_types(a: ServerField<Instant>, b: ServerField) -> Int
-   |                                           ^^^^^^^^^^^ use `Stamped<T>` instead
+10 | function old_types(a: ServerField<Instant>, b: ServerField) -> Int {
+   |                                                ^^^^^^^^^^^ use `Stamped<T>` instead
 
 error: cannot infer type of `Stamped::Pending`
   --> tests/fail/stamped_errors.noon:15:8
@@ -71,49 +71,49 @@ error: bare `Confirmed` is not supported
    |        ^^^^^^^^^^^^ use `Stamped::Confirmed(value)` instead
 
 error: bare `Pending` pattern is not supported
-  --> tests/fail/stamped_errors.noon:30:8
+  --> tests/fail/stamped_errors.noon:30:5
    |
-30 |   when Pending then 1
-   |        ^^^^^^^ use `Stamped::Pending` instead
+30 |     Pending { 1 }
+   |     ^^^^^^^ use `Stamped::Pending` instead
 
 error: bare `Confirmed` pattern is not supported
-  --> tests/fail/stamped_errors.noon:31:8
+  --> tests/fail/stamped_errors.noon:31:5
    |
-31 |   when Confirmed(_) then 2
-   |        ^^^^^^^^^^^^ use `Stamped::Confirmed(...)` instead
+31 |     Confirmed(_) { 2 }
+   |     ^^^^^^^^^^^^ use `Stamped::Confirmed(...)` instead
 
 error: bare `Pending` pattern is not supported
-  --> tests/fail/stamped_errors.noon:34:8
+  --> tests/fail/stamped_errors.noon:34:5
    |
-34 |   when Pending(_) then 1
-   |        ^^^^^^^^^^ use `Stamped::Pending` instead
+34 |     Pending(_) { 1 }
+   |     ^^^^^^^^^^ use `Stamped::Pending` instead
 
 error: bare `Confirmed` pattern is not supported
-  --> tests/fail/stamped_errors.noon:35:8
+  --> tests/fail/stamped_errors.noon:35:5
    |
-35 |   when Confirmed then 2
-   |        ^^^^^^^^^ use `Stamped::Confirmed(...)` instead
+35 |     Confirmed { 2 }
+   |     ^^^^^^^^^ use `Stamped::Confirmed(...)` instead
 
 error: empty `()` is not allowed on unit variant `Stamped::Pending`
-  --> tests/fail/stamped_errors.noon:38:24
+  --> tests/fail/stamped_errors.noon:38:21
    |
-38 |   when Stamped::Pending() then 1
-   |                        ^^ write `Stamped::Pending` without `()`
+38 |     Stamped::Pending() { 1 }
+   |                     ^^ write `Stamped::Pending` without `()`
 
 error: `Stamped::Confirmed` requires a payload binding
-  --> tests/fail/stamped_errors.noon:39:8
+  --> tests/fail/stamped_errors.noon:39:5
    |
-39 |   when Stamped::Confirmed() then 2
-   |        ^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)` or `Stamped::Confirmed(_)`
+39 |     Stamped::Confirmed() { 2 }
+   |     ^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(value)` or `Stamped::Confirmed(_)`
 
 error: `Stamped::Confirmed` takes a positional payload binding
-  --> tests/fail/stamped_errors.noon:43:8
+  --> tests/fail/stamped_errors.noon:43:5
    |
-43 |   when Stamped::Confirmed(value: v) then v.to_ms
-   |        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(v)` instead
+43 |     Stamped::Confirmed(value: v) { v.to_ms() }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ write `Stamped::Confirmed(v)` instead
 
-error: non-exhaustive `case` on `Stamped<Instant>`: missing `Stamped::Confirmed`
+error: non-exhaustive `match` on `Stamped<Instant>`: missing `Stamped::Confirmed`
   --> tests/fail/stamped_errors.noon:45:3
    |
-45 |   case ts
-   |   ^^^^^^^ cover all variants or add an `else` arm
+45 |   match ts {
+   |   ^^^^^^^^^^ cover all variants or add a `_ => ...` arm

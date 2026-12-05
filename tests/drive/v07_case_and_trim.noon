@@ -1,50 +1,54 @@
-# Unicode 17.0 case mapping and the fixed `.trim` set, in SSR views, client
+# Unicode 17.0 case mapping and the fixed `.trim()` set, in SSR views, client
 # views, and a server-side mutation.
 
-synced entity Note
+synced entity Note {
   text: String
   label: String
-end
+}
 
-policy Note
-  allow Action::Read, for: Public
-  allow Action::Update, for: Public
-end
+policy Note {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Public
+}
 
-def lowered -> String
-  "#{"ǅ".to_lower} #{"ΑΣ".to_lower} #{"Σ".to_lower} #{"ΑΣ.".to_lower} #{"ΑΣΑ".to_lower} #{"𖺠".to_lower}"
-end
+query AllNotes() {
+  Note.all()
+}
 
-def uppered -> String
-  "#{"ß".to_upper} #{"ǆ".to_upper}"
-end
+function lowered() -> String {
+  "#{"ǅ".to_lower()} #{"ΑΣ".to_lower()} #{"Σ".to_lower()} #{"ΑΣ.".to_lower()} #{"ΑΣΑ".to_lower()} #{"𖺠".to_lower()}"
+}
 
-def trimmed(n: Note) -> String
-  t = n.text.trim
-  "#{n.text.length} -> #{t.length} [#{t.slice(0, 2)}]"
-end
+function uppered() -> String {
+  "#{"ß".to_upper()} #{"ǆ".to_upper()}"
+}
 
-mutation Relabel(note: Note)
-  note.update(label: note.text.trim.to_upper)
-end
+function trimmed(n: Note) -> String {
+  t = n.text.trim()
+  "#{n.text.length()} -> #{t.length()} [#{t.slice(0, 2)}]"
+}
 
-route "/" -> Home
-  loading
+mutation Relabel(note: Note) {
+  note.update!(label: note.text.trim().to_upper())
+}
+
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    P(lowered)
-    P(uppered)
-    every Note do |n|
+view Home {
+  Main {
+    P(lowered())
+    P(uppered())
+    AllNotes().each { n =>
       P(trimmed(n))
-      P("label [#{n.label.slice(0, 2)}] #{n.label.length}")
-      Button("Relabel", on_click: run Relabel(n))
-    end
-  end
-end
+      P("label [#{n.label.slice(0, 2)}] #{n.label.length()}")
+      Button("Relabel", on_click: { run Relabel(note: n) })
+    }
+  }
+}

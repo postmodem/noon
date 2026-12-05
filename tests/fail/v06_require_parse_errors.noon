@@ -5,10 +5,10 @@ import something
 use something
 include something
 mod something
-migration 0001, name: "bad"
+migration 0001 "bad" {}
 
-synced entity User
+synced entity User {
   email: String
-end
+}
 
 require "too_late"

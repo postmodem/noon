@@ -1,4 +1,4 @@
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
   server strikes: Int = 0
@@ -6,221 +6,219 @@ synced entity User
   server note: String = ""
   server locked: Bool = false
   server last_seen: String = ""
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-server entity Ban
-  user: User
-end
+server entity Ban {
+  user: Id<User>
+}
 
-synced entity Notice
+synced entity Notice {
   text: String
-  author: User
-end
+  author: Id<User>
+}
 
-policy Notice
-  allow Action::Read, for: Public
-end
+policy Notice {
+  allow [Action::Read] for Public
+}
 
-synced tag Pinned, on: Notice
+synced tag Pinned on Notice
 
-policy Pinned
-  allow Action::Read, for: Public
-end
+policy Pinned {
+  allow [Action::Read] for Public
+}
 
-synced entity Doc
+synced entity Doc {
   title: String
   stamped touched_at: Instant
   server reviewed: Bool = false
-end
+}
 
-policy Doc
-  allow Action::Read, for: Public
-end
+policy Doc {
+  allow [Action::Read] for Public
+}
 
-derive Notices
-  Notice.all.order do |n| n.text end
-end
+query Notices() {
+  Notice.all().order { n => n.text }
+}
 
-server action CopyNote, reveals: [User.note]
-  case Viewer.current
-  when Some(me) then spawn Notice(id: Id.new, text: "note: #{me.note}", author: me)
-  when None
-  end
-end
+server action CopyNote() reveals [User.note] {
+  if Some(me) = Viewer.current() {
+    spawn Notice(id: Id.new(), text: "note: #{me.note}", author: me.id)
+  }
+}
 
-policy CopyNote
-  allow Action::Call, for: Viewer
-end
+policy CopyNote {
+  allow [Action::Call] for Viewer
+}
 
-server action PostUnlessBanned(text: String), reveals: [User.banned]
-  case Viewer.current
-  when Some(me)
-    unless me.banned
-      spawn Notice(id: Id.new, text: text, author: me)
-    end
-  when None
-  end
-end
+server action PostUnlessBanned(text: String) reveals [User.banned] {
+  if Some(me) = Viewer.current() {
+    if !me.banned {
+      spawn Notice(id: Id.new(), text: text, author: me.id)
+    }
+  }
+}
 
-policy PostUnlessBanned
-  allow Action::Call, for: Viewer
-end
+policy PostUnlessBanned {
+  allow [Action::Call] for Viewer
+}
 
-server action PinIfMuted(notice: Notice), reveals: [User.muted]
-  author = User.get!(notice.author.id)
-  notice.add(Pinned) if author.muted
-end
+server action PinIfMuted(notice: Notice) reveals [User.muted] {
+  author = User.must_get(notice.author)
+  if author.muted {
+    notice.add!(Pinned)
+  }
+}
 
-policy PinIfMuted
-  allow Action::Call, for: Public
-end
+policy PinIfMuted {
+  allow [Action::Call] for Public
+}
 
-server action Moderate(notice: Notice), reveals: [User.banned]
-  author = User.get!(notice.author.id)
-  notice.despawn if author.banned
-end
+server action Moderate(notice: Notice) reveals [User.banned] {
+  author = User.must_get(notice.author)
+  if author.banned {
+    notice.despawn!()
+  }
+}
 
-policy Moderate
-  allow Action::Call, for: Public
-end
+policy Moderate {
+  allow [Action::Call] for Public
+}
 
-server action Unpin(notice: Notice), reveals: [User.muted]
-  author = User.get!(notice.author.id)
-  notice.remove(Pinned) unless author.muted
-end
+server action Unpin(notice: Notice) reveals [User.muted] {
+  author = User.must_get(notice.author)
+  if !author.muted {
+    notice.remove!(Pinned)
+  }
+}
 
-policy Unpin
-  allow Action::Call, for: Public
-end
+policy Unpin {
+  allow [Action::Call] for Public
+}
 
-server action RecordVisit, reveals: [User.banned]
-  me = case Viewer.current
-  when Some(u) then u
-  when None then return Unit
-  end
-  return Unit if me.banned
-  spawn Notice(id: Id.new, text: "visit", author: me)
-end
+server action RecordVisit() reveals [User.banned] {
+  me = match Viewer.current() {
+    Some(u) { u }
+    None { return }
+  }
+  if me.banned { return }
+  spawn Notice(id: Id.new(), text: "visit", author: me.id)
+}
 
-policy RecordVisit
-  allow Action::Call, for: Viewer
-end
+policy RecordVisit {
+  allow [Action::Call] for Viewer
+}
 
-server action StopAtMuted(names: [String], author: User), reveals: [User.muted]
-  names.each do |name|
-    spawn Notice(id: Id.new, text: "hi #{name}", author: author)
-    case User.where do |u| u.handle == name end.first
-    when Some(u)
-      break if u.muted
-    when None
-    end
-  end
-end
+server action StopAtMuted(names: [String], author: User) reveals [User.muted] {
+  names.each { name =>
+    spawn Notice(id: Id.new(), text: "hi #{name}", author: author.id)
+    if Some(u) = User.all().where { u => u.handle == name }.first() {
+      if u.muted { break }
+    }
+  }
+}
 
-policy StopAtMuted
-  allow Action::Call, for: Public
-end
+policy StopAtMuted {
+  allow [Action::Call] for Public
+}
 
-server action SkipStruck(names: [String], author: User), reveals: [User.strikes]
-  names.each do |name|
-    case User.where do |u| u.handle == name end.first
-    when Some(u)
-      next if u.strikes > 1
-    when None
-    end
-    spawn Notice(id: Id.new, text: "bye #{name}", author: author)
-  end
-end
+server action SkipStruck(names: [String], author: User) reveals [User.strikes] {
+  names.each { name =>
+    if Some(u) = User.all().where { u => u.handle == name }.first() {
+      if u.strikes > 1 { next }
+    }
+    spawn Notice(id: Id.new(), text: "bye #{name}", author: author.id)
+  }
+}
 
-policy SkipStruck
-  allow Action::Call, for: Public
-end
+policy SkipStruck {
+  allow [Action::Call] for Public
+}
 
-server action PostPerBan, reveals: [Ban]
-  Ban.all.each do |b|
-    spawn Notice(id: Id.new, text: "ban", author: b.user)
-  end
-end
+server action PostPerBan() reveals [Ban] {
+  Ban.all().each { b =>
+    spawn Notice(id: Id.new(), text: "ban", author: b.user)
+  }
+}
 
-policy PostPerBan
-  allow Action::Call, for: Public
-end
+policy PostPerBan {
+  allow [Action::Call] for Public
+}
 
-server action CountDown, reveals: [User.strikes]
-  case Viewer.current
-  when Some(me)
-    n = me.strikes
-    while n > 0
-      spawn Notice(id: Id.new, text: "strike #{n}", author: me)
-      n -= 1
-    end
-  when None
-  end
-end
+server action CountDown() reveals [User.strikes] {
+  if Some(me) = Viewer.current() {
+    n <- me.strikes
+    while n > 0 {
+      spawn Notice(id: Id.new(), text: "strike #{n}", author: me.id)
+      n <- n - 1
+    }
+  }
+}
 
-policy CountDown
-  allow Action::Call, for: Viewer
-end
+policy CountDown {
+  allow [Action::Call] for Viewer
+}
 
-server action Enter(handle: String) -> Bool, reveals: [User.locked]
-  case User.where do |u| u.handle == handle end.first
-  when Some(u)
-    if !u.locked
-      Session.create(u)
-    end
-    true
-  when None then false
-  end
-end
+server action Enter(handle: String) -> Bool reveals [User.locked] {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) {
+      if !u.locked {
+        Session.create!(u)
+      }
+      true
+    }
+    None { false }
+  }
+}
 
-policy Enter
-  allow Action::Call, for: Public
-end
+policy Enter {
+  allow [Action::Call] for Public
+}
 
-server action Review(doc: Doc), reveals: [User.banned]
-  case Viewer.current
-  when Some(me)
-    doc.update(reviewed: true) if me.banned
-  when None
-  end
-end
+server action Review(doc: Doc) reveals [User.banned] {
+  if Some(me) = Viewer.current() {
+    if me.banned {
+      doc.update!(reviewed: true)
+    }
+  }
+}
 
-policy Review
-  allow Action::Call, for: Viewer
-end
+policy Review {
+  allow [Action::Call] for Viewer
+}
 
-server action Touch
-  case Viewer.current
-  when Some(me)
-    me.update(last_seen: "now") if me.muted
-  when None
-  end
-end
+server action Touch() {
+  if Some(me) = Viewer.current() {
+    if me.muted {
+      me.update!(last_seen: "now")
+    }
+  }
+}
 
-policy Touch
-  allow Action::Call, for: Viewer
-end
+policy Touch {
+  allow [Action::Call] for Viewer
+}
 
-route "/" -> Board
-  loading
+route "/" to Board {
+  when Route::Loading {
     P("Loading...")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Not found.")
-  end
-end
+  }
+}
 
-view Board
-  notices = Notices
-  Main(Layout::Column) do
-    notices.each do |n|
+view Board {
+  notices = Notices()
+  Main(layout: Layout::Column) {
+    notices.each { n =>
       P(n.has?(Pinned) ? "#{n.text} (pinned)" : n.text)
-    end
-  end
-end
+    }
+  }
+}

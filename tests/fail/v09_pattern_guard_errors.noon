@@ -1,0 +1,22 @@
+function bad_wild(opt: Option<Int>) -> Int {
+  if _ = opt {
+    _a = 1
+  }
+  0
+}
+
+function bad_var(opt: Option<Int>) -> Int {
+  if x = opt {
+    _b = x
+  }
+  0
+}
+
+function bad_else(opt: Option<Int>) -> Int {
+  if Some(v) = opt {
+    _c = v
+  } else {
+    _d = 0
+  }
+  0
+}

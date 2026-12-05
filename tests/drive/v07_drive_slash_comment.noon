@@ -1,26 +1,30 @@
 # A drive script whose third line uses `//`, which is not a drive comment.
 
-synced entity Item
+synced entity Item {
   title: String
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+}
 
-route "/" -> Home
-  loading
+query AllItems() {
+  Item.all()
+}
+
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    every Item do |i|
+view Home {
+  Main {
+    AllItems().each { i =>
       P(i.title)
-    end
-  end
-end
+    }
+  }
+}

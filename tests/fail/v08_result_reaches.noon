@@ -1,51 +1,51 @@
-enum LookupError
+enum LookupError {
   Missing
-end
+}
 
-synced entity User
+synced entity User {
   handle: String
   server banned: Bool = false
   server password_hash: String = ""
   server note: String = ""
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Viewer do |user, u|
+policy User {
+  allow [Action::Read] for Viewer { user, u =>
     u.id == user.id
-  end
-end
+  }
+}
 
-server action Peek(handle: String) -> Result<String, LookupError>
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then Ok(u.password_hash)
-  when None then Err(LookupError::Missing)
-  end
-end
+server action Peek(handle: String) -> Result<String, LookupError> {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { Ok(u.password_hash) }
+    None { Error(LookupError::Missing) }
+  }
+}
 
-policy Peek
-  allow Action::Call, for: Public
-end
+policy Peek {
+  allow [Action::Call] for Public
+}
 
-server action MyNote -> Option<String>
-  case Viewer.current
-  when Some(me) then Some(me.note)
-  when None then None
-  end
-end
+server action MyNote() -> Option<String> {
+  match Viewer.current() {
+    Some(me) { Some(me.note) }
+    None { None }
+  }
+}
 
-policy MyNote
-  allow Action::Call, for: Viewer
-end
+policy MyNote {
+  allow [Action::Call] for Viewer
+}
 
-server action Explain(handle: String) -> Result<Unit, String>
-  case User.where do |u| u.handle == handle end.first
-  when Some(u) then Err("note: #{u.note}")
-  when None then Ok(Unit)
-  end
-end
+server action Explain(handle: String) -> Result<Unit, String> {
+  match User.all().where { u => u.handle == handle }.first() {
+    Some(u) { Error("note: #{u.note}") }
+    None { Ok(Unit) }
+  }
+}
 
-policy Explain
-  allow Action::Call, for: Public
-end
+policy Explain {
+  allow [Action::Call] for Public
+}

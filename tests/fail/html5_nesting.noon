@@ -1,13 +1,13 @@
-view BadNesting
-  P do
+view BadNesting {
+  P {
     P("nested")
-  end
-  Span do
-    Column do
+  }
+  Span {
+    Column {
       P("block in span")
-    end
-  end
-  Button do
+    }
+  }
+  Button {
     Button("nested button")
-  end
-end
+  }
+}

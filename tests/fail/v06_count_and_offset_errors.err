@@ -1,38 +1,38 @@
-error: `.count` is not allowed in `policy` or `predicate`
-  --> tests/fail/v06_count_and_offset_errors.noon:12:12
+error: `.count()` is not allowed in `policy` or `predicate`
+  --> tests/fail/v06_count_and_offset_errors.noon:12:14
    |
-12 |   Task.all.count > 0
-   |            ^^^^^ use `.any?` in `policy` and `predicate`
+12 |   Task.all().count() > 0
+   |              ^^^^^ use `.any?()` in `policy` and `predicate`
 
-error: `.count` is not allowed in `policy` or `predicate`
-  --> tests/fail/v06_count_and_offset_errors.noon:17:14
+error: `.count()` is not allowed in `policy` or `predicate`
+  --> tests/fail/v06_count_and_offset_errors.noon:17:16
    |
-17 |     Task.all.count > 0
-   |              ^^^^^ use `.any?` in `policy` and `predicate`
+17 |     Task.all().count() > 0
+   |                ^^^^^ use `.any?()` in `policy` and `predicate`
 
-error: unused variable `t`
-  --> tests/fail/v06_count_and_offset_errors.noon:16:39
+error: missing `()` on call to `.count`
+  --> tests/fail/v06_count_and_offset_errors.noon:26:14
    |
-16 |   allow Action::Read, for: Public do |t|
-   |                                       ^ prefix with `_` if intentionally unused
+26 |   Task.all().count
+   |              ^^^^^ add `()` to call `.count()`
 
-error: `.count` cannot follow `.order`, `.offset`, `.limit`, or `.select`
+error: `.count()` cannot follow `.order`, `.offset`, `.limit`, or `.select`
   --> tests/fail/v06_count_and_offset_errors.noon:38:6
    |
-38 |     .count
-   |      ^^^^^ remove ordering/slicing/projection before `.count`, or use `.length` on the resulting list
+38 |     .count()
+   |      ^^^^^ remove ordering/slicing/projection before `.count()`, or use `.length()` on the resulting list
 
-error: `.count` cannot follow `.order`, `.offset`, `.limit`, or `.select`
+error: `.count()` cannot follow `.order`, `.offset`, `.limit`, or `.select`
   --> tests/fail/v06_count_and_offset_errors.noon:32:6
    |
-32 |     .count
-   |      ^^^^^ remove ordering/slicing/projection before `.count`, or use `.length` on the resulting list
+32 |     .count()
+   |      ^^^^^ remove ordering/slicing/projection before `.count()`, or use `.length()` on the resulting list
 
 error: cannot call `.count` directly on `Task`
-  --> tests/fail/v06_count_and_offset_errors.noon:22:3
+  --> tests/fail/v06_count_and_offset_errors.noon:22:8
    |
-22 |   Task.count
-   |   ^^^^^^^^^^ use `Task.all.count`
+22 |   Task.count()
+   |        ^^^^^ start relational chains with `Task.all()`
 
 error: duplicate `.offset` in query chain
   --> tests/fail/v06_count_and_offset_errors.noon:50:6
@@ -52,14 +52,8 @@ error: `.offset` requires `Int`, found `String`
 61 |     .offset("one")
    |             ^^^^^
 
-error: unexpected `()` after `.count`
-  --> tests/fail/v06_count_and_offset_errors.noon:26:17
-   |
-26 |   Task.all.count()
-   |                 ^^ write `.count` without `()`
-
 error: `.where` cannot follow `.offset`
   --> tests/fail/v06_count_and_offset_errors.noon:56:6
    |
-56 |     .where do |t| t.status == Status::Open end
+56 |     .where { t => t.status == Status::Open }
    |      ^^^^^ only `.limit`, `.select`, and `.first` may follow `.offset`

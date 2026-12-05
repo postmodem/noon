@@ -1,10 +1,10 @@
-synced entity Item
+synced entity Item {
   a: Int
   b: Int
   ratio: Float
   label: String
-end
+}
 
-policy Item
-  allow Action::Read, for: Public
-end
+policy Item {
+  allow [Action::Read] for Public
+}

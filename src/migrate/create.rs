@@ -89,13 +89,13 @@ pub fn run_migrate_create(
 
     let lines = generate_diff_steps(&cur_state, &target_state, sources, opts)?;
 
-    let mut content = format!("migration {next_ver}, name: {:?}\n", opts.name);
+    let mut content = format!("migration {next_ver} {:?} {{\n", opts.name);
     for line in &lines {
         content.push_str("  ");
         content.push_str(line);
         content.push('\n');
     }
-    content.push_str("end\n");
+    content.push_str("}\n");
 
     // Self-verify by parsing and folding existing + generated migration BEFORE writing to disk!
     let out_filename = format!("{next_ver}_{}.noon", opts.name);
@@ -232,11 +232,11 @@ fn generate_diff_steps(
     // 2. Enums: create new enums, evolve existing enums.
     for (ename, tvars) in &target.enums {
         if !sim.enums.contains_key(ename) {
-            let mut block = format!("create_enum {ename}\n");
+            let mut block = format!("create enum {ename} {{\n");
             for v in tvars {
                 block.push_str(&format!("    {v}\n"));
             }
-            block.push_str("  end");
+            block.push_str("  }");
             steps.push(block);
             sim.enums.insert(ename.clone(), tvars.clone());
         } else {
@@ -258,7 +258,9 @@ fn generate_diff_steps(
                             "`--rename-variant {e}::{old_v}={new_v}`: `{new_v}` is not in declared enum `{e}`"
                         ));
                     }
-                    steps.push(format!("rename_enum_variant {ename}::{old_v}, to: {new_v}"));
+                    steps.push(format!(
+                        "rename_enum_variant {ename}::{old_v} to {ename}::{new_v}"
+                    ));
                     renamed_old.insert(old_v.clone());
                     renamed_new.insert(new_v.clone());
                 }
@@ -292,7 +294,7 @@ fn generate_diff_steps(
             for v in &rem_dropped {
                 if let Some(target_v) = var_maps.get(&(ename.clone(), v.to_string())) {
                     steps.push(format!(
-                        "drop_enum_variant {ename}::{v}, map_to: {ename}::{target_v}"
+                        "drop_enum_variant {ename}::{v} map_to {ename}::{target_v}"
                     ));
                 } else if enum_in_use {
                     return Err(format!(
@@ -330,7 +332,7 @@ fn generate_diff_steps(
         .collect();
     rename_pairs.sort();
     for (old_t, new_t) in &rename_pairs {
-        steps.push(format!("rename_table {old_t}, to: {new_t}"));
+        steps.push(format!("rename_table {old_t} to {new_t}"));
         let mut tbl = sim.tables.remove(old_t).unwrap();
         tbl.name = new_t.clone();
         sim.tables.insert(new_t.clone(), tbl);
@@ -439,35 +441,38 @@ fn generate_diff_steps(
         }
 
         // Drop removed or changed indexes first (so columns referenced by dropped indexes can be dropped).
-        let mut effective_cur_idxs: Vec<IdxSchema> = cur_tbl.indexes.clone();
-        for idx in &mut effective_cur_idxs {
-            for col_name in &mut idx.columns {
-                if let Some(nc) = renamed_c_old.get(col_name) {
-                    *col_name = nc.clone();
-                }
-            }
-        }
         let tgt_idx_map: BTreeMap<&str, &IdxSchema> = tgt_tbl
             .indexes
             .iter()
             .map(|i| (i.name.as_str(), i))
             .collect();
-        let mut dropped_idx_names = BTreeSet::new();
-        for cur_i in &effective_cur_idxs {
-            let keep = tgt_idx_map.get(cur_i.name.as_str()).is_some_and(|ti| {
-                ti.unique == cur_i.unique
-                    && ti.resolved_sql_columns(is_scoped) == cur_i.resolved_sql_columns(is_scoped)
+        let mut cur_kept_idxs: BTreeSet<String> = BTreeSet::new();
+        for orig_i in &cur_tbl.indexes {
+            let mut eff = orig_i.clone();
+            for col_name in &mut eff.columns {
+                if let Some(nc) = renamed_c_old.get(col_name) {
+                    *col_name = nc.clone();
+                }
+            }
+            eff.name = eff.columns.join("__");
+            let keep = tgt_idx_map.get(eff.name.as_str()).is_some_and(|ti| {
+                ti.unique == eff.unique
+                    && ti.resolved_sql_columns(is_scoped) == eff.resolved_sql_columns(is_scoped)
             });
-            if !keep {
-                steps.push(format!("drop_index {tname}.{}", cur_i.name));
-                dropped_idx_names.insert(cur_i.name.clone());
+            if keep {
+                cur_kept_idxs.insert(eff.name);
+            } else {
+                steps.push(format!(
+                    "drop_index {tname} [{}]",
+                    orig_i.columns.join(", ")
+                ));
             }
         }
 
         // If moving `server -> synced`, change tier BEFORE adding `server`/`stamped` column modifiers.
         let mut tier_changed = false;
         if cur_tbl.tier == StorageTier::Server && tgt_tbl.tier == StorageTier::Synced {
-            steps.push(format!("change_tier {tname}, to: synced"));
+            steps.push(format!("change_tier {tname} to synced"));
             tier_changed = true;
         }
 
@@ -478,7 +483,7 @@ fn generate_diff_steps(
             .collect();
         rename_c_pairs.sort();
         for (oc, nc) in &rename_c_pairs {
-            steps.push(format!("rename_column {tname}.{oc}, to: {nc}"));
+            steps.push(format!("rename_column {tname}.{oc} to {nc}"));
         }
 
         // Alter columns & change modifiers on surviving/renamed columns.
@@ -496,7 +501,7 @@ fn generate_diff_steps(
                 if is_widening {
                     if ccol.modifier == ColumnModifier::Stamped {
                         steps.push(format!(
-                            "change_column_modifier {tname}.{}, to: synced",
+                            "change_column_modifier {tname}.{} to synced",
                             tcol.name
                         ));
                     }
@@ -508,7 +513,7 @@ fn generate_diff_steps(
                     ));
                 } else {
                     return Err(format!(
-                        "column `{tname}.{}` changed type from `{}` to `{}`\n  hint: write an explicit `alter_column {tname}.{}: {}, using: |r| ...` step manually",
+                        "column `{tname}.{}` changed type from `{}` to `{}`\n  hint: write an explicit `alter_column {tname}.{}: {} using {{ r => ... }}` step manually",
                         tcol.name,
                         ccol.ty.display(),
                         tcol.ty.display(),
@@ -528,7 +533,7 @@ fn generate_diff_steps(
                     ColumnModifier::Stamped => "stamped",
                 };
                 steps.push(format!(
-                    "change_column_modifier {tname}.{}, to: {to_str}",
+                    "change_column_modifier {tname}.{} to {to_str}",
                     tcol.name
                 ));
             }
@@ -543,12 +548,12 @@ fn generate_diff_steps(
             };
             let def_part = format_default_clause(acol, sources);
             let fill_part = if let Some(expr_src) = fills.get(&(tname.clone(), acol.name.clone())) {
-                format!(", fill: {expr_src}")
+                format!(" fill {expr_src}")
             } else if acol.ty.is_option() || acol.modifier == ColumnModifier::Stamped {
                 String::new()
             } else if let Some(def_e) = &acol.default_expr {
                 let slice = sources.slice(def_e.span).trim();
-                format!(", fill: {slice}")
+                format!(" fill {slice}")
             } else {
                 return Err(format!(
                     "adding non-`Option` column `{tname}.{}` requires a fill value\n  hint: pass `--fill {tname}.{}=<expr>` or add a `= default` in the `.noon` file",
@@ -556,7 +561,7 @@ fn generate_diff_steps(
                 ));
             };
             steps.push(format!(
-                "add_column {tname}.{mod_prefix}{}: {}{def_part}{fill_part}",
+                "add_column {mod_prefix}{tname}.{}: {}{def_part}{fill_part}",
                 acol.name,
                 acol.ty.display()
             ));
@@ -572,27 +577,18 @@ fn generate_diff_steps(
             && cur_tbl.tier == StorageTier::Synced
             && tgt_tbl.tier == StorageTier::Server
         {
-            steps.push(format!("change_tier {tname}, to: server"));
+            steps.push(format!("change_tier {tname} to server"));
         }
 
         // Add new or recreated indexes.
-        let cur_kept_idxs: BTreeSet<&str> = effective_cur_idxs
-            .iter()
-            .filter(|i| !dropped_idx_names.contains(&i.name))
-            .map(|i| i.name.as_str())
-            .collect();
         for tidx in &tgt_tbl.indexes {
-            if !cur_kept_idxs.contains(tidx.name.as_str()) {
+            if !cur_kept_idxs.contains(&tidx.name) {
                 let op = if tidx.unique {
                     "add_unique_index"
                 } else {
                     "add_index"
                 };
-                steps.push(format!(
-                    "{op} {tname}.{}({})",
-                    tidx.name,
-                    tidx.columns.join(", ")
-                ));
+                steps.push(format!("{op} {tname} [{}]", tidx.columns.join(", ")));
             }
         }
     }
@@ -641,25 +637,25 @@ fn format_create_table_step(tbl: &TableSchema, sources: &SourceMap) -> String {
     };
     if tbl.kind == TableKind::SyncedTag {
         return format!(
-            "create_tag synced {}, on: {}",
+            "create synced tag {} on {}",
             tbl.name,
             tbl.parent.as_deref().unwrap_or("")
         );
     }
     let header = match tbl.kind {
-        TableKind::Scope => format!("create_scope {}", tbl.name),
+        TableKind::Scope => format!("create scope {}", tbl.name),
         TableKind::Entity => match &tbl.parent {
-            Some(sc) => format!("create_entity {tier_str} {}, in: {sc}", tbl.name),
-            None => format!("create_entity {tier_str} {}", tbl.name),
+            Some(sc) => format!("create {tier_str} entity {} in {sc}", tbl.name),
+            None => format!("create {tier_str} entity {}", tbl.name),
         },
         TableKind::Component => format!(
-            "create_component {tier_str} {}, on: {}",
+            "create {tier_str} component {} on {}",
             tbl.name,
             tbl.parent.as_deref().unwrap_or("")
         ),
         TableKind::SyncedTag => unreachable!(),
     };
-    let mut out = format!("{header}\n");
+    let mut out = format!("{header} {{\n");
     for col in &tbl.columns {
         let mod_prefix = match col.modifier {
             ColumnModifier::None => "",
@@ -675,13 +671,9 @@ fn format_create_table_step(tbl: &TableSchema, sources: &SourceMap) -> String {
     }
     for idx in &tbl.indexes {
         let kw = if idx.unique { "unique index" } else { "index" };
-        out.push_str(&format!(
-            "    {kw} {}({})\n",
-            idx.name,
-            idx.columns.join(", ")
-        ));
+        out.push_str(&format!("    {kw} [{}]\n", idx.columns.join(", ")));
     }
-    out.push_str("  end");
+    out.push_str("  }");
     out
 }
 

@@ -1,31 +1,31 @@
 # Adopting server-rendered text: static text next to a text hole, and two
 # adjacent holes in one element, each bound to its own text node.
 
-client resource Person
+client resource Person {
   first: String = "Ada"
   last: String = "Lovelace"
-end
+}
 
-route "/" -> Home
-  loading
+route "/" to Home {
+  when Route::Loading {
     P("Loading")
-  end
-  not_found
+  }
+  when Route::NotFound {
     P("Missing")
-  end
-end
+  }
+}
 
-view Home
-  Main do
-    P do
+view Home {
+  Main {
+    P {
       "Name: "
       Person.first
       Person.last
-    end
+    }
     Input(
-      label: "First name",
+      aria_label: "First name",
       value: Person.first,
-      on_input: do |v| Person.first = v end,
+      on_input: { v => Person.first <- v },
     )
-  end
-end
+  }
+}

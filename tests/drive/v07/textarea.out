@@ -2,34 +2,34 @@ run_seed DemoScreenplay ok as demo
 connect alice /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 assert dom_ops alice == 0 -> ok
 dom alice:
-  <main class="n23 n75 n48 n5 n18 n28 n84">
-    <header class="n24 n75 n0 n42 n69 n52 n58 n62 n8 n10 n88">
-      <div class="n24 n38 n0">
-        <h1 class="n32 n36">High Noon</h1>
-        <span class="n30 n19">1 scenes, 2 blocks</span>
+  <main class="n0 n76 n69 n4 n17 n24 n85">
+    <header class="n1 n76 n58 n66 n73 n70 n71 n72 n7 n9 n89">
+      <div class="n1 n62 n58">
+        <h1 class="n28 n32">High Noon</h1>
+        <span class="n26 n18">1 scenes, 2 blocks</span>
       </div>
-      <div class="n24 n39 n0">
-        <span class="n30 n19">Alice</span>
-        <span class="n30 n35 n12 n68 n51 n60 n64 n7 n20">Saved</span>
-        <button class="n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Archive</button>
-        <button class="n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Sign out</button>
+      <div class="n1 n63 n58">
+        <span class="n26 n18">Alice</span>
+        <span class="n26 n31 n11 n53 n39 n46 n49 n6 n19">Saved</span>
+        <button class="n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Archive</button>
+        <button class="n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Sign out</button>
       </div>
     </header>
-    <div class="n24 n75 n25">
-      <aside class="n23 n76 n40 n72 n8 n13 n88">
-        <h2 class="n30 n36 n19">SCENES</h2>
-        <button class="n75 n1 n31 n12 n70 n53 n60 n64 n3 n19 n82 n83" type="button">
+    <div class="n1 n76 n61">
+      <aside class="n0 n77 n64 n75 n7 n12 n89">
+        <h2 class="n26 n32 n18">SCENES</h2>
+        <button class="n76 n59 n27 n11 n54 n40 n46 n49 n2 n18 n83 n84" type="button">
 INT. NIGHT</button>
       </aside>
-      <section class="n23 n25 n71 n0">
-        <div class="n23 n75 n47 n8 n14 n12 n27 n29 n43 n66 n61 n50 n55 n90 n89 n87 n86">
-          <article class="n23 n75 n12 n3 n74 n37 n67 n49 n16 n85">
-            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n26 n34 n3 n17 n15 n81 n80" value="\nINT. NIGHT" />
-            <button class="n2 n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Split</button>
+      <section class="n0 n61 n74 n58">
+        <div class="n0 n76 n68 n7 n13 n11 n23 n25 n34 n51 n47 n38 n42 n91 n90 n88 n87">
+          <article class="n0 n76 n11 n2 n57 n33 n52 n37 n15 n86">
+            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n22 n30 n2 n16 n14 n82 n81" value="\nINT. NIGHT" />
+            <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
-          <article class="n23 n75 n12 n3 n49 n85">
-            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n26 n34 n3 n17 n15 n81 n80" value="Rain.\r\nWind." />
-            <button class="n2 n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Split</button>
+          <article class="n0 n76 n11 n2 n37 n86">
+            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n22 n30 n2 n16 n14 n82 n81" value="Rain.\r\nWind." />
+            <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
         </div>
       </section>
@@ -40,34 +40,34 @@ stats alice: statements=9 requests=1 wire_up=243 wire_down=166 dom_ops=1 renders
 assert wire_up alice == 243 -> ok
 connect bob /scripts/ac5252e2-d818-5f84-9a77-c21b5d0513e4 -> ok
 dom bob:
-  <main class="n23 n75 n48 n5 n18 n28 n84">
-    <header class="n24 n75 n0 n42 n69 n52 n58 n62 n8 n10 n88">
-      <div class="n24 n38 n0">
-        <h1 class="n32 n36">High Noon</h1>
-        <span class="n30 n19">1 scenes, 2 blocks</span>
+  <main class="n0 n76 n69 n4 n17 n24 n85">
+    <header class="n1 n76 n58 n66 n73 n70 n71 n72 n7 n9 n89">
+      <div class="n1 n62 n58">
+        <h1 class="n28 n32">High Noon</h1>
+        <span class="n26 n18">1 scenes, 2 blocks</span>
       </div>
-      <div class="n24 n39 n0">
-        <span class="n30 n19">Bob</span>
-        <span class="n30 n35 n12 n68 n51 n60 n64 n7 n20">Saved</span>
-        <button class="n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Archive</button>
-        <button class="n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Sign out</button>
+      <div class="n1 n63 n58">
+        <span class="n26 n18">Bob</span>
+        <span class="n26 n31 n11 n53 n39 n46 n49 n6 n19">Saved</span>
+        <button class="n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Archive</button>
+        <button class="n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Sign out</button>
       </div>
     </header>
-    <div class="n24 n75 n25">
-      <aside class="n23 n76 n40 n72 n8 n13 n88">
-        <h2 class="n30 n36 n19">SCENES</h2>
-        <button class="n75 n1 n31 n12 n70 n53 n60 n64 n3 n19 n82 n83" type="button">
+    <div class="n1 n76 n61">
+      <aside class="n0 n77 n64 n75 n7 n12 n89">
+        <h2 class="n26 n32 n18">SCENES</h2>
+        <button class="n76 n59 n27 n11 n54 n40 n46 n49 n2 n18 n83 n84" type="button">
 INT. NIGHTS</button>
       </aside>
-      <section class="n23 n25 n71 n0">
-        <div class="n23 n75 n47 n8 n14 n12 n27 n29 n43 n66 n61 n50 n55 n90 n89 n87 n86">
-          <article class="n23 n75 n12 n3 n74 n37 n67 n49 n16 n85">
-            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n26 n34 n3 n17 n15 n81 n80" value="\nINT. NIGHTS" />
-            <button class="n2 n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Split</button>
+      <section class="n0 n61 n74 n58">
+        <div class="n0 n76 n68 n7 n13 n11 n23 n25 n34 n51 n47 n38 n42 n91 n90 n88 n87">
+          <article class="n0 n76 n11 n2 n57 n33 n52 n37 n15 n86">
+            <textarea aria-label="Block 92187310-9039-5ece-bf44-eb207d76316d" class="n22 n30 n2 n16 n14 n82 n81" value="\nINT. NIGHTS" />
+            <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
-          <article class="n23 n75 n12 n3 n49 n85">
-            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n26 n34 n3 n17 n15 n81 n80" value="Rain.\r\nWind." />
-            <button class="n2 n3 n19 n30 n12 n70 n53 n60 n64 n82 n83 n78 n88" type="button">Split</button>
+          <article class="n0 n76 n11 n2 n37 n86">
+            <textarea aria-label="Block 59fa3ea6-12ed-54ee-964f-e113731ca7fe" class="n22 n30 n2 n16 n14 n82 n81" value="Rain.\r\nWind." />
+            <button class="n60 n2 n18 n26 n11 n54 n40 n46 n49 n83 n84 n79 n89" type="button">Split</button>
           </article>
         </div>
       </section>

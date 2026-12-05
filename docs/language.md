@@ -1,604 +1,832 @@
-# Noon Language Reference (`0.8`)
+# Noon Language Reference (`0.9`)
 
 Noon (`.noon`) is a compiled full-stack web language spanning multi-file
-modules, SQLite schemas, declarative authorization policies, relational
-derivations, pure deterministic mutations, server actions with first-party
-authentication, compiler-owned styling, and compiled reactive views.
+modules, SQLite schemas, declarative authorization policies, SQL queries,
+reactive derivations, pure deterministic mutations, server actions with
+first-party authentication, compiler-owned styling, and compiled reactive views.
 
-## 1. Lexical structure
+## 1. Lexical structure & modules
 
-- Source files are UTF-8 with extension `.noon`.
+- Source files are UTF-8 with extension `.noon` and cannot contain U+0000.
 - Multi-file applications compose files using top-of-file `require "rel/path"`
   directives into one flat whole-program namespace (relative POSIX paths
   without `.noon`, `.`, `..`, backslashes, symlink escapes, or case mismatches;
   diamond DAGs deduplicate; cycles are compile errors). Splitting declarations
   across files or reordering `require` lines produces byte-for-byte identical
   build outputs.
-- A `#` starts a comment that runs to the end of the line.
-- Newlines terminate statements unless:
-  - inside `(...)` or `[...]` (nested `do ... end`, `if ... end`, `unless ...
-    end`, `case ... end`, and `while ... end` inside `(...)` still terminate
-    statements; postfix `if`/`unless` does not open a block);
-  - immediately after a binary operator, `,`, `=`, compound assignment, `->`,
-    or `?` (generic closing `>` in `Option<T>` does not continue a line);
-  - immediately before `.`, `?`, or `:`.
-  Semicolons are not part of the grammar.
-- Identifier casing is a total disjoint partition enforced by the lexer:
+- A `#` starts a line comment (`//`, `/* */`, and `;` are rejected with hints).
+- Every block-bodied construct uses `{ ... }`, and every parameterized block or
+  closure uses `{ a, b => ... }` (read-only inputs flowing left to right; `_`
+  discards a parameter without binding). A single statement may appear on one
+  line inside `{ ... }`; multiple statements are separated by newlines. Empty
+  `{}` is always an empty block (use `Map.empty()` for an empty map).
+- Newlines are handled by the parser according to syntactic position:
+  - Skipped freely inside `(...)` and `[...]` (except inside nested `{ ... }`
+    blocks, where newlines still separate statements).
+  - Continued after binary operators (`+`, `-`, `*`, `/`, `%`, `<`, `<=`, `>`,
+    `>=`, `==`, `!=`, `&&`, `||`), `,`, `=`, `<-`, `->`, `=>`, `?`, and `:` (in
+    ternary).
+  - Continued before `.`, `?`, or `:` (in ternary).
+  - On `server action` headers, newlines are allowed before `reveals [...]` and
+    before `{`.
+  - Everywhere else, a newline terminates a statement. `return` followed by a
+    newline returns `Unit`.
+- **Identifier casing** is a disjoint partition enforced by the lexer:
   - `UPPER_CASE` (`MAX_PAGES`, `V2`): top-level compile-time constants. The
-    compiler evaluates each constant; one whose initializer always traps is a
-    compile error (``constant `MAX_PAGES` traps with `DivByZero` ``).
-  - `PascalCase` (`Screenplay`, `BlockKind`, `H1`..`H6`, `X`): types, scopes,
+    compiler folds each constant; an initializer that always traps is a compile
+    error.
+  - `PascalCase` (`Screenplay`, `BlockKind`, `H1`..`H6`): types, scopes,
     entities, components, tags, enums, variants, structs, client resources,
-    derives, queries, mutations, server actions, themes, pages, styles, built-in
-    view elements, and views.
-  - `snake_case` (`order_key`, `next_block_kind`, `has?`, `any?`, `pending?`):
-    locals, parameters, columns, functions (`def`/`client def`), predicates,
-    style properties, and methods. Trailing `?` is allowed only on boolean
-    methods/predicates (`has?`, `any?`, `pending?`, user predicates).
-  - `get!` is a built-in contextual method name (`Table.get!(id)`); `!` is not
-    allowed on user names.
-- Hard reserved keywords (30):
-  `auth`, `break`, `case`, `def`, `derive`, `do`, `else`, `elsif`, `end`,
-  `enum`, `every`, `false`, `if`, `mutation`, `next`, `policy`, `predicate`,
-  `require`, `return`, `route`, `scope`, `struct`, `style`, `then`, `theme`,
-  `true`, `unless`, `view`, `when`, `while`.
-  Tier words (`synced`, `server`, `client`), `action` (after `server`), and
-  `call` (before a `PascalCase` action name) are contextual and remain valid as
-  lowercase local, parameter, and column names.
-- Literals:
-  - `Int`: decimal (`42`, `1_000`), hex (`0xff`), binary (`0b1010`), checked
-    within `[-9_007_199_254_740_991, 9_007_199_254_740_991]`.
-  - `Float`: IEEE 754 binary64 (`3.14`, `1e-3`).
-  - `Bool`: `true`, `false` (no truthiness anywhere).
-  - `String`: double-quoted with `\n`, `\t`, `\r`, `\\`, `\"`, `\#`, and
-    `"#{expr}"` interpolation (calls `.to_s` and auto-escapes in views).
-    `Int.to_s`, `Float.to_s`, and interpolated numbers are ECMAScript
-    `Number::toString` text: the shortest round-tripping digits, in decimal for
-    1e-6 ≤ |x| < 1e21 and as `d.ddde±n` otherwise (`"#{1e21}"` is `"1e+21"`,
-    `"#{1e-7}"` is `"1e-7"`, `"#{1e-6}"` is `"0.000001"`).
-  - Dimensions (valid in `theme`, `page`, `style`, view props): `<number>` +
-    `px`, `pt`, `in`, `rem`, `vh`, or `%`.
-- Operators (highest to lowest precedence): postfix `.`/`()`/`[]`, unary `!`/`-`,
-  `*`/`/`/`%`, `+`/`-`, `<`/`<=`/`>`/`>=`, `==`/`!=`, `&&`, `||`, right-associative
-  ternary `cond ? a : b`.
+    queries, derives, mutations, server actions, seeds, themes, pages, styles,
+    built-in view elements, and views.
+  - `snake_case` (`order_key`, `member?`, `update!`, `push!`): locals,
+    parameters, columns, functions (`function`, `client function`,
+    `server function`), predicates, style properties, and methods.
+- **Compiler-enforced effect suffixes (`?` / bare / `!`) on `snake_case`
+  callables and methods:**
+  - **Trailing `!` (mutates state):** Required on every state-mutating built-in
+    method (`List.push!`, `Map.set!`, `Map.remove!`, `entity.update!`,
+    `entity.add!`, `entity.remove!`, `entity.despawn!`, `ClientTag.clear!`,
+    `Session.create!`, `Session.revoke!`, `Session.revoke_all!`) and on every
+    `client function` or `server function` that directly or transitively
+    mutates non-local state (`spawn`, `entity.update!`/`add!`/`remove!`/
+    `despawn!`, `ClientTag.clear!`, `Session.*!`, `ClientResource.field <- ...`,
+    `run`, `call`, `goto`, or calling another `!` helper). Local `<-` bindings
+    and in-place mutations on local collections do not escape and do not force
+    `!`. Mutation dominates `?`: a mutating `Bool`-returning helper ends in `!`,
+    never `?!`.
+  - **Trailing `?` (read-only `Bool`):** Required on every `predicate`, every
+    read-only `Bool`-returning `function`, `client function`, or
+    `server function`, and every read-only `Bool`-returning built-in method
+    (`entity.has?`, `map.has?`, `list.any?`, `list.all?`, `q.any?`,
+    `Action.pending?`, `regex.match?`, `string.contains?`,
+    `string.starts_with?`, `string.ends_with?`, `list.contains?`,
+    `Password.verify?`). Ternary `?` requires whitespace after a `snake_case`
+    identifier (`ok ? a : b`).
+  - **Bare (neither `?` nor `!`):** Read-only non-`Bool` callables and methods.
+  - **Forbidden everywhere else:** Trailing `?` and `!` are rejected on locals,
+    parameters, closure/pattern bindings, columns, struct/variant/resource/tuple
+    fields, theme tokens, and all `PascalCase` names (including `Bool`-returning
+    `query`, `derive`, and `server action`). Adjacent double suffixes (`?!`,
+    `!?`, `!!`, `??`) are lexer errors. Hard keywords never absorb `?` or `!`
+    (`if!ok`, `return!ok`, `true? 1 : 2`).
 
-## 2. Types & values
+### Keywords
+
+| Category | Words |
+|---|---|
+| **Hard reserved keywords (24)** | `auth`, `break`, `derive`, `else`, `enum`, `false`, `function`, `if`, `match`, `mutation`, `next`, `policy`, `predicate`, `require`, `return`, `route`, `scope`, `struct`, `style`, `theme`, `true`, `view`, `when`, `while` |
+| **Hard-keyword member/arg carve-outs (2)** | `scope` (`row.scope`, `scope:` in `spawn`/`ensure`, `index [scope, ...]`), `style` (`style:` on view elements) |
+| **Contextual tier words** | `synced`, `server`, `client` |
+| **Contextual declaration & statement words** | `entity`, `component`, `tag`, `resource`, `query`, `page`, `seed`, `bootstrap`, `action`, `stamped`, `unique`, `index`, `allow`, `forbid`, `run`, `call`, `goto`, `spawn`, `ensure`, `commit`, `migration`, `backfill` |
+| **Contextual prepositions & theme sections** | `in`, `on`, `for`, `by`, `reveals`, `to`, `map_to`, `fill`, `using`, `color`, `space`, `radius`, `font`, plus migration operator names (§8) |
+| **Contextual named-flag & view-prop labels** | `with`, `without`, `key`, `layout`, `desc`, `nulls`, `ignore_case`, `aria_label`, `disabled`, `submit`, `kind`, `value`, `placeholder` |
+
+Contextual keywords remain valid as `snake_case` local, parameter, and column
+names.
+
+### Literals, dimensions & operators
+
+- **`Int`**: decimal (`42`, `1_000`), hex (`0xff`), binary (`0b1010`), checked
+  within `[-9_007_199_254_740_991, 9_007_199_254_740_991]`.
+- **`Float`**: IEEE 754 binary64 (`3.14`, `1e-3`).
+- **`Bool`**: `true`, `false` (no truthiness anywhere).
+- **`String`**: double-quoted with `\n`, `\t`, `\r`, `\\`, `\"`, `\#`, and
+  `"#{expr}"` interpolation (calls `.to_s()` and auto-escapes in views).
+  `Int.to_s()`, `Float.to_s()`, and interpolated numbers use ECMAScript
+  `Number::toString` text: the shortest round-tripping digits, in decimal for
+  `1e-6 <= |x| < 1e21` and as `d.ddde±n` otherwise (`"#{1e21}"` is `"1e+21"`,
+  `"#{1e-7}"` is `"1e-7"`, `"#{1e-6}"` is `"0.000001"`).
+- **Dimensions (9 units)**: `<number>` + `px`, `pt`, `in`, `rem`, `em`, `ch`,
+  `vh`, `vw`, or `%`. Numeric underscores (`1_000px`) are stripped when emitted
+  to CSS (`1000px`). `%` fuses into a dimension only in `theme` `space`/`radius`,
+  `page` `pad:`, `style` property values, and view layout props (`width:`,
+  `height:`, `min_height:`, `max_width:`, `pad:`, `gap:`); everywhere else `%`
+  is integer/float modulo.
+- **Operators (highest to lowest precedence)**: postfix `.`/`()`/`[]`, unary
+  `!`/`-`, `*`/`/`/`%`, `+`/`-`, `<`/`<=`/`>`/`>=`, `==`/`!=`, `&&`, `||`,
+  right-associative ternary `cond ? a : b`.
+- **Directional arrows**: `<-` mutates (`x <- expr`, `ClientResource.f <- v`),
+  `=>` passes read-only inputs into a block (`{ x => ... }`), and `->` marks
+  return types (`-> Type`). Immutable locals use `=`. Compound assignments
+  (`+=`, `-=`, `*=`, `/=`, `%=`) are not part of Noon.
+
+---
+
+## 2. Types, values & calling conventions
 
 All values have value semantics. There is no implicit `Int -> Float` coercion.
 
-Every zero-parameter declaration (`def`, `client def`, `predicate`, `derive`,
-`query`, `mutation`, `server action`, `style`, `view`, `route`, and unit `enum`
-variants) and every zero-argument call, member, element, `run`, `call`,
-`Routes.<View>`, unit enum variant, or `do`-block method has one canonical bare
-spelling without `()`. Empty `()` is a compile error everywhere except
-zero-argument value constructors (`StructName()`, `ComponentName()`, or payload
-`Enum::Variant()`) whose fields all have defaults.
+### Bare vs. `()` rules
+
+| Category | Spelling | Examples |
+|---|---|---|
+| **Callable declarations** (`function`, `client function`, `server function`, `predicate`, `query`, `derive`, `mutation`, `server action`, `seed`, `bootstrap seed`) | **`()` required** even with 0 params | `function default_role() -> Role { ... }`, `query AllScreenplays() { ... }`, `server action Logout() { ... }`, `seed DemoUsers() { ... }` |
+| **Callable invocations** (`function`, `client function`, `server function`, `predicate`, `query`, `derive`, `run Mutation`, `call Action`, `run Seed`) | **`()` required** | `default_role()`, `AllScreenplays()`, `run ClearAll()`, `call Logout()`, `run DemoUsers()` |
+| **Zero-arg methods & built-in namespace calls** | **`()` required** | `s.trim()`, `s.to_lower()`, `s.to_upper()`, `s.parse_int()`, `s.parse_float()`, `s.length()`, `xs.length()`, `xs.first()`, `xs.last()`, `m.length()`, `m.keys()`, `m.values()`, `m.entries()`, `Map.empty()`, `n.abs()`, `n.to_f()`, `f.abs()`, `f.to_i()`, `f.floor()`, `f.ceil()`, `f.round()`, `t.to_ms()`, `v.to_s()`, `q.count()`, `q.any?()`, `q.first()`, `Id.new()`, `Instant.now()`, `OrderKey.first()`, `Session.revoke!()`, `Viewer.current()`, `Viewer.required()`, `Logout.pending?()`, `target.despawn!()`, `Selected.clear!()`, `Table.all()` |
+| **Defaulted value constructors** (`Struct`, `Component`, payload `Enum::Variant`) | **`()` required** | `Config()`, `entity.add!(BeatNote())`, `Status::Timeout()` |
+| **Trailing-block-only methods** (no non-block args) | **Omit `()` before `{ ... }`** | `xs.each { x => ... }`, `xs.map { x => ... }`, `q.where { u => ... }`, `q.order { b => ... }`, `opt.map { u => ... }` |
+| **Trailing-block methods with args** | **`(...)` before `{ ... }`** | `xs.each(key: { x => x.id }) { x => ... }`, `q.order(desc: true) { b => ... }`, `q.join(User) { m, u => ... }` |
+| **Stored fields & design tokens** | **Bare (no `()`)** | `block.text`, `row.id`, `row.scope`, `comp.entity`, `stats.scenes`, `LoginForm.email`, `Theme.color.bg`, `m.start`, `m.end`, `m.text` |
+| **Compile-time constants & prelude unit values** | **Bare (no `()`)** | `MAX_PAGES`, `Unit`, `None` |
+| **Types, unit enum variants, tags, styles, routes, zero-param `view` decls/calls, zero-arg view elements** | **Bare (no `()`)** | `Role::Owner`, `Archived`, `style Workspace { ... }`, `style: Workspace`, `Routes::LoginPage`, `view LoginPage { ... }`, `LoginPage`, `Spacer`, `Column { ... }` |
+
+### Casing-aligned calling conventions
+
+1. **`snake_case` functions and methods take positional arguments** (plus
+   declared optional named flags):
+   - User `function`, `client function`, `server function`, `predicate`, and
+     built-in methods/factories take positional arguments in parameter order.
+   - Methods with optional named flags take required positional arguments first,
+     then optional named flags: `Regex.compile(pattern, ignore_case: Bool)`,
+     `Table.all(with: [...], without: [...])`,
+     `Table.in(scope, with: [...], without: [...])`,
+     `.order(desc: Bool, nulls: Nulls::*)`,
+     `.then_order(desc: Bool, nulls: Nulls::*)`,
+     `.sort_by(desc: Bool, nulls: Nulls::*)`, and `.each(key: { x => ... })`.
+   - Record writes (`entity.update!(col: val, ...)`) take column names by name.
+2. **`PascalCase` declarations and constructors take named arguments:**
+   - `Struct`, `Component`, payload `Enum::Variant`, `spawn`, `ensure`, `query`,
+     `derive`, `run Mutation`, `call ServerAction`, `run Seed`, child `view`,
+     `style`, and `Routes::ViewName` require named arguments
+     (`OrderedBlocks(script: script)`, `Badge(tone: BadgeTone::Warning)`).
+3. **Positional `PascalCase` exceptions (built-in only):**
+   - Single-payload built-in wrappers/variants: `Some(v)`, `Ok(v)`, `Error(e)`,
+     `Stamped::Confirmed(v)`.
+   - Text-bearing built-in HTML elements (`H1`..`H6`, `P`, `Span`, `Button`,
+     `Link`), which take an optional single positional `String` before named
+     props (mutually exclusive with `{ ... }`).
+
+### Built-in types
 
 | Type | Semantics |
 |---|---|
 | `Unit` | Singleton value `Unit` (e.g. `Ok(Unit)`) |
-| `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_f` |
-| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs`, `.min(other)`, `.max(other)`, explicit `.to_i`, `.floor`, `.ceil`, `.round` (half away from zero); `.to_s` is ECMAScript number text (Section 1) |
+| `Int` | Checked 53-bit signed integer; overflow traps (`IntOverflow`), `/` truncates toward zero, `%` keeps dividend sign, div/mod by 0 traps (`DivByZero`); `.abs()`, `.min(other)`, `.max(other)`, explicit `.to_f()`, `.to_s()` |
+| `Float` | IEEE 754 binary64; `-0.0` canonicalized to `0.0`; non-finite traps (`NonFiniteFloat`); `.abs()`, `.min(other)`, `.max(other)`, explicit `.to_i()`, `.floor()`, `.ceil()`, `.round()` (half away from zero), `.to_s()` |
 | `Bool` | `true` or `false` |
-| `String` | Valid UTF-8 with no U+0000 (a NUL in source text is a compile error, and client input containing one is `bad_request`); `.length`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim`, `.to_lower`, `.to_upper`, `.contains(sub)`, `.starts_with(prefix)`, `.ends_with(suffix)`, `.parse_int -> Option<Int>` (strict 53-bit), `.parse_float -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`); `.to_lower`, `.to_upper`, and `.trim` as defined below |
-| `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms` |
-| `Id<T>` | Nominal opaque typed ID (`Id.new` generates deterministic UUIDv7 in event handlers and `server action`s) |
-| `OrderKey` | Non-empty base-62 ASCII key (`0-9A-Za-z`) compared by code point (`COLLATE BINARY`): `OrderKey.first`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` as defined below |
-| `Option<T>` | `Some(T) \| None`; nested `Option<Option<T>>` and `Option<Unit>` are compile errors; lazy `.unwrap_or(default)` |
-| `Result<T, E>` | `Ok(T) \| Err(E)` |
-| `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views and compute derives |
-| `[T]` | Ordered list with `.length`, `[i]`, `.slice(a, b)`, `.push(x)` (mutable local only), `.first -> Option<T>`, `.last -> Option<T>`, `.contains(x)`, `.join(sep)` (on `[String]`), `.any? do \|x\| ... end`, `.all? do \|x\| ... end`, `.filter do \|x\| ... end`, `.map do \|x\| ... end`, `.group_by do \|x\| ... end -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] do \|x\| ... end` |
-| `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty`, `.get(k) -> Option<V>`, `.has?(k)`, `.length`, `.keys`, `.values`, `.entries -> [(key: K, value: V)]`, and statement-only `.set(k, v)` / `.remove(k)` on mutable locals; an update copies the map only when another binding, container, or caller may still hold it, so passing a map to a `def` that only reads it copies nothing |
+| `String` | Valid UTF-8 with no U+0000; `.length()`, `.slice(start, end)`, `.index_of(sub) -> Option<Int>`, `.split(sep) -> [String]`, and `.replace(from, to)` operate on Unicode scalar values; `.trim()`, `.to_lower()`, `.to_upper()`, `.contains?(sub)`, `.starts_with?(prefix)`, `.ends_with?(suffix)`, `.parse_int() -> Option<Int>` (strict 53-bit), `.parse_float() -> Option<Float>` (strict finite); `<`/`>` compare by code point (`COLLATE BINARY`) |
+| `Instant` | Nominal epoch milliseconds (53-bit exact); supports ordering and `.to_ms()` |
+| `Id<T>` | Nominal opaque typed ID (`Id.new()` generates deterministic UUIDv7 in event handlers, `server action`s, `server function`s, `seed`s, and `backfill`s) |
+| `OrderKey` | Non-empty base-62 ASCII key (`0-9A-Za-z`) compared by code point (`COLLATE BINARY`): `OrderKey.first()`, `OrderKey.after(k)`, `OrderKey.before(k)`, `OrderKey.between(a, b)` |
+| `Option<T>` | `Some(T) \| None`; nested `Option<Option<T>>` and `Option<Unit>` are compile errors; lazy `.unwrap_or(default)` and pure `.map { x => expr } -> Option<U>` (forbidding `U = Option<_>` or `U = Unit`) |
+| `Result<T, E>` | `Ok(T) \| Error(E)` |
+| `Stamped<T>` | `Stamped::Pending \| Stamped::Confirmed(T)` for `stamped` columns in views, derives, and handlers |
+| `[T]` | Ordered list with `.length()`, `[i]`, `.slice(a, b)`, statement-only `.push!(x)` (mutable local only), `.first() -> Option<T>`, `.last() -> Option<T>`, `.contains?(x)`, `.join(sep)` (on `[String]`), `.any? { x => ... }`, `.all? { x => ... }`, `.filter { x => ... }`, `.map { x => ... }`, `.group_by { x => ... } -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] { x => ... }` |
+| `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty()`, `.get(k) -> Option<V>`, `.has?(k)`, `.length()`, `.keys()`, `.values()`, `.entries() -> [(key: K, value: V)]`, and statement-only `.set!(k, v)` / `.remove!(k)` on mutable locals |
 | `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
-| `(a: T, b: U)` | Named tuple (at least 2 fields) |
+| `(a: T, b: U)` | Named tuple (at least 2 fields; positional tuples do not exist) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
 | `struct Name` | Named record constructed via `Name(field: val, ...)` (or `Name()` when every field has a default) |
 
 - `+` is numeric-only (`Int + Int` or `Float + Float`); use `"#{a}#{b}"` for
   string composition.
-- `.to_lower` and `.to_upper` are Unicode 17.0 default full case conversion:
-  the simple mappings of `UnicodeData.txt`, the unconditional mappings of
-  `SpecialCasing.txt` (`"ß".to_upper == "SS"`), and the `Final_Sigma` rule
-  (`"ΑΣ".to_lower == "ας"`, `"Σ".to_lower == "σ"`), with no locale tailoring.
-  `.trim` removes leading and trailing characters from the fixed set U+0009–
-  U+000D, U+0020, U+00A0, U+1680, U+2000–U+200A, U+2028, U+2029, U+202F,
-  U+205F, U+3000, and U+FEFF (it keeps U+0085).
-- An `OrderKey` reads as an integer part followed by a fraction. The integer
-  part is a head character and the digits it announces: `a`..`z` announce
-  1..26 digits (`a5`, `b07`), `Z`..`A` announce 1..26 digits below every
-  positive head, and `0`..`9` stand alone below every letter head. The
-  fraction is any remaining digits. A key shorter than its head announces
-  reads as its integer part padded with `0` and an empty fraction, so every
-  non-empty base-62 string is a valid key.
-  - `OrderKey.first` is `a0`. `OrderKey.after(k)` is the next integer part
+- **Unicode 17.0 case conversion and trimming:** `.to_lower()` and `.to_upper()`
+  follow Unicode 17.0 default full case conversion (`UnicodeData.txt` simple
+  mappings, unconditional `SpecialCasing.txt` mappings such as
+  `"ß".to_upper() == "SS"`, and `Final_Sigma` such as `"ΑΣ".to_lower() == "ας"`,
+  `"Σ".to_lower() == "σ"`), with no locale tailoring. `.trim()` removes leading
+  and trailing characters from U+0009–U+000D, U+0020, U+00A0, U+1680,
+  U+2000–U+200A, U+2028, U+2029, U+202F, U+205F, U+3000, and U+FEFF (keeping
+  U+0085).
+- **`OrderKey` arithmetic:** An `OrderKey` reads as an integer part followed by
+  a fraction. The integer part is a head character and the digits it announces:
+  `a`..`z` announce 1..26 digits (`a5`, `b07`), `Z`..`A` announce 1..26 digits
+  below every positive head, and `0`..`9` stand alone below every letter head.
+  The fraction is any remaining digits; a short key pads its integer part with
+  `0`, so every non-empty base-62 string is valid.
+  - `OrderKey.first()` is `a0`. `OrderKey.after(k)` is the next integer part
     with no fraction (`a0`, `a1`, … `az`, `b00`, …; `Zz` → `a0`, `Yzz` → `Z0`,
-    `9` → `A` followed by 26 `0`); after `z` followed by 26 `z` it appends
-    `V`. `n` appends from `first` stay within `2 + ⌈log₆₂(n / 62 + 1)⌉`
-    characters.
+    `9` → `A` followed by 26 `0`); after `z` followed by 26 `z` it appends `V`.
+    `n` appends from `first()` stay within `2 + ⌈log₆₂(n / 62 + 1)⌉` characters.
   - `OrderKey.before(k)` is `k`'s integer part when `k` has a fraction and is
-    not short, and the previous integer part otherwise (`a0` → `Zz`); it
-    traps `InvalidOrderKeyRange` for `0`.
-  - `OrderKey.between(a, b)` traps `InvalidOrderKeyRange` when `a >= b` or
-    when `b` is `a` followed by one or more `0`. Otherwise it returns the next
-    integer part after `a`'s when that is below `b`, else `a`'s integer part
-    followed by the shortest fraction above `a`'s (`between("a0", "a1")` is
-    `a0V`), or, when both share an integer part, the shortest fraction
-    strictly between theirs. Fractions are formed digit by digit at the
-    midpoint and never end in `0`.
-- Entity and scope handles compare by identity (`a.id == b.id`, symmetrically
-  with `Id<T>`); all value types compare structurally.
-- A reference column (`author: User`, `Option<User>`) and `row.scope` hold a
-  handle whose only readable member is `id`: reading another column, `scope`,
-  `has?`, or `get` through it (directly, through a local, or through a `Some`
-  binding) is a compile error; fetch the row with `User.get!(row.author.id)`.
-- Local variables are declared by bare assignment `x = expr` (or `x: [Int] = []`
-  when uninferrable). No shadowing within a declaration; unused locals not
-  starting with `_` are compile errors. Parameters and loop bindings are
-  read-only. If a local variable, parameter, or loop variable shares a name with
-  a zero-parameter `def`, `client def`, or `predicate`, the binding takes
-  precedence and calling `name()` is a shadowing error until the binding is
-  renamed.
-- Compile-time built-in names (17: `Color`, `Action`, `State`, `Media`,
-  `Nulls`, `Layout`, `Align`, `Justify`, `TextAlign`, `Weight`, `Size`,
-  `FontSize`, `Line`, `Paper`, `Font`, `Public`, `InputKind`) are reserved
-  across all `PascalCase` declarations and cannot be used as runtime types.
-  `Map`, `Regex`, `RegexMatch`, `Password`, and `Session` are reserved built-in
-  types/namespaces. `Pending`, `Confirmed`, and `ServerField` are not reserved
-  and may be declared freely.
+    not short, and the previous integer part otherwise (`a0` → `Zz`); traps
+    `InvalidOrderKeyRange` for `0`.
+  - `OrderKey.between(a, b)` traps `InvalidOrderKeyRange` when `a >= b` or when
+    `b` is `a` followed by one or more `0`. Otherwise it returns the next
+    integer part after `a`'s when below `b`, else `a`'s integer part followed by
+    the shortest midpoint fraction strictly between them (never ending in `0`).
 
-## 3. Scoped Web-ECS & policies
+### Directional mutability (`<-`) & locals
 
-- `scope Name ... end`: Multi-tenant root table requiring a top-level
+- `x = expr` (or `x: [Int] = []` when uninferrable) declares an **immutable**
+  local binding. Reassigning an immutable local is a compile error.
+- `x <- expr` (or `x: Type <- expr`) declares a **mutable** local binding (when
+  not yet bound) or reassigns an existing mutable local. Mutating a
+  `client resource` field also uses `<-` (`LoginForm.email <- v`). Declaring a
+  local with `<-` and never mutating it (via `<-`, `.push!`, `.set!`, or
+  `.remove!`) is a compile error.
+- `xs.push!(v)`, `m.set!(k, v)`, and `m.remove!(k)` are strictly statement-only,
+  require a `<-`-declared mutable local variable target, and are forbidden in
+  `view`, `policy`, `predicate`, `query`, and constant initializers.
+- No shadowing within a declaration; unused locals not starting with `_` are
+  compile errors. Parameters, loop bindings, closure bindings, and pattern
+  bindings are read-only. `_ = expr` discards a value without binding.
+
+### Foreign keys (`Id<T>`) & identity
+
+- Foreign-key columns on `scope`, `entity`, and `component` tables have type
+  `Id<Target>` or `Option<Id<Target>>`. Reading `row.scope` on a scoped entity
+  has type `Id<Scope>`, and reading `comp.entity` on a component has type
+  `Id<Target>`.
+- Entity and scope handles compare by identity (`a == b`, symmetrically with
+  `Id<T>`); all value types compare structurally.
+- Exact `Id<T>` ↔ `T` coercion boundary (closed list):
+  1. `==` / `!=` identity equality between `T` and `Id<T>`.
+  2. FK writes: `spawn`, `ensure`, and `.update!` accept `Id<T>` or `T` for
+     `Id<T>` columns and `scope:`.
+  3. Entity write and session calls: `.update!`, `.despawn!()`, `.add!`,
+     `.remove!`, `Session.create!`, and `Session.revoke_all!` accept `T` or
+     `Id<T>`.
+  4. Relational `.in(scope)` accepts `Scope` or `Id<Scope>`.
+  5. Wire boundaries: `run Mutation(...)`, `call ServerAction(...)`, and
+     `Routes::View(...)` accept `T` or `Id<T>` for `T`-typed parameters.
+  - Everywhere else, `Id<T>` and `T` are strictly distinct: `Table.get(id)` and
+    `Table.must_get(id)` require `Id<T>`, and `function`, `client function`,
+    `server function`, `predicate`, `query`, `derive`, `view`, and `seed`
+    parameters typed `u: User` require a loaded `User` row.
+
+### Reserved `PascalCase` names
+
+- **Compile-time built-in names (19):** `Color`, `Public`, `Any`, `Route`,
+  `Action`, `State`, `Media`, `Nulls`, `Layout`, `Align`, `Justify`,
+  `TextAlign`, `Weight`, `Size`, `FontSize`, `Line`, `Paper`, `Font`,
+  `InputKind`.
+- **Built-in types, constructors & namespaces (23):** `Int`, `Float`, `Bool`,
+  `String`, `Instant`, `OrderKey`, `Unit`, `Viewer`, `Id`, `Map`, `Regex`,
+  `RegexMatch`, `Option`, `Result`, `Stamped`, `Routes`, `Theme`, `Password`,
+  `Session`, `Some`, `None`, `Ok`, `Error`.
+- Built-in HTML view elements live in a dedicated view-element namespace (§6)
+  and collide only with `view` declarations. Table names starting with `Noon`
+  or `Sqlite` are reserved by the runtime.
+
+---
+
+## 3. Control flow & patterns
+
+- **Boolean conditionals:**
+  - Block `if cond { ... } [else if cond2 { ... }]* [else { ... }]` (in logic,
+    views, and `style` blocks; in expression position, `else` is required and
+    all arms must have the same type).
+  - Inline ternary `cond ? a : b` (right-associative value expression).
+- **Single-pattern guard (`if Pat = expr { ... }`):**
+  - Statement-only in logic blocks and views (`Unit` type; strictly no `else` or
+    `else if`). Accepts refutable patterns (`Some(x)`, `Ok(v)`, `Error(e)`,
+    `Stamped::Pending`, `Stamped::Confirmed(v)`, `Enum::Variant(...)`, literals;
+    `_` allowed inside payloads such as `Some(_)`, not at top level).
+- **Exhaustive `match`:**
+  ```
+  match err {
+    AuthError::InvalidCredentials { "Invalid email or password." }
+    AuthError::PasswordTooShort, AuthError::PasswordTooLong { "Invalid length." }
+    _ { "Other error." }
+  }
+  ```
+  Each arm uses `Pat1, Pat2 { ... }` and catch-all arms use `_ { ... }` (there
+  is no `else` arm). Valid in logic, views, `style` blocks (unit enums), and
+  migration `fill`/`using` expressions.
+- **`Option.map { x => expr }`:** Pure transform from `Option<T>` to `Option<U>`
+  (valid in logic, views, derives, seeds, backfills; not lowered to SQL).
+- **Loops & jumps:** `collection.each { item => ... }`, `while cond { ... }`
+  (not in `mutation`, `view`, `query`, `policy`, or `predicate`), `break`,
+  `next`, `return`.
+
+---
+
+## 4. Scoped Web-ECS & policies
+
+- `scope Name { ... }`: Multi-tenant root table requiring a top-level
   `policy Name`.
-- `synced entity Name[, in: Scope] ... end`: Client-visible table. Global synced
+- `synced entity Name [in Scope] { ... }`: Client-visible table. Global synced
   entities require a top-level `policy Name`; scoped entities inherit
   `Scope.read` and `Scope.update` and may add a narrowing `policy Name`.
-- `server entity Name ... end`: Server-only table (no `policy`; inaccessible
-  from views, client derives, and synced mutations).
-- `synced component Name, on: Target ... end` / `server component Name, on:
-  Target ... end`: Optional 0-or-1 attached table
+- `server entity Name { ... }`: Server-only table (no `policy`; inaccessible
+  from views, derives, queries in client code, and synced mutations).
+- `synced component Name on Target { ... }` /
+  `server component Name on Target { ... }`: Optional 0-or-1 attached table
   (`entity.get(Component) -> Option<Component>`).
-- `synced tag Name, on: Target` / `client tag Name, on: Target`: Zero-column
+- `synced tag Name on Target` / `client tag Name on Target`: Zero-column
   presence markers (`entity.has?(Tag) -> Bool`). `client tag`s exist only on the
   client.
-- `client resource Name ... end`: Client-only UI state with typed defaulted fields.
-- `auth <UserEntity>`: Declares the global `synced entity` backing `Viewer`
-  sessions (`noon_sessions`). Policies and predicates may read `user.id` and
-  any non-`server` column on `Viewer`. Views, derives, queries, client handlers
-  / `client def`s, and `server action`s read the signed-in user via
-  `Viewer.current -> Option<UserEntity>` (with non-`server` columns projected on
-  the client, and all columns including `server` columns accessible inside
-  `server action`). Reading `Viewer.current` in client code requires `UserEntity`
-  to allow `Action::Read, for: Viewer`.
-- Column modifiers on synced tables:
-  - `server col: Type`: Server-only column; reading it in views, client derives,
-    or synced mutations is a compile error.
-  - `stamped col: Type`: Assigned by the server on insert/update; forbidden in
-    mutations; exposed as `Stamped<T>` (`Stamped::Pending |
-    Stamped::Confirmed(T)`) in views and compute derives.
-- Indexes: `[unique] index name(col1, col2)`. Scoped entities automatically
-  prepend `_scope` to declared indexes.
-- Top-level `policy Target ... end`: Default-deny rules (`allow` / `forbid`,
+- `client resource Name { ... }`: Client-only UI state with typed defaulted
+  fields, mutated with `Name.field <- expr`.
+- `auth UserEntity`: Declares the global `synced entity` backing `Viewer`
+  sessions (`noon_sessions`).
+  - `Viewer.current() -> Option<UserEntity>` is valid in views, derives,
+    queries, handlers, `client function`, `server function`, and `server action`
+    (requiring `UserEntity` to allow `Action::Read` `for Viewer` when used on
+    the client; client views receive non-`server` columns while server code
+    reads all columns).
+  - `Viewer.required() -> UserEntity` is valid **only** directly inside a
+    `server action` whose `policy` allows `[Action::Call] for Viewer` and has
+    **no** `for Public` rule. It returns the already-loaded `UserEntity` row
+    with zero extra SQL statements.
+- **Column modifiers on synced tables:**
+  - `server col: Type`: Server-only column; reading it in views, derives,
+    queries, or synced mutations is a compile error.
+  - `stamped col: Type`: Server-assigned on insert/update. Its static type
+    depends on context:
+    - `view`, `derive`, event handlers: `Stamped<T>` (`Stamped::Pending |
+      Stamped::Confirmed(T)`).
+    - `query`, `policy`, `predicate`, `server action`, `server function`,
+      `seed`, `bootstrap seed`, migration `backfill`: confirmed `T`.
+    - `mutation`, `function`, `client function`: compile error (pass a
+      `Stamped<T>` or confirmed `T` parameter instead).
+- **Indexes:** `index [col1, col2]` and `unique index [col1, col2]` (unnamed
+  column lists; SQLite identifier derived deterministically as
+  `idx_<table>_<col1>__<col2>`). Scoped entities automatically prepend `_scope`.
+- **Top-level `policy Target { ... }`:** Default-deny rules (`allow` / `forbid`,
   with `forbid` always dominating `allow`):
-  - `allow <actions>, for: Viewer [do |user, row| <Bool> end]`
-  - `allow <actions>, for: Public [do |row| <Bool> end]`
-  - `forbid <actions>[, for: Viewer] do |...| <Bool> end`
+  - `allow [Action::...] for Viewer [{ user, row => <Bool> }]`
+  - `allow [Action::...] for Public [{ row => <Bool> }]`
+  - `forbid [Action::...] for Viewer { user, row => <Bool> }`
+  - `forbid [Action::...] for Any { row => <Bool> }`
   - Actions use `Action::Read`, `Action::Insert`, `Action::Update`,
     `Action::Delete` on tables/components/tags, and `Action::Call` exclusively
-    on `server action`s (duplicates in one rule are rejected). Block parameters
-    are explicit and unused non-`_` names are compile errors.
-  - Policies run as SQL: column comparisons, `Option` and `Bool` tests,
+    on `server action`s. Unused non-`_` block parameters are compile errors.
+  - Queries inherit the policies of the tables they read; standalone `policy`
+    blocks on `query` declarations do not exist.
+  - Policies compile to SQL (column comparisons, `Option` and `Bool` tests,
     `has?(Tag)`, `get(Component)` presence, viewer columns, constants, and
-    predicate calls become part of the statement that reads or checks the
-    row (`noon plan` prints it). A rule that uses anything else is decided by
-    evaluating the policy row by row.
-  - Policy rules may read `server` columns and `server` tables. Each one a
-    policy question reads is a built-in reveal point: whether a row passes
-    the policy reveals it to the clients that ask. `noon plan` lists each
-    such question under `reveal points`.
-- `predicate name[(params...)] -> Bool ... end`: Non-recursive boolean helpers
-  using relational `.any?` chains for reuse in `policy` blocks. A predicate
-  whose body is one `.any?` chain inlines into policy SQL as a correlated
+    predicate calls). Policy reads of `server` data are built-in reveal points
+    listed by `noon plan`.
+- **`predicate name?(params...) { ... }`:** Non-recursive boolean helper (must
+  end in `?`, omits `-> Bool`) for reuse in `policy` blocks. A predicate whose
+  body is one relational `.any?()` chain inlines into policy SQL as a correlated
   `EXISTS`.
 
-## 4. Derives, queries, functions & mutations
+---
 
-- `derive Name[(params...)] [-> Type] ... end`:
-  - **Relational derive:** Rooted in `Table.in(scope[, with: ..., without: ...])`,
-    `Table.all[(with: ..., without: ...)]`, `Table.where do |x| ... end`, or an
-    upstream relational `DeriveName` / `DeriveName(args...)`, chained with
-    `.where`, `.join`, `.order[(desc: Bool, nulls: Nulls::First | Nulls::Last)]`,
-    `.then_order[...]`, `.offset(n)` (before `.limit`; traps `InvalidOffset` on
-    negative `Int`), `.limit(m)`, `.select do |...| (k: v, ...) end`, and
-    terminal `.first`, `.count -> Int` (scalar `SELECT COUNT(*)` route slices
-    and $O(\Delta)$ client counters), or `.any?` (in `policy`, `predicate`, and
-    relational `.where`).
-  - **Row order:** A relational chain's order is static and the same in route
-    slice SQL, server evaluation, SSR, and the client. A chain rooted in a
-    table with no `.order` is ordered by `id COLLATE BINARY ASC`; a chain
-    rooted in another relational derive keeps that derive's order. `.where`,
-    `.offset`, `.limit`, `.select`, and `.first` keep their input's order;
-    `.join` orders by its left input's order, then by the right row's `id`.
-    `.order` replaces the order and `.then_order` extends it. Every order ends
-    with `id` tie-breakers that make it total: the row's `id`, or, for a
-    joined tuple, each joined row's `id` in join order. List combinators
-    (`.filter`, `.map`, `.sort_by`, and the rest) keep their list semantics.
-  - **Compute derive:** Pure expressions over other derives, `client tag`s, and
-    `client resource`s.
-  - The derive graph must be a DAG (cycles are compile errors).
-- `query Name[(params...)] ... end`: Named `PascalCase` relational query
-  (optional top-level `policy Name` with `Action::Read` only). Callable from
-  `view` and `derive`, not `mutation`.
-- `def name[(params...)] [-> Type] ... end`: Shared pure helper. Supports
-  `if / elsif / else / end`, `unless / else / end` (`unless` rejects `elsif`),
-  inline `if cond then a else b end`, ternary `cond ? a : b`, exhaustive
-  `case / when / else / end` (including single-line `when Pat then expr`),
-  `collection.each do |item| ... end`, `while`, `break`, `next`, `return`, and
-  postfix `if` / `unless` on single non-block statements (cannot declare new
-  locals).
-- `client def name[(params...)] ... end`: Client-only helper for event handlers
-  that may mutate `client tag`s, `client resource`s, and dispatch `run` / `call`
-  / `navigate`.
-- `mutation Name[(params...)] [-> Type] ... end`: `PascalCase` pure
-  deterministic synced write operation (dispatched with `run Name` or
-  `run Name(args...)`). `run` queues the mutation and returns at once; it has
-  no result in handlers, and no handler code observes the reply.
-  - Operations: `Table.get(id)`, `Table.get!(id)`,
-    `spawn T(id: ..., ..., scope: sc)`, `target.update(...)`,
-    `target.add(Tag)`, `target.add(Comp(...))`, `target.remove(CompOrTag)`,
-    `target.despawn` (plus `ClientTag.clear` in client handlers / `client def`).
-    Entity mutation methods are statement-only and accept either handles or
-    `Id<T>`.
-  - Entity/scope parameters resolve with `Action::Read` policy (`NotFound` on
-    missing or denied); write failures abort with `Denied`.
-  - Cannot touch `server` tables/columns, `client` tags/resources, `stamped`
-    columns, `while`, `Id.new`, or `Instant.now`.
-- `server action Name[(params...)] [-> RetType][, reveals: [...]] ... end`: `PascalCase`
-  server-only RPC invoked from event handlers and `client def`s via
-  `call Name` / `call Name(args...)` (result is must-use when `Result<T, E>`).
-  `call` resolves after the action's confirmed writes are applied to the
-  client, so code after it sees them. `Name.pending? -> Bool` is true from the
-  call until then, in views, compute derives, and handlers. `navigate` runs
-  after every request issued before it has its reply.
-  - Requires a top-level `policy Name` using `Action::Call` only. Synced
-    entity/scope parameters resolve with `Action::Read` (`NotFound` on missing
-    or denied) before evaluating `Action::Call` (`Denied` on policy failure).
-  - Parameters and return values must be wire-safe (no `server` tables,
-    `Viewer`, `ClientResource`, `RouteTarget`, or `Stamped<T>`); returned
-    synced rows strip all `server` columns.
-  - Runs with server authority: may read/write `server` entities, `server`
-    components, and `server` columns, call `Id.new`, `Instant.now`, `query`
-    declarations, pure-synced relational `derive`s, `Password.hash(String) ->
-    String`, `Password.verify(String, Option<String>) -> Bool`,
-    `Session.create(User)`, `Session.revoke`, and `Session.revoke_all(User)`.
-  - `Password.hash` and `Password.verify` must execute before any database write
-    or `Session.*` call on every control-flow path (statically verified).
-  - Returning `Err(...)` commits database writes made in the action (e.g. audit
-    logs); traps and policy denials roll back.
-  - **Confinement.** Secret data is every value of a `server` column, every
-    row of a `server` entity or component (whether rows exist, how many, their
-    order, and every column), and anything computed from them. A server action
-    sends secret data to client-visible output only through the entries of its
-    `reveals:` clause and the built-in reveal points; any other flow is a
-    compile error that names the source, the output it reaches, and the entry
-    that would declare it.
-  - `reveals: [Entry, ...]` is the last clause of the head, after the return
-    type or, without one, after the name or parameter list
-    (`server action Ping, reveals: [Heartbeat]`). The value is always a list
-    literal. An entry is `Table.column` for a `server` column of a synced
-    table or any column of a `server` entity or component (it covers that
-    column's values), or `Table` for a `server` entity or component (it also
-    covers whether rows exist, how many, their order, and every column).
-    Entries keep their written order, must be unique, may not name a table
-    together with one of its columns, and must each be used by a flow in the
-    action. `reveals:` anywhere else is a compile error.
-  - **Labels.** A value is secret or public. A row carries a label per field:
-    its id and synced columns carry the label of how the row was obtained,
-    and its `server` columns (every column, for a `server` table) are secret.
-    A returned synced row strips its `server` columns, and `Session.create`
-    and `Session.revoke_all` observe only a row's id.
-  - **Sources:** reading a `server` column (including through
-    `Viewer.current`); any read of the rows of a `server` entity or component
-    (`.get`, `.get!`, `.first`, `.count`, `.length`, `.each`,
-    `.get(Component)`, a relational chain rooted in or joining it); a
-    relational chain whose `where`, `order`, `join`, `offset`, or `limit`
-    reads secret data (its rows, their order, and its count).
-  - **Flows:** a value computed from a secret value is secret. When a
-    condition is secret, so is everything the branch decides: both arms of
-    `if`/`unless`/`case`/ternary and every assignment in them, and loop
-    bodies whose bound or condition is secret. Everything after a `return`
-    under a secret condition, to the end of the server action or `def` (and
-    the `def`'s result), runs under a secret condition; so does everything
-    after a `break` or `next` under a secret condition, to the end of the loop
-    and in every later iteration. A `def` is analyzed per call with the labels
-    of its arguments.
-  - **Sinks:** the action's result (its value and which `Ok`/`Err` variant it
-    is); `spawn`, `update`, `despawn`, `add`, and `remove` on a synced table,
-    tag, or component (the values written to synced columns, the row written,
-    and whether the operation runs); an `update` of only `server` columns of a row whose table
-    has a `stamped` column (whether it runs; such an update elsewhere, and
-    every write to a `server` table, is not a sink); `Session.create`,
-    `Session.revoke`, and `Session.revoke_all` (the row and whether they run);
-    the plaintext argument of `Password.verify`.
-  - **Built-in reveal points:** the hash argument of `Password.verify` (its
-    result carries the label of the control context of the call, not of the
-    hash), and policy reads of `server` data (§3).
-  - For each server action, each secret source produces at most one error, at
-    the first sink it reaches in source order. Timing, statement counts, and
-    traps are not tracked.
-- **One instant per run:** Each server request reads the clock once, on entry,
-  and every `Instant.now`, `Id.new` timestamp, and `stamped` column value in
-  its transaction is that instant, as are session expiry, renewal, and
-  creation. A server action that suspends for `Password.hash` or
-  `Password.verify` before its first write reads the clock a second time, at
-  its first use of the instant after the suspension and at the latest when
-  its transaction opens, and uses that instant from then on, so `stamped`
-  values follow commit order. Each event-handler run reads the clock once for
-  every `Instant.now` and `Id.new` in the handler and in the `client def`s it
-  calls. Seeds, backfills, and migrations read it once per run.
+## 5. Queries, derives, functions, mutations & server actions
 
-## 5. Styling, routes & views
+### `query` (SQL-lowered relational chains only)
 
-- `Color`: Typed compile-time color constructors and keywords (`Color(r, g, b)`,
-  `Color(r, g, b, a)`, `Color.hex("#rgb" | "#rrggbb" | "#rrggbbaa")`,
-  `Color::Transparent`, `Color::Inherit`). `a == 255` emits `#rrggbb`; `a < 255`
-  emits `rgb(r g b / a)`. `Color::Transparent` and `Color::Inherit` are valid in
-  `style` and view properties (not in `theme` `color` tokens).
-- `theme Name ... end` + optional `theme Name, when: Media::Dark ... end`: At
-  most one base theme per program. Sections: `color`, `space`, `radius`, `font`
-  (`Font::SystemSans`, `Font::SansSerif`, `Font::Serif`, `Font::Monospace`).
-  Dark overlays accept only `color` entries for keys defined on the base theme.
-  Tokens are accessed as `color.<tok>`, `space.<tok>`, `radius.<tok>`,
-  `font.<tok>`.
-- `page Name ... end`: Global `@page` rule (`size: Paper::Letter | Paper::A4`,
-  `pad: ...`).
-- `style Name[(params...)] ... end` + flat overlays
-  `style Name, when: State::Hover | State::Focus | State::Active |
-  State::Disabled | Media::Print ... end`: Parameterized over `Bool` and unit
-  `enum`s. Supports closed typed visual properties using built-in enums
-  (`Weight::*`, `TextAlign::*` on `text_align:`, `FontSize::Inherit` or
-  dimension on `font_size:`, `Size::Fill | Size::Hug` or dimension on
-  `width:`/`height:`, `Line::*`, `Font::Inherit`), ternary `cond ? a : b`,
-  inline `if`/`unless`, and exhaustive `case`. `margin` and `z_index` are
-  banned. Overlay order is declaration-order independent.
-- `route "/path" -> ViewName ... end` /
-  `route "/path/:param" -> ViewName(param: Type, ...) ... end`: Declares
-  required static `loading ... end` and `not_found ... end` blocks, plus an
-  optional route auth gate (`unauthenticated: Routes.Target` or
-  `authenticated: Routes.Target`, pointing to a zero-parameter route with no
-  static redirect cycle). Routes match in canonical specificity order (static
-  literal segments before `:param` segments) regardless of file or declaration
-  order; structurally ambiguous routes are compile errors. Typed URLs are
-  constructed via `Routes.ViewName` (zero parameters) or `Routes.ViewName(...)`
-  (parameterized), assembling segments individually and trapping `InvalidRoute`
-  if any parameter encodes to an empty segment.
-- `view Name[(params...)] ... end`: Transitively read-only UI component.
-  - All 27 built-in elements are `PascalCase`: containers (`Main`, `Header`,
-    `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`,
-    `Link`, `Ul`, `Ol`, `Li`, `Column`, `Row`, `Wrap`, `Grid`, `Box`), text
-    (`H1`..`H6`, `P`, `Span`), void (`Input`, `TextArea`, `Spacer`). Lowercase
-    names like `row`, `column`, `label`, `link`, `section`, `submit`, and `p`
-    are free for local variables. Elements with no arguments are written bare
-    (`Spacer`, `Column do ... end`).
-  - Layout props (`Layout::Row | Column | Wrap | Grid`, `columns:`, `gap:`,
-    `align: Align::*`, `justify: Justify::*`) are valid on containers only;
-    `align_self: Align::*`, `grow:`, sizing (`width:`/`height:` with
-    `Size::Fill | Size::Hug` or dim), `font_size:` (`FontSize::Inherit` or dim),
-    `text_align: TextAlign::*`, `pad:`, `style:`, and `when: <Bool>` work on all
-    elements. `Button` takes optional static `submit: true | false` (`submit:
-    true` requires an enclosing `Form`).
-  - `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either a direct
-    `String` text argument or a `do ... end` body, never both.
-  - `Input` and `TextArea` require `label: String` or an enclosing `Label`.
-    `Input` accepts optional `kind: InputKind::Text | InputKind::Email |
-    InputKind::Password` (default `InputKind::Text`; `InputKind::Password`
-    never serializes `value` into SSR HTML while keeping client-side controlled
-    `value` updates). A `TextArea` value survives
-    server rendering exactly, including a leading line feed and CRs.
-  - Iteration in views:
-    - `collection.each[(key: |item| expr)] do |item| ... end` (auto-keyed on
-      entity/scope rows; `key:` required on non-entity lists).
-    - `every Entity[, Comp1, ...][, in: scope][, with: ...][, without: ...][, order: |e| expr] do |e, c1, ...| ... end`
-      for direct ECS entity + component iteration, coalesced into the route's
-      flat SQL slices and sorted deterministically (default `id COLLATE BINARY
-      ASC`, or ascending by `order:` with `id` tie-breaker).
-    - Zero-N+1: `Table.get`, `Table.get!`, `query`, relational `derive` calls,
-      and nested `every` cannot appear inside `.each`, `every`, or `[T]` block
-      combinators (`.any?`, `.all?`, `.filter`, `.map`, `.group_by`, `.sort_by`)
-      in a `view`.
-  - Event handlers (`on_click`, `on_focus`, `on_submit` on `Form`, `on_input:
-    do |val| ... end` on `Input`/`TextArea`), `server action`s, `seed`s, and
-    migration `backfill` blocks are the only places where `Id.new` and
-    `Instant.now` may be called.
-  - `_ = <expr>` is a true discard statement across Noon (evaluating `<expr>`
-    without binding a local variable `_`).
-  - Table names starting with `Noon` (`noon`, `noon_*`) or `Sqlite` (`sqlite`,
-    `sqlite_*`) are reserved by the runtime and rejected at compile time.
+```
+query OrderedBlocks(script: Screenplay) {
+  Block.in(script).order { b => b.order_key }.then_order { b => b.id }
+}
+```
 
-## 6. First-class seeding (`seed` and `bootstrap seed`)
+- A `query` body is a single SQL-lowered relational chain rooted in
+  `Table.all([with: [...], without: [...]])`,
+  `Table.in(scope[, with: [...], without: [...]])`, or an upstream `query` call
+  (`QueryName(...)`). Global `Table.all()` on a scoped table is allowed only in
+  `policy`, `predicate`, `seed`, and migration `backfill`.
+- Chain stages: `.where { x => ... }`, `.join(T) { a, b => ... }`,
+  `.order[(desc: Bool, nulls: Nulls::First | Nulls::Last)] { x => ... }`,
+  `.then_order[...] { x => ... }`, `.offset(n)` (before `.limit`; traps
+  `InvalidOffset` on negative `Int`), `.limit(m)`,
+  `.select { ... => (k: v, ...) }`, and terminals `.first()`, `.count() -> Int`
+  (scalar `SELECT COUNT(*)` slices), or bare `.any?()` (in `policy`,
+  `predicate`, and relational `.where`).
+- Rejects local bindings, `client resource` reads, and `client tag` reads
+  (including inside `with:`/`without:`). Optional `-> Type` is inferred when
+  omitted.
+- Callable from `view`, `derive`, `server action`, `server function`, and `seed`
+  (except `seed` rejects queries that read `Viewer.current()`).
+- **Row order:** Static and identical in route slice SQL, server evaluation,
+  SSR, and the client. An unordered table root orders by `id COLLATE BINARY
+  ASC`; a chain rooted in another `query` keeps its order; `.where`, `.offset`,
+  `.limit`, `.select`, and `.first()` preserve order; `.join` orders by left
+  order then right `id`; `.order` replaces and `.then_order` extends; every
+  order ends with `id` tie-breakers making it total.
 
-- **Profiles:**
-  - `seed Name[(params...)] [-> RetType] ... end` — dev/test-only by default.
-    Refused at runtime against `--env prod` or any database tagged
-    `noon_meta.env == 'prod'`.
-  - `bootstrap seed Name[(params...)] [-> RetType] ... end` — production-eligible.
-    Statically forbids `Password.hash`, `.despawn`, and `apply` of any dev/test
-    `seed`.
-  - Zero-parameter seeds omit `()` (`seed DemoUsers`, `apply DemoUsers`).
-  - Seeds run with server authority (bypassing table policies), forbid
-    `Viewer.current`, `Session.*`, `Password.verify`, `Viewer`-reading
-    queries/derives, and all `client` constructs, and are never reachable over
-    HTTP.
-- **Idempotent `ensure` and `Id.named`:**
-  - `ensure Table(by: id | unique_index, ...)` inserts a row when absent and
-    returns the existing row handle untouched when present (without overwriting
-    columns or bumping `stamped` timestamps). Valid only on `scope` and
-    `entity` tables; `by: <index>` requires a `unique index` over non-`Option`
-    columns.
-  - `Id.named(label)` computes a deterministic RFC 4122 UUIDv5 scoped by the
-    target table's SQL name (valid in `seed`, `bootstrap seed`, and migration
-    `backfill` blocks; traps with `InvalidNamedId` on `""`).
-- **Composition & crypto-before-write:**
-  - `apply SubSeed[(args...)]` invokes another seed in the same transaction.
-    Seed call graphs must be acyclic, and any `Password.hash` call or hashing
-    `apply` must precede all database writes across the entire DAG.
+### `derive` (pure reactive compute only)
 
-## 7. Dialect-free migrations (`migrations/`)
+```
+derive ScriptMetrics(script: Screenplay) {
+  blocks = OrderedBlocks(script: script)
+  scenes = Scenes(script: script)
+  (scenes: scenes.length(), blocks: blocks.length())
+}
+```
+
+- Pure client/SSR reactive computation over `query`s, other `derive`s,
+  `client tag`s, `client resource`s, `Action.pending?()`, and `Viewer.current()`.
+- Cannot start raw `Table.all()`/`Table.in()` chains directly, cannot be chained
+  with relational combinators, and cannot be called from `server action`,
+  `server function`, or `seed`.
+- The combined `query` + `derive` graph must be a DAG.
+
+### `function`, `client function`, and `server function`
+
+- `function name(params...) [-> Type] { ... }`: Shared pure helper (omitted `->`
+  means `Unit`; non-`Unit` bodies must declare `-> Type`; `Bool`-returning
+  functions must end in `?`). Cannot read `stamped` columns directly.
+- `client function name(params...) [-> Type] { ... }`: Client-only helper for
+  event handlers. May mutate `client tag`s, `client resource` fields (`<-`), and
+  dispatch `run` / `call` / `goto`. Must end in `!` if it mutates non-local
+  state (otherwise `?` if returning `Bool`).
+- `server function name(params...) [-> Type] { ... }`: Server-authority helper
+  callable exclusively from `server action`, `server function`, `seed`, and
+  `bootstrap seed`.
+  - May read/write `server` and `synced` tables/columns (bypassing policies),
+    call `query`s, `Id.new()`, `Instant.now()`, `while`, `Viewer.current()`,
+    `Password.*`, and `Session.*!`. Forbids `ensure`, `Id.named`,
+    `Viewer.required()`, and `return commit`.
+  - Must end in `!` if it mutates the DB or calls `Session.*!` or another `!`
+    helper. Direct or mutual recursion among `server function`s that perform DB
+    reads/writes, `Password.*`, or `Session.*!` is a compile error.
+  - Crypto-before-write rules, seed restrictions (`Session.*!`,
+    `Password.verify?`, `Viewer.current()`, and `bootstrap seed` bans on
+    `.despawn!()`/`Password.hash`), confinement labels/reveal points, and
+    `noon plan` statements/`writes:`/`routes:` all propagate transitively across
+    `server function` calls.
+
+### `mutation`
+
+- `mutation Name(params...) { ... }`: Pure deterministic synced write operation
+  (always returns `Unit`; `-> Type` is forbidden). Dispatched from event
+  handlers and `client function`s via statement-only `run Name(...)`, which
+  queues the mutation and returns immediately.
+- Operations: `Table.get(id) -> Option<Table>`, `Table.must_get(id) -> Table`
+  (traps `NotFound` on missing or denied),
+  `spawn T(id: ..., ..., scope: sc) -> T` (returns the created row handle with
+  no extra SQL `SELECT`; usable as a standalone statement or bound to a local),
+  `target.update!(col: val, ...)`, `target.add!(Tag)`, `target.add!(Comp(...))`,
+  `target.remove!(CompOrTag)`, `target.despawn!()`.
+- Entity/scope parameters resolve with `Action::Read` (`NotFound` on missing or
+  denied); write failures abort with `Denied`.
+- Cannot touch `server` tables/columns, `client` tags/resources, `stamped`
+  columns, `while`, `Id.new()`, or `Instant.now()`.
+
+### `server action`
+
+- `server action Name(params...) [-> RetType] [reveals [Entry, ...]] { ... }`:
+  Server-only RPC invoked from event handlers and `client function`s via
+  `call Name(...)` (must-use when `Result<T, E>`). `call` resolves after the
+  action's confirmed frames apply to the client; `Name.pending?() -> Bool` is
+  true until then.
+- Requires a top-level `policy Name` using `Action::Call` only. Synced
+  entity/scope parameters resolve with `Action::Read` (`NotFound`) before
+  evaluating `Action::Call` (`Denied`).
+- Parameters and return values must be wire-safe (no `server` tables, `Viewer`,
+  `ClientResource`, `RouteTarget`, or `Stamped<T>`); returned synced rows strip
+  all `server` columns.
+- Runs with server authority: may read/write `server` and `synced` tables, call
+  `Id.new()`, `Instant.now()`, `query`s, `server function`s,
+  `Viewer.current()`, `Viewer.required()` (when `policy` allows `for Viewer`
+  only), `Password.hash(String) -> String`,
+  `Password.verify?(String, Option<String>) -> Bool`, `Session.create!(User)`,
+  `Session.revoke!()`, and `Session.revoke_all!(User)`.
+- `Password.hash` and `Password.verify?` must execute before any database write
+  or `Session.*!` call on every control-flow path (statically verified,
+  including across `server function` calls).
+- **Transaction rollback and `return commit Error(...)`:**
+  - The write transaction (`BEGIN IMMEDIATE`) opens lazily on the first write or
+    `Session.*!` call.
+  - Returning `Ok(...)` (or completing a `Unit` action normally) executes
+    `COMMIT`, streams synced row deltas, and emits `Session.*!` cookie headers.
+  - Returning `Error(...)` without `commit` executes **`ROLLBACK`** and discards
+    all pending synced row deltas and `Session.*!` cookie headers.
+  - Inside a `Result<T, E>`-returning `server action`,
+    `return commit Error(<expr>)` explicitly executes `COMMIT`, streams deltas,
+    and emits `Session.*!` headers before returning `Error(...)` (e.g. for
+    persisting failed-login audit logs).
+  - Traps, policy denials, and unhandled SQLite constraint errors always roll
+    back.
+- **Confinement (`reveals [...]`):**
+  - Secret data is every `server` column value, every row of a `server` entity
+    or component (existence, count, order, columns), and anything computed from
+    them. A `server action` sends secret data to client-visible output only
+    through its `reveals [...]` entries and built-in reveal points.
+  - `reveals [Entry, ...]` is the last clause of the header (no colon). Each
+    entry is `Table.column` (a `server` column of a synced table or any column
+    of a `server` table) or `Table` (a `server` entity or component). Entries
+    must be unique, cannot name both a table and one of its columns, and must
+    each be used by a flow in the action.
+  - **Sources:** reading a `server` column (including via `Viewer.current()` or
+    `Viewer.required()`), reading rows of a `server` entity/component, or a
+    relational chain whose `where`/`order`/`join`/`offset`/`limit` reads secret
+    data.
+  - **Flows:** computed values, both branches of `if`/`if Pat =`/`match`/ternary
+    under a secret condition, `Option.map` on a secret `Option`, loop bodies
+    under a secret bound/condition, everything after a `return`/`break`/`next`
+    under a secret condition, and per-call analysis of `function` and
+    `server function`.
+  - **Sinks:** the action's result (including `return commit Error(...)`),
+    writes to synced tables/tags/components, updating `server` columns on a
+    table with a `stamped` column, `Session.*!`, and the plaintext argument of
+    `Password.verify?`.
+  - **Built-in reveal points:** the hash argument of `Password.verify?` and
+    policy reads of `server` data (§4). Timing, statement counts, and traps are
+    not tracked.
+
+### Three effect verbs & one instant per run
+
+- **`run MutationName(...)`** (statement-only in handlers/`client function`):
+  queues a synced mutation and returns immediately.
+- **`run SeedName(...)`** (expression-valued in `seed`/`bootstrap seed`):
+  executes a sub-seed in the same transaction.
+- **`call ServerActionName(...)`** (expression-valued in handlers/
+  `client function`): suspending server RPC.
+- **`goto <RouteTarget>`** (statement-only in handlers/`client function`;
+  `goto Routes::Target` in `route` auth overlays): navigates after every prior
+  request has its reply.
+- **One instant per run:** Each server request reads `Host.clock` once on entry
+  (a `server action` that suspends for `Password.hash` or `Password.verify?`
+  reads it a second time after suspension, at the latest when opening the
+  transaction). Each client event-handler run, seed, backfill, or migration
+  reads `Host.clock` once.
+
+---
+
+## 6. Styling, themes, routes & views
+
+### `Color` & `theme`
+
+- **`Color` constructors & sentinels:** `Color.rgb(r, g, b)` (`0..=255`),
+  `Color.rgba(r, g, b, a)` (`0..=255`),
+  `Color.hex("#rgb" | "#rrggbb" | "#rrggbbaa")`, `Color::Transparent`,
+  `Color::Inherit`. `a == 255` emits `#rrggbb`; `a < 255` emits
+  `rgb(r g b / a)`. `Color::Transparent` and `Color::Inherit` are valid in
+  `style` only (not in `theme`).
+- **`theme Name { ... }`:** At most one per program. Sections: `color { ... }`,
+  `space { ... }`, `radius { ... }`, `font { ... }` (each font stack is a list
+  such as `ui: ["Inter", Font::SystemSans]`), plus an optional nested
+  `when Media::Dark { color { ... } }` overriding declared base color tokens.
+- **Token access:** `Theme.color.<tok>`, `Theme.space.<tok>`,
+  `Theme.radius.<tok>`, `Theme.font.<tok>`. Valid in `style` properties and view
+  layout props (forbidden in `page` and in programs with no `theme`).
+
+### `page`
+
+- `page Name { size: Paper::Letter | Paper::A4, pad: <dim> | (top:, right:, bottom:, left:) }`:
+  global `@page` rule (dimension literals only, no `Theme.*`).
+
+### `style` & CSS layers
+
+```
+style OutlineItem(selected: Bool) {
+  font_size: 13px
+  radius: Theme.radius.sm
+  pad: (y: Theme.space.xs, x: Theme.space.sm)
+  if selected {
+    bg: Theme.color.border
+    ink: Theme.color.ink
+  } else {
+    bg: Color::Transparent
+    ink: Theme.color.muted
+  }
+  when State::Hover, State::Focus {
+    bg: Theme.color.border
+    ink: Theme.color.ink
+  }
+}
+```
+
+- Parameterized over `Bool` and unit `enum` types only. Supports block
+  `if / else if / else` (`else` optional), exhaustive `match` over unit enums,
+  ternary `cond ? a : b`, and conditions using `&&`, `||`, `!`, `==`, `!=`.
+- Setting the same CSS property (including `pad` shorthand/side overlaps) more
+  than once along any execution path within a `style` base body or a `when`
+  overlay is a compile error.
+- Nested `when` overlays appear only at the top level of a `style` block:
+  `when State::Hover`, `when State::Focus` (compiles to `:focus-visible`),
+  `when State::Active`, `when State::Disabled`, and `when Media::Print` (may be
+  comma-combined; each condition may appear at most once per `style`). All base
+  parameters are in scope inside `when`.
+- **`margin` and `z_index` are banned.**
+- **Canonical CSS layer order:** `@layer reset, layout, base, inline, state,
+  print;`. Intrinsic container display (`Row`/`Column`/`Wrap`/`Grid`, `layout:`)
+  and `Spacer` default `flex-grow:1` emit into `@layer layout`; `style` base
+  rules emit into `@layer base`; inline view layout props emit into
+  `@layer inline`; `State::*` overlays emit into `@layer state`; `Media::Print`
+  emits into `@layer print`.
+
+#### Style properties (23)
+
+| Property | Accepted values |
+|---|---|
+| `bg`, `ink` | `Color.rgb(...)`, `Color.rgba(...)`, `Color.hex(...)`, `Theme.color.<tok>`, `Color::Transparent`, `Color::Inherit` |
+| `font` | `Theme.font.<tok>`, `Font::Inherit` |
+| `font_size` | `<dim>`, `FontSize::Inherit` |
+| `weight` | `Weight::Normal`, `Weight::Medium`, `Weight::Semibold`, `Weight::Bold`, `Weight::Inherit` |
+| `line_height` | positive `Int` or `Float` |
+| `text_align` | `TextAlign::Left`, `TextAlign::Center`, `TextAlign::Right` |
+| `uppercase`, `hide`, `keep_with_next` | any style `Bool` expression (`uppercase` emits `uppercase`/`none`; `hide` emits `display:none` when `true`; `keep_with_next` emits `break-after:avoid` when `true`) |
+| `border`, `border_top`, `border_right`, `border_bottom`, `border_left`, `outline` | `Line::None` or `(width: <dim>, line: Line::Solid \| Line::Dashed \| Line::Dotted, color: <color>)` |
+| `radius` | `<dim>`, `Theme.radius.<tok>` |
+| `width`, `height` | `Size::Fill`, `Size::Hug`, `<dim>`, `Theme.space.<tok>` |
+| `min_height`, `max_width` | `<dim>`, `Theme.space.<tok>` |
+| `pad` | `<dim>`, `Theme.space.<tok>`, `(all:)`, `(x:, y:)`, `(top:, right:, bottom:, left:)` |
+| `opacity` | `0`, `1`, or `Float` in `0.0..=1.0` |
+
+#### Built-in styling, layout & clause enums
+
+| Enum | Variants |
+|---|---|
+| `Layout` | `Row`, `Column`, `Wrap`, `Grid` |
+| `Align` | `Start`, `Center`, `End`, `Stretch` |
+| `Justify` | `Start`, `Center`, `End`, `Between` |
+| `TextAlign` | `Left`, `Center`, `Right` |
+| `Weight` | `Normal`, `Medium`, `Semibold`, `Bold`, `Inherit` |
+| `Size` | `Fill`, `Hug` |
+| `FontSize` | `Inherit` |
+| `Line` | `None`, `Solid`, `Dashed`, `Dotted` |
+| `Paper` | `Letter`, `A4` |
+| `Font` | `SystemSans`, `SansSerif`, `Serif`, `Monospace`, `Inherit` (`Inherit` in `style` only) |
+| `State` | `Hover`, `Focus`, `Active`, `Disabled` |
+| `Media` | `Dark` (`theme` only), `Print` (`style` only) |
+| `Route` | `Authenticated`, `Unauthenticated`, `Loading`, `NotFound` |
+| `InputKind` | `Text`, `Email`, `Password` |
+| `Action` | `Read`, `Insert`, `Update`, `Delete`, `Call` |
+| `Nulls` | `First`, `Last` |
+
+### `route` & `Routes::*`
+
+```
+route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
+  when Route::Unauthenticated { goto Routes::LoginPage }
+  when Route::Loading { P("Loading script...") }
+  when Route::NotFound { P("Screenplay not found or access denied.") }
+}
+```
+
+- Every `route` declaration uses `to` and takes `{ ... }` (even when empty:
+  `route "/about" to AboutPage {}`).
+- Closed `when Route::*` overlays:
+  - `when Route::Authenticated { goto Routes::Target }` or
+    `when Route::Unauthenticated { goto Routes::Target }` (at most one auth
+    overlay; `Target` must be a zero-parameter route with no redirect cycle).
+  - `when Route::Loading { ... }` (optional; static markup only).
+  - `when Route::NotFound { ... }` (**required** on routes with a `scope` or
+    `entity` parameter, optional otherwise; static markup only).
+- Routes match in canonical specificity order (static segments before `:param`);
+  ambiguous routes are compile errors.
+- Typed route targets use `Routes::ViewName` (zero params) or
+  `Routes::ViewName(param: val, ...)` (named args; traps `InvalidRoute` if a
+  parameter encodes to an empty segment).
+
+### `view` & built-in HTML elements
+
+- `view Name[(params...)] { ... }`: Transitively read-only UI component.
+- **Dedicated view-element namespace:** The 27 built-in HTML elements collide
+  only with `view` declarations; `entity`, `scope`, `struct`, `enum`, `query`,
+  `derive`, `style`, etc. may freely use names such as `Article`, `Section`,
+  `Form`, `Link`, `Box`, or `Table`.
+
+#### Built-in HTML view elements (27)
+
+| Kind | Elements |
+|---|---|
+| **Containers (16)** | `Main`, `Header`, `Nav`, `Section`, `Article`, `Aside`, `Footer`, `Form`, `Label`, `Button`, `Link`, `Column`, `Row`, `Wrap`, `Grid`, `Box` |
+| **Text (8)** | `H1`, `H2`, `H3`, `H4`, `H5`, `H6`, `P`, `Span` |
+| **Void (3)** | `Input`, `TextArea`, `Spacer` |
+
+- Zero-arg elements and zero-param child views are written bare (`Spacer`,
+  `Column { ... }`, `LoginPage`).
+- `H1`..`H6`, `P`, `Span`, `Button`, and `Link` accept either one positional
+  `String` argument or a `{ ... }` body, never both. Bare expressions inside an
+  element `{ ... }` body must have type `String`.
+- **HTML5 content-model nesting:** Forbids `P` inside `P`, block/layout elements
+  inside `P` or `Span`, `Form` inside `Form`, `Label` inside `Label`, and
+  interactive elements (`Button`, `Link`, `Input`, `TextArea`) inside `Button`
+  or `Link` (checked transitively across child views).
+
+#### View element properties
+
+| Scope | Properties |
+|---|---|
+| **Container layout only** | `layout: Layout::Row \| Column \| Wrap \| Grid` (forbidden on `Column`, `Row`, `Wrap`, `Grid`), `columns:` (positive `Int`, `Grid` / `Layout::Grid` only), `gap:` (`<dim>` or `Theme.space.<tok>`), `align: Align::*`, `justify: Justify::*` |
+| **All elements (layout & style)** | `align_self: Align::*`, `grow:` (non-negative `Int`), `width:`, `height:`, `min_height:`, `max_width:`, `pad:`, `style:` (`StyleName` or `StyleName(param: val, ...)`) |
+| **Interactive & semantic props** | `Button`: `submit: true \| false` (`true` requires enclosing `Form`), `disabled: Bool`; `Input`: `kind: InputKind::Text \| Email \| Password` (`Password` never serializes `value` in SSR HTML), `value: String`, `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `TextArea`: `value: String` (preserves leading LF and CRs in SSR), `placeholder: String`, `aria_label: String`, `disabled: Bool`, `on_input: { v => ... }`; `Link`: required `to: Routes::...`; `Form`: `on_submit: { ... }`; all elements: `on_click: { ... }`, `on_focus: { ... }` |
+
+- **Strict inline layout boundary:** Visual and typography properties (`bg`,
+  `ink`, `font`, `font_size`, `weight`, `line_height`, `text_align`,
+  `uppercase`, `border*`, `outline`, `radius`, `opacity`, `hide`,
+  `keep_with_next`) are forbidden inline and must live in a `style` block.
+- Inline `width`, `height`, `min_height`, `max_width`, or `pad` cannot collide
+  with the same CSS property (including `padding` shorthand/side overlap) set
+  unconditionally in the element's attached `style:`.
+- `Input` and `TextArea` require `aria_label: String` or an enclosing
+  `Label { ... }`. `disabled:` is valid only on `Button`, `Input`, and
+  `TextArea`.
+- **Iteration & zero-N+1:**
+  - `collection.each[(key: { item => expr })] { item => ... }` (auto-keyed on
+    entity/scope rows; `key:` required on non-entity lists).
+  - Iterate entities with components via `Table.in(scope, with: [Comp])` (or
+    `Table.all(with: [Comp])`) in a `query` and `row.get(Comp)` inside `.each`.
+  - Calling `Table.get`, `Table.must_get`, a `query`, or a child view that runs
+    a `query` inside `.each` or `[T]` block combinators in a `view` is a compile
+    error.
+
+---
+
+## 7. First-class seeding (`seed` and `bootstrap seed`)
+
+- **`seed Name(params...) [-> RetType] { ... }`:** Dev/test-only by default
+  (refused against `--env prod` or databases tagged `noon_meta.env == 'prod'`).
+- **`bootstrap seed Name(params...) [-> RetType] { ... }`:** Production-eligible;
+  statically forbids `Password.hash`, `.despawn!()`, `run` of any dev `seed`,
+  and `server function`s that use them.
+- Zero-parameter seeds require `()` (`seed DemoUsers() { ... }`,
+  `run DemoUsers()`). Parameter defaults are not allowed.
+- Seeds run with server authority (bypassing table policies), forbid
+  `Viewer.current()`, `Viewer.required()`, `Session.*!`, `Password.verify?`,
+  `Viewer`-reading queries, and all `client` constructs, and are never reachable
+  over HTTP.
+- **`ensure Table by [id | col1, col2, ...] (...)`:** Inserts a row when absent
+  and returns the existing row handle untouched when present (valid on `scope`
+  and `entity` tables; lookup columns must match `[id]` or a declared
+  `unique index [...]` over non-`Option` columns).
+- **`Id.named(label)`:** Deterministic RFC 4122 UUIDv5 scoped by the target
+  table's SQL name (valid in `seed`, `bootstrap seed`, and migration `backfill`;
+  traps `InvalidNamedId` on `""`).
+- **`run SubSeed(...)`:** Invokes another seed in the same transaction. The seed
+  call graph must be acyclic, and all `Password.hash` calls must precede all
+  database writes across the entire DAG.
+
+---
+
+## 8. Dialect-free migrations (`migrations/`)
 
 - Versioned `.noon` migration files live in a sibling `migrations/` directory
-  (or `--migrations DIR`) named `NNNN_<snake_name>.noon` (`0001`..`9999`), each
-  starting with `migration NNNN, name: "<snake_name>" ... end`.
-- `noon check` symbolically folds $S_0 \to S_k$ and verifies $S_k \equiv
-  S_{\text{program}}$ statically without a shadow database. Apps without a
-  `migrations/` directory continue to run in direct mode.
-- Closed schema operator algebra: `create_enum`, `drop_enum`,
-  `add_enum_variant`, `rename_enum_variant`, `drop_enum_variant ... map_to:`,
-  `create_scope`, `create_entity`, `create_component`, `create_tag`,
-  `drop_table`, `rename_table`, `change_tier`, `add_column` (with optional
-  `fill:`), `drop_column`, `rename_column`, `alter_column ... using:`,
-  `change_column_modifier`, `add_index`, `add_unique_index`, `drop_index`,
-  `set_auth`, `drop_auth`, and `backfill ... end`.
-- Inline `fill:` / `using:` expressions lower directly to SQL and trap like
-  Noon. Before each statement that evaluates one over existing rows, the
-  migrator runs a guard query that returns the first row (by `id`) whose
-  evaluation would trap, checking in Noon evaluation order (operands left to
-  right, inner before outer, only in the branches that row takes): a zero
-  divisor for `Int` `/` (`DivByZero`), an `Int` `+`, `-`, `*`, unary `-`, or
-  `.to_i` result outside ±9007199254740991 (`IntOverflow`), and a `Float`
-  `+`, `-`, `*`, or `/` result that is `NULL` or outside
-  ±1.7976931348623157e308 (`NonFiniteFloat`). A returned row aborts the
-  migration, rolls it back, and leaves it pending: `noon migrate up` exits 1
-  with ``error: migration `0002_add_ratio` aborted: `DivByZero` in `fill:` for
-  `Item.ratio` (row `<id>`)``, and `noon drive` prints `migrate_to <v> ->
-  aborted (DivByZero in fill: for Item.ratio)` (or `migrate_up -> aborted
-  (…)`) and continues. `noon migrate plan` prints each guard query before the
-  statement it protects. `Float` results are stored as `(<expr> + 0.0)`, so
-  `-0.0` becomes `0.0`. Interpolating a `Float` into a string is a compile
-  error, because SQL's text for reals differs from Noon's; compute such text
-  in a `backfill ... end` block.
-- `.to_lower`, `.to_upper`, and `.trim` in `fill:` / `using:` lower exactly,
-  as defined in Section 2: they become calls to `noon_lower(x)`,
-  `noon_upper(x)`, and `noon_trim(x)`, deterministic SQL functions the
-  migrator registers on its connection and backs with Noon's case table and
-  `.trim` set (`NULL` in, `NULL` out). `noon migrate plan` shows these calls
-  as they appear in the SQL.
-- Server-authority `backfill ... end` blocks are typechecked and emitted
-  against the intermediate schema $S_i$ at that step (forbidding
-  schema-dependent `def`s, forbidding `.despawn` inside rebuild migrations, and
+  (or `--migrations DIR`) named `NNNN_<slug>.noon` (`0001`..`9999`), each
+  starting with `migration NNNN "<slug>" { ... }`.
+- `noon check` symbolically folds $S_0 \to S_k$ and verifies
+  $S_k \equiv S_{\text{program}}$ statically without a shadow database.
+
+### Closed migration operator set
+
+| Operator | Syntax |
+|---|---|
+| Enums | `create enum Name { ... }`, `drop_enum Name`, `add_enum_variant Enum::Variant`, `rename_enum_variant Enum::Old to Enum::New`, `drop_enum_variant Enum::Old [map_to Enum::New]` |
+| Tables & tags | `create scope Name { ... }`, `create synced entity Name [in Scope] { ... }`, `create server entity Name { ... }`, `create synced component Name on Target { ... }`, `create server component Name on Target { ... }`, `create synced tag Name on Target`, `drop_scope Name`, `drop_entity Name`, `drop_component Name`, `drop_tag Name`, `rename_table Old to New`, `change_tier Table to synced \| server` |
+| Columns | `add_column [server \| stamped] Table.col: Type [= default] [fill <expr> \| fill { r => <expr> }]`, `drop_column Table.col`, `rename_column Table.old to new`, `alter_column Table.col: Type [= default] [using <expr> \| using { r => <expr> }]`, `change_column_modifier Table.col to synced \| server \| stamped` |
+| Indexes | `add_index Table [col1, col2]`, `add_unique_index Table [col1, col2]`, `drop_index Table [col1, col2]` |
+| Auth & data | `set_auth User`, `drop_auth`, `backfill { ... }` |
+
+Foreign-key columns in migrations use `Id<Target>` / `Option<Id<Target>>`, and
+`r.scope` in `fill`/`using` has type `Id<Scope>`.
+
+### SQL-lowerable `fill` and `using` expressions
+
+`fill` and `using` accept either a pure expression (`fill 0`) or a row block
+(`fill { r => expr }`). The exact SQL-lowerable subset is:
+
+- Literals (`Int`, `Float`, `Bool`, `String`), string interpolation (except
+  `Float` — compute `Float` text in `backfill { ... }`), `Some`/`None`, unit
+  enums, schema-independent constants.
+- Row fields: `r.col`, `r.id`, `r.scope`.
+- Methods: `.to_f()`, `.to_i()`, `.trim()`, `.to_lower()`, `.to_upper()`
+  (lowered to deterministic `noon_trim`, `noon_lower`, and `noon_upper` SQL
+  functions registered by the migrator).
+- Operators: unary `!`/`-`, binary `+`/`-`/`*`/`/`/`==`/`!=`/`<`/`<=`/`>`/`>=`/
+  `&&`/`||` (modulo `%` is not lowered).
+- Conditionals: ternary `cond ? a : b`, single-expression `if`/`else`, and
+  single-expression `match`.
+
+Before evaluating `fill` or `using` over existing rows, the migrator runs a
+guard query checking `DivByZero`, `IntOverflow`, and `NonFiniteFloat` in Noon
+evaluation order; a failing row aborts and rolls back the migration
+(`noon migrate up` exits 1; `noon drive` prints `migrate_to <v> -> aborted
+(...)`). `Float` results normalize `-0.0` to `0.0`.
+
+- Server-authority `backfill { ... }` blocks are checked against the
+  intermediate schema $S_i$ (forbidding schema-dependent `function`s and
+  `server function`s, forbidding `.despawn!()` inside rebuild migrations, and
   requiring `Password.hash` backfills to be the sole step in their migration).
 - Every migration is classified as `safe`, `risky`, or `destructive`.
 
-## 8. CLI commands
+---
+
+## 9. CLI commands
 
 - `noon check FILE [--migrations DIR]` — parse, type-check, policy-check, fold
   migrations (when present), and validate `FILE`.
 - `noon plan FILE [--migrations DIR]` — print `schema_version`, auth summary,
-  `viewer wire:`, `statement table: <n> statements` (distinct statement
-  texts), server actions, reveal points, mutations, route auth gates,
-  hoisted guards with their point-check SQL, policy dependencies, shredded SQL
-  slices (with the policy join or `EXISTS` filter and the index each uses),
-  derive DAG, index warnings, `migrations:`, `seeds:`, and CSS budget.
-  - Every route load, mutation, and server action prints `statements:` with
-    its breakdown, e.g. `4 (viewer 1, transaction 2, slices 1)` or
-    `9 (viewer 1, envelope 6, body 2)`. A count is exact when every path runs
-    the same statements, `at most N` when paths differ, `at most N + k*len(p)`
-    when a `.each` over list parameter `p` issues statements, and
-    `unbounded (loop at file:line:col)` when a `while` loop or a loop over a
-    query result does. A route whose slice decides its read policy row by row
-    (the general definition, which runs policy statements for each row the
-    slice considers) prints `unbounded (row-by-row policy on slice <n>)`, and
-    the slice lists those statements under `policy statements (row by row):`.
-    A mutation, server action, route guard, or viewer load that decides a
-    question with the general definition adds that policy's statements as
-    `at most N` and lists them under `policy statements (row by row): <Table>`.
-    Counts assume a signed-in request with no session renewal: renewal adds
-    one statement, a public request drops the viewer statement, and a route
-    with an `authenticated:` gate prints its signed-in redirect,
-    `1 (viewer 1)`.
-  - Each slice's `wire:` line lists its snapshot columns in order: the
-    selected columns (`id` first), `has_<Tag>` per joined tag, and per joined
-    component `has_<Component>` followed by `<Component>.<column>` for each
-    column read; a count slice prints `[count]`.
-  - Each slice's `maintenance:` line prints how it is kept current after a
-    write: `keyed (<key>)` (`_scope` or `id`) or `keyed`; `keyed[ (<key>)],
-    policy point check` for a slice filtered by a read policy, followed by
-    `; requery on write to <Table>, …` for the other tables that policy
-    reads; `requery` for a count.
-  - Mutations (sorted by name) and server actions list their numbered body
-    statements (including the `SELECT` of each table a `.despawn` cascades
-    to), `args wire:` (each parameter with its wire type, rows as
-    `Id<Table>`), and `writes:` (each table with its operations and assigned
-    columns, `stamped` columns included, and `cascade delete` for tables a
-    delete cascades to), then `routes:` (`none`, or each route slice its
-    writes route to as `<path> slice <n> <name>: <maintenance class>`, with
-    ` (+1 statement on write)` when the write re-runs the slice, and on the
-    next line `frame wire:` with the columns its frames carry). A server
-    action's `transaction` part counts `BEGIN IMMEDIATE`, `COMMIT`, the
-    session check after a suspension, and its `Session.*` statements.
-  - A server action with a `reveals:` clause prints `reveals [<entries>]` on
-    the line after its signature.
-  - `reveal points (<n>):`, after the server actions, lists every reveal
-    point: server actions by name, each with its `reveals [<entries>]` line
-    and then its `Password.verify` call sites in source order
-    (`server action Login: Password.verify hash (User.password_hash)`, naming
-    the secret sources of the hash argument); then the policy questions that
-    read `server` data, by table and action
-    (`policy Post.read: reads Post.hidden, Flag`: `server` columns as
-    `Table.column`, then `server` tables by name, each sorted). It prints
-    `reveal points: none` when there are none.
+  `viewer wire:`, `statement table: <n> statements`, server actions, reveal
+  points, mutations, route auth gates, hoisted guards with point-check SQL,
+  policy dependencies, shredded SQL slices (with policy join or `EXISTS` and
+  index usage), query/derive DAG, index warnings, `migrations:`, `seeds:`, and
+  CSS budget.
+  - Route loads, mutations, and server actions print `statements:` (exact,
+    `at most N`, `at most N + k*len(p)`, or `unbounded (...)`). Statements,
+    `writes:`, and `routes:` from called `server function`s propagate into their
+    calling `server action`.
+  - A server action with `reveals [...]` prints `reveals [<entries>]` under its
+    signature; `reveal points (<n>):` lists every action's `reveals [...]` and
+    `Password.verify?` call sites (`server action Login: Password.verify? hash
+    (User.password_hash)`) followed by policy questions reading `server` data.
 - `noon emit-sql FILE` — print generated SQLite DDL and route slice SQL.
 - `noon emit-css FILE` — print generated `@layer` atomic CSS.
-- `noon emit-lean FILE [--migrations DIR]` — print the program's Lean
-  certificate: a module importing the prelude in `proofs/` that holds the
-  name table, schema, DDL text, rules, every statement of the statement table
-  with its text and the labels of its policy booleans, the JavaScript policy
-  decisions, each route load with its reveal points, and the questions decided
-  row by row, then `theorem certified : certify cert = true := by decide
-  +kernel` and `theorem guarantees : Guarantees cert := certify_sound
-  certified`. Its header names the entry file by base name, `schema_version`,
-  the statement count, and `stmt_table_sha256`. The output is a
-  byte-deterministic function of the source, the migrations, and the compiler
-  version; it holds no other path, clock value, environment variable, seed, or
-  database content.
-- `noon prove FILE [--migrations DIR] [--json]` — emit the certificate, build
-  it with the embedded prelude in a temporary Lake project (`lake build`),
-  re-check it with `leanchecker`, check that `guarantees` depends only on
-  `propext`, `Classical.choice`, and `Quot.sound`, remove the project, and
-  print the guarantees report: a header (entry file, `noon`, Lean, and SQLite
-  versions, `schema_version`, statement count, `stmt_table_sha256`), then
-  `proved`, `tested`, `assumed`, and `not claimed` lines and the reveal points
-  (`--json`: one object with keys `certificate`, `proved`, `tested`,
-  `assumed`, `not_claimed`, `reveal_points`). The toolchain comes from
-  `NOON_LEAN` (a directory with `lean`, `lake`, and `leanchecker`) or `PATH`;
-  `NOON_LEAN_PRELUDE` names a prebuilt prelude, used only when its recorded
-  source hash equals the embedded prelude's. Exit 0 when every check passes,
-  1 when the program has errors or a check fails (printing the first failing
-  item, statement, and question, and Lean's first error), 2 on a usage error
-  or when `lean`, `lake`, or `leanchecker` is missing or not version 4.35.0.
-  [`guarantees.md`](guarantees.md) explains each line of the report.
-- `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node 22.16+
-  ESM bundle (including `migrator.mjs`, `migrate_entry.mjs`, and
-  `seed_entry.mjs`) and `manifest.json` (`noon`, `schema_version`,
-  `stmt_table_sha256`).
+- `noon emit-lean FILE [--migrations DIR]` — print the byte-deterministic Lean
+  certificate.
+- `noon prove FILE [--migrations DIR] [--json]` — build the certificate against
+  the embedded prelude, re-check with `leanchecker`, audit axioms (`propext`,
+  `Classical.choice`, `Quot.sound`), and print the guarantees report (`NOON_LEAN`
+  / `PATH`, optional `NOON_LEAN_PRELUDE`; exits 0/1/2).
+- `noon build FILE [-o DIR] [--migrations DIR]` — emit self-contained Node
+  22.16+ ESM bundle (`server.mjs`, `client.mjs`, `app.css`, `schema.sql`,
+  `migrator.mjs`, `migrate_entry.mjs`, `seed_entry.mjs`, `manifest.json`).
 - `noon run FILE [--port N] [--db PATH] [--migrations DIR] [--env dev|prod] [--secure-cookies] [--seed Name]` —
-  compile and serve locally (initializes empty DBs, fails closed on populated
-  DBs with pending migrations/drift/checksum mismatches, runs optional
-  `--seed`); its first line is `schema_version <v>, stmt_table_sha256 <h>`.
+  compile and serve locally (fails closed on pending migrations/drift; prints
+  `schema_version <v>, stmt_table_sha256 <h>` first).
 - `noon seed FILE <SeedName> --db PATH [--migrations DIR] [--env dev|prod] [--arg JSON] [--json]` —
   execute a compiled seed deterministically against SQLite.
-- `noon migrate create FILE --name <slug> [--migrations DIR] [--rename T.a=b] [--rename-table A=B] [--rename-variant E::A=B] [--map-variant E::A=B] [--fill T.c=expr] [--accept-drops] [--json]` —
-  scaffold an unambiguous migration from $S_k$ to $S_{\text{program}}$.
-- `noon migrate plan FILE [--db PATH] [--migrations DIR] [--json]` — dry-run
-  full or pending migration SQL and risk summary (zero DB writes).
-- `noon migrate up FILE --db PATH [--migrations DIR] [--env dev|prod] [--allow-destructive] [--no-backup] [--json]` —
-  apply pending migrations with automatic `VACUUM INTO` backups and destructive
-  gating.
-- `noon migrate status FILE --db PATH [--migrations DIR] [--json]` — inspect
-  `env`, `mode`, `schema_version`, applied, and pending migrations.
-- `noon migrate verify FILE --db PATH [--migrations DIR] [--json]` — verify
-  mode, ledger checksums, and live `PRAGMA` structural drift.
-- `noon migrate baseline FILE --db PATH [--migrations DIR] [--env dev|prod] [--json]` —
-  adopt an existing `direct`-mode or pre-0.5 database matching `0001` into
-  `migrated` mode.
+- `noon migrate create|plan|up|status|verify|baseline` — scaffold, inspect,
+  apply (with `VACUUM INTO` backups and `--allow-destructive` gating), verify
+  ledger/drift, and adopt existing databases.
 - `noon drive FILE [SCRIPT | -] [--migrations DIR]` — run deterministic
   multi-client simulation.

@@ -1,7 +1,7 @@
-view List(items: [String])
-  Column do
-    items.each do |item|
+view List(items: [String]) {
+  Column {
+    items.each { item =>
       P(item)
-    end
-  end
-end
+    }
+  }
+}

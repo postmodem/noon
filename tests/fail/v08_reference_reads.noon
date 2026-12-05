@@ -1,112 +1,106 @@
-scope Board
+scope Board {
   title: String
-end
+}
 
-synced entity User
+synced entity User {
   handle: String
-end
+}
 
 auth User
 
-policy User
-  allow Action::Read, for: Public
-end
+policy User {
+  allow [Action::Read] for Public
+}
 
-policy Board
-  allow Action::Read, for: Public
-end
+policy Board {
+  allow [Action::Read] for Public
+}
 
-synced tag Pinned, on: Board
+synced tag Pinned on Board
 
-synced entity Notice, in: Board
+synced entity Notice in Board {
   text: String
-  author: User
-  reviewer: Option<User>
-end
+  author: Id<User>
+  reviewer: Option<Id<User>>
+}
 
-policy Notice
-  allow Action::Read, for: Public
-end
+policy Notice {
+  allow [Action::Read] for Public
+}
 
-server action AuthorHandle(notice: Notice) -> String
+server action AuthorHandle(notice: Notice) -> String {
   notice.author.handle
-end
+}
 
-server action AliasHandle(notice: Notice) -> String
+server action AliasHandle(notice: Notice) -> String {
   author = notice.author
   author.handle
-end
+}
 
-server action ReviewerHandle(notice: Notice) -> String
-  case notice.reviewer
-  when Some(r) then r.handle
-  when None then ""
-  end
-end
+server action ReviewerHandle(notice: Notice) -> String {
+  match notice.reviewer {
+    Some(r) { r.handle }
+    None { "" }
+  }
+}
 
-server action BoardTitle(notice: Notice) -> String
+server action BoardTitle(notice: Notice) -> String {
   notice.scope.title
-end
+}
 
-server action BoardPinned(notice: Notice) -> Bool
+server action BoardPinned(notice: Notice) -> Bool {
   notice.scope.has?(Pinned)
-end
+}
 
-server action FetchedHandle(notice: Notice) -> String
-  User.get!(notice.author.id).handle
-end
+server action FetchedHandle(notice: Notice) -> String {
+  User.must_get(notice.author).handle
+}
 
-policy AuthorHandle
-  allow Action::Call, for: Public
-end
+policy AuthorHandle {
+  allow [Action::Call] for Public
+}
 
-policy AliasHandle
-  allow Action::Call, for: Public
-end
+policy AliasHandle {
+  allow [Action::Call] for Public
+}
 
-policy ReviewerHandle
-  allow Action::Call, for: Public
-end
+policy ReviewerHandle {
+  allow [Action::Call] for Public
+}
 
-policy BoardTitle
-  allow Action::Call, for: Public
-end
+policy BoardTitle {
+  allow [Action::Call] for Public
+}
 
-policy BoardPinned
-  allow Action::Call, for: Public
-end
+policy BoardPinned {
+  allow [Action::Call] for Public
+}
 
-policy FetchedHandle
-  allow Action::Call, for: Public
-end
+policy FetchedHandle {
+  allow [Action::Call] for Public
+}
 
-synced entity Memo
+synced entity Memo {
   text: String
-  author: User
-end
+  author: Id<User>
+}
 
-policy Memo
-  allow Action::Read, for: Public
-end
+policy Memo {
+  allow [Action::Read] for Public
+}
 
-derive Memos
-  Memo.all.order do |m| m.text end
-end
+query Memos() {
+  Memo.all().order { m => m.text }
+}
 
-route "/" -> Home
-  loading
-    P("Loading...")
-  end
-  not_found
-    P("Not found.")
-  end
-end
+route "/" to Home {
+}
 
-view Home
-  memos = Memos
-  Main(Layout::Column) do
-    memos.each do |m|
+view Home {
+  memos = Memos()
+  Main(layout: Layout::Column) {
+    memos.each { m =>
       P(m.author.handle)
-    end
-  end
-end
+    }
+  }
+}

@@ -1,4 +1,4 @@
-schema_version: ad77618dd938c6c6
+schema_version: 6a18f21d699b26b4
 tables: 0 scopes, 4 entities, 0 components, 1 tags
 auth: User (noon_sessions)
 viewer wire: [id, handle]
@@ -17,7 +17,7 @@ server actions (13):
         frame wire: [id, text, has_Pinned]
   - CountDown -> Unit (policy: Viewer)
     reveals [User.strikes]
-    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:159:5)
+    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:157:5)
     body:
       1. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
     args wire: []
@@ -61,7 +61,7 @@ server actions (13):
         frame wire: [id, text, has_Pinned]
   - PostPerBan -> Unit (policy: Public)
     reveals [Ban]
-    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:146:3)
+    statements: unbounded (loop at tests/drive/v08_confinement_writes.noon:145:3)
     body:
       1. SELECT t."id", t."user" FROM "ban" AS t ORDER BY t."id" COLLATE BINARY ASC
       2. INSERT INTO "notice"("id", "text", "author") VALUES (?, ?, ?)
@@ -172,9 +172,9 @@ route / -> Board
        index: FULL SCAN
        maintenance: keyed
   index warnings: 1
-    - table `Notice` lacks an index covering its filter/sort order (consider `index by_text(text)`)
+    - table `Notice` lacks an index covering its filter/sort order (consider `index [text]`)
 
 derives (1):
   - Notices: incremental (relational filter/sort)
 
-css: 1 atomic rules, 240 bytes
+css: 1 atomic rules, 251 bytes

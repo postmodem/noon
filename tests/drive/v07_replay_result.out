@@ -1,8 +1,8 @@
 connect c1 /items -> ok
 mutate c1 AddItem -> ok
-reply c1: {"status":"ok","result":"added First","frames":[{"s":1,"k":null,"u":[["i1"],["First"]]}]}
+reply c1: {"status":"ok","frames":[{"s":1,"k":null,"u":[["i1"],["First"]]}]}
 mutate c1 AddItem -> ok (idempotent)
-reply c1: {"status":"ok","result":"added First","idempotent":true,"resync":true}
+reply c1: {"status":"ok","idempotent":true,"resync":true}
 dom c1:
   <main>
     <p>First</p>

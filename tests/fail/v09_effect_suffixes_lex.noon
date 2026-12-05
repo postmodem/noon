@@ -1,0 +1,27 @@
+synced entity Note {
+  body: String
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+client function double_qb?!() -> Bool {
+  true
+}
+
+client function double_bq!?() -> Bool {
+  true
+}
+
+query BadQuery?() {
+  Note.all()
+}
+
+server action BadAction!() {
+  Unit
+}
+
+policy BadAction! {
+  allow [Action::Call] for Public
+}

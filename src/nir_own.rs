@@ -222,6 +222,10 @@ impl Liveness {
                     uses(e, &mut live);
                 }
             }
+            Stmt::ReturnCommit(e) => {
+                live.clear();
+                uses(e, &mut live);
+            }
             Stmt::Trap(_) => live.clear(),
             Stmt::Break => live = self.loops.last().map(|l| l.0.clone()).unwrap_or_default(),
             Stmt::Next => live = self.loops.last().map(|l| l.1.clone()).unwrap_or_default(),
@@ -539,6 +543,13 @@ impl Flow<'_> {
                     let r = st.reach(&os);
                     self.ret.extend(r);
                 }
+                self.ret_state.join(&st);
+                return None;
+            }
+            Stmt::ReturnCommit(e) => {
+                let os = self.eval(e, &mut st);
+                let r = st.reach(&os);
+                self.ret.extend(r);
                 self.ret_state.join(&st);
                 return None;
             }

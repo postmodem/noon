@@ -1,0 +1,58 @@
+enum MyErr {
+  Bad
+}
+
+synced entity Author {
+  name: String
+}
+
+policy Author {
+  allow [Action::Read] for Public
+}
+
+# Bare table type on FK column instead of Id<T>
+synced entity Book {
+  author: Author
+  coauthor: Option<Author>
+  title: String
+}
+
+policy Book {
+  allow [Action::Read] for Public
+}
+
+client resource Form {
+  text: String = ""
+}
+
+function test_mut_and_types(xs: [Int], opt: Option<Int>, id: Id<Book>) -> Result<Int, MyErr> {
+  # Mutating immutable `=` local with `<-`
+  immut = 1
+  immut <- 2
+
+  # Unused `<-` mutability
+  unused_mut <- 10
+  _u = unused_mut
+
+  # List.push! / Map.set! / Map.remove! in expression position
+  arr: [Int] <- []
+  _e1 = arr.push!(1)
+  mp: Map<String, Int> <- Map.empty()
+  _e2 = mp.set!("a", 1)
+  _e3 = mp.remove!("a")
+
+  # Table.get!(id) instead of Table.must_get(id)
+  _b = Book.get!(id)
+
+  # Option.map returning Option<T> or Unit
+  _nested = opt.map { x => Some(x) }
+  _unit = opt.map { _ => Unit }
+
+  # Err(...) instead of Error(...)
+  _sum = xs.length() + immut + arr.length() + mp.length()
+  Err(MyErr::Bad)
+}
+
+client function test_resource_eq!() {
+  Form.text = "oops"
+}

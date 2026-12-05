@@ -7,7 +7,7 @@ error: `P` cannot be nested inside `P`
 error: block element `Column` cannot appear inside `Span`
  --> tests/fail/html5_nesting.noon:6:5
   |
-6 |     Column do
+6 |     Column {
   |     ^^^^^^ use a container such as `Column`, `Row`, or `Section` instead
 
 error: block element `P` cannot appear inside `Span`

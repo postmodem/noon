@@ -1,14 +1,14 @@
-synced entity User
+synced entity User {
   email: String
   server password_hash: String
-end
+}
 
-policy User
-  allow Action::Read, for: Viewer do |user, u| u.id == user.id end
-end
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
 
 auth User
 
-view Profile(u: User)
+view Profile(u: User) {
   P(u.password_hash)
-end
+}

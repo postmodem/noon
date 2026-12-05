@@ -3,12 +3,14 @@
 use std::collections::BTreeMap;
 
 use crate::ast::{self, Expr, ExprKind, FontItem, StyleEntry, StyleStateKind};
-use crate::style::resolve_color_css;
+use crate::style::{extract_theme_token, resolve_color_css};
 use crate::tir::TirProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CssLayer {
+    Layout,
     Base,
+    Inline,
     State,
     Print,
 }
@@ -55,8 +57,12 @@ pub fn build(tir: &TirProgram) -> VirProgram {
         match &item.kind {
             ast::ItemKind::View(v) => collect_view_block_css(&v.body, &mut keys),
             ast::ItemKind::Route(r) => {
-                collect_view_block_css(&r.loading, &mut keys);
-                collect_view_block_css(&r.not_found, &mut keys);
+                if let Some(loading) = &r.loading {
+                    collect_view_block_css(loading, &mut keys);
+                }
+                if let Some(not_found) = &r.not_found {
+                    collect_view_block_css(not_found, &mut keys);
+                }
             }
             _ => {}
         }
@@ -105,10 +111,30 @@ fn collect_style_entries(
             StyleEntry::Prop(p) => {
                 collect_prop_rules(&p.name.name, &p.value, layer, pseudo, keys);
             }
-            StyleEntry::State { kind, props, .. } => {
-                let (sl, sp) = style_state_layer_pseudo(*kind);
-                for p in props {
-                    collect_prop_rules(&p.name.name, &p.value, sl, sp, keys);
+            StyleEntry::Overlay { conds, entries, .. } => {
+                for cond in conds {
+                    let kind = match (cond.enum_name.name.as_str(), cond.variant.name.as_str()) {
+                        ("State", "Hover") => Some(StyleStateKind::Hover),
+                        ("State", "Focus") => Some(StyleStateKind::Focus),
+                        ("State", "Active") => Some(StyleStateKind::Active),
+                        ("State", "Disabled") => Some(StyleStateKind::Disabled),
+                        ("Media", "Print") => Some(StyleStateKind::Print),
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        let (sl, sp) = style_state_layer_pseudo(k);
+                        collect_style_entries(entries, sl, sp, keys);
+                    }
+                }
+            }
+            StyleEntry::If {
+                then_entries,
+                else_entries,
+                ..
+            } => {
+                collect_style_entries(then_entries, layer, pseudo, keys);
+                if let Some(es) = else_entries {
+                    collect_style_entries(es, layer, pseudo, keys);
                 }
             }
             StyleEntry::Case {
@@ -162,11 +188,23 @@ fn collect_prop_rules(
             collect_prop_rules(prop_name, then_expr, layer, pseudo, keys);
             collect_prop_rules(prop_name, else_expr, layer, pseudo, keys);
         }
-        _ => {
-            for decl in prop_to_css_decls(prop_name, value) {
-                insert_rule(keys, layer, pseudo, decl);
+        _ => match prop_name {
+            "uppercase" if !matches!(value.kind, ExprKind::Bool(_)) => {
+                insert_rule(keys, layer, pseudo, "text-transform:uppercase".into());
+                insert_rule(keys, layer, pseudo, "text-transform:none".into());
             }
-        }
+            "hide" if !matches!(value.kind, ExprKind::Bool(_)) => {
+                insert_rule(keys, layer, pseudo, "display:none".into());
+            }
+            "keep_with_next" if !matches!(value.kind, ExprKind::Bool(_)) => {
+                insert_rule(keys, layer, pseudo, "break-after:avoid".into());
+            }
+            _ => {
+                for decl in prop_to_css_decls(prop_name, value) {
+                    insert_rule(keys, layer, pseudo, decl);
+                }
+            }
+        },
     }
 }
 
@@ -181,18 +219,15 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
         ast::StmtKind::Element {
             name, args, body, ..
         } => {
-            for decl in element_args_to_css_decls(&name.name, args) {
-                insert_rule(keys, CssLayer::Base, "", decl);
+            for (layer, decl) in element_args_to_layered_css_decls(&name.name, args) {
+                insert_rule(keys, layer, "", decl);
             }
             if let Some(b) = body {
                 collect_view_block_css(b, keys);
             }
         }
-        ast::StmtKind::Each { body, .. } | ast::StmtKind::Every { body, .. } => {
+        ast::StmtKind::Each { body, .. } => {
             collect_view_block_css(body, keys);
-        }
-        ast::StmtKind::PostfixIf { stmt: inner, .. } => {
-            collect_view_stmt_css(inner, keys);
         }
         ast::StmtKind::Expr(expr) => match &expr.kind {
             ExprKind::If {
@@ -204,6 +239,9 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
                 if let Some(eb) = else_block {
                     collect_view_block_css(eb, keys);
                 }
+            }
+            ExprKind::IfLet { body, .. } => {
+                collect_view_block_css(body, keys);
             }
             ExprKind::Case {
                 arms, else_block, ..
@@ -221,23 +259,50 @@ fn collect_view_stmt_css(stmt: &ast::Stmt, keys: &mut BTreeMap<AtomicRuleKey, ()
     }
 }
 
-pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String> {
+pub fn element_args_to_layered_css_decls(
+    el: &str,
+    args: &[ast::CallArg],
+) -> Vec<(CssLayer, String)> {
     let mut decls = Vec::new();
     match el {
-        "Row" => decls.push("display:flex;flex-direction:row".into()),
-        "Column" => decls.push("display:flex;flex-direction:column".into()),
-        "Wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
-        "Grid" => decls.push("display:grid".into()),
-        "Spacer" => decls.push("flex-grow:1".into()),
+        "Row" => decls.push((CssLayer::Layout, "display:flex;flex-direction:row".into())),
+        "Column" => decls.push((
+            CssLayer::Layout,
+            "display:flex;flex-direction:column".into(),
+        )),
+        "Wrap" => decls.push((CssLayer::Layout, "display:flex;flex-wrap:wrap".into())),
+        "Grid" => decls.push((CssLayer::Layout, "display:grid".into())),
+        "Spacer" => decls.push((CssLayer::Layout, "flex-grow:1".into())),
         _ => {}
     }
 
     for arg in args {
         if let Some(key) = &arg.name {
             match key.name.as_str() {
+                "layout" => {
+                    if let ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    } = &arg.value.kind
+                        && enum_name.name == "Layout"
+                    {
+                        match variant.name.as_str() {
+                            "Row" => decls
+                                .push((CssLayer::Layout, "display:flex;flex-direction:row".into())),
+                            "Column" => decls.push((
+                                CssLayer::Layout,
+                                "display:flex;flex-direction:column".into(),
+                            )),
+                            "Wrap" => {
+                                decls.push((CssLayer::Layout, "display:flex;flex-wrap:wrap".into()))
+                            }
+                            "Grid" => decls.push((CssLayer::Layout, "display:grid".into())),
+                            _ => {}
+                        }
+                    }
+                }
                 "gap" => {
                     if let Some(v) = expr_to_space_css(&arg.value) {
-                        decls.push(format!("gap:{v}"));
+                        decls.push((CssLayer::Inline, format!("gap:{v}")));
                     }
                 }
                 "align" => {
@@ -246,7 +311,10 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                     } = &arg.value.kind
                         && enum_name.name == "Align"
                     {
-                        decls.push(format!("align-items:{}", flex_align_css(&variant.name)));
+                        decls.push((
+                            CssLayer::Inline,
+                            format!("align-items:{}", flex_align_css(&variant.name)),
+                        ));
                     }
                 }
                 "justify" => {
@@ -255,9 +323,9 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                     } = &arg.value.kind
                         && enum_name.name == "Justify"
                     {
-                        decls.push(format!(
-                            "justify-content:{}",
-                            flex_justify_css(&variant.name)
+                        decls.push((
+                            CssLayer::Inline,
+                            format!("justify-content:{}", flex_justify_css(&variant.name)),
                         ));
                     }
                 }
@@ -267,35 +335,30 @@ pub fn element_args_to_css_decls(el: &str, args: &[ast::CallArg]) -> Vec<String>
                     } = &arg.value.kind
                         && enum_name.name == "Align"
                     {
-                        decls.push(format!("align-self:{}", flex_align_css(&variant.name)));
+                        decls.push((
+                            CssLayer::Inline,
+                            format!("align-self:{}", flex_align_css(&variant.name)),
+                        ));
                     }
                 }
                 "grow" => {
                     if let ExprKind::Int(n) = arg.value.kind {
-                        decls.push(format!("flex-grow:{n}"));
+                        decls.push((CssLayer::Inline, format!("flex-grow:{n}")));
                     }
                 }
                 "columns" => {
                     if let ExprKind::Int(n) = arg.value.kind {
-                        decls.push(format!("grid-template-columns:repeat({n},minmax(0,1fr))"));
+                        decls.push((
+                            CssLayer::Inline,
+                            format!("grid-template-columns:repeat({n},minmax(0,1fr))"),
+                        ));
                     }
                 }
-                "width" | "height" | "min_height" | "max_width" | "pad" | "font_size"
-                | "weight" | "ink" | "text_align" => {
-                    decls.extend(prop_to_css_decls(&key.name, &arg.value));
+                "width" | "height" | "min_height" | "max_width" | "pad" => {
+                    for d in prop_to_css_decls(&key.name, &arg.value) {
+                        decls.push((CssLayer::Inline, d));
+                    }
                 }
-                _ => {}
-            }
-        } else if let ExprKind::EnumVariant {
-            enum_name, variant, ..
-        } = &arg.value.kind
-            && enum_name.name == "Layout"
-        {
-            match variant.name.as_str() {
-                "Row" => decls.push("display:flex;flex-direction:row".into()),
-                "Column" => decls.push("display:flex;flex-direction:column".into()),
-                "Wrap" => decls.push("display:flex;flex-wrap:wrap".into()),
-                "Grid" => decls.push("display:grid".into()),
                 _ => {}
             }
         }
@@ -316,17 +379,18 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 out.push(format!("color:{c}"));
             }
         }
-        "font" => match &value.kind {
-            ExprKind::EnumVariant {
+        "font" => {
+            if let Some(("font", tok)) = extract_theme_token(value) {
+                out.push(format!("font-family:var(--f-{})", tok.name));
+            } else if let ExprKind::EnumVariant {
                 enum_name, variant, ..
-            } if enum_name.name == "Font" && variant.name == "Inherit" => {
+            } = &value.kind
+                && enum_name.name == "Font"
+                && variant.name == "Inherit"
+            {
                 out.push("font-family:inherit".into());
             }
-            ExprKind::Field { field, .. } => {
-                out.push(format!("font-family:var(--f-{})", field.name));
-            }
-            _ => {}
-        },
+        }
         "font_size" => match &value.kind {
             ExprKind::Dim(d) => out.push(format!("font-size:{}", d.raw)),
             ExprKind::EnumVariant {
@@ -384,15 +448,20 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 && variant.name == "None"
             {
                 out.push(format!("{css_prop}:none"));
-            } else if let ExprKind::Tuple(items) = &value.kind
-                && items.len() == 3
+            } else if let ExprKind::NamedTuple(fields) = &value.kind
+                && fields.len() == 3
+                && let (Some((_, w)), Some((_, l)), Some((_, c))) = (
+                    fields.iter().find(|(k, _)| k.name == "width"),
+                    fields.iter().find(|(k, _)| k.name == "line"),
+                    fields.iter().find(|(k, _)| k.name == "color"),
+                )
                 && let (
                     ExprKind::Dim(d),
                     ExprKind::EnumVariant {
                         enum_name, variant, ..
                     },
                     Some(col),
-                ) = (&items[0].kind, &items[1].kind, resolve_color_css(&items[2]))
+                ) = (&w.kind, &l.kind, resolve_color_css(c))
                 && enum_name.name == "Line"
             {
                 out.push(format!(
@@ -402,48 +471,62 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
                 ));
             }
         }
-        "radius" => match &value.kind {
-            ExprKind::Dim(d) => out.push(format!("border-radius:{}", d.raw)),
-            ExprKind::Field { field, .. } => {
-                out.push(format!("border-radius:var(--r-{})", field.name))
+        "radius" => {
+            if let Some(("radius", tok)) = extract_theme_token(value) {
+                out.push(format!("border-radius:var(--r-{})", tok.name));
+            } else if let ExprKind::Dim(d) = &value.kind {
+                out.push(format!("border-radius:{}", d.raw));
             }
-            _ => {}
-        },
-        "pad" => match &value.kind {
-            ExprKind::Dim(d) => out.push(format!("padding:{}", d.raw)),
-            ExprKind::Field { field, .. } => out.push(format!("padding:var(--s-{})", field.name)),
-            ExprKind::NamedTuple(fields) => {
-                for (k, v) in fields {
-                    if let Some(sv) = expr_to_space_css(v) {
-                        match k.name.as_str() {
-                            "x" => {
-                                out.push(format!("padding-left:{sv}"));
-                                out.push(format!("padding-right:{sv}"));
+        }
+        "pad" => {
+            if let Some(("space", tok)) = extract_theme_token(value) {
+                out.push(format!("padding:var(--s-{})", tok.name));
+            } else {
+                match &value.kind {
+                    ExprKind::Dim(d) => out.push(format!("padding:{}", d.raw)),
+                    ExprKind::NamedTuple(fields) => {
+                        for (k, v) in fields {
+                            if let Some(sv) = expr_to_space_css(v) {
+                                match k.name.as_str() {
+                                    "all" => out.push(format!("padding:{sv}")),
+                                    "x" => {
+                                        out.push(format!("padding-left:{sv}"));
+                                        out.push(format!("padding-right:{sv}"));
+                                    }
+                                    "y" => {
+                                        out.push(format!("padding-top:{sv}"));
+                                        out.push(format!("padding-bottom:{sv}"));
+                                    }
+                                    side => out.push(format!("padding-{side}:{sv}")),
+                                }
                             }
-                            "y" => {
-                                out.push(format!("padding-top:{sv}"));
-                                out.push(format!("padding-bottom:{sv}"));
-                            }
-                            side => out.push(format!("padding-{side}:{sv}")),
                         }
                     }
+                    _ => {}
                 }
             }
-            _ => {}
-        },
-        "width" | "height" => match &value.kind {
-            ExprKind::Dim(d) => out.push(format!("{name}:{}", d.raw)),
-            ExprKind::EnumVariant {
-                enum_name, variant, ..
-            } if enum_name.name == "Size" => match variant.name.as_str() {
-                "Fill" => out.push(format!("{name}:100%")),
-                "Hug" => out.push(format!("{name}:fit-content")),
-                _ => {}
-            },
-            _ => {}
-        },
+        }
+        "width" | "height" => {
+            if let Some(("space", tok)) = extract_theme_token(value) {
+                out.push(format!("{name}:var(--s-{})", tok.name));
+            } else {
+                match &value.kind {
+                    ExprKind::Dim(d) => out.push(format!("{name}:{}", d.raw)),
+                    ExprKind::EnumVariant {
+                        enum_name, variant, ..
+                    } if enum_name.name == "Size" => match variant.name.as_str() {
+                        "Fill" => out.push(format!("{name}:100%")),
+                        "Hug" => out.push(format!("{name}:fit-content")),
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+        }
         "min_height" | "max_width" => {
-            if let ExprKind::Dim(d) = &value.kind {
+            if let Some(("space", tok)) = extract_theme_token(value) {
+                out.push(format!("{}:var(--s-{})", name.replace('_', "-"), tok.name));
+            } else if let ExprKind::Dim(d) = &value.kind {
                 out.push(format!("{}:{}", name.replace('_', "-"), d.raw));
             }
         }
@@ -468,9 +551,11 @@ pub fn prop_to_css_decls(name: &str, value: &Expr) -> Vec<String> {
 }
 
 fn expr_to_space_css(expr: &Expr) -> Option<String> {
+    if let Some(("space", tok)) = extract_theme_token(expr) {
+        return Some(format!("var(--s-{})", tok.name));
+    }
     match &expr.kind {
         ExprKind::Dim(d) => Some(d.raw.clone()),
-        ExprKind::Field { field, .. } => Some(format!("var(--s-{})", field.name)),
         _ => None,
     }
 }
@@ -513,7 +598,7 @@ fn insert_rule(
 
 fn render_css(tir: &TirProgram, rules: &BTreeMap<AtomicRuleKey, String>) -> String {
     let mut out = String::new();
-    out.push_str("@layer reset, base, state, media, print;\n");
+    out.push_str("@layer reset, layout, base, inline, state, print;\n");
     out.push_str("@layer reset{*,*::before,*::after{box-sizing:border-box}body{margin:0}button,input,textarea{font:inherit;color:inherit;background:none;border:0}}\n");
 
     if let Some(theme) = &tir.styles.theme {
@@ -584,21 +669,31 @@ fn render_css(tir: &TirProgram, rules: &BTreeMap<AtomicRuleKey, String>) -> Stri
         ));
     }
 
+    let mut layout_rules = Vec::new();
     let mut base_rules = Vec::new();
+    let mut inline_rules = Vec::new();
     let mut state_rules = Vec::new();
     let mut print_rules = Vec::new();
 
     for (key, cls) in rules {
         let line = format!(".{cls}{}{{{}}}", key.pseudo, key.decl);
         match key.layer {
+            CssLayer::Layout => layout_rules.push(line),
             CssLayer::Base => base_rules.push(line),
+            CssLayer::Inline => inline_rules.push(line),
             CssLayer::State => state_rules.push(line),
             CssLayer::Print => print_rules.push(line),
         }
     }
 
+    if !layout_rules.is_empty() {
+        out.push_str(&format!("@layer layout{{{}}}\n", layout_rules.join("")));
+    }
     if !base_rules.is_empty() {
         out.push_str(&format!("@layer base{{{}}}\n", base_rules.join("")));
+    }
+    if !inline_rules.is_empty() {
+        out.push_str(&format!("@layer inline{{{}}}\n", inline_rules.join("")));
     }
     if !state_rules.is_empty() {
         out.push_str(&format!("@layer state{{{}}}\n", state_rules.join("")));

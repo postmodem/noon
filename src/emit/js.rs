@@ -10,7 +10,7 @@ use crate::ast::{
 };
 use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
-use crate::rir::{RirProgram, RouteSliceKind, find_derive_rq, sql_table_name};
+use crate::rir::{RirProgram, RouteSliceKind, sql_table_name};
 use crate::sql_pred::{
     SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, simplify_pred,
 };
@@ -45,7 +45,7 @@ function __checkVal(v, spec) {
     case "unit": return v === null ? null : __BAD;
     case "option": return v === null ? null : __checkVal(v, spec.inner);
     case "result": {
-      if (!__exactKeys(v, 2) || (v.__tag !== "Ok" && v.__tag !== "Err")) return __BAD;
+      if (!__exactKeys(v, 2) || (v.__tag !== "Ok" && v.__tag !== "Error")) return __BAD;
       const c = __checkVal(v.value, v.__tag === "Ok" ? spec.ok : spec.err);
       return c === __BAD ? __BAD : { __tag: v.__tag, value: c };
     }
@@ -221,17 +221,23 @@ impl<'a> JsEmitter<'a> {
     pub fn emit_shared_header(&mut self) -> String {
         let mut out = String::new();
 
-        // Pure `def` functions, sorted canonically by name. `fn_<name>` reads hydrated
-        // rows and is byte-identical on server (SSR, compute derives) and client; the
-        // server also gets `srvfn_<name>(__host, ...)`, which reads through the host for
-        // actions, mutations, policies, queries, and seeds.
+        // Pure `function` and `server function` declarations, sorted canonically by name.
+        // Shared `fn_<name>` reads hydrated rows and is byte-identical on server (SSR,
+        // compute derives) and client; the server also gets `srvfn_<name>(__host, ...)`
+        // for shared functions and `async function srvfn_<name>(__host, __viewer, __rawRt, ...)`
+        // for `server function`s (never emitted on the client).
         let mut shared_defs: Vec<&ast::DefDecl> = self
             .tir
             .ast
             .items
             .iter()
             .filter_map(|item| match &item.kind {
-                ast::ItemKind::Def(d) if !d.client => Some(d),
+                ast::ItemKind::Def(d) if d.tier == ast::DefTier::Shared => Some(d),
+                ast::ItemKind::Def(d)
+                    if d.tier == ast::DefTier::Server && self.side == EmitSide::Server =>
+                {
+                    Some(d)
+                }
                 _ => None,
             })
             .collect();
@@ -239,12 +245,15 @@ impl<'a> JsEmitter<'a> {
         for d in shared_defs {
             let prev_side = self.side;
             let prev_vc = self.in_view_or_compute;
-            self.side = EmitSide::Client;
-            self.in_view_or_compute = false;
-            out.push_str(&self.emit_def(d, false));
-            self.side = prev_side;
-            out.push('\n');
+            if d.tier == ast::DefTier::Shared {
+                self.side = EmitSide::Client;
+                self.in_view_or_compute = false;
+                out.push_str(&self.emit_def(d, false));
+                self.side = prev_side;
+                out.push('\n');
+            }
             if self.side == EmitSide::Server {
+                self.in_view_or_compute = false;
                 self.begin_owner(crate::nir::OwnerKind::Def, &d.name.name);
                 let def = self.emit_def(d, true);
                 self.end_owner();
@@ -328,7 +337,7 @@ impl<'a> JsEmitter<'a> {
             .items
             .iter()
             .filter_map(|item| match &item.kind {
-                ast::ItemKind::Def(d) if d.client => Some(d),
+                ast::ItemKind::Def(d) if d.tier == ast::DefTier::Client => Some(d),
                 _ => None,
             })
             .collect();
@@ -377,8 +386,32 @@ impl<'a> JsEmitter<'a> {
     pub(super) fn emit_def(&mut self, d: &ast::DefDecl, host: bool) -> String {
         let idx = self.tir.def_by_name[&d.name.name];
         let f = self.nir.def_fns[&idx];
+        if d.tier == ast::DefTier::Server {
+            let mut params = vec![
+                "__host".to_string(),
+                "__viewer".to_string(),
+                "__rawRt".to_string(),
+            ];
+            let func = &self.nir.functions[f];
+            for p in &func.params {
+                params.push(js_var(&func.locals[*p].name));
+            }
+            let prev_sa = self.in_server_action;
+            self.in_server_action = true;
+            self.begin_tx_body(f, false);
+            let body = self.nir_body(f, FxCtx::Action, 2);
+            let decls = self.take_decls();
+            self.tx = None;
+            self.in_server_action = prev_sa;
+            return format!(
+                "async function srvfn_{}({}) {{\n  const {{ markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll }} = __rawRt;\n  const __tx = __rawRt.tx;\n  const __ensureTx = () => {{ __viewer = __rawRt.ensureTx(); return __viewer; }};\n  const __rt = {{ ...__rawRt, ensureTx: __ensureTx }};\n{decls}{body}\n}}\n",
+                js_ident(&d.name.name),
+                params.join(", ")
+            );
+        }
+        let is_client = d.tier == ast::DefTier::Client;
         let mut params = Vec::new();
-        if d.client {
+        if is_client {
             params.push("__ctx".to_string());
         }
         if host {
@@ -388,7 +421,7 @@ impl<'a> JsEmitter<'a> {
         for p in &func.params {
             params.push(js_var(&func.locals[*p].name));
         }
-        let ctx = if d.client {
+        let ctx = if is_client {
             FxCtx::Client
         } else if host {
             FxCtx::Host
@@ -396,8 +429,8 @@ impl<'a> JsEmitter<'a> {
             FxCtx::Store
         };
         let body = self.nir_body(f, ctx, 2);
-        let async_kw = if d.client { "async " } else { "" };
-        let store_bind = if d.client {
+        let async_kw = if is_client { "async " } else { "" };
+        let store_bind = if is_client {
             "  const __store = __ctx.store;\n"
         } else {
             ""
@@ -415,23 +448,139 @@ impl<'a> JsEmitter<'a> {
         self.emit_nir_style(s)
     }
 
+    fn client_reachable_derives(&self) -> HashSet<usize> {
+        let mut reached = HashSet::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for v in &self.tir.views {
+            for &d_idx in &v.called_derives {
+                if reached.insert(d_idx) {
+                    stack.push(d_idx);
+                }
+            }
+        }
+        // Also collect derives called from client functions or view/handler/route fragments.
+        for f in &self.nir.functions {
+            if matches!(
+                f.origin,
+                crate::nir::FnOrigin::ClientDef(_) | crate::nir::FnOrigin::Fragment
+            ) {
+                fn walk_stmts(
+                    stmts: &[crate::nir::Stmt],
+                    reached: &mut HashSet<usize>,
+                    stack: &mut Vec<usize>,
+                ) {
+                    fn walk_expr(
+                        e: &crate::nir::Expr,
+                        reached: &mut HashSet<usize>,
+                        stack: &mut Vec<usize>,
+                    ) {
+                        match &e.kind {
+                            crate::nir::ExprKind::Effect(
+                                crate::nir::Effect::DeriveCall(d),
+                                args,
+                            ) => {
+                                if reached.insert(*d) {
+                                    stack.push(*d);
+                                }
+                                for a in args {
+                                    walk_expr(a, reached, stack);
+                                }
+                            }
+                            crate::nir::ExprKind::Effect(_, args)
+                            | crate::nir::ExprKind::Op(_, args)
+                            | crate::nir::ExprKind::Call(_, args) => {
+                                for a in args {
+                                    walk_expr(a, reached, stack);
+                                }
+                            }
+                            crate::nir::ExprKind::And(a, b) | crate::nir::ExprKind::Or(a, b) => {
+                                walk_expr(a, reached, stack);
+                                walk_expr(b, reached, stack);
+                            }
+                            crate::nir::ExprKind::Cond(c, t, f) => {
+                                walk_expr(c, reached, stack);
+                                walk_expr(t, reached, stack);
+                                walk_expr(f, reached, stack);
+                            }
+                            crate::nir::ExprKind::Lit(_)
+                            | crate::nir::ExprKind::Local(_)
+                            | crate::nir::ExprKind::ConstRef(_) => {}
+                        }
+                    }
+                    for s in stmts {
+                        match s {
+                            crate::nir::Stmt::Let(_, e)
+                            | crate::nir::Stmt::Assign(_, e)
+                            | crate::nir::Stmt::Expr(e)
+                            | crate::nir::Stmt::Return(Some(e))
+                            | crate::nir::Stmt::ReturnCommit(e)
+                            | crate::nir::Stmt::ListPush { value: e, .. }
+                            | crate::nir::Stmt::MapRemove { key: e, .. } => {
+                                walk_expr(e, reached, stack);
+                            }
+                            crate::nir::Stmt::MapSet { key, value, .. } => {
+                                walk_expr(key, reached, stack);
+                                walk_expr(value, reached, stack);
+                            }
+                            crate::nir::Stmt::If(c, a, b) => {
+                                walk_expr(c, reached, stack);
+                                walk_stmts(a, reached, stack);
+                                walk_stmts(b, reached, stack);
+                            }
+                            crate::nir::Stmt::Switch { arms, default, .. } => {
+                                for a in arms {
+                                    walk_stmts(&a.body, reached, stack);
+                                }
+                                if let Some(d) = default {
+                                    walk_stmts(d, reached, stack);
+                                }
+                            }
+                            crate::nir::Stmt::For { list, body, .. } => {
+                                walk_expr(list, reached, stack);
+                                walk_stmts(body, reached, stack);
+                            }
+                            crate::nir::Stmt::While(c, body, _) => {
+                                walk_expr(c, reached, stack);
+                                walk_stmts(body, reached, stack);
+                            }
+                            crate::nir::Stmt::Decl(_)
+                            | crate::nir::Stmt::Break
+                            | crate::nir::Stmt::Next
+                            | crate::nir::Stmt::Return(None)
+                            | crate::nir::Stmt::Trap(_) => {}
+                        }
+                    }
+                }
+                walk_stmts(&f.body, &mut reached, &mut stack);
+            }
+        }
+        while let Some(d_idx) = stack.pop() {
+            for &dep in &self.tir.derives[d_idx].deps {
+                if reached.insert(dep) {
+                    stack.push(dep);
+                }
+            }
+        }
+        reached
+    }
+
     fn emit_client_derives(&mut self) -> String {
         let mut out = String::new();
         let prev_vc = self.in_view_or_compute;
         self.in_view_or_compute = true;
+        let reachable = if self.tir.views.is_empty() {
+            None
+        } else {
+            Some(self.client_reachable_derives())
+        };
 
         for &d_idx in &self.tir.derive_order {
+            if let Some(ref set) = reachable
+                && !set.contains(&d_idx)
+            {
+                continue;
+            }
             let info = self.tir.derives[d_idx].clone();
-            let decl = self
-                .tir
-                .ast
-                .items
-                .iter()
-                .find_map(|item| match &item.kind {
-                    ast::ItemKind::Derive(d) if d.name.name == info.name => Some(d.clone()),
-                    _ => None,
-                })
-                .unwrap();
 
             self.push_vars();
             let mut param_names = vec!["__store".to_string()];
@@ -445,12 +594,7 @@ impl<'a> JsEmitter<'a> {
 
             let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
             if info.kind == DeriveKind::Relational {
-                if let Some(Stmt {
-                    kind: StmtKind::Expr(expr),
-                    ..
-                }) = decl.body.stmts.first()
-                    && let Some(rq) = self.tir.relational_queries.get(&expr.span).cloned()
-                {
+                if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let can_incremental_count = rq.is_count
                         && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
                         && self.upstream_emits_row_deltas(&rq.source.kind);
@@ -514,8 +658,9 @@ impl<'a> JsEmitter<'a> {
 
         // Client/SSR `query` evaluators over `__store`.
         for item in &self.tir.ast.items {
-            if let ast::ItemKind::Query(q) = &item.kind {
-                let q_idx = self.tir.query_by_name[&q.name.name];
+            if let ast::ItemKind::Query(q) = &item.kind
+                && let Some(&q_idx) = self.tir.query_by_name.get(&q.name.name)
+            {
                 let info = self.tir.queries[q_idx].clone();
                 self.push_vars();
                 let mut param_names = vec!["__store".to_string()];
@@ -565,7 +710,7 @@ impl<'a> JsEmitter<'a> {
                 param_names.join(", ")
             );
             if info.kind == DeriveKind::Relational {
-                if let Some(rq) = find_derive_rq(self.tir, d_idx).cloned() {
+                if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let agg = if rq.is_count {
                         "  if (__store.hasAggregate(__key)) return __store.getAggregate(__key);\n"
                     } else {
@@ -587,8 +732,9 @@ impl<'a> JsEmitter<'a> {
         }
 
         for item in &self.tir.ast.items {
-            if let ast::ItemKind::Query(q) = &item.kind {
-                let q_idx = self.tir.query_by_name[&q.name.name];
+            if let ast::ItemKind::Query(q) = &item.kind
+                && let Some(&q_idx) = self.tir.query_by_name.get(&q.name.name)
+            {
                 let info = self.tir.queries[q_idx].clone();
                 self.push_vars();
                 let mut param_names = vec!["__store".to_string()];
@@ -898,7 +1044,7 @@ impl<'a> JsEmitter<'a> {
         match kind {
             RelSourceKind::Entity(_) | RelSourceKind::Scope(_) => true,
             RelSourceKind::Derive { idx, .. } => {
-                let Some(up_rq) = find_derive_rq(self.tir, *idx) else {
+                let Some(up_rq) = find_derive_or_query_rq(self.tir, *idx) else {
                     return false;
                 };
                 let up_has_no_id = up_rq.is_first
@@ -916,7 +1062,7 @@ impl<'a> JsEmitter<'a> {
     /// Comparator JS for the total row order of relational derive `d_idx` called with `arg_js`,
     /// or `None` when its rows are not ordered by a single-row comparator.
     fn derive_row_compare_js(&mut self, d_idx: usize, arg_js: &[String]) -> Option<String> {
-        let rq = find_derive_rq(self.tir, d_idx)?.clone();
+        let rq = find_derive_or_query_rq(self.tir, d_idx)?.clone();
         if rq.is_first
             || rq.is_any
             || rq.is_count
@@ -2082,7 +2228,9 @@ impl<'a> JsEmitter<'a> {
             .collect();
         query_decls.sort_by(|a, b| a.name.name.cmp(&b.name.name));
         for q in query_decls {
-            let q_idx = self.tir.query_by_name[&q.name.name];
+            let Some(&q_idx) = self.tir.query_by_name.get(&q.name.name) else {
+                continue;
+            };
             let info = self.tir.queries[q_idx].clone();
             self.push_vars();
             let mut pnames = vec!["__host".to_string(), "__viewer".to_string()];
@@ -2160,7 +2308,7 @@ impl<'a> JsEmitter<'a> {
         out.push_str(
             "    case \"option\": return v === null ? null : __projectVal(v, spec.inner);\n",
         );
-        out.push_str("    case \"result\": return v.__tag === \"Ok\" ? { __tag: \"Ok\", value: __projectVal(v.value, spec.ok) } : { __tag: \"Err\", value: __projectVal(v.value, spec.err) };\n");
+        out.push_str("    case \"result\": return v.__tag === \"Ok\" ? { __tag: \"Ok\", value: __projectVal(v.value, spec.ok) } : { __tag: \"Error\", value: __projectVal(v.value, spec.err) };\n");
         out.push_str("    case \"list\": return v.map((x) => __projectVal(x, spec.inner));\n");
         out.push_str("    case \"map\": {\n");
         out.push_str("      if (v instanceof NoonMap) {\n");
@@ -2460,11 +2608,11 @@ impl<'a> JsEmitter<'a> {
             // Emit async server action body function.
             self.push_vars();
             out.push_str(&format!(
-                "async function act_{}(__host, __viewer, __args, __rt) {{\n",
+                "async function act_{}(__host, __viewer, __args, __rawRt) {{\n",
                 info.name
             ));
-            out.push_str("  const { markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rt;\n");
-            out.push_str("  const __tx = __rt.tx;\n");
+            out.push_str("  const { markAwait: __markAwait, sessionCreate: __sessionCreate, sessionRevoke: __sessionRevoke, sessionRevokeAll: __sessionRevokeAll } = __rawRt;\n");
+            out.push_str("  const __tx = __rawRt.tx;\n");
             let mut refresh_lines = String::new();
             for (pname, pty) in &info.params {
                 self.bind_var(pname, pty.clone());
@@ -2477,8 +2625,9 @@ impl<'a> JsEmitter<'a> {
                 }
             }
             out.push_str(&format!(
-                "  const __ensureTx = () => {{\n    __viewer = __rt.ensureTx();\n{refresh_lines}  }};\n"
+                "  const __ensureTx = () => {{\n    __viewer = __rawRt.ensureTx();\n{refresh_lines}    return __viewer;\n  }};\n"
             ));
+            out.push_str("  const __rt = { ...__rawRt, ensureTx: __ensureTx };\n");
             let fid = self.nir.action_fns[&a_idx];
             self.begin_tx_body(fid, false);
             let body = self.nir_body(fid, FxCtx::Action, 2);
@@ -2563,6 +2712,7 @@ impl<'a> JsEmitter<'a> {
   const secureCookies = reqOpts.secureCookies === true;
   let txOpen = false;
   let didAwait = false;
+  let commitError = false;
   let sessionEffect = null;
   let sessionChanged = false;
   let currentViewer = __viewer;
@@ -2662,9 +2812,23 @@ impl<'a> JsEmitter<'a> {
     }
   }
 
-  const rt = { ensureTx, markAwait, sessionCreate, sessionRevoke, sessionRevokeAll, tx: __txNew() };
+  const rt = { ensureTx, markAwait, markCommitError: () => { commitError = true; }, sessionCreate, sessionRevoke, sessionRevokeAll, tx: __txNew() };
   try {
     const rawVal = await desc.fn(actHost, currentViewer, resolvedArgs, rt);
+    if (desc.ret.k === "result" && rawVal && rawVal.__tag === "Error" && !commitError) {
+      if (txOpen) {
+        __host.sql.exec("ROLLBACK");
+        txOpen = false;
+      }
+      sessionEffect = null;
+      sessionChanged = false;
+      const value = __projectVal(rawVal, desc.ret);
+      return {
+        httpStatus: 200,
+        body: { status: "ok", value },
+        sessionEffect: null,
+      };
+    }
     const reply = txOpen && !sessionChanged ? __replyFrames(__host, currentViewer, rt.tx, payload.path) : null;
     if (txOpen) {
       __host.sql.exec("COMMIT");
@@ -2767,16 +2931,12 @@ impl<'a> JsEmitter<'a> {
             self.pop_vars();
 
             let mut param_descs = Vec::new();
-            for (p_ast, (pname, pty, has_def)) in s.params.iter().zip(info.params.iter()) {
+            for (pname, pty, has_def) in &info.params {
                 let pspec = self.emit_ty_spec(pty);
-                let def_fn = if let Some(def_e) = &p_ast.default {
-                    format!("() => ({})", self.emit_expr(def_e))
-                } else {
-                    "null".to_string()
-                };
+                let def_fn = "null";
                 param_descs.push(format!(
-                        "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
-                    ));
+                    "{{ name: {pname:?}, spec: {pspec}, hasDefault: {has_def}, defaultVal: {def_fn} }}"
+                ));
             }
             let ret_spec = self.emit_ty_spec(&info.ret);
             seed_entries.push(format!(
@@ -2840,9 +3000,10 @@ impl<'a> JsEmitter<'a> {
 
   let txOpen = false;
   function ensureTx() {
-    if (txOpen) return;
+    if (txOpen) return null;
     __host.sql.exec("BEGIN IMMEDIATE");
     txOpen = true;
+    return null;
   }
   function markAwait() {}
   const rt = { ensureTx, markAwait, tx: __txNew() };
@@ -3124,15 +3285,32 @@ impl<'a> JsEmitter<'a> {
     }
 }
 
+pub(super) fn find_derive_or_query_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
+    let target_name = &tir.derives[d_idx].name;
+    let stmts = tir.ast.items.iter().find_map(|item| match &item.kind {
+        ast::ItemKind::Derive(d) if &d.name.name == target_name => Some(&d.body.stmts),
+        ast::ItemKind::Query(q) if &q.name.name == target_name => Some(&q.body.stmts),
+        _ => None,
+    })?;
+    if let Some(Stmt {
+        kind: StmtKind::Expr(expr),
+        ..
+    }) = stmts.first()
+    {
+        return tir.relational_queries.get(&expr.span);
+    }
+    None
+}
+
 pub(super) fn js_ident(name: &str) -> String {
-    name.replace('?', "$q")
+    name.replace('?', "$q").replace('!', "$b")
 }
 
 /// Maps a Noon identifier to a valid JavaScript variable or parameter name,
-/// escaping `?` and mangling JavaScript reserved words so user identifiers
+/// escaping `?`/`!` and mangling JavaScript reserved words so user identifiers
 /// such as `class`, `default`, or `delete` never produce a JS syntax error.
 pub(crate) fn js_var(name: &str) -> String {
-    let s = name.replace('?', "$q");
+    let s = name.replace('?', "$q").replace('!', "$b");
     if is_js_reserved(&s) {
         format!("{s}$")
     } else {

@@ -4,8 +4,8 @@ error: layout prop `gap` is not valid on `P`
 2 |   P("text", gap: 8px)
   |             ^^^ only container elements support `gap`
 
-error: `Input` requires a `label:` prop or an enclosing `Label` element
+error: `Input` requires an `aria_label:` prop or an enclosing `Label` element
  --> tests/fail/display_mode_and_label.noon:3:3
   |
 3 |   Input(value: "hi")
-  |   ^^^^^ add `label: "..."` for accessibility
+  |   ^^^^^ add `aria_label: "..."` for screen-reader accessibility or wrap in `Label { ... }`

@@ -5,55 +5,55 @@ error: empty `()` is not allowed on zero-argument call `Spacer`
    |         ^^ write `Spacer` without `()`
 
 error: empty `()` is not allowed on unit variant `Layout::Column`
-  --> tests/fail/bare_view_empty_parens.noon:31:24
+  --> tests/fail/bare_view_empty_parens.noon:25:30
    |
-31 |   Column(Layout::Column()) do
-   |                        ^^ write `Layout::Column` without `()`
+25 |   Main(layout: Layout::Column()) {
+   |                              ^^ write `Layout::Column` without `()`
 
 error: empty `()` is not allowed on zero-argument call `SiteFooter`
-  --> tests/fail/bare_view_empty_parens.noon:32:15
+  --> tests/fail/bare_view_empty_parens.noon:26:15
    |
-32 |     SiteFooter()
+26 |     SiteFooter()
    |               ^^ write `SiteFooter` without `()`
 
-error: empty `()` is not allowed on zero-argument call `Ghost`
-  --> tests/fail/bare_view_empty_parens.noon:33:25
+error: empty `()` is not allowed on zero-parameter style `Ghost`
+  --> tests/fail/bare_view_empty_parens.noon:27:25
    |
-33 |     P("hi", style: Ghost())
-   |                         ^^ write `Ghost` without `()`
+27 |     P("hi", style: Ghost())
+   |                         ^^ remove `()` from zero-parameter style `Ghost`
 
-error: empty `()` is not allowed on zero-argument call `Routes.SiteFooter`
-  --> tests/fail/bare_view_empty_parens.noon:34:39
+error: empty `()` is not allowed on unit variant `Routes::SiteFooter`
+  --> tests/fail/bare_view_empty_parens.noon:28:40
    |
-34 |     Link("home", to: Routes.SiteFooter())
-   |                                       ^^ write `Routes.SiteFooter` without `()`
+28 |     Link("home", to: Routes::SiteFooter())
+   |                                        ^^ write `Routes::SiteFooter` without `()`
 
 error: empty `()` is not allowed on zero-argument call `Input`
-  --> tests/fail/bare_view_empty_parens.noon:36:12
+  --> tests/fail/bare_view_empty_parens.noon:30:12
    |
-36 |       Input()
+30 |       Input()
    |            ^^ write `Input` without `()`
 
 error: empty `()` is not allowed on zero-argument call `.each`
-  --> tests/fail/bare_view_empty_parens.noon:38:20
+  --> tests/fail/bare_view_empty_parens.noon:32:18
    |
-38 |     AllNotes().each() do |n|
-   |                    ^^ write `.each` without `()`
+32 |     AllNotes.each() { n =>
+   |                  ^^ write `.each` without `()`
 
-error: empty `()` is not allowed on zero-argument call `AllNotes`
-  --> tests/fail/bare_view_empty_parens.noon:38:13
+error: missing `()` on call to `query AllNotes`
+  --> tests/fail/bare_view_empty_parens.noon:32:5
    |
-38 |     AllNotes().each() do |n|
-   |             ^^ write `AllNotes` without `()`
+32 |     AllNotes.each() { n =>
+   |     ^^^^^^^^ add `()` to call `AllNotes()`
 
-error: empty `()` is not allowed on zero-argument call `Id.new`
-  --> tests/fail/bare_view_empty_parens.noon:42:29
+error: missing `()` on call to `Id.new`
+  --> tests/fail/bare_view_empty_parens.noon:36:23
    |
-42 |       _id: Id<Note> = Id.new()
-   |                             ^^ write `Id.new` without `()`
+36 |       _id: Id<Note> = Id.new
+   |                       ^^^^^^ add `()` to call `Id.new()`
 
-error: empty `()` is not allowed on zero-argument call `Instant.now`
-  --> tests/fail/bare_view_empty_parens.noon:43:24
+error: missing `()` on call to `Instant.now`
+  --> tests/fail/bare_view_empty_parens.noon:37:13
    |
-43 |       _ts = Instant.now()
-   |                        ^^ write `Instant.now` without `()`
+37 |       _ts = Instant.now
+   |             ^^^^^^^^^^^ add `()` to call `Instant.now()`

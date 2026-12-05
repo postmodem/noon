@@ -1,17 +1,17 @@
 error: `User.score` decides the result of server action `MyBucket`
-  --> tests/fail/v08_def_and_return.noon:36:29
+  --> tests/fail/v08_def_and_return.noon:36:23
    |
-36 |   when Some(me) then bucket(me.score)
-   |                             ^^^^^^^^ declare it with `reveals: [User.score]` on `MyBucket`, or remove the flow
+36 |     Some(me) { bucket(me.score) }
+   |                       ^^^^^^^^ declare it with `reveals [User.score]` on `MyBucket`, or remove the flow
 
 error: `User.score` reaches the result of server action `MyDouble`
-  --> tests/fail/v08_def_and_return.noon:47:29
+  --> tests/fail/v08_def_and_return.noon:47:23
    |
-47 |   when Some(me) then double(me.score)
-   |                             ^^^^^^^^ declare it with `reveals: [User.score]` on `MyDouble`, or remove the flow
+47 |     Some(me) { double(me.score) }
+   |                       ^^^^^^^^ declare it with `reveals [User.score]` on `MyDouble`, or remove the flow
 
 error: `User.hidden` decides whether server action `RecordVisit` writes `Visit`
-  --> tests/fail/v08_def_and_return.noon:61:18
+  --> tests/fail/v08_def_and_return.noon:61:6
    |
-61 |   return Unit if me.hidden
-   |                  ^^^^^^^^^ declare it with `reveals: [User.hidden]` on `RecordVisit`, or remove the flow
+61 |   if me.hidden { return Unit }
+   |      ^^^^^^^^^ declare it with `reveals [User.hidden]` on `RecordVisit`, or remove the flow

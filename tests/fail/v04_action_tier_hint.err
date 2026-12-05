@@ -1,5 +1,5 @@
 error: `action` must be declared with `server action`
  --> tests/fail/v04_action_tier_hint.noon:1:8
   |
-1 | synced action BadSync
-  |        ^^^^^^ write `server action Name ... end`
+1 | synced action BadSync() {
+  |        ^^^^^^ write `server action Name(...) { ... }`

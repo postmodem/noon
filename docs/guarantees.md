@@ -38,9 +38,10 @@ Every claim has one status:
   │ certificate texts = the bundle's __STMTS and schema; JavaScript decisions sit at │
   │ their sites; binds passed as the terms say; route loads run their listed         │
   │ statements with binds from route parameters, the viewer id, constants, or        │
-  │ observed columns; server actions reveal only through reveals:; row-by-row        │
-  │ questions and mixed atoms agree with the general definition; Lean models agree   │
-  │ with SQLite, Node, Rust, and the oracle                                          │
+  │ observed columns; server actions reveal only through `reveals` and roll back on  │
+  │ `Error(...)` unless marked `return commit Error(...)`; row-by-row questions and  │
+  │ mixed atoms agree with the general definition; Lean models agree with SQLite,    │
+  │ Node, Rust, and the oracle                                                       │
   └──────────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -67,7 +68,10 @@ Every claim has one status:
 | The Lean SQL model agrees with SQLite on the modeled fragment, including `INTEGER` columns compared with `REAL` binds | tested (SQLite differential, 100,000 cases) |
 | The Lean model of the printed JavaScript fragment (`===`, `!==`, `includes`, `idOf`, `&&`, `\|\|`, `!`, `null`) agrees with Node | tested (JavaScript differential, 100,000 cases) |
 | The Rust and JavaScript `OrderKey` agree with the Lean model | tested (`OrderKey` differential, 1,485,300 key pairs / 8,911,800 results) |
-| Server actions send `server` data to client-visible output only through `reveals:` entries and built-in reveal points | tested (`tests/fail/v08_*`, `v08_confinement_*` drive programs) |
+| Server actions send `server` data to client-visible output only through `reveals` entries and built-in reveal points, including flows through `server function` and `Viewer.required()` | tested (`tests/fail/v08_*`, `v08_confinement_*` drive programs, `v09_server_function_confinement`, `v09_viewer_required`) |
+| Returning `Error(...)` from a `server action` rolls back all SQLite writes and discards pending `Session.*!` cookie headers and client row deltas; returning `commit Error(...)` commits writes, streams deltas, and emits session headers; traps and policy denials always roll back | tested (`v09_action_tx_rollback_and_commit`) |
+| `Viewer.required()` compiles only in `server action`s whose policy allows `for Viewer` and has no `for Public` rule, and evaluates to the authenticated `User` row | tested (`tests/fail/v09_viewer_required_*`, `v09_viewer_required`) |
+| `stamped` columns cannot silently unwrap to `T` when passed through `function` or `client function` | tested (`tests/fail/v09_stamped_boundary`) |
 | The reveal points `noon plan` prints are those the certificate computes | tested (`v08_reveal_points_match_certificate`) |
 | Emitted JavaScript runs the statements the plan prints, checks policies before writes, and matches NIR | tested (Spec 0007 oracle and drive suites) |
 | Runtime-owned tables (`noon_sessions`, `noon_clients`, `noon_meta`, `noon_migrations`) are read only by fixed runtime statements | tested (`v08_runtime_tables_fixed`) |
@@ -79,7 +83,7 @@ Every claim has one status:
 | A prebuilt prelude, when `noon prove` uses one, was built from the embedded sources | assumed (its recorded source hash is checked) |
 | Node, V8, the operating system, hardware, and disk durability | assumed |
 | Timing, statement counts, and traps as channels for `server` data | not claimed |
-| Confinement of mutations and server actions as a theorem (it is a compile-time check), and the transaction model of server actions | not claimed |
+| Confinement of mutations and server actions as a theorem (it is a compile-time check), and a Lean proof of server-action transaction rollback/commit (tested, not proved) | not claimed |
 | `server` data published by a migration that changes a tier, or by a backfill or seed writing synced columns | not claimed |
 | Deployments other than one local SQLite file | not claimed |
 | Signed provenance from certificate to bundle, and attestation of a running server | not claimed |
