@@ -326,4 +326,4 @@ It is tested on `x86_64-linux`. The flake also offers `aarch64-linux`,
 
 ## License
 
-MIT.
+MIT; see [`LICENSE`](LICENSE).
