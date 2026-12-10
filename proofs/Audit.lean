@@ -18,7 +18,7 @@ open Noon
 #print axioms named_bridge
 #print axioms image_bridge
 #print axioms where_bridge
-#print axioms SqlPred.eval_exists
+#print axioms SqlPredicate.eval_exists
 #print axioms exists_bridge
 #print axioms filter_slice
 #print axioms count_slice
@@ -46,7 +46,7 @@ open Noon
 #print axioms lifted_sound
 #print axioms exists_join_eval
 #print axioms policy_row_pairwise
-#print axioms SqlPred.eval_erase
+#print axioms SqlPredicate.eval_erase
 #print axioms Select.kept_join_slice
 #print axioms Select.tuples_join
 #print axioms Noon.Dyadic.le_total

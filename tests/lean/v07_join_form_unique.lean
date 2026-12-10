@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_join_form_unique.noon
+-- noon 0.11.1 certificate for v07_join_form_unique.noon
 -- schema_version a5b8a80c3cf04dd1, statements 28, stmt_table_sha256 01bc9c6d3b0597e6d597fca5c3e6d7d75fcf276231999eb7b4c91de3afcb9ab0
 import Noon
 open Noon
@@ -228,7 +228,7 @@ def s18 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 3 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 3 .eq (.bind 0))]
       order := [⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
@@ -248,7 +248,7 @@ def s19 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -267,7 +267,7 @@ def s20 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -284,7 +284,7 @@ def s21 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -303,7 +303,7 @@ def s22 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 9 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 9 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -338,7 +338,7 @@ def s25 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 3 .eq (.bind 0)), .pred (.cmp 0 6 .eq (.bind 1)), .pred (.cmp 0 7 .eq (.bind 2))]
+      wheres := [.predicate (.cmp 0 3 .eq (.bind 0)), .predicate (.cmp 0 6 .eq (.bind 1)), .predicate (.cmp 0 7 .eq (.bind 2))]
       order := []
       limit := none
       offset := none

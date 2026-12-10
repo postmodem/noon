@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for index_warning.noon
+-- noon 0.11.1 certificate for index_warning.noon
 -- schema_version 29e75d47aa5b1ebf, statements 16, stmt_table_sha256 5835e47e2bd7cf505dafe3942e289965d7064c234589e934172caa00f3229c57
 import Noon
 open Noon
@@ -165,7 +165,7 @@ def s15 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

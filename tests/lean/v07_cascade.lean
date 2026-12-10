@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_cascade.noon
+-- noon 0.11.1 certificate for v07_cascade.noon
 -- schema_version 016d4c9ebf8a4522, statements 23, stmt_table_sha256 7434b43a0062fe5755404be3d5155be19a310f5af2ef459256a726aadd1ac85e
 import Noon
 open Noon
@@ -172,7 +172,7 @@ def s15 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -191,7 +191,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 3 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 3 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -236,7 +236,7 @@ def s19 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -255,7 +255,7 @@ def s20 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

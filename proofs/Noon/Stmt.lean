@@ -86,7 +86,7 @@ inductive PVal where
 `FROM` table and source `k` is the `k`-th join. Inside a relational
 `EXISTS`, the sources are those of the `SELECT` followed by the row of each
 enclosing `EXISTS`, outermost first. -/
-inductive SqlPred where
+inductive SqlPredicate where
   /-- `1 = 1`. -/
   | tt
   /-- `0 = 1`. -/
@@ -96,16 +96,16 @@ inductive SqlPred where
   | isNull (src : Nat) (c : Col) (neg : Bool)
   /-- `a.c IN (SELECT t.key FROM tbl AS t WHERE p)`: `p` is a filter over the
   rows of `tbl`, which are its source 0. -/
-  | inSelect (src : Nat) (c : Col) (tbl : Table) (key : Col) (p : SqlPred)
-  | and (a b : SqlPred)
-  | or (a b : SqlPred)
+  | inSelect (src : Nat) (c : Col) (tbl : Table) (key : Col) (p : SqlPredicate)
+  | and (a b : SqlPredicate)
+  | or (a b : SqlPredicate)
   /-- `a.c1 op b.c2`: a column of source `src1` compared with a column of
   source `src2`. -/
   | cmpCol (src1 : Nat) (c1 : Col) (op : CmpOp) (src2 : Nat) (c2 : Col)
   /-- `EXISTS (SELECT 1 FROM tbl AS eN WHERE predicate AND pol LIMIT 1)`, or
   `NOT EXISTS` when `neg`: `predicate` reads the outer sources and the row `eN`,
   and `pol` is a policy boolean about `eN`; `pol = tt` prints no `AND`. -/
-  | exists (tbl : Table) (predicate : SqlPred) (pol : SqlB) (neg : Bool)
+  | exists (tbl : Table) (predicate : SqlPredicate) (pol : SqlB) (neg : Bool)
   deriving DecidableEq, Repr
 
 structure Source where
@@ -142,7 +142,7 @@ inductive Proj where
   deriving DecidableEq, Repr
 
 inductive WherePart where
-  | pred (p : SqlPred)
+  | predicate (p : SqlPredicate)
   /-- A policy boolean about the subject source. -/
   | policy (b : SqlB)
   deriving DecidableEq, Repr
@@ -379,14 +379,14 @@ def refInto (names : Names) (aliases : List (Option Alias)) (src : Nat) (c : Col
 
 /-- The number of relational `EXISTS` in a filter: the aliases `e1`, `e2`,
 … it uses. A subquery of `IN (SELECT …)` numbers its own. -/
-def SqlPred.eCount : SqlPred → Nat
+def SqlPredicate.eCount : SqlPredicate → Nat
   | .exists _ p _ _ => 1 + p.eCount
   | .and a b | .or a b => a.eCount + b.eCount
   | _ => 0
 
 /-- The number of policy `EXISTS` in the policy booleans of a filter's
 relational `EXISTS`: the aliases `p1`, `p2`, … they use. -/
-def SqlPred.existsCount : SqlPred → Nat
+def SqlPredicate.existsCount : SqlPredicate → Nat
   | .exists _ p pol _ => p.existsCount + pol.existsCount
   | .and a b | .or a b => a.existsCount + b.existsCount
   | _ => 0
@@ -394,8 +394,8 @@ def SqlPred.existsCount : SqlPred → Nat
 /-- A relational filter as SQL. An `OR` is in parentheses unless it is an
 operand of another `OR`. `nextE` numbers the next relational `EXISTS` alias
 and `nextP` the next policy `EXISTS` alias, both in text order. -/
-def SqlPred.into (names : Names) (aliases : List (Option Alias)) :
-    SqlPred → Bool → Nat → Nat → Bytes → Bytes
+def SqlPredicate.into (names : Names) (aliases : List (Option Alias)) :
+    SqlPredicate → Bool → Nat → Nat → Bytes → Bytes
   | .tt, _, _, _, acc => b!"1 = 1" ++ acc
   | .ff, _, _, _, acc => b!"0 = 1" ++ acc
   | .cmp src c op v, _, _, _, acc => refInto names aliases src c (op.sql ++ v.into acc)
@@ -479,16 +479,16 @@ def projsInto (names : Names) (sel : Select) : List Proj → Nat → Bytes → B
 /-- The policy `EXISTS` of a `WHERE` part: those of a policy part, and those
 of the inner policies of a filter's relational `EXISTS`. -/
 def WherePart.existsCount : WherePart → Nat
-  | .pred p => p.existsCount
+  | .predicate p => p.existsCount
   | .policy b => b.existsCount
 
 /-- The relational `EXISTS` of a `WHERE` part. -/
 def WherePart.eCount : WherePart → Nat
-  | .pred p => p.eCount
+  | .predicate p => p.eCount
   | .policy _ => 0
 
 def WherePart.into (names : Names) (sel : Select) : WherePart → Nat → Nat → Bytes → Bytes
-  | .pred p, next, nextE, acc => p.into names sel.aliases false nextE next acc
+  | .predicate p, next, nextE, acc => p.into names sel.aliases false nextE next acc
   | .policy b, next, _, acc => b.into (sel.rctx names sel.subj) 1 next acc
 
 def wheresInto (names : Names) (sel : Select) : List WherePart → Nat → Nat → Bytes → Bytes
@@ -678,7 +678,7 @@ def PVal.binds : PVal → List Bind
   | .bind i => [.param i]
   | .lit _ => []
 
-def SqlPred.binds : SqlPred → List Bind
+def SqlPredicate.binds : SqlPredicate → List Bind
   | .tt | .ff | .isNull _ _ _ | .cmpCol _ _ _ _ _ => []
   | .cmp _ _ _ v => v.binds
   | .inList _ _ vs => vs.flatMap PVal.binds
@@ -695,7 +695,7 @@ def Proj.binds : Proj → List Bind
   | _ => []
 
 def WherePart.binds : WherePart → List Bind
-  | .pred p => p.binds
+  | .predicate p => p.binds
   | .policy b => b.binds false true
 
 /-- The binds of a statement in text order: what the server passes for each
@@ -868,7 +868,7 @@ def hasCol (S : Schema) (tables : List Table) (src : Nat) (c : Col) : Bool :=
   | some t => (S.colInfo t c).isSome
   | none => false
 
-def SqlPred.typed (S : Schema) (tables : List Table) : SqlPred → Bool
+def SqlPredicate.typed (S : Schema) (tables : List Table) : SqlPredicate → Bool
   | .tt | .ff => true
   | .cmp src c _ v =>
     match tables[src]? with
@@ -962,7 +962,7 @@ def Select.typed (S : Schema) (sel : Select) : Bool :=
         | .one _ | .count _ => true)
     && sel.wheres.all (fun w =>
         match w with
-        | .pred p => p.typed S tables && (decide (p.eCount = 0) || aliases.all Option.isSome)
+        | .predicate p => p.typed S tables && (decide (p.eCount = 0) || aliases.all Option.isSome)
         | .policy b => policy sel.subj b)
     && sel.order.all (fun k => hasCol S tables k.src k.col)
     && (!sel.distinct
@@ -1048,7 +1048,7 @@ def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
   | some t => [(t, c)]
   | none => []
 
-def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
+def SqlPredicate.cols (tables : List Table) : SqlPredicate → List (Table × Col)
   | .tt | .ff => []
   | .cmp src c _ _ | .inList src c _ | .isNull src c _ =>
     match tables[src]? with
@@ -1063,7 +1063,7 @@ def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
   | .exists tbl p _ _ => p.cols (tables ++ [tbl])
 
 /-- The tables whose rows the subqueries of a relational filter read. -/
-def SqlPred.subTables : SqlPred → List Table
+def SqlPredicate.subTables : SqlPredicate → List Table
   | .inSelect _ _ tbl _ p => tbl :: p.subTables
   | .and a b | .or a b => a.subTables ++ b.subTables
   | .exists tbl p _ _ => tbl :: p.subTables
@@ -1071,7 +1071,7 @@ def SqlPred.subTables : SqlPred → List Table
 
 /-- What the policy booleans of a filter's relational `EXISTS` read, each
 about its inner row. -/
-def SqlPred.policyReads (S : Schema) : SqlPred → Reads
+def SqlPredicate.policyReads (S : Schema) : SqlPredicate → Reads
   | .exists tbl p pol _ => p.policyReads S ++ pol.reads S { subj := tbl, locals := [] }
   | .and a b | .or a b => a.policyReads S ++ b.policyReads S
   | .inSelect _ _ _ _ p => p.policyReads S
@@ -1091,7 +1091,7 @@ def Proj.policyReads (S : Schema) (sel : Select) : Proj → Reads
 
 def WherePart.policyReads (S : Schema) (sel : Select) : WherePart → Reads
   | .policy b => sel.boolReads S sel.subj b
-  | .pred p => p.policyReads S
+  | .predicate p => p.policyReads S
 
 /-- What the policy booleans of a statement read. -/
 def Stmt.policyReads (S : Schema) : Stmt → Reads
@@ -1109,12 +1109,12 @@ def Proj.plainCols (tables : List Table) : Proj → List (Table × Col)
 
 /-- The columns a relational filter reads. -/
 def WherePart.plainCols (tables : List Table) : WherePart → List (Table × Col)
-  | .pred p => p.cols tables
+  | .predicate p => p.cols tables
   | .policy _ => []
 
 /-- The tables whose rows the subqueries of a `WHERE` part read. -/
 def WherePart.subTables : WherePart → List Table
-  | .pred p => p.subTables
+  | .predicate p => p.subTables
   | .policy _ => []
 
 def Proj.isPolicy : Proj → Bool

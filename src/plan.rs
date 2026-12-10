@@ -259,14 +259,14 @@ pub fn format_plan(
             route.hoisted_guards.len()
         ));
         for (i, g) in route.hoisted_guards.iter().enumerate() {
-            let preds = if g.predicates.is_empty() {
+            let predicates = if g.predicates.is_empty() {
                 "inline policy".to_string()
             } else {
                 g.predicates.join(", ")
             };
             out.push_str(&format!(
                 "    - {}.read ({}) via {}\n",
-                g.target_name, g.param_name, preds
+                g.target_name, g.param_name, predicates
             ));
             if let Some(n) = nodes.get(i) {
                 for id in node_statements(server, n) {
@@ -513,8 +513,8 @@ fn guard_noon(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
 
 /// A slice's branch condition in Noon syntax, with every compound operand
 /// parenthesized.
-fn branch_noon(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
-    use crate::sql_pred::BranchCond as C;
+fn branch_noon(tir: &TirProgram, c: &crate::sql_predicate::BranchCond) -> String {
+    use crate::sql_predicate::BranchCond as C;
     use crate::tir::GuardExpr as G;
     let operand = |x: &C| {
         let compound = match x {

@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ast::{self, ColumnModifier, NullsOrder, PolicyAction, SortDir, StorageTier, TagTier};
 use crate::sha256;
 use crate::source::Span;
-use crate::sql_pred::{
-    BranchCond, ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds,
-    collect_pred_joins, eval_route_val, eval_sql_val, extract_index_constraints,
-    extract_route_predicate, extract_sql_pred, extract_sql_predicate_in, is_viewer_current,
-    pred_covers, simplify_pred, static_guard,
+use crate::sql_predicate::{
+    BranchCond, ExistsMode, SqlPredicate, SqlVal, SubstEnv, SubstVal, coalesce_predicates,
+    collect_predicate_joins, eval_route_val, eval_sql_val, extract_index_constraints,
+    extract_route_predicate, extract_sql_predicate, extract_sql_predicate_in, is_viewer_current,
+    predicate_covers, simplify_predicate, static_guard,
 };
 use crate::tir::*;
 
@@ -85,7 +85,7 @@ pub struct RouteSlice {
     pub table_name: String,
     pub scope_binding: Option<SliceScopeBinding>,
     pub pk_param: Option<String>,
-    pub where_pred: SqlPred,
+    pub where_predicate: SqlPredicate,
     pub projected_columns: Vec<String>,
     pub joined_tags: Vec<String>,
     pub joined_components: Vec<(String, Vec<String>)>,
@@ -147,7 +147,7 @@ impl RouteSlice {
         match self.kind {
             RouteSliceKind::Query { .. } => true,
             RouteSliceKind::Count { .. } => {
-                self.where_pred.has_exists() || self.where_pred.has_route_bind()
+                self.where_predicate.has_exists() || self.where_predicate.has_route_bind()
             }
             RouteSliceKind::Rows => false,
         }
@@ -223,7 +223,7 @@ fn maintenance_of(tir: &TirProgram, slice: &RouteSlice) -> Maintenance {
             let mut on: BTreeSet<String> = deps.into_iter().collect();
             on.insert(slice.table_name.clone());
             let mut inner = Vec::new();
-            slice.where_pred.exists_tables(&mut inner);
+            slice.where_predicate.exists_tables(&mut inner);
             on.extend(inner.iter().map(|t| tir.table_name(*t).to_string()));
             on.extend(slice.joined_tags.iter().cloned());
             on.extend(slice.joined_components.iter().map(|(c, _)| c.clone()));
@@ -443,8 +443,13 @@ pub fn build(tir: &TirProgram) -> RirProgram {
         let query_slice = routes.iter().flat_map(|r| &r.slices).any(|s| {
             matches!(&s.kind, RouteSliceKind::Query { derive_name, .. } if *derive_name == info.name)
         });
+        let exists_count_slice = routes.iter().flat_map(|r| &r.slices).any(|s| {
+            matches!(&s.kind, RouteSliceKind::Count { derive_name, .. } if *derive_name == info.name)
+                && s.where_predicate.has_exists()
+        });
         let mode = match info.kind {
             _ if query_slice => "server (`Query` slice rows)".to_string(),
+            _ if exists_count_slice => "server (`Count` slice)".to_string(),
             DeriveKind::Relational if is_single_table_relational_count_derive(tir, d_idx) => {
                 "incremental (relational count)".to_string()
             }
@@ -940,7 +945,7 @@ fn sql_index_def(tbl: &str, idx: &IndexInfo, is_scoped: bool) -> String {
 #[derive(Clone, Debug)]
 struct RowConsumer {
     scope_binding: Option<SliceScopeBinding>,
-    pred: SqlPred,
+    predicate: SqlPredicate,
     order_by: Option<Vec<OrderByKey>>,
 }
 
@@ -950,8 +955,8 @@ struct CountCandidate {
     derive_name: String,
     table: TableRef,
     scope_binding: Option<SliceScopeBinding>,
-    pred: SqlPred,
-    exact_pred: bool,
+    predicate: SqlPredicate,
+    exact_predicate: bool,
     arg_vals: Vec<SqlVal>,
     rq_span: Span,
     derive_params: Vec<(String, Ty)>,
@@ -964,7 +969,7 @@ struct CountCandidate {
 struct QueryShape {
     table: TableRef,
     scope_binding: Option<SliceScopeBinding>,
-    pred: SqlPred,
+    predicate: SqlPredicate,
     /// `(column, descending, nulls)` in key order.
     order: Vec<OrderByKey>,
     limit: Option<SqlVal>,
@@ -1074,7 +1079,7 @@ impl<'a> RouteCollector<'a> {
         &mut self,
         tref: TableRef,
         scope_binding: Option<SliceScopeBinding>,
-        pred: SqlPred,
+        predicate: SqlPredicate,
         order_by: Option<Vec<OrderByKey>>,
     ) {
         self.row_reach_tables.insert(tref);
@@ -1083,7 +1088,7 @@ impl<'a> RouteCollector<'a> {
             .or_default()
             .push(RowConsumer {
                 scope_binding,
-                pred,
+                predicate,
                 order_by,
             });
     }
@@ -1187,8 +1192,8 @@ impl<'a> RouteCollector<'a> {
                         derive_name,
                         table: shape.table,
                         scope_binding: shape.scope_binding,
-                        pred: shape.pred,
-                        exact_pred: true,
+                        predicate: shape.predicate,
+                        exact_predicate: true,
                         arg_vals: static_args,
                         rq_span: rq.span,
                         derive_params: dinfo.params.clone(),
@@ -1318,7 +1323,7 @@ impl<'a> RouteCollector<'a> {
         // Condition 3: every filter is exact in SQL, and the order keys are
         // columns.
         let where_err = || (3, "`.where` does not lower to SQL".to_string());
-        let mut preds = Vec::new();
+        let mut predicates = Vec::new();
         let mut plain = Vec::new();
         for (lv, lv_env, _) in &levels {
             for &wf in lv.source.with_filters.iter() {
@@ -1326,13 +1331,13 @@ impl<'a> RouteCollector<'a> {
                     TableRef::Tag(t)
                         if tir.tags[t].tier == TagTier::Synced && !tir.tags[t].has_policy =>
                     {
-                        preds.push(SqlPred::HasTag(t));
+                        predicates.push(SqlPredicate::HasTag(t));
                     }
                     TableRef::Component(c)
                         if tir.components[c].tier == StorageTier::Synced
                             && !tir.components[c].has_policy =>
                     {
-                        preds.push(SqlPred::HasComp(c));
+                        predicates.push(SqlPredicate::HasComp(c));
                     }
                     _ => return Err(where_err()),
                 }
@@ -1342,13 +1347,13 @@ impl<'a> RouteCollector<'a> {
                     TableRef::Tag(t)
                         if tir.tags[t].tier == TagTier::Synced && !tir.tags[t].has_policy =>
                     {
-                        preds.push(SqlPred::WithoutTag(t));
+                        predicates.push(SqlPredicate::WithoutTag(t));
                     }
                     TableRef::Component(c)
                         if tir.components[c].tier == StorageTier::Synced
                             && !tir.components[c].has_policy =>
                     {
-                        preds.push(SqlPred::WithoutComp(c));
+                        predicates.push(SqlPredicate::WithoutComp(c));
                     }
                     _ => return Err(where_err()),
                 }
@@ -1376,11 +1381,11 @@ impl<'a> RouteCollector<'a> {
                         cond,
                         ExistsMode::Checked,
                     );
-                    preds.push(p);
+                    predicates.push(p);
                     if !ex {
                         // The inner read question of an `EXISTS` has no SQL
                         // form (condition 5, checked below).
-                        preds.push(SqlPred::False);
+                        predicates.push(SqlPredicate::False);
                     }
                 }
             }
@@ -1407,7 +1412,7 @@ impl<'a> RouteCollector<'a> {
                     _ => continue,
                 };
                 let v = eval_route_val(tir, env, count_expr)
-                    .filter(|v| crate::sql_pred::bind_expr(v.clone()).is_some())
+                    .filter(|v| crate::sql_predicate::bind_expr(v.clone()).is_some())
                     .ok_or((
                         4,
                         format!("`.{name}` argument is not a route bind expression"),
@@ -1431,9 +1436,9 @@ impl<'a> RouteCollector<'a> {
                 ),
             ));
         }
-        let plain_pred = simplify_pred(SqlPred::And(plain));
+        let plain_predicate = simplify_predicate(SqlPredicate::And(plain));
         let mut inner = Vec::new();
-        plain_pred.exists_tables(&mut inner);
+        plain_predicate.exists_tables(&mut inner);
         for t in inner {
             if crate::policy_sql::Translator::new(tir)
                 .question(t, PolicyAction::Read)
@@ -1463,8 +1468,10 @@ impl<'a> RouteCollector<'a> {
                 return Err((6, format!("upstream `{name}` has `.{stage}`")));
             }
         }
-        let pred = simplify_pred(SqlPred::And(preds));
-        if matches!(pred, SqlPred::False) && !matches!(plain_pred, SqlPred::False) {
+        let predicate = simplify_predicate(SqlPredicate::And(predicates));
+        if matches!(predicate, SqlPredicate::False)
+            && !matches!(plain_predicate, SqlPredicate::False)
+        {
             return Err(where_err());
         }
         // Condition 7: entity rows or a tuple of direct columns.
@@ -1500,7 +1507,7 @@ impl<'a> RouteCollector<'a> {
         Ok(QueryShape {
             table: tref,
             scope_binding,
-            pred,
+            predicate,
             order,
             limit,
             offset,
@@ -1521,14 +1528,15 @@ impl<'a> RouteCollector<'a> {
             return None;
         }
         // Unwrap linear single-table upstream derive chains (rejecting joins/limit/offset/client).
-        let (tref, scope_binding, pred, exact) = self.flatten_single_table_rq(rq, env, true)?;
+        let (tref, scope_binding, predicate, exact) =
+            self.flatten_single_table_rq(rq, env, true)?;
         Some(CountCandidate {
             derive_idx: d_idx,
             derive_name: self.tir.derives[d_idx].name.clone(),
             table: tref,
             scope_binding,
-            pred,
-            exact_pred: exact,
+            predicate,
+            exact_predicate: exact,
             arg_vals: arg_vals.to_vec(),
             rq_span: rq.span,
             derive_params: self.tir.derives[d_idx].params.clone(),
@@ -1537,7 +1545,7 @@ impl<'a> RouteCollector<'a> {
     }
 
     /// Flattens a single-table relational query (possibly chained over single-table upstream derives)
-    /// into `(base_table, scope_binding, combined_pred, is_exact)`.
+    /// into `(base_table, scope_binding, combined_predicate, is_exact)`.
     /// When `for_count` is true, refuses upstream derives containing `.join`, `.limit`, `.offset`,
     /// `.select`, or `uses_client`.
     fn flatten_single_table_rq(
@@ -1545,11 +1553,11 @@ impl<'a> RouteCollector<'a> {
         rq: &RelationalQuery,
         env: &SubstEnv,
         for_count: bool,
-    ) -> Option<(TableRef, Option<SliceScopeBinding>, SqlPred, bool)> {
+    ) -> Option<(TableRef, Option<SliceScopeBinding>, SqlPredicate, bool)> {
         if rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. })) {
             return None;
         }
-        let (tref, scope_binding, mut preds, mut exact) = match &rq.source.kind {
+        let (tref, scope_binding, mut predicates, mut exact) = match &rq.source.kind {
             RelSourceKind::Scope(s_idx) => (TableRef::Scope(*s_idx), None, Vec::new(), true),
             RelSourceKind::Entity(e_idx) => {
                 let tref = TableRef::Entity(*e_idx);
@@ -1601,9 +1609,9 @@ impl<'a> RouteCollector<'a> {
                         up_env.insert(pname.clone(), SubstVal::Dynamic);
                     }
                 }
-                let (tref, sb, up_pred, up_exact) =
+                let (tref, sb, up_predicate, up_exact) =
                     self.flatten_single_table_rq(up_rq, &up_env, for_count)?;
-                (tref, sb, vec![up_pred], up_exact)
+                (tref, sb, vec![up_predicate], up_exact)
             }
         };
 
@@ -1612,7 +1620,7 @@ impl<'a> RouteCollector<'a> {
             match wf {
                 TableRef::Tag(t_idx) => {
                     if self.tir.tags[t_idx].tier == TagTier::Synced {
-                        preds.push(SqlPred::HasTag(t_idx));
+                        predicates.push(SqlPredicate::HasTag(t_idx));
                         if self.tir.tags[t_idx].has_policy {
                             exact = false;
                         }
@@ -1622,7 +1630,7 @@ impl<'a> RouteCollector<'a> {
                 }
                 TableRef::Component(c_idx) => {
                     if self.tir.components[c_idx].tier == StorageTier::Synced {
-                        preds.push(SqlPred::HasComp(c_idx));
+                        predicates.push(SqlPredicate::HasComp(c_idx));
                         if self.tir.components[c_idx].has_policy {
                             exact = false;
                         }
@@ -1639,7 +1647,7 @@ impl<'a> RouteCollector<'a> {
                     if self.tir.tags[t_idx].tier == TagTier::Synced
                         && !self.tir.tags[t_idx].has_policy
                     {
-                        preds.push(SqlPred::WithoutTag(t_idx));
+                        predicates.push(SqlPredicate::WithoutTag(t_idx));
                     } else {
                         exact = false;
                     }
@@ -1648,7 +1656,7 @@ impl<'a> RouteCollector<'a> {
                     if self.tir.components[c_idx].tier == StorageTier::Synced
                         && !self.tir.components[c_idx].has_policy
                     {
-                        preds.push(SqlPred::WithoutComp(c_idx));
+                        predicates.push(SqlPredicate::WithoutComp(c_idx));
                     } else {
                         exact = false;
                     }
@@ -1674,8 +1682,8 @@ impl<'a> RouteCollector<'a> {
                 } else {
                     extract_sql_predicate_in(self.tir, row_param, tref, env, cond, mode)
                 };
-                let (p_safe, safe_ex) = strip_policy_without_preds(self.tir, p);
-                preds.push(p_safe);
+                let (p_safe, safe_ex) = strip_policy_without_predicates(self.tir, p);
+                predicates.push(p_safe);
                 if !ex || !safe_ex {
                     exact = false;
                 }
@@ -1685,7 +1693,7 @@ impl<'a> RouteCollector<'a> {
         Some((
             tref,
             scope_binding,
-            simplify_pred(SqlPred::And(preds)),
+            simplify_predicate(SqlPredicate::And(predicates)),
             exact,
         ))
     }
@@ -1709,7 +1717,7 @@ impl<'a> RouteCollector<'a> {
         if has_join {
             for &tref in &rq.active_tables {
                 if matches!(tref, TableRef::Scope(_) | TableRef::Entity(_)) {
-                    self.record_row_consumer(tref, None, SqlPred::True, None);
+                    self.record_row_consumer(tref, None, SqlPredicate::True, None);
                 }
             }
         }
@@ -1717,8 +1725,8 @@ impl<'a> RouteCollector<'a> {
         match &rq.source.kind {
             RelSourceKind::Scope(s_idx) => {
                 let tref = TableRef::Scope(*s_idx);
-                let (pred, order_by) = self.extract_rq_pred_and_order(rq, tref, env);
-                self.record_row_consumer(tref, None, pred, order_by);
+                let (predicate, order_by) = self.extract_rq_predicate_and_order(rq, tref, env);
+                self.record_row_consumer(tref, None, predicate, order_by);
             }
             RelSourceKind::Entity(e_idx) => {
                 let tref = TableRef::Entity(*e_idx);
@@ -1727,8 +1735,8 @@ impl<'a> RouteCollector<'a> {
                     let sv = eval_sql_val(self.tir, env, sc_expr)?;
                     Some(sql_val_to_scope_binding(sv, sc_idx))
                 });
-                let (pred, order_by) = self.extract_rq_pred_and_order(rq, tref, env);
-                self.record_row_consumer(tref, sb, pred, order_by);
+                let (predicate, order_by) = self.extract_rq_predicate_and_order(rq, tref, env);
+                self.record_row_consumer(tref, sb, predicate, order_by);
             }
             RelSourceKind::Derive { idx, args } => {
                 self.visit_derive_call(*idx, args, env, rq.source.span);
@@ -1737,33 +1745,34 @@ impl<'a> RouteCollector<'a> {
                 let upstream_query = find_derive_rq(self.tir, *idx)
                     .is_some_and(|up| query_feature(self.tir, up).is_some());
                 if !upstream_query
-                    && let Some((tref, sb, pred, _)) = self.flatten_single_table_rq(rq, env, false)
+                    && let Some((tref, sb, predicate, _)) =
+                        self.flatten_single_table_rq(rq, env, false)
                 {
                     let order_by = extract_rq_order_by(self.tir, rq, tref);
                     if order_by.is_some() {
-                        self.record_row_consumer(tref, sb, pred, order_by);
+                        self.record_row_consumer(tref, sb, predicate, order_by);
                     }
                 }
             }
         }
     }
 
-    fn extract_rq_pred_and_order(
+    fn extract_rq_predicate_and_order(
         &self,
         rq: &RelationalQuery,
         tref: TableRef,
         env: &SubstEnv,
-    ) -> (SqlPred, Option<Vec<OrderByKey>>) {
-        let mut preds = Vec::new();
+    ) -> (SqlPredicate, Option<Vec<OrderByKey>>) {
+        let mut predicates = Vec::new();
         for &wf in &rq.source.with_filters {
             match wf {
                 TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
-                    preds.push(SqlPred::HasTag(t_idx));
+                    predicates.push(SqlPredicate::HasTag(t_idx));
                 }
                 TableRef::Component(c_idx)
                     if self.tir.components[c_idx].tier == StorageTier::Synced =>
                 {
-                    preds.push(SqlPred::HasComp(c_idx));
+                    predicates.push(SqlPredicate::HasComp(c_idx));
                 }
                 _ => {}
             }
@@ -1774,13 +1783,13 @@ impl<'a> RouteCollector<'a> {
                     if self.tir.tags[t_idx].tier == TagTier::Synced
                         && !self.tir.tags[t_idx].has_policy =>
                 {
-                    preds.push(SqlPred::WithoutTag(t_idx));
+                    predicates.push(SqlPredicate::WithoutTag(t_idx));
                 }
                 TableRef::Component(c_idx)
                     if self.tir.components[c_idx].tier == StorageTier::Synced
                         && !self.tir.components[c_idx].has_policy =>
                 {
-                    preds.push(SqlPred::WithoutComp(c_idx));
+                    predicates.push(SqlPredicate::WithoutComp(c_idx));
                 }
                 _ => {}
             }
@@ -1790,15 +1799,15 @@ impl<'a> RouteCollector<'a> {
                 RelStage::Join { .. } => break,
                 RelStage::Where { params, cond, .. } => {
                     let row_param = params.first().map(String::as_str).unwrap_or("__r");
-                    let (p, _) = extract_sql_pred(self.tir, row_param, tref, env, cond);
-                    let (p_safe, _) = strip_policy_without_preds(self.tir, p);
-                    preds.push(p_safe);
+                    let (p, _) = extract_sql_predicate(self.tir, row_param, tref, env, cond);
+                    let (p_safe, _) = strip_policy_without_predicates(self.tir, p);
+                    predicates.push(p_safe);
                 }
                 _ => {}
             }
         }
         let order_by = extract_rq_order_by(self.tir, rq, tref);
-        (simplify_pred(SqlPred::And(preds)), order_by)
+        (simplify_predicate(SqlPredicate::And(predicates)), order_by)
     }
 
     fn visit_block(&mut self, block: &ast::Block, env: &mut SubstEnv) {
@@ -2398,43 +2407,49 @@ fn sql_val_to_scope_binding(sv: SqlVal, scope_idx: usize) -> SliceScopeBinding {
 
 /// Strips `WithoutTag`/`WithoutComp` when the tag/component has a `policy` (so denied reads
 /// don't drop rows from SQL), and marks `exact = false` if any tag/comp with a policy appears.
-fn strip_policy_without_preds(tir: &TirProgram, pred: SqlPred) -> (SqlPred, bool) {
-    match pred {
-        SqlPred::HasTag(t_idx) => (SqlPred::HasTag(t_idx), !tir.tags[t_idx].has_policy),
-        SqlPred::HasComp(c_idx) => (SqlPred::HasComp(c_idx), !tir.components[c_idx].has_policy),
-        SqlPred::WithoutTag(t_idx) => {
+fn strip_policy_without_predicates(
+    tir: &TirProgram,
+    predicate: SqlPredicate,
+) -> (SqlPredicate, bool) {
+    match predicate {
+        SqlPredicate::HasTag(t_idx) => (SqlPredicate::HasTag(t_idx), !tir.tags[t_idx].has_policy),
+        SqlPredicate::HasComp(c_idx) => (
+            SqlPredicate::HasComp(c_idx),
+            !tir.components[c_idx].has_policy,
+        ),
+        SqlPredicate::WithoutTag(t_idx) => {
             if tir.tags[t_idx].has_policy {
-                (SqlPred::True, false)
+                (SqlPredicate::True, false)
             } else {
-                (SqlPred::WithoutTag(t_idx), true)
+                (SqlPredicate::WithoutTag(t_idx), true)
             }
         }
-        SqlPred::WithoutComp(c_idx) => {
+        SqlPredicate::WithoutComp(c_idx) => {
             if tir.components[c_idx].has_policy {
-                (SqlPred::True, false)
+                (SqlPredicate::True, false)
             } else {
-                (SqlPred::WithoutComp(c_idx), true)
+                (SqlPredicate::WithoutComp(c_idx), true)
             }
         }
-        SqlPred::And(ps) => {
+        SqlPredicate::And(ps) => {
             let mut out = Vec::with_capacity(ps.len());
             let mut exact = true;
             for p in ps {
-                let (sp, ex) = strip_policy_without_preds(tir, p);
+                let (sp, ex) = strip_policy_without_predicates(tir, p);
                 out.push(sp);
                 exact &= ex;
             }
-            (simplify_pred(SqlPred::And(out)), exact)
+            (simplify_predicate(SqlPredicate::And(out)), exact)
         }
-        SqlPred::Or(ps) => {
+        SqlPredicate::Or(ps) => {
             let mut out = Vec::with_capacity(ps.len());
             let mut exact = true;
             for p in ps {
-                let (sp, ex) = strip_policy_without_preds(tir, p);
+                let (sp, ex) = strip_policy_without_predicates(tir, p);
                 out.push(sp);
                 exact &= ex;
             }
-            (simplify_pred(SqlPred::Or(out)), exact)
+            (simplify_predicate(SqlPredicate::Or(out)), exact)
         }
         other => (other, true),
     }
@@ -2671,28 +2686,28 @@ fn plan_route(
                 let sname = tir.scopes[*s_idx].name.clone();
                 read_rev_deps.insert(sname.clone());
                 write_pol_deps.insert(sname.clone());
-                let (read_preds, r_deps, w_deps) =
+                let (read_predicates, r_deps, w_deps) =
                     extract_policy_deps(tir, TableRef::Scope(*s_idx));
                 read_rev_deps.extend(r_deps);
                 write_pol_deps.extend(w_deps);
                 hoisted_guards.push(HoistedGuard {
                     target_name: sname,
                     param_name: pname.clone(),
-                    predicates: read_preds,
+                    predicates: read_predicates,
                 });
             }
             Ty::Entity(e_idx) => {
                 let ename = tir.entities[*e_idx].name.clone();
                 read_rev_deps.insert(ename.clone());
                 write_pol_deps.insert(ename.clone());
-                let (read_preds, r_deps, w_deps) =
+                let (read_predicates, r_deps, w_deps) =
                     extract_policy_deps(tir, TableRef::Entity(*e_idx));
                 read_rev_deps.extend(r_deps);
                 write_pol_deps.extend(w_deps);
                 hoisted_guards.push(HoistedGuard {
                     target_name: ename,
                     param_name: pname.clone(),
-                    predicates: read_preds,
+                    predicates: read_predicates,
                 });
             }
             _ => {}
@@ -2748,7 +2763,7 @@ fn plan_route(
     let mut index_warnings = Vec::new();
     let mut row_slice_coverage: BTreeMap<
         TableRef,
-        (Option<SliceScopeBinding>, Option<String>, SqlPred),
+        (Option<SliceScopeBinding>, Option<String>, SqlPredicate),
     > = BTreeMap::new();
 
     let mut ordered_tables: Vec<TableRef> = collector
@@ -2790,7 +2805,7 @@ fn plan_route(
             (
                 slice.scope_binding.clone(),
                 slice.pk_param.clone(),
-                slice.where_pred.clone(),
+                slice.where_predicate.clone(),
             ),
         );
         slices.push(slice);
@@ -2841,10 +2856,12 @@ fn plan_route(
         // A count with a correlated `EXISTS` always loads as its own slice:
         // its inner tables reach no row slice through it.
         let covered_by_row_slice = if members_in_row_slice
-            && !cand.pred.has_exists()
-            && let Some((row_sb, row_pk, row_pred)) = row_slice_coverage.get(&cand.table)
+            && !cand.predicate.has_exists()
+            && let Some((row_sb, row_pk, row_predicate)) = row_slice_coverage.get(&cand.table)
         {
-            row_pk.is_none() && row_sb == &cand.scope_binding && pred_covers(row_pred, &cand.pred)
+            row_pk.is_none()
+                && row_sb == &cand.scope_binding
+                && predicate_covers(row_predicate, &cand.predicate)
         } else {
             false
         };
@@ -3016,11 +3033,11 @@ fn build_table_slice(
         pk_param = None;
     }
 
-    // Coalesce `SqlPred` across all consumers on this route.
-    let where_pred = if pk_param.is_some() || consumers.is_empty() {
-        SqlPred::True
+    // Coalesce `SqlPredicate` across all consumers on this route.
+    let where_predicate = if pk_param.is_some() || consumers.is_empty() {
+        SqlPredicate::True
     } else {
-        coalesce_preds(consumers.iter().map(|c| c.pred.clone()).collect())
+        coalesce_predicates(consumers.iter().map(|c| c.predicate.clone()).collect())
     };
 
     // Determine primary `order_by` from consumers (first non-empty order spec).
@@ -3118,13 +3135,13 @@ fn build_table_slice(
     let mut joined_components = Vec::new();
     let mut member_srcs: Vec<(bool, usize)> = Vec::new();
 
-    // Ensure any tag/component referenced in `where_pred` is also LEFT JOINed.
-    let mut pred_tags = BTreeSet::new();
-    let mut pred_comps = BTreeSet::new();
-    collect_pred_joins(&where_pred, &mut pred_tags, &mut pred_comps);
+    // Ensure any tag/component referenced in `where_predicate` is also LEFT JOINed.
+    let mut predicate_tags = BTreeSet::new();
+    let mut predicate_comps = BTreeSet::new();
+    collect_predicate_joins(&where_predicate, &mut predicate_tags, &mut predicate_comps);
 
     let mut all_tag_idxs: Vec<usize> = read_tags_for.get(&tref).cloned().unwrap_or_default();
-    for t_idx in pred_tags {
+    for t_idx in predicate_tags {
         if !all_tag_idxs.contains(&t_idx) {
             all_tag_idxs.push(t_idx);
         }
@@ -3178,7 +3195,7 @@ fn build_table_slice(
     }
 
     let mut all_comp_idxs: Vec<usize> = read_comps_for.get(&tref).cloned().unwrap_or_default();
-    for c_idx in pred_comps {
+    for c_idx in predicate_comps {
         if !all_comp_idxs.contains(&c_idx) {
             all_comp_idxs.push(c_idx);
         }
@@ -3302,7 +3319,7 @@ fn build_table_slice(
     }
     let mut plain: Vec<WherePart> = Vec::new();
     if let Some(pk) = &pk_param {
-        plain.push(WherePart::Pred(sqlterm::Pred::Cmp(
+        plain.push(WherePart::Predicate(sqlterm::Predicate::Cmp(
             t_src,
             "id".into(),
             crate::policy_sql::CmpOp::Eq,
@@ -3311,7 +3328,7 @@ fn build_table_slice(
         params.push(SliceBind::PkParam(pk.clone()));
     } else {
         if is_scoped && scope_binding.is_some() {
-            plain.push(WherePart::Pred(sqlterm::Pred::Cmp(
+            plain.push(WherePart::Predicate(sqlterm::Predicate::Cmp(
                 t_src,
                 "_scope".into(),
                 crate::policy_sql::CmpOp::Eq,
@@ -3319,11 +3336,11 @@ fn build_table_slice(
             )));
             params.push(SliceBind::Scope);
         }
-        if !where_pred.is_true() {
+        if !where_predicate.is_true() {
             let mut next = params.len();
             let mut vals = Vec::new();
             debug_assert!(
-                !where_pred.has_exists(),
+                !where_predicate.has_exists(),
                 "a row slice predicate has no `EXISTS`"
             );
             let at = sqlterm::PredicateSrcs {
@@ -3332,8 +3349,8 @@ fn build_table_slice(
                 outer: sel.joins.len() + 1,
                 member_src: &member_src,
             };
-            let p = sqlterm::pred_term(&where_pred, &at, &mut next, &mut vals);
-            plain.push(WherePart::Pred(p));
+            let p = sqlterm::predicate_term(&where_predicate, &at, &mut next, &mut vals);
+            plain.push(WherePart::Predicate(p));
             params.extend(vals.into_iter().map(SliceBind::Where));
         }
     }
@@ -3347,7 +3364,7 @@ fn build_table_slice(
             c.joins.push(j);
         }
         let shift = |w: &WherePart| match w {
-            WherePart::Pred(p) => WherePart::Pred(shift_pred(p, t_src)),
+            WherePart::Predicate(p) => WherePart::Predicate(shift_predicate(p, t_src)),
             other => other.clone(),
         };
         c.wheres = plain.iter().map(shift).collect();
@@ -3372,7 +3389,7 @@ fn build_table_slice(
     // A slice bound by primary key already selects one row.
     let point = if pk_param.is_none() {
         let mut p = sel.clone();
-        p.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
+        p.wheres.push(WherePart::Predicate(sqlterm::Predicate::Cmp(
             t_src,
             "id".into(),
             crate::policy_sql::CmpOp::Eq,
@@ -3417,7 +3434,7 @@ fn build_table_slice(
         is_scoped,
         scope_binding.is_some(),
         pk_param.is_some(),
-        &where_pred,
+        &where_predicate,
         &order_by,
         &projected,
         !joins.is_empty(),
@@ -3459,7 +3476,7 @@ fn build_table_slice(
         table_name: type_name,
         scope_binding,
         pk_param,
-        where_pred,
+        where_predicate,
         projected_columns: projected,
         joined_tags,
         joined_components,
@@ -3509,9 +3526,9 @@ fn build_query_slice(
     let mut member_fallback: Vec<String> = Vec::new();
     let mut member_srcs: Vec<(bool, usize)> = Vec::new();
 
-    let mut pred_tags = BTreeSet::new();
-    let mut pred_comps = BTreeSet::new();
-    collect_pred_joins(&shape.pred, &mut pred_tags, &mut pred_comps);
+    let mut predicate_tags = BTreeSet::new();
+    let mut predicate_comps = BTreeSet::new();
+    collect_predicate_joins(&shape.predicate, &mut predicate_tags, &mut predicate_comps);
     let (mut tag_idxs, mut comp_idxs): (Vec<usize>, Vec<usize>) = if shape.select.is_some() {
         (Vec::new(), Vec::new())
     } else {
@@ -3522,12 +3539,12 @@ fn build_query_slice(
     };
     let projected_tags = tag_idxs.clone();
     let projected_comps = comp_idxs.clone();
-    for t in pred_tags {
+    for t in predicate_tags {
         if !tag_idxs.contains(&t) {
             tag_idxs.push(t);
         }
     }
-    for c in pred_comps {
+    for c in predicate_comps {
         if !comp_idxs.contains(&c) {
             comp_idxs.push(c);
         }
@@ -3683,15 +3700,16 @@ fn build_query_slice(
     // The filter: the scope, the pushed predicate, and the read question.
     let mut params: Vec<SliceBind> = Vec::new();
     if is_scoped && scope_bound {
-        sel.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
-            0,
-            "_scope".into(),
-            crate::policy_sql::CmpOp::Eq,
-            sqlterm::PVal::Bind(params.len()),
-        )));
+        sel.wheres
+            .push(WherePart::Predicate(sqlterm::Predicate::Cmp(
+                0,
+                "_scope".into(),
+                crate::policy_sql::CmpOp::Eq,
+                sqlterm::PVal::Bind(params.len()),
+            )));
         params.push(SliceBind::Scope);
     }
-    if !shape.pred.is_true() {
+    if !shape.predicate.is_true() {
         let member_src = |is_tag: bool, idx: usize| {
             1 + member_srcs
                 .iter()
@@ -3706,8 +3724,8 @@ fn build_query_slice(
             outer: sel.joins.len() + 1,
             member_src: &member_src,
         };
-        let p = sqlterm::pred_term(&shape.pred, &at, &mut next, &mut vals);
-        sel.wheres.push(WherePart::Pred(p));
+        let p = sqlterm::predicate_term(&shape.predicate, &at, &mut next, &mut vals);
+        sel.wheres.push(WherePart::Predicate(p));
         params.extend(vals.into_iter().map(SliceBind::Where));
     }
     let mut policy_index_gaps: Vec<(String, Vec<String>, bool)> = Vec::new();
@@ -3794,7 +3812,7 @@ fn build_query_slice(
         is_scoped,
         scope_bound,
         false,
-        &shape.pred,
+        &shape.predicate,
         &order_by,
         &projected,
         has_joins,
@@ -3815,7 +3833,7 @@ fn build_query_slice(
         table_name: type_name,
         scope_binding: shape.scope_binding.clone(),
         pk_param: None,
-        where_pred: shape.pred.clone(),
+        where_predicate: shape.predicate.clone(),
         projected_columns: projected,
         joined_tags,
         joined_components,
@@ -3846,20 +3864,22 @@ fn build_count_slice(
     let is_scoped =
         matches!(cand.table, TableRef::Entity(e_idx) if tir.entities[e_idx].scope.is_some());
 
-    let mut pred_tags = BTreeSet::new();
-    let mut pred_comps = BTreeSet::new();
-    collect_pred_joins(&cand.pred, &mut pred_tags, &mut pred_comps);
+    let mut predicate_tags = BTreeSet::new();
+    let mut predicate_comps = BTreeSet::new();
+    collect_predicate_joins(&cand.predicate, &mut predicate_tags, &mut predicate_comps);
 
-    let tag_policy = pred_tags.iter().any(|&t| tir.tags[t].has_policy);
-    let comp_policy = pred_comps.iter().any(|&c| tir.components[c].has_policy);
+    let tag_policy = predicate_tags.iter().any(|&t| tir.tags[t].has_policy);
+    let comp_policy = predicate_comps
+        .iter()
+        .any(|&c| tir.components[c].has_policy);
     let policy_filtered = policy_has_row_read_condition(tir, cand.table, &cand.scope_binding)
         || tag_policy
         || comp_policy;
-    let residual_filtered = !cand.exact_pred || tag_policy || comp_policy;
+    let residual_filtered = !cand.exact_predicate || tag_policy || comp_policy;
     let read_filter = slice_read_filter(tir, cand.table, false, cand.scope_binding.is_some());
     let policy_fallback = matches!(read_filter, Some(None));
     let mut member_fallback: Vec<String> = Vec::new();
-    for &t_idx in &pred_tags {
+    for &t_idx in &predicate_tags {
         if tir.tags[t_idx].has_policy
             && crate::policy_sql::Translator::new(tir)
                 .own_question(TableRef::Tag(t_idx), PolicyAction::Read)
@@ -3868,7 +3888,7 @@ fn build_count_slice(
             member_fallback.push(tir.tags[t_idx].name.clone());
         }
     }
-    for &c_idx in &pred_comps {
+    for &c_idx in &predicate_comps {
         if tir.components[c_idx].has_policy
             && crate::policy_sql::Translator::new(tir)
                 .own_question(TableRef::Component(c_idx), PolicyAction::Read)
@@ -3888,14 +3908,14 @@ fn build_count_slice(
         }
     }
     let pure_sql_count = !policy_fallback && !residual_filtered;
-    let push_pred = !cand.pred.is_true() && !tag_policy && !comp_policy;
+    let push_predicate = !cand.predicate.is_true() && !tag_policy && !comp_policy;
     use crate::sqlterm::{self, Alias, B, Label, Proj, WherePart};
     let mut sel = sqlterm::Select::from(&tbl, Some(Alias::T));
     let mut joined_tags = Vec::new();
     let mut joined_components = Vec::new();
     let mut member_srcs: Vec<(bool, usize)> = Vec::new();
-    if push_pred {
-        for t_idx in pred_tags {
+    if push_predicate {
+        for t_idx in predicate_tags {
             let tname = &tir.tags[t_idx].name;
             let t_sql = sql_table_name(tname);
             sel.joins.push(sqlterm::Join {
@@ -3909,7 +3929,7 @@ fn build_count_slice(
             member_srcs.push((true, t_idx));
             joined_tags.push(tname.clone());
         }
-        for c_idx in pred_comps {
+        for c_idx in predicate_comps {
             let cname = &tir.components[c_idx].name;
             let c_sql = sql_table_name(cname);
             sel.joins.push(sqlterm::Join {
@@ -3941,15 +3961,16 @@ fn build_count_slice(
 
     let mut params: Vec<SliceBind> = Vec::new();
     if is_scoped && cand.scope_binding.is_some() {
-        sel.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
-            0,
-            "_scope".into(),
-            crate::policy_sql::CmpOp::Eq,
-            sqlterm::PVal::Bind(0),
-        )));
+        sel.wheres
+            .push(WherePart::Predicate(sqlterm::Predicate::Cmp(
+                0,
+                "_scope".into(),
+                crate::policy_sql::CmpOp::Eq,
+                sqlterm::PVal::Bind(0),
+            )));
         params.push(SliceBind::Scope);
     }
-    if push_pred {
+    if push_predicate {
         let member_src = |is_tag: bool, idx: usize| {
             1 + member_srcs
                 .iter()
@@ -3964,8 +3985,8 @@ fn build_count_slice(
             outer: sel.joins.len() + 1,
             member_src: &member_src,
         };
-        let p = sqlterm::pred_term(&cand.pred, &at, &mut next, &mut vals);
-        sel.wheres.push(WherePart::Pred(p));
+        let p = sqlterm::predicate_term(&cand.predicate, &at, &mut next, &mut vals);
+        sel.wheres.push(WherePart::Predicate(p));
         params.extend(vals.into_iter().map(SliceBind::Where));
     }
     let candidates = filter.as_ref().map(|_| {
@@ -3998,7 +4019,7 @@ fn build_count_slice(
         is_scoped,
         cand.scope_binding.is_some(),
         false,
-        &cand.pred,
+        &cand.predicate,
         &[],
         &proj_for_idx,
         !joins.is_empty(),
@@ -4034,7 +4055,7 @@ fn build_count_slice(
         table_name: type_name,
         scope_binding: cand.scope_binding.clone(),
         pk_param: None,
-        where_pred: cand.pred.clone(),
+        where_predicate: cand.predicate.clone(),
         projected_columns: Vec::new(),
         joined_tags,
         joined_components,
@@ -4068,23 +4089,29 @@ fn slice_binds(stmt: &crate::sqlterm::Stmt, params: &[SliceBind]) -> Vec<SliceBi
 }
 
 /// A relational filter with every source index lowered by `by`.
-fn shift_pred(p: &crate::sqlterm::Pred, by: usize) -> crate::sqlterm::Pred {
-    use crate::sqlterm::Pred;
+fn shift_predicate(p: &crate::sqlterm::Predicate, by: usize) -> crate::sqlterm::Predicate {
+    use crate::sqlterm::Predicate;
     match p {
-        Pred::Tt => Pred::Tt,
-        Pred::Ff => Pred::Ff,
-        Pred::Cmp(s, c, op, v) => Pred::Cmp(s - by, c.clone(), *op, v.clone()),
-        Pred::InList(s, c, vs) => Pred::InList(s - by, c.clone(), vs.clone()),
-        Pred::InSelect(s, c, q) => Pred::InSelect(s - by, c.clone(), q.clone()),
-        Pred::IsNull(s, c, neg) => Pred::IsNull(s - by, c.clone(), *neg),
-        Pred::And(a, b) => Pred::And(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
-        Pred::Or(a, b) => Pred::Or(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
-        Pred::CmpCol(s1, c1, op, s2, c2) => {
-            Pred::CmpCol(s1 - by, c1.clone(), *op, s2 - by, c2.clone())
+        Predicate::Tt => Predicate::Tt,
+        Predicate::Ff => Predicate::Ff,
+        Predicate::Cmp(s, c, op, v) => Predicate::Cmp(s - by, c.clone(), *op, v.clone()),
+        Predicate::InList(s, c, vs) => Predicate::InList(s - by, c.clone(), vs.clone()),
+        Predicate::InSelect(s, c, q) => Predicate::InSelect(s - by, c.clone(), q.clone()),
+        Predicate::IsNull(s, c, neg) => Predicate::IsNull(s - by, c.clone(), *neg),
+        Predicate::And(a, b) => Predicate::And(
+            Box::new(shift_predicate(a, by)),
+            Box::new(shift_predicate(b, by)),
+        ),
+        Predicate::Or(a, b) => Predicate::Or(
+            Box::new(shift_predicate(a, by)),
+            Box::new(shift_predicate(b, by)),
+        ),
+        Predicate::CmpCol(s1, c1, op, s2, c2) => {
+            Predicate::CmpCol(s1 - by, c1.clone(), *op, s2 - by, c2.clone())
         }
-        Pred::Exists(t, p, pol, l, neg) => Pred::Exists(
+        Predicate::Exists(t, p, pol, l, neg) => Predicate::Exists(
             t.clone(),
-            Box::new(shift_pred(p, by)),
+            Box::new(shift_predicate(p, by)),
             pol.clone(),
             l.clone(),
             *neg,
@@ -4229,7 +4256,7 @@ fn analyze_index(
     is_scoped: bool,
     has_scope_filter: bool,
     has_pk_filter: bool,
-    where_pred: &SqlPred,
+    where_predicate: &SqlPredicate,
     order_by: &[OrderByKey],
     projected_cols: &[String],
     has_left_joins: bool,
@@ -4243,7 +4270,7 @@ fn analyze_index(
         return (format!("PRIMARY KEY ({tbl}.id)"), None);
     }
 
-    let mut constraints = extract_index_constraints(where_pred);
+    let mut constraints = extract_index_constraints(where_predicate);
     if is_scoped && has_scope_filter {
         constraints.eq_cols.insert("_scope".to_string());
         constraints.all_filter_cols.insert("_scope".to_string());
@@ -4615,7 +4642,7 @@ fn slice_read_policy_deps(tir: &TirProgram, slice: &RouteSlice) -> BTreeSet<Stri
     }
     // Every correlated `EXISTS` checks its inner table's read question.
     let mut inner = Vec::new();
-    slice.where_pred.exists_tables(&mut inner);
+    slice.where_predicate.exists_tables(&mut inner);
     for t in inner {
         deps.extend(table_read_policy_deps(tir, t));
     }
@@ -4639,7 +4666,7 @@ fn extract_policy_deps(
     tir: &TirProgram,
     tref: TableRef,
 ) -> (Vec<String>, BTreeSet<String>, BTreeSet<String>) {
-    let mut read_preds = Vec::new();
+    let mut read_predicates = Vec::new();
     let mut read_deps = BTreeSet::new();
     let mut write_deps = BTreeSet::new();
 
@@ -4650,16 +4677,16 @@ fn extract_policy_deps(
         TableRef::Tag(i) => PolicyTarget::Tag(i),
     };
     let Some(policy) = tir.policy_for(ptarget) else {
-        return (read_preds, read_deps, write_deps);
+        return (read_predicates, read_deps, write_deps);
     };
 
     for rule in &policy.rules {
         let Some(cond) = &rule.condition else {
             continue;
         };
-        let mut preds = BTreeSet::new();
+        let mut predicates = BTreeSet::new();
         let mut deps = BTreeSet::new();
-        collect_policy_expr_refs(tir, cond, &mut preds, &mut deps);
+        collect_policy_expr_refs(tir, cond, &mut predicates, &mut deps);
 
         let touches_read = rule.actions.contains(&PolicyAction::Read);
         let touches_write = rule.actions.iter().any(|a| {
@@ -4669,10 +4696,10 @@ fn extract_policy_deps(
             )
         });
 
-        for p_idx in &preds {
+        for p_idx in &predicates {
             let pinfo = &tir.predicates[*p_idx];
-            if touches_read && !read_preds.contains(&pinfo.name) {
-                read_preds.push(pinfo.name.clone());
+            if touches_read && !read_predicates.contains(&pinfo.name) {
+                read_predicates.push(pinfo.name.clone());
             }
             for &tbl in &pinfo.read_tables {
                 let name = tir.table_name(tbl).to_string();
@@ -4694,14 +4721,14 @@ fn extract_policy_deps(
         }
     }
 
-    read_preds.sort();
-    (read_preds, read_deps, write_deps)
+    read_predicates.sort();
+    (read_predicates, read_deps, write_deps)
 }
 
 fn collect_policy_expr_refs(
     tir: &TirProgram,
     expr: &ast::Expr,
-    preds: &mut BTreeSet<usize>,
+    predicates: &mut BTreeSet<usize>,
     deps: &mut BTreeSet<String>,
 ) {
     if let Some(rq) = tir.relational_queries.get(&expr.span) {
@@ -4717,15 +4744,17 @@ fn collect_policy_expr_refs(
             deps.insert(tir.table_name(tref).to_string());
         }
         if let Some(sc) = &rq.source.scope {
-            collect_policy_expr_refs(tir, sc, preds, deps);
+            collect_policy_expr_refs(tir, sc, predicates, deps);
         }
         for st in &rq.stages {
             match st {
-                RelStage::Where { cond, .. } => collect_policy_expr_refs(tir, cond, preds, deps),
-                RelStage::Join { on, .. } => collect_policy_expr_refs(tir, on, preds, deps),
+                RelStage::Where { cond, .. } => {
+                    collect_policy_expr_refs(tir, cond, predicates, deps)
+                }
+                RelStage::Join { on, .. } => collect_policy_expr_refs(tir, on, predicates, deps),
                 RelStage::Any {
                     cond: Some(cond), ..
-                } => collect_policy_expr_refs(tir, cond, preds, deps),
+                } => collect_policy_expr_refs(tir, cond, predicates, deps),
                 _ => {}
             }
         }
@@ -4735,21 +4764,21 @@ fn collect_policy_expr_refs(
     match &expr.kind {
         ast::ExprKind::Var(_) => {
             if let Some(&p_idx) = tir.zero_arg_predicate_calls.get(&expr.span) {
-                preds.insert(p_idx);
+                predicates.insert(p_idx);
             }
         }
         ast::ExprKind::Call { callee, args, .. } => {
             if let ast::ExprKind::Var(name) = &callee.kind
                 && let Some(&p_idx) = tir.predicate_by_name.get(name)
             {
-                preds.insert(p_idx);
+                predicates.insert(p_idx);
             }
             for a in args {
-                collect_policy_expr_refs(tir, &a.value, preds, deps);
+                collect_policy_expr_refs(tir, &a.value, predicates, deps);
             }
         }
         ast::ExprKind::Field { target, .. } => {
-            collect_policy_expr_refs(tir, target, preds, deps);
+            collect_policy_expr_refs(tir, target, predicates, deps);
         }
         ast::ExprKind::MethodCall {
             target,
@@ -4757,7 +4786,7 @@ fn collect_policy_expr_refs(
             args,
             ..
         } => {
-            collect_policy_expr_refs(tir, target, preds, deps);
+            collect_policy_expr_refs(tir, target, predicates, deps);
             if matches!(method.name.as_str(), "get" | "must_get")
                 && let ast::ExprKind::TypeRef(tname) = &target.kind
             {
@@ -4770,56 +4799,56 @@ fn collect_policy_expr_refs(
                 deps.insert(tag_name.clone());
             }
             for a in args {
-                collect_policy_expr_refs(tir, &a.value, preds, deps);
+                collect_policy_expr_refs(tir, &a.value, predicates, deps);
             }
         }
         ast::ExprKind::MethodBlock {
             target, args, body, ..
         } => {
-            collect_policy_expr_refs(tir, target, preds, deps);
+            collect_policy_expr_refs(tir, target, predicates, deps);
             for a in args {
-                collect_policy_expr_refs(tir, &a.value, preds, deps);
+                collect_policy_expr_refs(tir, &a.value, predicates, deps);
             }
-            collect_policy_expr_refs(tir, body, preds, deps);
+            collect_policy_expr_refs(tir, body, predicates, deps);
         }
         ast::ExprKind::Binary { left, right, .. } => {
-            collect_policy_expr_refs(tir, left, preds, deps);
-            collect_policy_expr_refs(tir, right, preds, deps);
+            collect_policy_expr_refs(tir, left, predicates, deps);
+            collect_policy_expr_refs(tir, right, predicates, deps);
         }
-        ast::ExprKind::Unary { expr, .. } => collect_policy_expr_refs(tir, expr, preds, deps),
+        ast::ExprKind::Unary { expr, .. } => collect_policy_expr_refs(tir, expr, predicates, deps),
         ast::ExprKind::Ternary {
             cond,
             then_expr,
             else_expr,
         } => {
-            collect_policy_expr_refs(tir, cond, preds, deps);
-            collect_policy_expr_refs(tir, then_expr, preds, deps);
-            collect_policy_expr_refs(tir, else_expr, preds, deps);
+            collect_policy_expr_refs(tir, cond, predicates, deps);
+            collect_policy_expr_refs(tir, then_expr, predicates, deps);
+            collect_policy_expr_refs(tir, else_expr, predicates, deps);
         }
         ast::ExprKind::If {
             cond,
             then_block,
             else_block,
         } => {
-            collect_policy_expr_refs(tir, cond, preds, deps);
+            collect_policy_expr_refs(tir, cond, predicates, deps);
             for s in &then_block.stmts {
                 if let ast::StmtKind::Expr(e) = &s.kind {
-                    collect_policy_expr_refs(tir, e, preds, deps);
+                    collect_policy_expr_refs(tir, e, predicates, deps);
                 }
             }
             if let Some(eb) = else_block {
                 for s in &eb.stmts {
                     if let ast::StmtKind::Expr(e) = &s.kind {
-                        collect_policy_expr_refs(tir, e, preds, deps);
+                        collect_policy_expr_refs(tir, e, predicates, deps);
                     }
                 }
             }
         }
         ast::ExprKind::IfLet { value, body, .. } => {
-            collect_policy_expr_refs(tir, value, preds, deps);
+            collect_policy_expr_refs(tir, value, predicates, deps);
             for s in &body.stmts {
                 if let ast::StmtKind::Expr(e) = &s.kind {
-                    collect_policy_expr_refs(tir, e, preds, deps);
+                    collect_policy_expr_refs(tir, e, predicates, deps);
                 }
             }
         }
@@ -4828,18 +4857,18 @@ fn collect_policy_expr_refs(
             arms,
             else_block,
         } => {
-            collect_policy_expr_refs(tir, subject, preds, deps);
+            collect_policy_expr_refs(tir, subject, predicates, deps);
             for arm in arms {
                 for s in &arm.body.stmts {
                     if let ast::StmtKind::Expr(e) = &s.kind {
-                        collect_policy_expr_refs(tir, e, preds, deps);
+                        collect_policy_expr_refs(tir, e, predicates, deps);
                     }
                 }
             }
             if let Some(eb) = else_block {
                 for s in &eb.stmts {
                     if let ast::StmtKind::Expr(e) = &s.kind {
-                        collect_policy_expr_refs(tir, e, preds, deps);
+                        collect_policy_expr_refs(tir, e, predicates, deps);
                     }
                 }
             }

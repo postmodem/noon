@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_replay_result.noon
+-- noon 0.11.1 certificate for v07_replay_result.noon
 -- schema_version 3e8275eb43dca7d8, statements 17, stmt_table_sha256 f2e130dc725435c9069fe42a92395c444ab2570e73112b16cca8461af863929e
 import Noon
 open Noon
@@ -170,7 +170,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

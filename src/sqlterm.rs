@@ -1,7 +1,7 @@
 //! Statement terms: the one structure every statement of the statement table
 //! and every JavaScript policy decision is built from. A term prints as the
 //! SQL (or JavaScript) text the bundle runs and as the Lean term of the
-//! prelude's `Stmt`, `SqlB`, `SqlPred`, and decision types
+//! prelude's `Stmt`, `SqlB`, `SqlPredicate`, and decision types
 //! (`proofs/Noon/Stmt.lean`, `proofs/Noon/Js.lean`); the printers here follow
 //! `Stmt.into`, `Stmt.binds`, and `SqlB.jsInto` of the prelude case for case.
 
@@ -58,14 +58,14 @@ pub enum PVal {
 
 /// A relational filter over the sources of a `SELECT`.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Pred {
+pub enum Predicate {
     Tt,
     Ff,
     Cmp(usize, String, CmpOp, PVal),
     InList(usize, String, Vec<PVal>),
     IsNull(usize, String, bool),
-    And(Box<Pred>, Box<Pred>),
-    Or(Box<Pred>, Box<Pred>),
+    And(Box<Predicate>, Box<Predicate>),
+    Or(Box<Predicate>, Box<Predicate>),
     /// `col IN (SELECT …)`: the rows of a cascade below a deleted row.
     InSelect(usize, String, Box<Select>),
     /// A column of one source compared with a column of another.
@@ -73,7 +73,7 @@ pub enum Pred {
     /// `[NOT ]EXISTS (SELECT 1 FROM tbl AS eN WHERE p [AND pol] LIMIT 1)`:
     /// `p` reads the outer sources and then the row `eN`; `pol` is a policy
     /// boolean about `eN` with its label. `true` is `NOT EXISTS`.
-    Exists(String, Box<Pred>, B, Label, bool),
+    Exists(String, Box<Predicate>, B, Label, bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +134,7 @@ pub enum Proj {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum WherePart {
-    Pred(Pred),
+    Predicate(Predicate),
     Policy(B, Label),
 }
 
@@ -380,19 +380,19 @@ pub fn or_list(xs: Vec<B>) -> B {
 }
 
 /// `a AND b AND …` of relational filters, right-nested; `1 = 1` for none.
-pub fn pred_and(xs: Vec<Pred>) -> Pred {
+pub fn predicate_and(xs: Vec<Predicate>) -> Predicate {
     xs.into_iter()
         .rev()
-        .reduce(|acc, x| Pred::And(Box::new(x), Box::new(acc)))
-        .unwrap_or(Pred::Tt)
+        .reduce(|acc, x| Predicate::And(Box::new(x), Box::new(acc)))
+        .unwrap_or(Predicate::Tt)
 }
 
 /// `a OR b OR …` of relational filters, right-nested; `0 = 1` for none.
-pub fn pred_or(xs: Vec<Pred>) -> Pred {
+pub fn predicate_or(xs: Vec<Predicate>) -> Predicate {
     xs.into_iter()
         .rev()
-        .reduce(|acc, x| Pred::Or(Box::new(x), Box::new(acc)))
-        .unwrap_or(Pred::Ff)
+        .reduce(|acc, x| Predicate::Or(Box::new(x), Box::new(acc)))
+        .unwrap_or(Predicate::Ff)
 }
 
 // ---------------------------------------------------------------------------
@@ -563,7 +563,7 @@ fn ref_sql(aliases: &[Option<Alias>], src: usize, c: &str) -> String {
     }
 }
 
-impl Pred {
+impl Predicate {
     /// The filter as SQL. `next_e` numbers the next relational `EXISTS`
     /// alias and `next_p` the next policy `EXISTS` alias, both in text order.
     fn sql(
@@ -574,12 +574,12 @@ impl Pred {
         next_p: &mut usize,
     ) -> String {
         match self {
-            Pred::Tt => "1 = 1".into(),
-            Pred::Ff => "0 = 1".into(),
-            Pred::Cmp(src, c, op, v) => {
+            Predicate::Tt => "1 = 1".into(),
+            Predicate::Ff => "0 = 1".into(),
+            Predicate::Cmp(src, c, op, v) => {
                 format!("{}{}{}", ref_sql(aliases, *src, c), cmp_sql(*op), v.sql())
             }
-            Pred::InList(src, c, vs) => {
+            Predicate::InList(src, c, vs) => {
                 if vs.is_empty() {
                     "0 = 1".into()
                 } else {
@@ -587,29 +587,31 @@ impl Pred {
                     format!("{} IN ({})", ref_sql(aliases, *src, c), vs.join(", "))
                 }
             }
-            Pred::IsNull(src, c, neg) => format!(
+            Predicate::IsNull(src, c, neg) => format!(
                 "{}{}",
                 ref_sql(aliases, *src, c),
                 if *neg { " IS NOT NULL" } else { " IS NULL" }
             ),
-            Pred::And(a, b) => {
+            Predicate::And(a, b) => {
                 let a = a.sql(aliases, false, next_e, next_p);
                 let b = b.sql(aliases, false, next_e, next_p);
                 format!("{a} AND {b}")
             }
-            Pred::InSelect(src, c, s) => format!("{} IN ({})", ref_sql(aliases, *src, c), s.sql()),
-            Pred::Or(a, b) => {
+            Predicate::InSelect(src, c, s) => {
+                format!("{} IN ({})", ref_sql(aliases, *src, c), s.sql())
+            }
+            Predicate::Or(a, b) => {
                 let a = a.sql(aliases, true, next_e, next_p);
                 let b = b.sql(aliases, true, next_e, next_p);
                 paren(!in_or, format!("{a} OR {b}"))
             }
-            Pred::CmpCol(s1, c1, op, s2, c2) => format!(
+            Predicate::CmpCol(s1, c1, op, s2, c2) => format!(
                 "{}{}{}",
                 ref_sql(aliases, *s1, c1),
                 cmp_sql(*op),
                 ref_sql(aliases, *s2, c2)
             ),
-            Pred::Exists(tbl, p, pol, _, neg) => {
+            Predicate::Exists(tbl, p, pol, _, neg) => {
                 let e = *next_e;
                 *next_e += 1;
                 let mut inner = aliases.to_vec();
@@ -641,8 +643,8 @@ impl Pred {
     /// `e2`, … it uses.
     pub fn e_count(&self) -> usize {
         match self {
-            Pred::Exists(_, p, ..) => 1 + p.e_count(),
-            Pred::And(a, b) | Pred::Or(a, b) => a.e_count() + b.e_count(),
+            Predicate::Exists(_, p, ..) => 1 + p.e_count(),
+            Predicate::And(a, b) | Predicate::Or(a, b) => a.e_count() + b.e_count(),
             _ => 0,
         }
     }
@@ -651,8 +653,8 @@ impl Pred {
     /// relational `EXISTS`: the aliases `p1`, `p2`, … they use.
     pub fn exists_count(&self) -> usize {
         match self {
-            Pred::Exists(_, p, pol, ..) => p.exists_count() + pol.exists_count(),
-            Pred::And(a, b) | Pred::Or(a, b) => a.exists_count() + b.exists_count(),
+            Predicate::Exists(_, p, pol, ..) => p.exists_count() + pol.exists_count(),
+            Predicate::And(a, b) | Predicate::Or(a, b) => a.exists_count() + b.exists_count(),
             _ => 0,
         }
     }
@@ -661,11 +663,11 @@ impl Pred {
     /// `EXISTS`, in text order.
     fn labels<'a>(&'a self, out: &mut Vec<&'a Label>) {
         match self {
-            Pred::Exists(_, p, _, l, _) => {
+            Predicate::Exists(_, p, _, l, _) => {
                 p.labels(out);
                 out.push(l);
             }
-            Pred::And(a, b) | Pred::Or(a, b) => {
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
                 a.labels(out);
                 b.labels(out);
             }
@@ -740,11 +742,11 @@ impl Select {
             let mut next_e = 1;
             for w in &self.wheres {
                 match w {
-                    WherePart::Pred(p) => {
+                    WherePart::Predicate(p) => {
                         let (e0, p0) = (next_e, next);
                         parts.push(p.sql(&aliases, false, &mut next_e, &mut next));
-                        // The counts the prelude threads (`SqlPred.eCount`,
-                        // `SqlPred.existsCount`) are the aliases printed.
+                        // The counts the prelude threads (`SqlPredicate.eCount`,
+                        // `SqlPredicate.existsCount`) are the aliases printed.
                         debug_assert_eq!(next_e - e0, p.e_count());
                         debug_assert_eq!(next - p0, p.exists_count());
                     }
@@ -987,7 +989,7 @@ impl Stmt {
                 }
                 for w in &s.wheres {
                     match w {
-                        WherePart::Pred(p) => p.binds(&mut out),
+                        WherePart::Predicate(p) => p.binds(&mut out),
                         WherePart::Policy(b, _) => b.binds(false, true, &mut out),
                     }
                 }
@@ -1050,7 +1052,7 @@ impl Stmt {
                 for w in &s.wheres {
                     match w {
                         WherePart::Policy(_, l) => out.push(l),
-                        WherePart::Pred(p) => p.labels(&mut out),
+                        WherePart::Predicate(p) => p.labels(&mut out),
                     }
                 }
                 out
@@ -1117,28 +1119,28 @@ impl B {
     }
 }
 
-impl Pred {
+impl Predicate {
     fn binds(&self, out: &mut Vec<Bind>) {
         match self {
-            Pred::Tt | Pred::Ff | Pred::IsNull(..) | Pred::CmpCol(..) => {}
-            Pred::InSelect(_, _, s) => out.extend(Stmt::Select((**s).clone()).binds()),
-            Pred::Exists(_, p, pol, _, _) => {
+            Predicate::Tt | Predicate::Ff | Predicate::IsNull(..) | Predicate::CmpCol(..) => {}
+            Predicate::InSelect(_, _, s) => out.extend(Stmt::Select((**s).clone()).binds()),
+            Predicate::Exists(_, p, pol, _, _) => {
                 p.binds(out);
                 pol.binds(false, true, out);
             }
-            Pred::Cmp(_, _, _, v) => {
+            Predicate::Cmp(_, _, _, v) => {
                 if let PVal::Bind(i) = v {
                     out.push(Bind::Param(*i));
                 }
             }
-            Pred::InList(_, _, vs) => {
+            Predicate::InList(_, _, vs) => {
                 for v in vs {
                     if let PVal::Bind(i) = v {
                         out.push(Bind::Param(*i));
                     }
                 }
             }
-            Pred::And(a, b) | Pred::Or(a, b) => {
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
                 a.binds(out);
                 b.binds(out);
             }
@@ -1273,7 +1275,7 @@ impl Select {
 
     /// `WHERE <source src>.col = ?` (parameter `param`).
     pub fn where_eq(mut self, src: usize, col: &str, param: usize) -> Select {
-        self.wheres.push(WherePart::Pred(Pred::Cmp(
+        self.wheres.push(WherePart::Predicate(Predicate::Cmp(
             src,
             col.to_string(),
             CmpOp::Eq,
@@ -1358,17 +1360,17 @@ impl PredicateSrcs<'_> {
 
 /// A relational filter of the compiler as a term. Each bound value is
 /// appended to `vals` as the next statement parameter, counted by `next`.
-pub fn pred_term(
-    p: &crate::sql_pred::SqlPred,
+pub fn predicate_term(
+    p: &crate::sql_predicate::SqlPredicate,
     at: &PredicateSrcs,
     next: &mut usize,
-    vals: &mut Vec<crate::sql_pred::SqlVal>,
-) -> Pred {
-    use crate::sql_pred::{SqlCmpOp, SqlPred as P};
+    vals: &mut Vec<crate::sql_predicate::SqlVal>,
+) -> Predicate {
+    use crate::sql_predicate::{SqlCmpOp, SqlPredicate as P};
     fn bind(
-        v: &crate::sql_pred::SqlVal,
+        v: &crate::sql_predicate::SqlVal,
         next: &mut usize,
-        vals: &mut Vec<crate::sql_pred::SqlVal>,
+        vals: &mut Vec<crate::sql_predicate::SqlVal>,
     ) -> PVal {
         vals.push(v.clone());
         *next += 1;
@@ -1376,23 +1378,23 @@ pub fn pred_term(
     }
     let member_src = at.member_src;
     match p {
-        P::True => Pred::Tt,
-        P::False => Pred::Ff,
-        P::BoolCol { src, col, expected } => Pred::Cmp(
+        P::True => Predicate::Tt,
+        P::False => Predicate::Ff,
+        P::BoolCol { src, col, expected } => Predicate::Cmp(
             at.src(*src),
             col.clone(),
             CmpOp::Eq,
             PVal::Lit(Lit::Bool(*expected)),
         ),
         P::Eq { src, col, val, .. } => {
-            Pred::Cmp(at.src(*src), col.clone(), CmpOp::Eq, bind(val, next, vals))
+            Predicate::Cmp(at.src(*src), col.clone(), CmpOp::Eq, bind(val, next, vals))
         }
         P::Neq {
             src,
             col,
             val,
             nullable,
-        } => Pred::Cmp(
+        } => Predicate::Cmp(
             at.src(*src),
             col.clone(),
             if *nullable { CmpOp::IsNot } else { CmpOp::Ne },
@@ -1403,7 +1405,7 @@ pub fn pred_term(
             col,
             val,
             negated,
-        } => Pred::Cmp(
+        } => Predicate::Cmp(
             at.src(*src),
             col.clone(),
             if *negated { CmpOp::IsNot } else { CmpOp::Is },
@@ -1416,32 +1418,32 @@ pub fn pred_term(
                 SqlCmpOp::Gt => CmpOp::Gt,
                 SqlCmpOp::Ge => CmpOp::Ge,
             };
-            Pred::Cmp(at.src(*src), col.clone(), op, bind(val, next, vals))
+            Predicate::Cmp(at.src(*src), col.clone(), op, bind(val, next, vals))
         }
-        P::In { src, col, vals: vs } => Pred::InList(
+        P::In { src, col, vals: vs } => Predicate::InList(
             at.src(*src),
             col.clone(),
             vs.iter().map(|v| bind(v, next, vals)).collect(),
         ),
-        P::IsNull(s, col) => Pred::IsNull(at.src(*s), col.clone(), false),
-        P::IsNotNull(s, col) => Pred::IsNull(at.src(*s), col.clone(), true),
+        P::IsNull(s, col) => Predicate::IsNull(at.src(*s), col.clone(), false),
+        P::IsNotNull(s, col) => Predicate::IsNull(at.src(*s), col.clone(), true),
         P::CmpCol {
             lhs_src,
             lhs_col,
             op,
             rhs_src,
             rhs_col,
-        } => Pred::CmpCol(
+        } => Predicate::CmpCol(
             at.src(*lhs_src),
             lhs_col.clone(),
             *op,
             at.src(*rhs_src),
             rhs_col.clone(),
         ),
-        P::HasTag(i) => Pred::IsNull(member_src(true, *i), "entity_id".into(), true),
-        P::WithoutTag(i) => Pred::IsNull(member_src(true, *i), "entity_id".into(), false),
-        P::HasComp(i) => Pred::IsNull(member_src(false, *i), "entity_id".into(), true),
-        P::WithoutComp(i) => Pred::IsNull(member_src(false, *i), "entity_id".into(), false),
+        P::HasTag(i) => Predicate::IsNull(member_src(true, *i), "entity_id".into(), true),
+        P::WithoutTag(i) => Predicate::IsNull(member_src(true, *i), "entity_id".into(), false),
+        P::HasComp(i) => Predicate::IsNull(member_src(false, *i), "entity_id".into(), true),
+        P::WithoutComp(i) => Predicate::IsNull(member_src(false, *i), "entity_id".into(), false),
         P::Exists {
             table,
             predicate,
@@ -1449,7 +1451,7 @@ pub fn pred_term(
             negated,
         } => {
             let tbl = crate::rir::sql_table_name(at.tir.table_name(*table));
-            let inner = pred_term(predicate, at, next, vals);
+            let inner = predicate_term(predicate, at, next, vals);
             let (pol, label) = match policy {
                 Some(b) => (
                     b.clone(),
@@ -1461,15 +1463,21 @@ pub fn pred_term(
                 ),
                 None => (B::Tt, Label::Plain),
             };
-            Pred::Exists(tbl, Box::new(inner), pol, label, *negated)
+            Predicate::Exists(tbl, Box::new(inner), pol, label, *negated)
         }
         P::And(ps) => {
-            let parts = ps.iter().map(|x| pred_term(x, at, next, vals)).collect();
-            pred_and(parts)
+            let parts = ps
+                .iter()
+                .map(|x| predicate_term(x, at, next, vals))
+                .collect();
+            predicate_and(parts)
         }
         P::Or(ps) => {
-            let parts = ps.iter().map(|x| pred_term(x, at, next, vals)).collect();
-            pred_or(parts)
+            let parts = ps
+                .iter()
+                .map(|x| predicate_term(x, at, next, vals))
+                .collect();
+            predicate_or(parts)
         }
     }
 }

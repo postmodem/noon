@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_drive_slash_comment.noon
+-- noon 0.11.1 certificate for v07_drive_slash_comment.noon
 -- schema_version 3e8275eb43dca7d8, statements 16, stmt_table_sha256 016db94e153c88e3035023ccbc031f014548ac16930c7cf9603ae4665f94b9cb
 import Noon
 open Noon
@@ -163,7 +163,7 @@ def s15 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

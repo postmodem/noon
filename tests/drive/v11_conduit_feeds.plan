@@ -259,13 +259,13 @@ route /tag/:tag?page -> TagPage
 
 derives (11):
   - ArticlesByAuthor: server (`Query` slice rows)
-  - ArticlesByAuthorCount: incremental (relational count)
+  - ArticlesByAuthorCount: server (`Count` slice)
   - ArticlesByTag: server (`Query` slice rows)
-  - ArticlesByTagCount: incremental (relational count)
+  - ArticlesByTagCount: server (`Count` slice)
   - ArticlesFavoritedBy: server (`Query` slice rows)
-  - ArticlesFavoritedByCount: incremental (relational count)
+  - ArticlesFavoritedByCount: server (`Count` slice)
   - FollowingArticles: server (`Query` slice rows)
-  - FollowingArticlesCount: incremental (relational count)
+  - FollowingArticlesCount: server (`Count` slice)
   - GlobalArticles: server (`Query` slice rows)
   - GlobalArticlesCount: incremental (relational count)
   - PopularTags: server (`Query` slice rows)

@@ -339,9 +339,9 @@ impl<'a> JsEmitter<'a> {
             body.push_str(&self.emit_def(d, true));
             body.push('\n');
         }
-        let mut preds: Vec<usize> = (0..tir.predicates.len()).collect();
-        preds.sort_by(|a, b| tir.predicates[*a].name.cmp(&tir.predicates[*b].name));
-        for p in preds {
+        let mut predicates: Vec<usize> = (0..tir.predicates.len()).collect();
+        predicates.sort_by(|a, b| tir.predicates[*a].name.cmp(&tir.predicates[*b].name));
+        for p in predicates {
             let Some(&fid) = self.nir.predicate_fns.get(&p) else {
                 continue;
             };
@@ -355,7 +355,7 @@ impl<'a> JsEmitter<'a> {
             let b = self.nir_body(fid, FxCtx::Host, 2);
             self.pop_vars();
             body.push_str(&format!(
-                "function pred_{}({}) {{\n{b}\n}}\n\n",
+                "function predicate_{}({}) {{\n{b}\n}}\n\n",
                 js_ident(&tir.predicates[p].name),
                 names.join(", ")
             ));

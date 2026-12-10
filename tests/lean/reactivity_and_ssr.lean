@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for reactivity_and_ssr.noon
+-- noon 0.11.1 certificate for reactivity_and_ssr.noon
 -- schema_version 7b95491fd9f1bd07, statements 23, stmt_table_sha256 042aab0a6e2a1f8ae05f405e1fb77104c3b22503a8448d78ccfa630349b7abc6
 import Noon
 open Noon
@@ -168,7 +168,7 @@ def s15 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -185,7 +185,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 2 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 2 .eq (.bind 0))]
       order := [⟨0, 7, true, false, none⟩, ⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
@@ -205,7 +205,7 @@ def s17 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -241,7 +241,7 @@ def s20 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 2 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 2 .eq (.bind 0))]
       order := [⟨0, 7, true, false, none⟩, ⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
@@ -261,7 +261,7 @@ def s21 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -280,7 +280,7 @@ def s22 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

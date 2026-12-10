@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_statement_bounds.noon
+-- noon 0.11.1 certificate for v07_statement_bounds.noon
 -- schema_version a4d8d2ff10082522, statements 21, stmt_table_sha256 22340e8e2d1b8ce0e6696f6472d9f7e1d55eec670b2166e59d4fbb75263f7f27
 import Noon
 open Noon
@@ -165,7 +165,7 @@ def s15 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -224,7 +224,7 @@ def s20 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

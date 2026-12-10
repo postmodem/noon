@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for idempotency_and_savepoint.noon
+-- noon 0.11.1 certificate for idempotency_and_savepoint.noon
 -- schema_version 4a9bb47263331319, statements 20, stmt_table_sha256 a27ce29e60e24ac7498e4464c7fa6824688be424d010c80c0caab47f8286c0c0
 import Noon
 open Noon
@@ -171,7 +171,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -216,7 +216,7 @@ def s19 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

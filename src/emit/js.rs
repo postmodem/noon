@@ -11,9 +11,9 @@ use crate::ast::{
 use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
 use crate::rir::{RirProgram, RouteSliceKind, sql_table_name};
-use crate::sql_pred::{
-    ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_predicate_in,
-    simplify_pred,
+use crate::sql_predicate::{
+    ExistsMode, SqlPredicate, SqlVal, SubstEnv, SubstVal, collect_predicate_joins,
+    extract_sql_predicate_in, simplify_predicate,
 };
 use crate::sqlterm;
 use crate::tir::{
@@ -1610,17 +1610,17 @@ impl<'a> JsEmitter<'a> {
             }
         }
 
-        let mut preds = Vec::new();
+        let mut predicates = Vec::new();
         let mut exact_all_filters = true;
         for &wf in &rq.source.with_filters {
             match wf {
                 TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
-                    preds.push(SqlPred::HasTag(t_idx));
+                    predicates.push(SqlPredicate::HasTag(t_idx));
                 }
                 TableRef::Component(c_idx)
                     if self.tir.components[c_idx].tier == StorageTier::Synced =>
                 {
-                    preds.push(SqlPred::HasComp(c_idx));
+                    predicates.push(SqlPredicate::HasComp(c_idx));
                 }
                 _ => {
                     exact_all_filters = false;
@@ -1630,12 +1630,12 @@ impl<'a> JsEmitter<'a> {
         for &wof in &rq.source.without_filters {
             match wof {
                 TableRef::Tag(t_idx) if self.tir.tags[t_idx].tier == TagTier::Synced => {
-                    preds.push(SqlPred::WithoutTag(t_idx));
+                    predicates.push(SqlPredicate::WithoutTag(t_idx));
                 }
                 TableRef::Component(c_idx)
                     if self.tir.components[c_idx].tier == StorageTier::Synced =>
                 {
-                    preds.push(SqlPred::WithoutComp(c_idx));
+                    predicates.push(SqlPredicate::WithoutComp(c_idx));
                 }
                 _ => {
                     exact_all_filters = false;
@@ -1657,7 +1657,7 @@ impl<'a> JsEmitter<'a> {
                         cond,
                         ExistsMode::Plain,
                     );
-                    preds.push(p);
+                    predicates.push(p);
                     if !ex {
                         exact_all_filters = false;
                     }
@@ -1665,15 +1665,15 @@ impl<'a> JsEmitter<'a> {
                 _ => {}
             }
         }
-        let pushed_pred = simplify_pred(SqlPred::And(preds));
+        let pushed_predicate = simplify_predicate(SqlPredicate::And(predicates));
 
-        let mut pred_tags = BTreeSet::new();
-        let mut pred_comps = BTreeSet::new();
-        collect_pred_joins(&pushed_pred, &mut pred_tags, &mut pred_comps);
+        let mut predicate_tags = BTreeSet::new();
+        let mut predicate_comps = BTreeSet::new();
+        collect_predicate_joins(&pushed_predicate, &mut predicate_tags, &mut predicate_comps);
 
         let mut base = sqlterm::Select::from(&sql_tbl, Some(sqlterm::Alias::T));
         let mut members: Vec<(bool, usize)> = Vec::new();
-        for t_idx in pred_tags {
+        for t_idx in predicate_tags {
             let t_sql = sql_table_name(&self.tir.tags[t_idx].name);
             base.joins.push(sqlterm::Join {
                 left: true,
@@ -1685,7 +1685,7 @@ impl<'a> JsEmitter<'a> {
             });
             members.push((true, t_idx));
         }
-        for c_idx in pred_comps {
+        for c_idx in predicate_comps {
             let c_sql = sql_table_name(&self.tir.components[c_idx].name);
             base.joins.push(sqlterm::Join {
                 left: true,
@@ -1710,7 +1710,7 @@ impl<'a> JsEmitter<'a> {
             base = base.where_eq(0, "_scope", bind_exprs.len());
             bind_exprs.push(format!("idOf({sc_js})"));
         }
-        if !pushed_pred.is_true() {
+        if !pushed_predicate.is_true() {
             let mut next = bind_exprs.len();
             let mut vals = Vec::new();
             let at = sqlterm::PredicateSrcs {
@@ -1719,8 +1719,8 @@ impl<'a> JsEmitter<'a> {
                 outer: base.joins.len() + 1,
                 member_src: &member_src,
             };
-            let p = sqlterm::pred_term(&pushed_pred, &at, &mut next, &mut vals);
-            base.wheres.push(sqlterm::WherePart::Pred(p));
+            let p = sqlterm::predicate_term(&pushed_predicate, &at, &mut next, &mut vals);
+            base.wheres.push(sqlterm::WherePart::Predicate(p));
             for b in vals {
                 bind_exprs.push(self.emit_sql_val_bind_js(&b));
             }
@@ -1829,7 +1829,7 @@ impl<'a> JsEmitter<'a> {
             // Fast path for `.any?` with no residual condition
             if let Some((any_params, any_cond)) = any_stage {
                 let mut any_exact = true;
-                let mut extra: Option<sqlterm::Pred> = None;
+                let mut extra: Option<sqlterm::Predicate> = None;
                 let mut extra_binds = Vec::new();
                 if let Some(ac) = any_cond {
                     let row_param = any_params.first().map(String::as_str).unwrap_or("__r");
@@ -1844,7 +1844,7 @@ impl<'a> JsEmitter<'a> {
                     if ex && !ap.is_true() {
                         let mut a_tags = BTreeSet::new();
                         let mut a_comps = BTreeSet::new();
-                        collect_pred_joins(&ap, &mut a_tags, &mut a_comps);
+                        collect_predicate_joins(&ap, &mut a_tags, &mut a_comps);
                         if a_tags.is_empty() && a_comps.is_empty() {
                             let mut next = bind_exprs.len();
                             let mut vals = Vec::new();
@@ -1854,7 +1854,7 @@ impl<'a> JsEmitter<'a> {
                                 outer: base.joins.len() + 1,
                                 member_src: &member_src,
                             };
-                            extra = Some(sqlterm::pred_term(&ap, &at, &mut next, &mut vals));
+                            extra = Some(sqlterm::predicate_term(&ap, &at, &mut next, &mut vals));
                             for b in vals {
                                 extra_binds.push(self.emit_sql_val_bind_js(&b));
                             }
@@ -1868,7 +1868,7 @@ impl<'a> JsEmitter<'a> {
                 if any_exact {
                     let mut q = base.clone();
                     if let Some(p) = extra {
-                        q.wheres.push(sqlterm::WherePart::Pred(p));
+                        q.wheres.push(sqlterm::WherePart::Predicate(p));
                     }
                     let mut all_binds = bind_exprs.clone();
                     all_binds.extend(extra_binds);
@@ -2158,7 +2158,7 @@ impl<'a> JsEmitter<'a> {
         out.push_str(&self.emit_row_ctors());
 
         // 1. Predicates (sorted canonically by name)
-        let mut preds: Vec<&ast::PredicateDecl> = self
+        let mut predicates: Vec<&ast::PredicateDecl> = self
             .tir
             .ast
             .items
@@ -2168,8 +2168,8 @@ impl<'a> JsEmitter<'a> {
                 _ => None,
             })
             .collect();
-        preds.sort_by(|a, b| a.name.name.cmp(&b.name.name));
-        for p in preds {
+        predicates.sort_by(|a, b| a.name.name.cmp(&b.name.name));
+        for p in predicates {
             let idx = self.tir.predicate_by_name[&p.name.name];
             let params = self.tir.predicates[idx].params.clone();
             self.push_vars();
@@ -2183,7 +2183,7 @@ impl<'a> JsEmitter<'a> {
             self.end_owner();
             self.pop_vars();
             out.push_str(&format!(
-                "function pred_{}({}) {{\n{body}\n}}\n\n",
+                "function predicate_{}({}) {{\n{body}\n}}\n\n",
                 js_ident(&p.name.name),
                 pnames.join(", ")
             ));
@@ -3617,10 +3617,10 @@ pub(crate) fn guard_js_in(tir: &TirProgram, e: &crate::tir::GuardExpr, params: &
 /// guard expressions.
 pub(crate) fn route_bind_js(
     tir: &TirProgram,
-    e: &crate::sql_pred::RouteBindExpr,
+    e: &crate::sql_predicate::RouteBindExpr,
     params: &str,
 ) -> String {
-    use crate::sql_pred::RouteBindExpr as R;
+    use crate::sql_predicate::RouteBindExpr as R;
     match e {
         R::Val(SqlVal::Int(n)) => n.to_string(),
         R::Val(SqlVal::RouteParam { param_name, .. }) => {
@@ -3656,8 +3656,8 @@ pub(crate) fn route_bind_js(
 
 /// A slice's branch condition as JavaScript over `matched.params` and the
 /// server's `__viewer` (present when it resolved and may read its own row).
-pub(crate) fn branch_cond_js(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
-    use crate::sql_pred::BranchCond as C;
+pub(crate) fn branch_cond_js(tir: &TirProgram, c: &crate::sql_predicate::BranchCond) -> String {
+    use crate::sql_predicate::BranchCond as C;
     match c {
         C::Guard(g) => format!("({})", guard_js(tir, g)),
         C::ViewerPresent => "(__viewer !== null && __viewer.readOk)".into(),

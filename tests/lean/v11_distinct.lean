@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v11_distinct.noon
+-- noon 0.11.1 certificate for v11_distinct.noon
 -- schema_version 355ce88904489899, statements 24, stmt_table_sha256 c156ae22423800f0197c4a852099bb4a7d9ee71b256b5ed8e47ab5ba7c2d67c7
 import Noon
 open Noon
@@ -177,7 +177,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -285,7 +285,7 @@ def s22 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -304,7 +304,7 @@ def s23 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

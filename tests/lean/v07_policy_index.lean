@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v07_policy_index.noon
+-- noon 0.11.1 certificate for v07_policy_index.noon
 -- schema_version ee07a6385126fbd3, statements 28, stmt_table_sha256 a6319843dbceeaece469cd6377a2f4e47f0abf75d7d49b0d78ee1bf1698a96fd
 import Noon
 open Noon
@@ -224,7 +224,7 @@ def s18 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 3 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 3 .eq (.bind 0))]
       order := [⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
@@ -243,7 +243,7 @@ def s19 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -262,7 +262,7 @@ def s20 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -279,7 +279,7 @@ def s21 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -298,7 +298,7 @@ def s22 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 8 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 8 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -331,7 +331,7 @@ def s25 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 3 .eq (.bind 0)), .pred (.cmp 0 6 .eq (.bind 1))]
+      wheres := [.predicate (.cmp 0 3 .eq (.bind 0)), .predicate (.cmp 0 6 .eq (.bind 1))]
       order := []
       limit := none
       offset := none

@@ -1,4 +1,4 @@
-//! Typed SQL predicate IR (`SqlVal`, `SqlPred`), call-site parameter substitution,
+//! Typed SQL predicate IR (`SqlVal`, `SqlPredicate`), call-site parameter substitution,
 //! De Morgan NULL-safe normalization, route predicate coalescing, and SQLite rendering.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -258,7 +258,7 @@ impl Eq for SqlVal {}
 /// source: `0` is the query's row and `k` the row of the `k`-th enclosing
 /// `EXISTS`, outermost first.
 #[derive(Clone, Debug)]
-pub enum SqlPred {
+pub enum SqlPredicate {
     True,
     False,
     BoolCol {
@@ -311,17 +311,17 @@ pub enum SqlPred {
     WithoutTag(usize),
     HasComp(usize),
     WithoutComp(usize),
-    /// `[NOT ]EXISTS (SELECT 1 FROM <table> AS eN WHERE <pred> [AND <policy>] LIMIT 1)`.
+    /// `[NOT ]EXISTS (SELECT 1 FROM <table> AS eN WHERE <predicate> [AND <policy>] LIMIT 1)`.
     /// `policy` is the inner table's read question over the inner row, or
     /// `None` in a server-authority statement.
     Exists {
         table: TableRef,
-        predicate: Box<SqlPred>,
+        predicate: Box<SqlPredicate>,
         policy: Option<crate::sqlterm::B>,
         negated: bool,
     },
-    And(Vec<SqlPred>),
-    Or(Vec<SqlPred>),
+    And(Vec<SqlPredicate>),
+    Or(Vec<SqlPredicate>),
 }
 
 fn cmp_op_key(op: CmpOp) -> &'static str {
@@ -337,13 +337,13 @@ fn cmp_op_key(op: CmpOp) -> &'static str {
     }
 }
 
-impl SqlPred {
+impl SqlPredicate {
     pub fn canon_key(&self) -> String {
         match self {
-            SqlPred::True => "T".to_string(),
-            SqlPred::False => "F".to_string(),
-            SqlPred::BoolCol { src, col, expected } => format!("BC:{src}.{col}:{expected}"),
-            SqlPred::Eq {
+            SqlPredicate::True => "T".to_string(),
+            SqlPredicate::False => "F".to_string(),
+            SqlPredicate::BoolCol { src, col, expected } => format!("BC:{src}.{col}:{expected}"),
+            SqlPredicate::Eq {
                 src,
                 col,
                 val,
@@ -351,7 +351,7 @@ impl SqlPred {
             } => {
                 format!("EQ:{src}.{col}:{nullable}:{}", val.canon_key())
             }
-            SqlPred::Neq {
+            SqlPredicate::Neq {
                 src,
                 col,
                 val,
@@ -359,7 +359,7 @@ impl SqlPred {
             } => {
                 format!("NEQ:{src}.{col}:{nullable}:{}", val.canon_key())
             }
-            SqlPred::Is {
+            SqlPredicate::Is {
                 src,
                 col,
                 val,
@@ -367,16 +367,16 @@ impl SqlPred {
             } => {
                 format!("IS:{src}.{col}:{negated}:{}", val.canon_key())
             }
-            SqlPred::Cmp { src, col, op, val } => {
+            SqlPredicate::Cmp { src, col, op, val } => {
                 format!("CMP:{src}.{col}:{}:{}", op.as_sql(), val.canon_key())
             }
-            SqlPred::In { src, col, vals } => {
+            SqlPredicate::In { src, col, vals } => {
                 let parts: Vec<String> = vals.iter().map(SqlVal::canon_key).collect();
                 format!("IN:{src}.{col}:[{}]", parts.join(","))
             }
-            SqlPred::IsNull(s, c) => format!("NULL:{s}.{c}"),
-            SqlPred::IsNotNull(s, c) => format!("NNULL:{s}.{c}"),
-            SqlPred::CmpCol {
+            SqlPredicate::IsNull(s, c) => format!("NULL:{s}.{c}"),
+            SqlPredicate::IsNotNull(s, c) => format!("NNULL:{s}.{c}"),
+            SqlPredicate::CmpCol {
                 lhs_src,
                 lhs_col,
                 op,
@@ -386,11 +386,11 @@ impl SqlPred {
                 "CC:{lhs_src}.{lhs_col}:{}:{rhs_src}.{rhs_col}",
                 cmp_op_key(*op)
             ),
-            SqlPred::HasTag(i) => format!("HT:{i}"),
-            SqlPred::WithoutTag(i) => format!("WT:{i}"),
-            SqlPred::HasComp(i) => format!("HC:{i}"),
-            SqlPred::WithoutComp(i) => format!("WC:{i}"),
-            SqlPred::Exists {
+            SqlPredicate::HasTag(i) => format!("HT:{i}"),
+            SqlPredicate::WithoutTag(i) => format!("WT:{i}"),
+            SqlPredicate::HasComp(i) => format!("HC:{i}"),
+            SqlPredicate::WithoutComp(i) => format!("WC:{i}"),
+            SqlPredicate::Exists {
                 table,
                 predicate,
                 policy,
@@ -400,26 +400,26 @@ impl SqlPred {
                 policy,
                 predicate.canon_key()
             ),
-            SqlPred::And(ps) => {
-                let parts: Vec<String> = ps.iter().map(SqlPred::canon_key).collect();
+            SqlPredicate::And(ps) => {
+                let parts: Vec<String> = ps.iter().map(SqlPredicate::canon_key).collect();
                 format!("AND({})", parts.join(","))
             }
-            SqlPred::Or(ps) => {
-                let parts: Vec<String> = ps.iter().map(SqlPred::canon_key).collect();
+            SqlPredicate::Or(ps) => {
+                let parts: Vec<String> = ps.iter().map(SqlPredicate::canon_key).collect();
                 format!("OR({})", parts.join(","))
             }
         }
     }
 
     pub fn is_true(&self) -> bool {
-        matches!(self, SqlPred::True)
+        matches!(self, SqlPredicate::True)
     }
 
     /// Whether the predicate has a correlated `EXISTS`.
     pub fn has_exists(&self) -> bool {
         match self {
-            SqlPred::Exists { .. } => true,
-            SqlPred::And(ps) | SqlPred::Or(ps) => ps.iter().any(SqlPred::has_exists),
+            SqlPredicate::Exists { .. } => true,
+            SqlPredicate::And(ps) | SqlPredicate::Or(ps) => ps.iter().any(SqlPredicate::has_exists),
             _ => false,
         }
     }
@@ -428,13 +428,15 @@ impl SqlPred {
     /// from the viewer.
     pub fn has_route_bind(&self) -> bool {
         match self {
-            SqlPred::Eq { val, .. }
-            | SqlPred::Neq { val, .. }
-            | SqlPred::Is { val, .. }
-            | SqlPred::Cmp { val, .. } => val.is_route_bind(),
-            SqlPred::In { vals, .. } => vals.iter().any(SqlVal::is_route_bind),
-            SqlPred::Exists { predicate, .. } => predicate.has_route_bind(),
-            SqlPred::And(ps) | SqlPred::Or(ps) => ps.iter().any(SqlPred::has_route_bind),
+            SqlPredicate::Eq { val, .. }
+            | SqlPredicate::Neq { val, .. }
+            | SqlPredicate::Is { val, .. }
+            | SqlPredicate::Cmp { val, .. } => val.is_route_bind(),
+            SqlPredicate::In { vals, .. } => vals.iter().any(SqlVal::is_route_bind),
+            SqlPredicate::Exists { predicate, .. } => predicate.has_route_bind(),
+            SqlPredicate::And(ps) | SqlPredicate::Or(ps) => {
+                ps.iter().any(SqlPredicate::has_route_bind)
+            }
             _ => false,
         }
     }
@@ -442,7 +444,7 @@ impl SqlPred {
     /// The inner tables of every correlated `EXISTS`, nested ones included.
     pub fn exists_tables(&self, out: &mut Vec<TableRef>) {
         match self {
-            SqlPred::Exists {
+            SqlPredicate::Exists {
                 table, predicate, ..
             } => {
                 if !out.contains(table) {
@@ -450,7 +452,7 @@ impl SqlPred {
                 }
                 predicate.exists_tables(out);
             }
-            SqlPred::And(ps) | SqlPred::Or(ps) => {
+            SqlPredicate::And(ps) | SqlPredicate::Or(ps) => {
                 for p in ps {
                     p.exists_tables(out);
                 }
@@ -460,13 +462,13 @@ impl SqlPred {
     }
 }
 
-impl PartialEq for SqlPred {
+impl PartialEq for SqlPredicate {
     fn eq(&self, other: &Self) -> bool {
         self.canon_key() == other.canon_key()
     }
 }
 
-impl Eq for SqlPred {}
+impl Eq for SqlPredicate {}
 
 #[derive(Clone, Debug)]
 pub enum SubstVal {
@@ -970,100 +972,100 @@ fn negate_cmp_op(op: CmpOp) -> CmpOp {
     }
 }
 
-/// Negates a `SqlPred` using De Morgan's laws down to NULL-safe SQLite atoms.
+/// Negates a `SqlPredicate` using De Morgan's laws down to NULL-safe SQLite atoms.
 /// Returns `None` if negation cannot be expressed soundly without raw `NOT (...)`.
-pub fn negate_pred(pred: &SqlPred) -> Option<SqlPred> {
-    match pred {
-        SqlPred::True => Some(SqlPred::False),
-        SqlPred::False => Some(SqlPred::True),
-        SqlPred::BoolCol { src, col, expected } => Some(SqlPred::BoolCol {
+pub fn negate_predicate(predicate: &SqlPredicate) -> Option<SqlPredicate> {
+    match predicate {
+        SqlPredicate::True => Some(SqlPredicate::False),
+        SqlPredicate::False => Some(SqlPredicate::True),
+        SqlPredicate::BoolCol { src, col, expected } => Some(SqlPredicate::BoolCol {
             src: *src,
             col: col.clone(),
             expected: !expected,
         }),
-        SqlPred::Eq {
+        SqlPredicate::Eq {
             src,
             col,
             val,
             nullable,
-        } => Some(SqlPred::Neq {
+        } => Some(SqlPredicate::Neq {
             src: *src,
             col: col.clone(),
             val: val.clone(),
             nullable: *nullable,
         }),
-        SqlPred::Neq {
+        SqlPredicate::Neq {
             src,
             col,
             val,
             nullable,
-        } => Some(SqlPred::Eq {
+        } => Some(SqlPredicate::Eq {
             src: *src,
             col: col.clone(),
             val: val.clone(),
             nullable: *nullable,
         }),
-        SqlPred::Is {
+        SqlPredicate::Is {
             src,
             col,
             val,
             negated,
-        } => Some(SqlPred::Is {
+        } => Some(SqlPredicate::Is {
             src: *src,
             col: col.clone(),
             val: val.clone(),
             negated: !negated,
         }),
-        SqlPred::Cmp { src, col, op, val } => Some(SqlPred::Cmp {
+        SqlPredicate::Cmp { src, col, op, val } => Some(SqlPredicate::Cmp {
             src: *src,
             col: col.clone(),
             op: op.negate(),
             val: val.clone(),
         }),
-        SqlPred::IsNull(s, c) => Some(SqlPred::IsNotNull(*s, c.clone())),
-        SqlPred::IsNotNull(s, c) => Some(SqlPred::IsNull(*s, c.clone())),
-        SqlPred::CmpCol {
+        SqlPredicate::IsNull(s, c) => Some(SqlPredicate::IsNotNull(*s, c.clone())),
+        SqlPredicate::IsNotNull(s, c) => Some(SqlPredicate::IsNull(*s, c.clone())),
+        SqlPredicate::CmpCol {
             lhs_src,
             lhs_col,
             op,
             rhs_src,
             rhs_col,
-        } => Some(SqlPred::CmpCol {
+        } => Some(SqlPredicate::CmpCol {
             lhs_src: *lhs_src,
             lhs_col: lhs_col.clone(),
             op: negate_cmp_op(*op),
             rhs_src: *rhs_src,
             rhs_col: rhs_col.clone(),
         }),
-        SqlPred::HasTag(i) => Some(SqlPred::WithoutTag(*i)),
-        SqlPred::WithoutTag(i) => Some(SqlPred::HasTag(*i)),
-        SqlPred::HasComp(i) => Some(SqlPred::WithoutComp(*i)),
-        SqlPred::WithoutComp(i) => Some(SqlPred::HasComp(*i)),
-        SqlPred::Exists {
+        SqlPredicate::HasTag(i) => Some(SqlPredicate::WithoutTag(*i)),
+        SqlPredicate::WithoutTag(i) => Some(SqlPredicate::HasTag(*i)),
+        SqlPredicate::HasComp(i) => Some(SqlPredicate::WithoutComp(*i)),
+        SqlPredicate::WithoutComp(i) => Some(SqlPredicate::HasComp(*i)),
+        SqlPredicate::Exists {
             table,
             predicate,
             policy,
             negated,
-        } => Some(SqlPred::Exists {
+        } => Some(SqlPredicate::Exists {
             table: *table,
             predicate: predicate.clone(),
             policy: policy.clone(),
             negated: !negated,
         }),
-        SqlPred::In { .. } => None,
-        SqlPred::And(ps) => {
+        SqlPredicate::In { .. } => None,
+        SqlPredicate::And(ps) => {
             let mut out = Vec::with_capacity(ps.len());
             for p in ps {
-                out.push(negate_pred(p)?);
+                out.push(negate_predicate(p)?);
             }
-            Some(simplify_pred(SqlPred::Or(out)))
+            Some(simplify_predicate(SqlPredicate::Or(out)))
         }
-        SqlPred::Or(ps) => {
+        SqlPredicate::Or(ps) => {
             let mut out = Vec::with_capacity(ps.len());
             for p in ps {
-                out.push(negate_pred(p)?);
+                out.push(negate_predicate(p)?);
             }
-            Some(simplify_pred(SqlPred::And(out)))
+            Some(simplify_predicate(SqlPredicate::And(out)))
         }
     }
 }
@@ -1080,21 +1082,21 @@ pub enum ExistsMode {
     Plain,
 }
 
-/// Extracts `(sql_pred, is_exact)` from a `.where` predicate expression.
-/// `is_exact == true` guarantees `sql_pred` is 100% semantically equivalent to `expr`.
-/// `is_exact == false` guarantees `expr => sql_pred` (a sound over-approximation).
+/// Extracts `(sql_predicate, is_exact)` from a `.where` predicate expression.
+/// `is_exact == true` guarantees `sql_predicate` is 100% semantically equivalent to `expr`.
+/// `is_exact == false` guarantees `expr => sql_predicate` (a sound over-approximation).
 /// A nested `.any?()` stays a residual.
-pub fn extract_sql_pred(
+pub fn extract_sql_predicate(
     tir: &TirProgram,
     row_param: &str,
     row_tref: TableRef,
     env: &SubstEnv,
     expr: &ast::Expr,
-) -> (SqlPred, bool) {
+) -> (SqlPredicate, bool) {
     extract_sql_predicate_in(tir, row_param, row_tref, env, expr, ExistsMode::Off)
 }
 
-/// `extract_sql_pred`, lowering a nested `.any?()` to a correlated `EXISTS`
+/// `extract_sql_predicate`, lowering a nested `.any?()` to a correlated `EXISTS`
 /// as `mode` says.
 pub fn extract_sql_predicate_in(
     tir: &TirProgram,
@@ -1103,7 +1105,7 @@ pub fn extract_sql_predicate_in(
     env: &SubstEnv,
     expr: &ast::Expr,
     mode: ExistsMode,
-) -> (SqlPred, bool) {
+) -> (SqlPredicate, bool) {
     let mut cx = PredicateCx {
         tir,
         env,
@@ -1123,7 +1125,7 @@ pub fn extract_route_predicate(
     env: &SubstEnv,
     expr: &ast::Expr,
     mode: ExistsMode,
-) -> (SqlPred, bool) {
+) -> (SqlPredicate, bool) {
     let mut cx = PredicateCx {
         tir,
         env,
@@ -1259,25 +1261,25 @@ impl PredicateCx<'_> {
         }
     }
 
-    fn predicate(&mut self, expr: &ast::Expr) -> (SqlPred, bool) {
+    fn predicate(&mut self, expr: &ast::Expr) -> (SqlPredicate, bool) {
         if let Some(rq) = self.tir.relational_queries.get(&expr.span) {
             if rq.is_any {
                 return self.exists(rq);
             }
-            return (SqlPred::True, false);
+            return (SqlPredicate::True, false);
         }
         match &expr.kind {
-            ast::ExprKind::Bool(true) => (SqlPred::True, true),
-            ast::ExprKind::Bool(false) => (SqlPred::False, true),
+            ast::ExprKind::Bool(true) => (SqlPredicate::True, true),
+            ast::ExprKind::Bool(false) => (SqlPredicate::False, true),
             ast::ExprKind::Unary {
                 op: UnaryOp::Not,
                 expr: inner,
             } => {
                 let (p, exact) = self.predicate(inner);
-                if exact && let Some(neg) = negate_pred(&p) {
-                    (simplify_pred(neg), true)
+                if exact && let Some(neg) = negate_predicate(&p) {
+                    (simplify_predicate(neg), true)
                 } else {
-                    (SqlPred::True, false)
+                    (SqlPredicate::True, false)
                 }
             }
             ast::ExprKind::Binary {
@@ -1287,7 +1289,10 @@ impl PredicateCx<'_> {
             } => {
                 let (pl, el) = self.predicate(left);
                 let (pr, er) = self.predicate(right);
-                (simplify_pred(SqlPred::And(vec![pl, pr])), el && er)
+                (
+                    simplify_predicate(SqlPredicate::And(vec![pl, pr])),
+                    el && er,
+                )
             }
             ast::ExprKind::Binary {
                 op: BinaryOp::Or,
@@ -1297,9 +1302,9 @@ impl PredicateCx<'_> {
                 let (pl, el) = self.predicate(left);
                 let (pr, er) = self.predicate(right);
                 if pl.is_true() || pr.is_true() {
-                    (SqlPred::True, false)
+                    (SqlPredicate::True, false)
                 } else {
-                    (simplify_pred(SqlPred::Or(vec![pl, pr])), el && er)
+                    (simplify_predicate(SqlPredicate::Or(vec![pl, pr])), el && er)
                 }
             }
             // Bare boolean column: `row.flag` -> `t.flag = 1`
@@ -1308,7 +1313,7 @@ impl PredicateCx<'_> {
                     && ty == Ty::Bool
                 {
                     return (
-                        SqlPred::BoolCol {
+                        SqlPredicate::BoolCol {
                             src,
                             col,
                             expected: true,
@@ -1316,7 +1321,7 @@ impl PredicateCx<'_> {
                         true,
                     );
                 }
-                (SqlPred::True, false)
+                (SqlPredicate::True, false)
             }
             // `row.has?(Tag)` for synced tags on the query's own row
             ast::ExprKind::MethodCall {
@@ -1333,9 +1338,9 @@ impl PredicateCx<'_> {
                     && let Some(&t_idx) = self.tir.tag_by_name.get(tname)
                     && self.tir.tags[t_idx].tier == ast::TagTier::Synced
                 {
-                    return (SqlPred::HasTag(t_idx), true);
+                    return (SqlPredicate::HasTag(t_idx), true);
                 }
-                (SqlPred::True, false)
+                (SqlPredicate::True, false)
             }
             ast::ExprKind::Binary { op, left, right } => match op {
                 BinaryOp::Eq | BinaryOp::Ne => {
@@ -1347,9 +1352,9 @@ impl PredicateCx<'_> {
                         {
                             return (
                                 if is_eq {
-                                    SqlPred::WithoutComp(c_idx)
+                                    SqlPredicate::WithoutComp(c_idx)
                                 } else {
-                                    SqlPred::HasComp(c_idx)
+                                    SqlPredicate::HasComp(c_idx)
                                 },
                                 true,
                             );
@@ -1367,7 +1372,7 @@ impl PredicateCx<'_> {
                     if let Some(p) = self.eq_predicate(right, left, is_eq) {
                         return (p, true);
                     }
-                    (SqlPred::True, false)
+                    (SqlPredicate::True, false)
                 }
                 BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
                     let cmp_op = match op {
@@ -1391,7 +1396,7 @@ impl PredicateCx<'_> {
                         && !val.is_option_ty()
                     {
                         return (
-                            SqlPred::Cmp {
+                            SqlPredicate::Cmp {
                                 src,
                                 col,
                                 op: cmp_op,
@@ -1405,7 +1410,7 @@ impl PredicateCx<'_> {
                         && !val.is_option_ty()
                     {
                         return (
-                            SqlPred::Cmp {
+                            SqlPredicate::Cmp {
                                 src,
                                 col,
                                 op: cmp_op.flip(),
@@ -1414,18 +1419,18 @@ impl PredicateCx<'_> {
                             true,
                         );
                     }
-                    (SqlPred::True, false)
+                    (SqlPredicate::True, false)
                 }
-                _ => (SqlPred::True, false),
+                _ => (SqlPredicate::True, false),
             },
-            _ => (SqlPred::True, false),
+            _ => (SqlPredicate::True, false),
         }
     }
 
     /// A comparison of two row columns. Equality and inequality compare with
     /// `IS` / `IS NOT` when either column is `Option<T>`; ordered comparisons
     /// need both columns non-`Option`.
-    fn cmp_cols(&self, left: &ast::Expr, right: &ast::Expr, op: CmpOp) -> Option<SqlPred> {
+    fn cmp_cols(&self, left: &ast::Expr, right: &ast::Expr, op: CmpOp) -> Option<SqlPredicate> {
         // Only inside an `EXISTS`, where a column of the inner row meets a
         // column of an outer one.
         if self.rows.len() < 2 {
@@ -1441,7 +1446,7 @@ impl PredicateCx<'_> {
             _ if nullable => return None,
             _ => op,
         };
-        Some(SqlPred::CmpCol {
+        Some(SqlPredicate::CmpCol {
             lhs_src,
             lhs_col,
             op,
@@ -1455,14 +1460,14 @@ impl PredicateCx<'_> {
         col_expr: &ast::Expr,
         val_expr: &ast::Expr,
         is_eq: bool,
-    ) -> Option<SqlPred> {
+    ) -> Option<SqlPredicate> {
         let (src, col, col_ty, nullable) = self.row_col(col_expr)?;
         if nullable {
             if is_none_expr(val_expr) {
                 return Some(if is_eq {
-                    SqlPred::IsNull(src, col)
+                    SqlPredicate::IsNull(src, col)
                 } else {
-                    SqlPred::IsNotNull(src, col)
+                    SqlPredicate::IsNotNull(src, col)
                 });
             }
             if let Some(inner_val_expr) = unwrap_some_expr(val_expr) {
@@ -1471,14 +1476,14 @@ impl PredicateCx<'_> {
                     return None;
                 }
                 return Some(if is_eq {
-                    SqlPred::Eq {
+                    SqlPredicate::Eq {
                         src,
                         col,
                         val,
                         nullable: true,
                     }
                 } else {
-                    SqlPred::Neq {
+                    SqlPredicate::Neq {
                         src,
                         col,
                         val,
@@ -1488,7 +1493,7 @@ impl PredicateCx<'_> {
             }
             let val = self.value(val_expr)?;
             if val.is_option_ty() {
-                return Some(SqlPred::Is {
+                return Some(SqlPredicate::Is {
                     src,
                     col,
                     val,
@@ -1502,7 +1507,7 @@ impl PredicateCx<'_> {
         if col_ty == Ty::Bool
             && let ast::ExprKind::Bool(b) = val_expr.kind
         {
-            return Some(SqlPred::BoolCol {
+            return Some(SqlPredicate::BoolCol {
                 src,
                 col,
                 expected: if is_eq { b } else { !b },
@@ -1513,14 +1518,14 @@ impl PredicateCx<'_> {
             return None;
         }
         Some(if is_eq {
-            SqlPred::Eq {
+            SqlPredicate::Eq {
                 src,
                 col,
                 val,
                 nullable: false,
             }
         } else {
-            SqlPred::Neq {
+            SqlPredicate::Neq {
                 src,
                 col,
                 val,
@@ -1533,9 +1538,9 @@ impl PredicateCx<'_> {
     /// correlated `EXISTS`. The inner `.where` must lower exactly; in a
     /// policy-checked statement the inner table's read question must lower to
     /// SQL. Otherwise the predicate is a residual.
-    fn exists(&mut self, rq: &crate::tir::RelationalQuery) -> (SqlPred, bool) {
+    fn exists(&mut self, rq: &crate::tir::RelationalQuery) -> (SqlPredicate, bool) {
         use crate::tir::{RelSourceKind, RelStage};
-        let residual = (SqlPred::True, false);
+        let residual = (SqlPredicate::True, false);
         if self.mode == ExistsMode::Off {
             return residual;
         }
@@ -1567,7 +1572,7 @@ impl PredicateCx<'_> {
         let mut predicates = Vec::new();
         if let Some(sc) = &rq.source.scope {
             if let Some((s2, c2, _, false)) = self.row_col(sc) {
-                predicates.push(SqlPred::CmpCol {
+                predicates.push(SqlPredicate::CmpCol {
                     lhs_src: src,
                     lhs_col: "_scope".into(),
                     op: CmpOp::Eq,
@@ -1577,7 +1582,7 @@ impl PredicateCx<'_> {
             } else if let Some(val) = self.value(sc)
                 && !val.is_option_ty()
             {
-                predicates.push(SqlPred::Eq {
+                predicates.push(SqlPredicate::Eq {
                     src,
                     col: "_scope".into(),
                     val,
@@ -1608,9 +1613,9 @@ impl PredicateCx<'_> {
             predicates.push(pp);
         }
         (
-            SqlPred::Exists {
+            SqlPredicate::Exists {
                 table: tref,
-                predicate: Box::new(simplify_pred(SqlPred::And(predicates))),
+                predicate: Box::new(simplify_predicate(SqlPredicate::And(predicates))),
                 policy,
                 negated: false,
             },
@@ -1619,12 +1624,12 @@ impl PredicateCx<'_> {
     }
 }
 
-/// Simplifies a `SqlPred`: flattens nested `And`/`Or`, deduplicates, drops identities,
+/// Simplifies a `SqlPredicate`: flattens nested `And`/`Or`, deduplicates, drops identities,
 /// factors common `And` prefixes across `Or` branches, and folds same-column equalities
 /// in `Or` into `IN (...)`.
-pub fn simplify_pred(pred: SqlPred) -> SqlPred {
-    match pred {
-        SqlPred::In { src, col, vals } => {
+pub fn simplify_predicate(predicate: SqlPredicate) -> SqlPredicate {
+    match predicate {
+        SqlPredicate::In { src, col, vals } => {
             let mut seen = BTreeSet::new();
             let mut deduped = Vec::new();
             for v in vals {
@@ -1633,29 +1638,29 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
                 }
             }
             match deduped.len() {
-                0 => SqlPred::False,
-                1 => SqlPred::Eq {
+                0 => SqlPredicate::False,
+                1 => SqlPredicate::Eq {
                     src,
                     col,
                     val: deduped.pop().unwrap(),
                     nullable: false,
                 },
-                _ => SqlPred::In {
+                _ => SqlPredicate::In {
                     src,
                     col,
                     vals: deduped,
                 },
             }
         }
-        SqlPred::And(ps) => {
+        SqlPredicate::And(ps) => {
             let mut flat = Vec::new();
             let mut seen = BTreeSet::new();
             for p in ps {
-                let sp = simplify_pred(p);
+                let sp = simplify_predicate(p);
                 match sp {
-                    SqlPred::True => continue,
-                    SqlPred::False => return SqlPred::False,
-                    SqlPred::And(inner) => {
+                    SqlPredicate::True => continue,
+                    SqlPredicate::False => return SqlPredicate::False,
+                    SqlPredicate::And(inner) => {
                         for ip in inner {
                             if seen.insert(ip.canon_key()) {
                                 flat.push(ip);
@@ -1670,20 +1675,20 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
                 }
             }
             match flat.len() {
-                0 => SqlPred::True,
+                0 => SqlPredicate::True,
                 1 => flat.pop().unwrap(),
-                _ => SqlPred::And(flat),
+                _ => SqlPredicate::And(flat),
             }
         }
-        SqlPred::Or(ps) => {
+        SqlPredicate::Or(ps) => {
             let mut flat = Vec::new();
             let mut seen = BTreeSet::new();
             for p in ps {
-                let sp = simplify_pred(p);
+                let sp = simplify_predicate(p);
                 match sp {
-                    SqlPred::False => continue,
-                    SqlPred::True => return SqlPred::True,
-                    SqlPred::Or(inner) => {
+                    SqlPredicate::False => continue,
+                    SqlPredicate::True => return SqlPredicate::True,
+                    SqlPredicate::Or(inner) => {
                         for ip in inner {
                             if seen.insert(ip.canon_key()) {
                                 flat.push(ip);
@@ -1698,7 +1703,7 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
                 }
             }
             if flat.is_empty() {
-                return SqlPred::False;
+                return SqlPredicate::False;
             }
             if flat.len() == 1 {
                 return flat.pop().unwrap();
@@ -1706,36 +1711,38 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
 
             // Factor common `And` terms across all `Or` branches:
             // `(A && B) || (A && C)` -> `A && (B || C)`.
-            let branch_terms: Vec<Vec<SqlPred>> = flat
+            let branch_terms: Vec<Vec<SqlPredicate>> = flat
                 .iter()
                 .map(|p| match p {
-                    SqlPred::And(xs) => xs.clone(),
+                    SqlPredicate::And(xs) => xs.clone(),
                     other => vec![other.clone()],
                 })
                 .collect();
-            let mut common_keys: BTreeSet<String> =
-                branch_terms[0].iter().map(SqlPred::canon_key).collect();
+            let mut common_keys: BTreeSet<String> = branch_terms[0]
+                .iter()
+                .map(SqlPredicate::canon_key)
+                .collect();
             for terms in &branch_terms[1..] {
-                let ks: BTreeSet<String> = terms.iter().map(SqlPred::canon_key).collect();
+                let ks: BTreeSet<String> = terms.iter().map(SqlPredicate::canon_key).collect();
                 common_keys = common_keys.intersection(&ks).cloned().collect();
             }
             if !common_keys.is_empty() {
-                let common: Vec<SqlPred> = branch_terms[0]
+                let common: Vec<SqlPredicate> = branch_terms[0]
                     .iter()
                     .filter(|t| common_keys.contains(&t.canon_key()))
                     .cloned()
                     .collect();
                 let mut remainders = Vec::new();
                 for terms in branch_terms {
-                    let rem: Vec<SqlPred> = terms
+                    let rem: Vec<SqlPredicate> = terms
                         .into_iter()
                         .filter(|t| !common_keys.contains(&t.canon_key()))
                         .collect();
-                    remainders.push(simplify_pred(SqlPred::And(rem)));
+                    remainders.push(simplify_predicate(SqlPredicate::And(rem)));
                 }
                 let mut combined = common;
-                combined.push(simplify_pred(SqlPred::Or(remainders)));
-                return simplify_pred(SqlPred::And(combined));
+                combined.push(simplify_predicate(SqlPredicate::Or(remainders)));
+                return simplify_predicate(SqlPredicate::And(combined));
             }
 
             // Fold same-column `Eq` / `In` disjuncts into `In`.
@@ -1743,12 +1750,12 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
             let mut eq_counts: BTreeMap<(usize, String), usize> = BTreeMap::new();
             for p in &flat {
                 match p {
-                    SqlPred::Eq { src, col, val, .. } => {
+                    SqlPredicate::Eq { src, col, val, .. } => {
                         let k = (*src, col.clone());
                         eq_groups.entry(k.clone()).or_default().push(val.clone());
                         *eq_counts.entry(k).or_insert(0) += 1;
                     }
-                    SqlPred::In { src, col, vals } => {
+                    SqlPredicate::In { src, col, vals } => {
                         let k = (*src, col.clone());
                         eq_groups
                             .entry(k.clone())
@@ -1768,13 +1775,13 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
                 let mut emitted_cols = BTreeSet::new();
                 for p in flat {
                     match &p {
-                        SqlPred::Eq { src, col, .. } | SqlPred::In { src, col, .. }
+                        SqlPredicate::Eq { src, col, .. } | SqlPredicate::In { src, col, .. }
                             if folded_cols.contains(&(*src, col.clone())) =>
                         {
                             let k = (*src, col.clone());
                             if emitted_cols.insert(k.clone()) {
                                 let vals = eq_groups.remove(&k).unwrap_or_default();
-                                out.push(simplify_pred(SqlPred::In {
+                                out.push(simplify_predicate(SqlPredicate::In {
                                     src: *src,
                                     col: col.clone(),
                                     vals,
@@ -1785,44 +1792,46 @@ pub fn simplify_pred(pred: SqlPred) -> SqlPred {
                     }
                 }
                 return match out.len() {
-                    0 => SqlPred::False,
+                    0 => SqlPredicate::False,
                     1 => out.pop().unwrap(),
-                    _ => SqlPred::Or(out),
+                    _ => SqlPredicate::Or(out),
                 };
             }
 
-            SqlPred::Or(flat)
+            SqlPredicate::Or(flat)
         }
         other => other,
     }
 }
 
 /// Coalesces predicates from multiple consumers of the same table on a route.
-pub fn coalesce_preds(preds: Vec<SqlPred>) -> SqlPred {
-    if preds.is_empty() {
-        return SqlPred::True;
+pub fn coalesce_predicates(predicates: Vec<SqlPredicate>) -> SqlPredicate {
+    if predicates.is_empty() {
+        return SqlPredicate::True;
     }
-    if preds.iter().any(SqlPred::is_true) {
-        return SqlPred::True;
+    if predicates.iter().any(SqlPredicate::is_true) {
+        return SqlPredicate::True;
     }
-    simplify_pred(SqlPred::Or(preds))
+    simplify_predicate(SqlPredicate::Or(predicates))
 }
 
-/// Returns `true` if a row slice with predicate `slice_pred` is guaranteed to cover every row
-/// matching `target_pred`.
-pub fn pred_covers(slice_pred: &SqlPred, target_pred: &SqlPred) -> bool {
-    if slice_pred.is_true() || slice_pred == target_pred {
+/// Returns `true` if a row slice with predicate `slice_predicate` is guaranteed to cover every row
+/// matching `target_predicate`.
+pub fn predicate_covers(slice_predicate: &SqlPredicate, target_predicate: &SqlPredicate) -> bool {
+    if slice_predicate.is_true() || slice_predicate == target_predicate {
         return true;
     }
-    // If `target_pred` is `And(terms)` and `slice_pred` is one of `terms`, slice covers target.
-    if let SqlPred::And(terms) = target_pred
-        && terms.iter().any(|t| pred_covers(slice_pred, t))
+    // If `target_predicate` is `And(terms)` and `slice_predicate` is one of `terms`, slice covers target.
+    if let SqlPredicate::And(terms) = target_predicate
+        && terms.iter().any(|t| predicate_covers(slice_predicate, t))
     {
         return true;
     }
-    // If `slice_pred` is `Or(branches)` and any branch covers `target_pred`.
-    if let SqlPred::Or(branches) = slice_pred
-        && branches.iter().any(|b| pred_covers(b, target_pred))
+    // If `slice_predicate` is `Or(branches)` and any branch covers `target_predicate`.
+    if let SqlPredicate::Or(branches) = slice_predicate
+        && branches
+            .iter()
+            .any(|b| predicate_covers(b, target_predicate))
     {
         return true;
     }
@@ -1830,24 +1839,28 @@ pub fn pred_covers(slice_pred: &SqlPred, target_pred: &SqlPred) -> bool {
 }
 
 /// Collects tag and component indices referenced by `HasTag`/`WithoutTag`/`HasComp`/`WithoutComp`.
-pub fn collect_pred_joins(pred: &SqlPred, tags: &mut BTreeSet<usize>, comps: &mut BTreeSet<usize>) {
-    match pred {
-        SqlPred::HasTag(i) | SqlPred::WithoutTag(i) => {
+pub fn collect_predicate_joins(
+    predicate: &SqlPredicate,
+    tags: &mut BTreeSet<usize>,
+    comps: &mut BTreeSet<usize>,
+) {
+    match predicate {
+        SqlPredicate::HasTag(i) | SqlPredicate::WithoutTag(i) => {
             tags.insert(*i);
         }
-        SqlPred::HasComp(i) | SqlPred::WithoutComp(i) => {
+        SqlPredicate::HasComp(i) | SqlPredicate::WithoutComp(i) => {
             comps.insert(*i);
         }
-        SqlPred::And(ps) | SqlPred::Or(ps) => {
+        SqlPredicate::And(ps) | SqlPredicate::Or(ps) => {
             for p in ps {
-                collect_pred_joins(p, tags, comps);
+                collect_predicate_joins(p, tags, comps);
             }
         }
         _ => {}
     }
 }
 
-/// Top-level `AND` constraints extracted from a `SqlPred` for SQLite B-tree index analysis.
+/// Top-level `AND` constraints extracted from a `SqlPredicate` for SQLite B-tree index analysis.
 #[derive(Clone, Debug, Default)]
 pub struct IndexConstraints {
     pub eq_cols: BTreeSet<String>,
@@ -1856,26 +1869,26 @@ pub struct IndexConstraints {
     pub all_filter_cols: BTreeSet<String>,
 }
 
-pub fn extract_index_constraints(pred: &SqlPred) -> IndexConstraints {
+pub fn extract_index_constraints(predicate: &SqlPredicate) -> IndexConstraints {
     let mut out = IndexConstraints::default();
-    collect_top_and_constraints(pred, &mut out);
-    collect_all_pred_cols(pred, &mut out.all_filter_cols);
+    collect_top_and_constraints(predicate, &mut out);
+    collect_all_predicate_cols(predicate, &mut out.all_filter_cols);
     out
 }
 
-fn collect_top_and_constraints(pred: &SqlPred, out: &mut IndexConstraints) {
-    match pred {
-        SqlPred::And(ps) => {
+fn collect_top_and_constraints(predicate: &SqlPredicate, out: &mut IndexConstraints) {
+    match predicate {
+        SqlPredicate::And(ps) => {
             for p in ps {
                 collect_top_and_constraints(p, out);
             }
         }
-        SqlPred::BoolCol { src: 0, col, .. }
-        | SqlPred::Eq { src: 0, col, .. }
-        | SqlPred::IsNull(0, col) => {
+        SqlPredicate::BoolCol { src: 0, col, .. }
+        | SqlPredicate::Eq { src: 0, col, .. }
+        | SqlPredicate::IsNull(0, col) => {
             out.eq_cols.insert(col.clone());
         }
-        SqlPred::Is {
+        SqlPredicate::Is {
             src: 0,
             col,
             negated: false,
@@ -1883,33 +1896,33 @@ fn collect_top_and_constraints(pred: &SqlPred, out: &mut IndexConstraints) {
         } => {
             out.eq_cols.insert(col.clone());
         }
-        SqlPred::In { src: 0, col, vals } => {
+        SqlPredicate::In { src: 0, col, vals } => {
             if vals.len() == 1 {
                 out.eq_cols.insert(col.clone());
             } else if vals.len() > 1 {
                 out.in_cols.insert(col.clone());
             }
         }
-        SqlPred::Cmp { src: 0, col, .. } => {
+        SqlPredicate::Cmp { src: 0, col, .. } => {
             out.range_cols.insert(col.clone());
         }
         _ => {}
     }
 }
 
-fn collect_all_pred_cols(pred: &SqlPred, out: &mut BTreeSet<String>) {
-    match pred {
-        SqlPred::BoolCol { src: 0, col, .. }
-        | SqlPred::Eq { src: 0, col, .. }
-        | SqlPred::Neq { src: 0, col, .. }
-        | SqlPred::Is { src: 0, col, .. }
-        | SqlPred::Cmp { src: 0, col, .. }
-        | SqlPred::In { src: 0, col, .. }
-        | SqlPred::IsNull(0, col)
-        | SqlPred::IsNotNull(0, col) => {
+fn collect_all_predicate_cols(predicate: &SqlPredicate, out: &mut BTreeSet<String>) {
+    match predicate {
+        SqlPredicate::BoolCol { src: 0, col, .. }
+        | SqlPredicate::Eq { src: 0, col, .. }
+        | SqlPredicate::Neq { src: 0, col, .. }
+        | SqlPredicate::Is { src: 0, col, .. }
+        | SqlPredicate::Cmp { src: 0, col, .. }
+        | SqlPredicate::In { src: 0, col, .. }
+        | SqlPredicate::IsNull(0, col)
+        | SqlPredicate::IsNotNull(0, col) => {
             out.insert(col.clone());
         }
-        SqlPred::CmpCol {
+        SqlPredicate::CmpCol {
             lhs_src,
             lhs_col,
             rhs_src,
@@ -1923,10 +1936,10 @@ fn collect_all_pred_cols(pred: &SqlPred, out: &mut BTreeSet<String>) {
                 out.insert(rhs_col.clone());
             }
         }
-        SqlPred::Exists { predicate, .. } => collect_all_pred_cols(predicate, out),
-        SqlPred::And(ps) | SqlPred::Or(ps) => {
+        SqlPredicate::Exists { predicate, .. } => collect_all_predicate_cols(predicate, out),
+        SqlPredicate::And(ps) | SqlPredicate::Or(ps) => {
             for p in ps {
-                collect_all_pred_cols(p, out);
+                collect_all_predicate_cols(p, out);
             }
         }
         _ => {}

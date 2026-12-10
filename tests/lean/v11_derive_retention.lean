@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v11_derive_retention.noon
+-- noon 0.11.1 certificate for v11_derive_retention.noon
 -- schema_version 432f36e5a2605f8b, statements 19, stmt_table_sha256 cd641e0adaa99c01ae2ffb4c8ccfba4b60561b583d7b0bc90a808240598bfdb6
 import Noon
 open Noon
@@ -146,7 +146,7 @@ def s14 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none
@@ -172,7 +172,7 @@ def s16 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 5 .ge (.bind 0))]
+      wheres := [.predicate (.cmp 0 5 .ge (.bind 0))]
       order := [⟨0, 5, false, false, none⟩, ⟨0, 0, true, false, none⟩]
       limit := none
       offset := none
@@ -210,7 +210,7 @@ def s18 : StmtEntry := {
       joins := []
       subj := 0
       locals := []
-      wheres := [.pred (.cmp 0 0 .eq (.bind 0))]
+      wheres := [.predicate (.cmp 0 0 .eq (.bind 0))]
       order := []
       limit := none
       offset := none

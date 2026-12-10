@@ -79,7 +79,7 @@ route /tags?tag&page -> TagFeed
 derives (6):
   - ArticlesByTag: server (`Query` slice rows)
   - FollowingArticles: server (`Query` slice rows)
-  - FollowingArticlesCount: incremental (relational count)
+  - FollowingArticlesCount: server (`Count` slice)
   - GlobalArticles: server (`Query` slice rows)
   - GlobalArticlesCount: incremental (relational count)
   - PopularTags: server (`Query` slice rows)

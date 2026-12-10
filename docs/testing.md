@@ -169,7 +169,7 @@ suites run via `cargo test` and `nix flake check`.
 - **`v06_slice1..4_*`:** Verifies multi-file `require` loading, path/cycle/case/
   symlink diagnostics, byte-for-byte file-split and `require`-order build
   invariance, multi-file `noon migrate create`, exact entity+component column
-  pruning, NULL-safe `SqlPred` pushdown, zero-residual-filter SQL lowering,
+  pruning, NULL-safe `SqlPredicate` pushdown, zero-residual-filter SQL lowering,
   scalar `.count()` slices and $O(\Delta)$ client counters, `.offset(n)` /
   `InvalidOffset`, canonical value-semantics `Map<K, V>` wire round-tripping and
   `server`-column stripping, `[T].group_by`, pure stable

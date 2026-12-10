@@ -73,7 +73,7 @@ own filter. A relational `EXISTS` asks whether a row of its table, as the
 next source, passes its filter and, as the subject, its policy boolean; the
 subquery returns at most one row (`LIMIT 1`), and `EXISTS` is never
 unknown. -/
-def SqlPred.eval (db : DB) (env : QEnv) : SqlPred → List Row → TV
+def SqlPredicate.eval (db : DB) (env : QEnv) : SqlPredicate → List Row → TV
   | .tt, _ => .tt
   | .ff, _ => .ff
   | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val env.params)
@@ -110,7 +110,7 @@ def Select.benv (sel : Select) (env : QEnv) (subj : Nat) (tup : List Row) : BEnv
   env.benv (tup.getD subj []) (sel.locals.map (fun k => tup.getD k []))
 
 def WherePart.holds (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : WherePart → Bool
-  | .pred p => (p.eval db env tup).isTrue
+  | .predicate p => (p.eval db env tup).isTrue
   | .policy b => (b.eval db (sel.benv env sel.subj tup)).isTrue
 
 /-- The tuples the `WHERE` keeps. -/
@@ -268,12 +268,12 @@ end
 
 /-- A relational `EXISTS` asks whether any row of its table passes its filter
 and its policy boolean. -/
-theorem SqlPred.eval_exists (db : DB) (env : QEnv) (tbl : Table) (p : SqlPred) (pol : SqlB)
+theorem SqlPredicate.eval_exists (db : DB) (env : QEnv) (tbl : Table) (p : SqlPredicate) (pol : SqlB)
     (neg : Bool) (srcs : List Row) :
-    (SqlPred.exists tbl p pol neg).eval db env srcs
+    (SqlPredicate.exists tbl p pol neg).eval db env srcs
       = .ofBool (((db tbl).any fun r =>
           (p.eval db env (srcs ++ [r])).isTrue && (pol.eval db (env.benv r [])).isTrue) != neg) := by
-  simp only [SqlPred.eval]
+  simp only [SqlPredicate.eval]
   rw [exists_limit_one]
 
 /-! ## Pages -/

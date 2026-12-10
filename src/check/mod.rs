@@ -1872,12 +1872,12 @@ fn check_predicates(tir: &mut TirProgram, items: &[ast::Item], errors: &mut Vec<
     let mut state = vec![0u8; tir.predicates.len()];
     for i in 0..tir.predicates.len() {
         if state[i] == 0 {
-            detect_pred_cycle(i, &call_edges, &mut state, tir, errors);
+            detect_predicate_cycle(i, &call_edges, &mut state, tir, errors);
         }
     }
 }
 
-fn detect_pred_cycle(
+fn detect_predicate_cycle(
     u: usize,
     edges: &HashMap<usize, Vec<(usize, Span)>>,
     state: &mut [u8],
@@ -1899,7 +1899,7 @@ fn detect_pred_cycle(
                     .label("predicates must be acyclic"),
                 );
             } else if state[v] == 0 {
-                detect_pred_cycle(v, edges, state, tir, errors);
+                detect_predicate_cycle(v, edges, state, tir, errors);
             }
         }
     }

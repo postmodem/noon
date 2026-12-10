@@ -12,7 +12,7 @@ use crate::nir::{
 };
 use crate::policy_sql::{self, Bind, SqlB, Term, Translator, action_name, deps, is_pure};
 use crate::rir::{RouteSliceKind, SliceBind, SliceScopeBinding, sql_table_name};
-use crate::sql_pred::SqlVal;
+use crate::sql_predicate::SqlVal;
 use crate::sqlterm::{self, B, Label, Proj, Select, WherePart};
 use crate::tir::{TableRef, Ty};
 
@@ -3175,16 +3175,16 @@ impl<'a> JsEmitter<'a> {
         }
         for (child, col) in cascade_children(self.tir, t) {
             let cond = match &parent_ids {
-                None => sqlterm::Pred::Cmp(
+                None => sqlterm::Predicate::Cmp(
                     0,
                     col.clone(),
                     policy_sql::CmpOp::Eq,
                     sqlterm::PVal::Bind(0),
                 ),
-                Some(ids) => sqlterm::Pred::InSelect(0, col.clone(), Box::new(ids.clone())),
+                Some(ids) => sqlterm::Predicate::InSelect(0, col.clone(), Box::new(ids.clone())),
             };
             let mut rows = self.row_query(child);
-            rows.wheres.push(WherePart::Pred(cond));
+            rows.wheres.push(WherePart::Predicate(cond));
             let mut ids = rows.clone();
             ids.projs = vec![Proj::Col(0, "id".into())];
             out.push((child, rows.stmt()));
