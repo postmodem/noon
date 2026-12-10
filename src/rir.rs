@@ -443,8 +443,13 @@ pub fn build(tir: &TirProgram) -> RirProgram {
         let query_slice = routes.iter().flat_map(|r| &r.slices).any(|s| {
             matches!(&s.kind, RouteSliceKind::Query { derive_name, .. } if *derive_name == info.name)
         });
+        let exists_count_slice = routes.iter().flat_map(|r| &r.slices).any(|s| {
+            matches!(&s.kind, RouteSliceKind::Count { derive_name, .. } if *derive_name == info.name)
+                && s.where_predicate.has_exists()
+        });
         let mode = match info.kind {
             _ if query_slice => "server (`Query` slice rows)".to_string(),
+            _ if exists_count_slice => "server (`Count` slice)".to_string(),
             DeriveKind::Relational if is_single_table_relational_count_derive(tir, d_idx) => {
                 "incremental (relational count)".to_string()
             }

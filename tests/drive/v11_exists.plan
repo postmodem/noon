@@ -119,12 +119,12 @@ route /feed/:me -> Feed
     - table `Article` lacks an index covering its filter/sort order
 
 derives (7):
-  - BoardPinnedCount: incremental (relational count)
-  - BothCount: incremental (relational count)
-  - FanCount: incremental (relational count)
-  - FeedCount: incremental (relational count)
+  - BoardPinnedCount: server (`Count` slice)
+  - BothCount: server (`Count` slice)
+  - FanCount: server (`Count` slice)
+  - FeedCount: server (`Count` slice)
   - FollowedTitles: incremental (relational filter/sort)
-  - OtherCount: incremental (relational count)
-  - PinnedCount: incremental (relational count)
+  - OtherCount: server (`Count` slice)
+  - PinnedCount: server (`Count` slice)
 
 css: 0 atomic rules, 415 bytes
