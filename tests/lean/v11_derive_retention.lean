@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v11_derive_retention.noon
+-- noon 0.11.0 certificate for v11_derive_retention.noon
 -- schema_version 432f36e5a2605f8b, statements 19, stmt_table_sha256 cd641e0adaa99c01ae2ffb4c8ccfba4b60561b583d7b0bc90a808240598bfdb6
 import Noon
 open Noon

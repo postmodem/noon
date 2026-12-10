@@ -1916,4 +1916,29 @@ fn v09_doc_surface_parity() {
             "docs/language.md must not contain `{needle}`"
         );
     }
+
+    // 6. The route query parameter, gate, and relational query forms are documented,
+    // and the single-auth-overlay rule they replace is gone.
+    let documented = [
+        "route \"/?feed&page\" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1)",
+        "when Route::Unauthenticated [if <condition>] { goto <target> }",
+        "when Route::Authenticated [if <condition>] { goto <target> }",
+        "the reserved `/_noon/`",
+        "overlap with neither more specific",
+        "cannot load as a route slice",
+        "`EXISTS`",
+        ".distinct()",
+        "(tag: String)",
+        "query params:",
+    ];
+    for needle in documented {
+        assert!(
+            language_doc.contains(needle),
+            "docs/language.md is missing `{needle}`"
+        );
+    }
+    assert!(
+        !language_doc.contains("at most one auth overlay"),
+        "docs/language.md must not contain `at most one auth overlay`"
+    );
 }

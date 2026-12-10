@@ -105,8 +105,12 @@ suites run via `cargo test` and `nix flake check`.
   at the `certify` item meant for it: `IS NOT` as `!=` in a nullable `forbid`,
   a dropped `forbid`, a viewer comparison on another column, a widened join
   index, a one-byte text edit, a DDL with an extra `UNIQUE`, a route
-  projecting a `server` column, a route omitting a revealed column, and a
-  JavaScript decision with `===` as `!==` or without its viewer guard.
+  projecting a `server` column, a route omitting a revealed column, a
+  JavaScript decision with `===` as `!==` or without its viewer guard, a
+  route whose gate condition or gate target is tampered
+  (`route_guard_tampered`, `route_guard_target_tampered`), and a route
+  statement whose `EXISTS` inner policy is relabeled as plain or replaced by
+  true (`exists_policy_plain`, `exists_policy_dropped`).
 - **Proof checks (`checks.proofs`, with Lean):** the prelude builds with
   `--wfail` and holds no `sorry`, `axiom`, `native_decide`, `unsafe`,
   `implemented_by`, or `@[extern]`; `proofs/Audit.lean` prints the axioms of
@@ -124,7 +128,12 @@ suites run via `cargo test` and `nix flake check`.
   `0x5afe0123`), `keybind-diff` 2-way comparing `Noon.KeyBind.dispatchKey` and
   `runtime/client_view.mjs::matchKeyBind` (5,780 cases across dialog stacks,
   active element kinds, modifiers, suppression flags, and seed `0x6b657942`),
-  and the meaning differential above.
+  `querycodec-diff` 3-way comparing `Noon.QueryCodec`, `src/query_codec.rs`,
+  and `runtime/core.mjs` (percent-encoding, query parsing and formatting,
+  and kebab-case wire names over 60,643 inputs from the edge-case table and
+  a seeded generator), and the meaning differential above. The SQL
+  differential covers `EXISTS`, `NOT EXISTS`, nested `EXISTS`,
+  column-to-column comparisons, `SELECT DISTINCT`, and `LIMIT`/`OFFSET`.
 - **`build_determinism`:** Verifies two `noon build` runs produce byte-for-byte
   identical `schema.sql`, `app.css`, `server.mjs`, `client.mjs`,
   `migrator.mjs`, `migrate_entry.mjs`, and `seed_entry.mjs` on both
@@ -466,6 +475,35 @@ suites run via `cargo test` and `nix flake check`.
   stacking/cancelable & non-cancelable Escape/focus handoff/inertness, and
   `on_key` dispatch/scopes/suppression/default actions), and
   `v10_select_and_dialog_errors` in `tests/suite.rs`.
+- **`v11_*` route query, gate, and relational slice suites:**
+  `tests/fail/v11_*` (route templates, parameter defaults and types, enum
+  wire-name collisions, crossed overlaps, the reserved `/_noon/` prefix,
+  `Routes::*` calls, gate kinds, conditions, targets, and cycles,
+  `.distinct()` rules, the replaced block diagnostics, and one case per
+  reason a route query call cannot load as a route slice);
+  `tests/plan/v11_*` and the `.plan` goldens of `tests/drive/v11_exists`,
+  `v11_distinct`, and `v11_conduit_feeds` (query params, `auth gate:` lines,
+  `when:` branch conditions, `at most N` counts, `EXISTS`, `SELECT
+  DISTINCT`, and `LIMIT ? OFFSET ?` SQL, `requery on [...]`, and
+  `(+1 statement on write)`); and `tests/drive/v11_*`:
+  `v11_query_params` (canonical paths through links, `goto`, unknown,
+  duplicate, and malformed keys, typed path segments, `400` and `404`
+  targets), `v11_conditional_gates`, `v11_exists` (inner policies, a scoped
+  inner table, a `server` table write re-running a count),
+  `v11_distinct`, `v11_paginated_feed` (pagination, clamping, page
+  boundaries in the writer's reply, inactive-slice replies),
+  `v11_derive_retention`, and `v11_conduit_feeds` (the Global, Following,
+  Tag, Author, and Favorited feeds of a Conduit-shaped app with pagination,
+  the tag list, gates, writer-reply page boundaries, statement counts, and
+  server actions binding `Viewer.required()` in SQL, with
+  `assert ssr_parity` after every navigation). In `tests/suite.rs`,
+  `v11_request_targets` sends envelopes and page requests with `//`, dot
+  segments, and `/_noon/` paths straight to `handleRequest`;
+  `v11_conditional_gate_http` checks a `302` with `0` statements and the
+  signed-in Following load running no Global slice statement;
+  `v11_paginated_snapshot` checks a 10-row page and the `500` on an
+  overflowing page; and `v11_derive_keys_and_eviction` checks injective keys
+  and eviction under `maxDerives`.
 
 To regenerate expected golden files for review:
 
@@ -503,6 +541,7 @@ example over a generated database; `docs/building.md` describes the run.
 | `hold <name>` | Hold the replies to the client's requests: a request is served, its reply is not delivered, and later requests wait in the client's queue |
 | `release <name>` | Deliver held replies in order, end the hold, and drain the queue |
 | `dom <name>` | Print canonical `SimDOM` snapshot |
+| `path <name>` | Print `path <name> -> <path>`, the client's canonical route path and query |
 | `tags <name> <ClientTag>` | Print sorted entity IDs holding `<ClientTag>` |
 | `derive_stats <name> <Derive>` | Print `recomputations=<N> deltas=<M>` from last step |
 | `reply <name>` | Print `reply <name>: <body>`, the client's last mutation or server action response body |
@@ -553,7 +592,8 @@ Each script line is a step, and the driver counts per client and per step:
 | `renders` | view instances created or adopted |
 
 `stats` and `assert` read the counters of the most recent step that was not
-itself a `stats`, `assert`, `dom`, `tags`, `derive_stats`, or `reply` line.
+itself a `stats`, `assert`, `dom`, `path`, `tags`, `derive_stats`, or `reply`
+line.
 The request that `assert ssr_parity` makes counts in no step.
 
 Supported `SimDOM` selectors: tag (`button`), attribute presence/equality

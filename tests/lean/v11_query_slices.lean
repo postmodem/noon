@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v11_query_slices.noon
+-- noon 0.11.0 certificate for v11_query_slices.noon
 -- schema_version 08bc643330469387, statements 30, stmt_table_sha256 2839935f9a66f41b92d45badf3362c80d41489fd48f9e95fbaf678b4c7e838a4
 import Noon
 open Noon

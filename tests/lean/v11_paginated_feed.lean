@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v11_paginated_feed.noon
+-- noon 0.11.0 certificate for v11_paginated_feed.noon
 -- schema_version 5362e5b429b06b43, statements 39, stmt_table_sha256 f2c65a7d624115acfc4450e2511d70a9df154d928fcfa393dacf1be526c10279
 import Noon
 open Noon

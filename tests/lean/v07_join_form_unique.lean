@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v07_join_form_unique.noon
+-- noon 0.11.0 certificate for v07_join_form_unique.noon
 -- schema_version a5b8a80c3cf04dd1, statements 28, stmt_table_sha256 01bc9c6d3b0597e6d597fca5c3e6d7d75fcf276231999eb7b4c91de3afcb9ab0
 import Noon
 open Noon

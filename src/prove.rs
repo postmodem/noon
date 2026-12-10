@@ -528,6 +528,24 @@ pub fn report(
         "KeyBind model: dispatch isolates dialog/page scopes, IME composition, Escape, text fields, and focused controls"
             .into(),
     );
+    proved.push(
+        "QueryCodec model: query strings round-trip, format canonically, parse missing or malformed values to defaults, and carry no injection"
+            .into(),
+    );
+    proved.push(
+        "SQL model: a policy-checked EXISTS checks the inner table's read policy; LIMIT/OFFSET pages are bounded, ordered prefixes of rows that pass the read policy"
+            .into(),
+    );
+    let gates: usize = tir
+        .routes
+        .iter()
+        .map(|r| usize::from(r.unauth_gate.is_some()) + usize::from(r.auth_gate.is_some()))
+        .sum();
+    if gates > 0 {
+        proved.push(format!(
+            "route auth gates reveal nothing beyond the unguarded load, and each prints to its guard text: {gates} gates"
+        ));
+    }
     let mut tested = vec![format!(
         "server actions send server data only through reveal points: {} actions (tests/fail/v08_*, v08_confinement_*)",
         tir.server_actions.len()
@@ -545,6 +563,10 @@ pub fn report(
     tested.push(format!(
         "the JavaScript KeyBind matcher agrees with the model: {} cases (KeyBind differential)",
         thousands(5_780)
+    ));
+    tested.push(format!(
+        "the Rust and JavaScript QueryCodec agree with the model: {} inputs (QueryCodec differential)",
+        thousands(60_643)
     ));
     let named: Vec<String> = rbr
         .questions
@@ -568,7 +590,8 @@ pub fn report(
         "the Lean meaning agrees with the general definition the oracle runs (meaning differential)",
         "every policy decision comes from a labeled statement position, a labeled JavaScript site, or a listed row-by-row question (v08_question_coverage, oracle drive run)",
         "each statement's binds are passed in the order and with the meaning of its term (oracle drive run)",
-        "route loads run the statements their certificate entry lists, snapshot only wire-projected columns, and bind only route parameters, the viewer id, constants, or observed columns (v08_route_statements_match_plan)",
+        "route loads run the statements their certificate entry lists, skipping only slices of untaken branches, snapshot only wire-projected columns, and bind only route parameters, the viewer id, constants, observed columns, or route bind expressions (v08_route_statements_match_plan)",
+        "every route request and reply runs its auth gate before any route statement, and page requests, envelopes, and replies share one request-target check (v08_route_statements_match_plan, v11_conditional_gate_http, v11_request_targets)",
         "the reveal points noon plan prints are those the certificate computes (v08_reveal_points_match_certificate)",
         "atoms of mixed questions agree with the general definition (oracle drive run)",
         "emitted JavaScript runs the statements the plan prints, checks policies before writes, and matches NIR (Spec 0007 oracle and drive suites)",
@@ -585,6 +608,7 @@ pub fn report(
         "one SQLite database file on a local filesystem, serializable transactions, policy checks and their writes in one transaction, one instant per transaction, synchronous Host.sql, no I/O inside a transaction",
         "network filesystems, disk durability, and processes writing the database outside Noon are outside the model",
         "Node, V8, the operating system, and hardware",
+        "Node's HTTP server passes the request target as received (req.url)",
     ]
     .map(String::from)
     .to_vec();
@@ -594,6 +618,7 @@ pub fn report(
         "server data published by a migration that changes a tier, or by a backfill or seed writing synced columns",
         "deployments other than one local SQLite file (LiteFS, Turso, D1, remote libSQL, rqlite, dqlite, cr-sqlite)",
         "signed provenance from certificate to bundle, and attestation of a running server",
+        "pages loaded by separate requests partitioning a table that changes between them",
     ]
     .map(String::from)
     .to_vec();

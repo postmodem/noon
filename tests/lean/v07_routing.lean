@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v07_routing.noon
+-- noon 0.11.0 certificate for v07_routing.noon
 -- schema_version 63ecaa272fdad1cc, statements 26, stmt_table_sha256 b1b12da893241ff700b6e5208fe2977dcda5679ab6940ef3fac9252b1f3d298b
 import Noon
 open Noon

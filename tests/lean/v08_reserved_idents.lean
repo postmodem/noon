@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v08_reserved_idents.noon
+-- noon 0.11.0 certificate for v08_reserved_idents.noon
 -- schema_version d8f3ec63478df676, statements 27, stmt_table_sha256 3e43656db72353e2eece19d8a3d1c26c9ccea58469c8c7c2074d35b5ad1ac9cc
 import Noon
 open Noon

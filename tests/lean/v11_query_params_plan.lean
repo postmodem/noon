@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v11_query_params_plan.noon
+-- noon 0.11.0 certificate for v11_query_params_plan.noon
 -- schema_version efe6cb6ebf345073, statements 16, stmt_table_sha256 737847324051f9e4e430f5781bf5569fee752c3f677216b6a3c295bf6410a320
 import Noon
 open Noon

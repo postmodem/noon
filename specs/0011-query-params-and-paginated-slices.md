@@ -1,6 +1,6 @@
 # 0011 — Typed route query parameters, conditional auth guards, and SQL-pushed relational & paginated slices
 
-- **Status:** approved
+- **Status:** implemented
 - **Depends on:** `0007-nir-deltas-and-surgical-dom.md`, `0008-proofs-and-confinement.md`, `0009-media-forms-dialogs-and-keyboard.md`, `0010-syntax-unification.md`
 
 ## Goal
@@ -1543,8 +1543,9 @@ order is tested (Section 7), not proved.
 | `matchRoute` is the one request-target check for page requests, mutation and action envelopes, and reply frames: `400` for targets starting with `//`, dot segments (raw or percent-encoded), and malformed segments, decided before any route is selected and, for an envelope, before the write runs; `404` for `/_noon`, `/_noon/x`, and `/%5fnoon/x` beside `:param` routes | **tested** (`tests/drive/v11_query_params`, `tests/fail/v11_route_reserved_prefix`, `v11_request_targets` in `tests/suite.rs`) |
 | Route loads run a subset of the statements their certificate entry lists, in listed order, skipping only `Query`/`Count` slices whose `BranchCond` is false (a function of route parameters and viewer presence only); binds are route parameters, constants, the viewer id or observed viewer columns, or `RouteBindExpr` values computed from route parameters and constants. This replaces the `docs/guarantees.md` row "Route loads run the statements their certificate entry lists …" | **tested** (`v08_route_statements_match_plan` extended, `tests/drive/v11_*`) |
 | Route query parsing and formatting, default omission, typed path parameters answering `404` without trying another route, `null` `Option` parameters adopting, conditional `302` redirects, `init.path` canonicalization, `Query` slice pagination without double `.offset`/`.limit`, `EXISTS` Following/Tag/Favorited/Author feeds (including a scoped inner table), `SELECT DISTINCT` tag list, `Maintenance::Requery` page-boundary updates in the writer's reply (including writes only to a `server` table a slice's read policy reads), branch-conditional `0`-statement skipping with no reply frames for inactive slices, injective derive keys, `ClientStore` refresh derive retention, and client-vs-server agreement of `Query` slice derives after every drive step | **tested** (`tests/drive/v11_*`, `assert ssr_parity`, the drive oracle, `v11_paginated_snapshot`, `v11_derive_keys_and_eviction`) |
+| A server action's `Viewer.required().id` and non-`server` `Viewer.required()` columns bind in its SQL (`WHERE` and `EXISTS`) as `__viewer.id` and `__viewer.user.<col>` | **tested** (`tests/drive/v11_conduit_feeds`) |
 | Compile-time diagnostics for malformed route templates, missing/forbidden defaults, disallowed query/path types, enum wire collisions, crossed route overlaps, routes under the reserved `/_noon/` prefix, gate combinations and conditions, `.distinct()` placement/projection/root rules, `Routes::*` calls, and every reason a route query call cannot load as a route slice | **tested** (`tests/fail/v11_*`, `tests/suite.rs`) |
-| `noon plan` query params, conditional auth gates, branch-guarded `Query`/`Count` slices, `Requery` write costs, and the absence of `Rows` slices for paginated tables; deterministic builds | **tested** (`tests/plan/v11_*`, `tests/suite.rs`) |
+| `noon plan` query params, conditional auth gates, branch-guarded `Query`/`Count` slices, `Requery` write costs, and the absence of `Rows` slices for paginated tables; deterministic builds | **tested** (`tests/plan/v11_*`, `tests/drive/v11_*.plan`, `tests/suite.rs`) |
 | SQLite `EXISTS`/`DISTINCT`/`LIMIT`/`OFFSET` and Node's HTTP request-target parsing (`req.url`); Lean 4.35.0 kernel & `leanchecker` soundness | **assumed** |
 | Multi-value repeated query keys (`?tag=a&tag=b` → `[String]`), automatic FK-semi-join slicing for secondary tables (per-row data for a paginated page, such as authors, favorite counts, and tag lists, is not paged), `COUNT(DISTINCT ...)`, and a partition of pages loaded by separate requests | **not claimed** |
 | A bound on the tag list: `PopularTags` returns every distinct tag, so a public page's tag list grows with the tags any registered user creates | **not claimed** |
@@ -2002,3 +2003,107 @@ tag`, `should switch between Global Feed and Your Feed`, `should display
 popular tags`, `should paginate articles`); and `social.spec.ts` (`should
 display followed users articles in feed`, `should display favorited articles
 on profile`).
+
+## Outcome
+
+Implemented in Noon `0.11.0`.
+
+- **Routes:** typed path and `?query` parameters with constant defaults,
+  `QueryCodec` in Lean (`proofs/Noon/QueryCodec{,Props}.lean`, six
+  theorems), Rust (`src/query_codec.rs`), and `runtime/core.mjs`, agreeing
+  on 60,643 inputs in `querycodec-diff`; canonical `Routes::*` URLs and
+  `init.path`; route selection by shape with crossed-overlap and `/_noon/`
+  rejection; and one `matchRoute` request-target check for page requests,
+  envelopes, replies, and the drive oracle.
+- **Gates:** conditional `when Route::<Kind> if <condition>` gates, at most
+  one of each kind, with the Lean `RouteGuard` model
+  (`route_guard_blocked_no_load`, `route_guard_confinement`) and per-program
+  guard-text checks in `RouteLoad.ok`.
+- **SQL:** correlated `EXISTS`/`NOT EXISTS` with mandatory inner read
+  policies on route slices (`exists_bridge`), `.select { ... }.distinct()`
+  and 1-field named tuples, the five window theorems, and `sql-diff` over
+  `EXISTS`, `NOT EXISTS`, nested `EXISTS`, `CmpCol`, `SELECT DISTINCT`, and
+  `LIMIT`/`OFFSET`. Server actions bind `Viewer.required().id` and its
+  non-`server` columns in their SQL.
+- **Route slices:** `RouteSliceKind::Query` with `RouteBindExpr` binds,
+  viewer binds, `BranchCond` skipping, `Maintenance::Requery`, JSON derive
+  keys, `query_slice` derive nodes, and route-planning diagnostics for every
+  call that cannot load in SQL. `tests/drive/v11_conduit_feeds` runs the
+  Global, Following, Tag, Author, and Favorited feeds of a Conduit-shaped
+  program with pagination, the tag list, gates, writer-reply page
+  boundaries, statement counts, and `assert ssr_parity` after every
+  navigation.
+
+**Deviations from the design above:**
+
+- **Golden locations.** A plan golden for a drive program sits beside it
+  (`tests/drive/v11_exists.plan`, `v11_distinct.plan`,
+  `v11_conduit_feeds.plan`), and the query-parameter plan program is
+  `tests/plan/v11_query_params_plan`: a `tests/plan` program with a drive
+  program's name would share its certificate golden `tests/lean/NAME.lean`.
+  These stand for `tests/plan/v11_exists`, `v11_distinct`, `v11_conduit`,
+  and `v11_query_params` in Sections 9 and 10.
+- **`SELECT DISTINCT` aliases** print unquoted, as every projected alias
+  does: `SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY
+  t."tag" COLLATE BINARY ASC`.
+- **Constants:** query defaults and gate redirect arguments that name a
+  `const` are evaluated at check time over literals, unary `-`/`!`,
+  `+ - * / %`, comparisons, `&&`/`||`, unit variants, `None`, and other
+  `const`s; any other `const` is reported as not a compile-time constant.
+  `Some(...)` as an `Option` default reports
+  `` `Option` query parameter `<name>` must default to `None` ``.
+- **Additional diagnostics:**
+  `` default of query parameter `<name>` has type `<T>`, expected `<U>` ``,
+  `` route auth guard has type `<T>`, expected `Bool` ``,
+  `` route auth redirect argument `<name>` must be a compile-time constant ``,
+  and `` `.order` after `.distinct()` must order by a projected field ``. The
+  redirect-target diagnostic reads
+  `` route auth redirect target must be a `Routes::<View>` with no path parameters ``,
+  since query arguments are allowed. A route-planning diagnostic's note names
+  the route template (``reached from route `/?page` ``).
+- **Lean forms:** `GuardExpr` has a `bool` constructor beside `lit`, since
+  `Val` has no boolean, and an unconditional gate is `.bool true`;
+  `route_guard_confinement_of_sub` is the form `RouteLoad.ok_sound` uses,
+  and `RouteLoad.Sound` also states the guard text and guarded-load
+  confinement. A string-ordering operand inside a compound guard prints
+  wrapped, `((strCmp(a, b) < 0))`, in both Lean and Rust.
+  `window_pages_partition` holds for every page size, `0` included.
+- **Names:** the `EXISTS` predicate field is `predicate`
+  (`SqlPred::Exists { predicate, .. }`, Lean `SqlPred.exists tbl predicate
+  pol neg`). `SqlVal::ViewerCol { col, ty }` carries the column type for
+  `Bool` and `Id` binds, and `evalQuerySliceDerive(name, key, isFirst,
+  isTuple)` diffs tuple rows structurally and entity rows by id. `noon plan`
+  names a `Query` slice `Article (query: GlobalArticles)` and its derive
+  mode ``server (`Query` slice rows)``.
+- **`CmpCol`** occurs only inside an `EXISTS`; a same-row column comparison
+  elsewhere stays a residual, as in `0.10`.
+- **`Query` slices** put the read question in `WHERE` (never a policy
+  join) and have no per-row `candidates` statement, so the oracle compares
+  them through its `query_slice` derive check. `.first()` without `.limit`
+  adds `LIMIT 1`.
+- **Viewer presence** in a `BranchCond` is `__viewer !== null &&
+  __viewer.readOk`, the condition under which views see `Viewer.current()`
+  as `Some`.
+- **Refusal order:** a joined tag or component member fallback (condition
+  5) is found after the other conditions pass, so a call failing it and 6
+  or 7 reports 6 or 7; a non-static scope reports
+  ``dynamic argument `scope` ``; a `with:` filter on a tag or component with
+  a policy reports condition 3; and a `.any?()`-terminated query reports
+  ``it returns `Bool`, not rows``.
+- **`Count` slices** that bind a route bind expression or a viewer value
+  re-run on any write to their `requery on` tables, as an `EXISTS` count
+  does. A `match` arm pattern other than a unit variant, `Bool`, `Some(x)`,
+  `None`, or `_` pushes no branch condition for any arm.
+- **`Viewer.required()`** in a server action's relational `.where` binds as
+  `SqlVal::ViewerId` on its own as well as through `.id`.
+- **`noon drive`:** `path` is an inspection command, so `stats` and `assert`
+  after it read the preceding step.
+- **The motivating example** compiles with its constants declared as
+  `PAGE_SIZE = 10` and its `enum` variants one per line, the `0.10`
+  declaration forms; `tests/drive/v11_conduit_feeds.noon` follows the
+  example in that form, with pages of 3 and the Tag, Author, and Favorited
+  feeds added.
+
+**Guarantees status changes:** none. Every claim of Section 7 holds with the
+status stated there; the server-action viewer-bind row is added as
+**tested**, and plan claims also cite the `tests/drive/v11_*.plan` goldens.
