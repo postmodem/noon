@@ -1,0 +1,172 @@
+scope Board {
+  name: String
+  owner: Id<User>
+}
+
+policy Board {
+  allow [Action::Read] for Viewer { user, b => b.owner == user.id }
+}
+
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+server entity Block {
+  user: Id<User>
+}
+
+server entity Visit {
+  note: String
+}
+
+predicate blocked?(u: Id<User>) {
+  Block.all().where { b => b.user == u }.any?()
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  board: Id<Board>
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+synced entity Follow {
+  follower: Id<User>
+  followed: Id<User>
+}
+
+policy Follow {
+  allow [Action::Read] for Viewer { user, f => f.follower == user.id && !blocked?(f.followed) }
+  allow [Action::Delete] for Viewer { user, f => f.follower == user.id }
+}
+
+synced entity Pin in Board {
+  article: Id<Article>
+}
+
+query FeedCount(me: User) -> Int {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me.id && f.followed == a.author }.any?()
+    }
+    .count()
+}
+
+query OtherCount(me: User) -> Int {
+  Article.all()
+    .where { a =>
+      !Follow.all().where { f => f.follower == me.id && f.followed == a.author }.any?()
+    }
+    .count()
+}
+
+query PinnedCount() -> Int {
+  Article.all()
+    .where { a => Pin.in(a.board).where { p => p.article == a.id }.any?() }
+    .count()
+}
+
+query FanCount(handle: String) -> Int {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f =>
+        f.followed == a.author &&
+          User.all().where { u => u.id == f.follower && u.handle == handle }.any?()
+      }.any?()
+    }
+    .count()
+}
+
+query BothCount(me: User) -> Int {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me.id && f.followed == a.author }.any?() &&
+        Pin.in(a.board).where { p => p.article == a.id }.any?()
+    }
+    .count()
+}
+
+query BoardPinnedCount(board: Board) -> Int {
+  Article.all()
+    .where { a => Pin.in(board).where { p => p.article == a.id }.any?() }
+    .count()
+}
+
+query FollowedTitles(me: Id<User>) -> [Article] {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me && f.followed == a.author }.any?()
+    }
+    .order { a => a.title }
+}
+
+route "/feed/:me" to Feed(me: User) {
+  when Route::Loading {
+    P("Loading")
+  }
+  when Route::NotFound {
+    P("Missing")
+  }
+}
+
+view Feed(me: User) {
+  Main {
+    P("following: #{FeedCount(me: me)}")
+    P("others: #{OtherCount(me: me)}")
+    P("pinned: #{PinnedCount()}")
+    P("fans of alice: #{FanCount(handle: "alice")}")
+    P("followed and pinned: #{BothCount(me: me)}")
+  }
+}
+
+route "/boards/:board" to BoardView(board: Board) {
+  when Route::Loading {
+    P("Loading")
+  }
+  when Route::NotFound {
+    P("Missing")
+  }
+}
+
+view BoardView(board: Board) {
+  Main {
+    P("#{board.name}: #{BoardPinnedCount(board: board)}")
+  }
+}
+
+mutation Unfollow(f: Follow) {
+  f.despawn!()
+}
+
+server action BlockUser(user: Id<User>) {
+  spawn Block(id: Id.new(), user: user)
+}
+
+policy BlockUser {
+  allow [Action::Call] for Viewer
+}
+
+server action RecordVisit(note: String) {
+  spawn Visit(id: Id.new(), note: note)
+}
+
+policy RecordVisit {
+  allow [Action::Call] for Viewer
+}
+
+server action Titles(me: Id<User>) -> [String] {
+  FollowedTitles(me: me).map { a => a.title }
+}
+
+policy Titles {
+  allow [Action::Call] for Viewer
+}

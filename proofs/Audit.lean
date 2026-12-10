@@ -18,6 +18,8 @@ open Noon
 #print axioms named_bridge
 #print axioms image_bridge
 #print axioms where_bridge
+#print axioms SqlPred.eval_exists
+#print axioms exists_bridge
 #print axioms filter_slice
 #print axioms count_slice
 #print axioms present_bridge

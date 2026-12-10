@@ -7,8 +7,9 @@ use crate::ast::{self, ColumnModifier, NullsOrder, PolicyAction, SortDir, Storag
 use crate::sha256;
 use crate::source::Span;
 use crate::sql_pred::{
-    SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds, collect_pred_joins, eval_sql_val,
-    extract_index_constraints, extract_sql_pred, pred_covers, simplify_pred,
+    ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds, collect_pred_joins,
+    eval_sql_val, extract_index_constraints, extract_sql_pred, extract_sql_predicate_in,
+    pred_covers, simplify_pred,
 };
 use crate::tir::*;
 
@@ -121,6 +122,13 @@ impl RouteSlice {
         }
         out
     }
+
+    /// A `Count` slice with a correlated `EXISTS`: any write to a table of
+    /// its `requery` set, its own table included, re-runs it, and no write is
+    /// routed by row image.
+    pub fn requeries_on_own_table(&self) -> bool {
+        matches!(self.kind, RouteSliceKind::Count { .. }) && self.where_pred.has_exists()
+    }
 }
 
 /// A route slice's maintenance class.
@@ -165,7 +173,10 @@ impl std::fmt::Display for Maintenance {
                 }
                 Ok(())
             }
-            Maintenance::Requery { .. } => write!(f, "requery"),
+            Maintenance::Requery { on } => {
+                let on: Vec<String> = on.iter().map(|t| sql_table_name(t)).collect();
+                write!(f, "requery on [{}]", on.join(", "))
+            }
         }
     }
 }
@@ -177,6 +188,9 @@ fn maintenance_of(tir: &TirProgram, slice: &RouteSlice) -> Maintenance {
         RouteSliceKind::Count { .. } => {
             let mut on: BTreeSet<String> = deps.into_iter().collect();
             on.insert(slice.table_name.clone());
+            let mut inner = Vec::new();
+            slice.where_pred.exists_tables(&mut inner);
+            on.extend(inner.iter().map(|t| tir.table_name(*t).to_string()));
             on.extend(slice.joined_tags.iter().cloned());
             on.extend(slice.joined_components.iter().map(|(c, _)| c.clone()));
             Maintenance::Requery {
@@ -1163,7 +1177,15 @@ impl<'a> RouteCollector<'a> {
         for st in &rq.stages {
             if let RelStage::Where { params, cond, .. } = st {
                 let row_param = params.first().map(String::as_str).unwrap_or("__r");
-                let (p, ex) = extract_sql_pred(self.tir, row_param, tref, env, cond);
+                // A count slice runs a nested `.any?()` as a correlated
+                // `EXISTS` with the inner table's read question; a row slice
+                // keeps it as a residual.
+                let mode = if for_count {
+                    ExistsMode::Checked
+                } else {
+                    ExistsMode::Off
+                };
+                let (p, ex) = extract_sql_predicate_in(self.tir, row_param, tref, env, cond, mode);
                 let (p_safe, safe_ex) = strip_policy_without_preds(self.tir, p);
                 preds.push(p_safe);
                 if !ex || !safe_ex {
@@ -2018,7 +2040,10 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
                     !matches!(t, TableRef::Tag(_) | TableRef::Component(_))
                         || collector.row_reach_tables.contains(t)
                 });
+        // A count with a correlated `EXISTS` always loads as its own slice:
+        // its inner tables reach no row slice through it.
         let covered_by_row_slice = if members_in_row_slice
+            && !cand.pred.has_exists()
             && let Some((row_sb, row_pk, row_pred)) = row_slice_coverage.get(&cand.table)
         {
             row_pk.is_none() && row_sb == &cand.scope_binding && pred_covers(row_pred, &cand.pred)
@@ -2433,7 +2458,17 @@ fn build_table_slice(
         if !where_pred.is_true() {
             let mut next = params.len();
             let mut vals = Vec::new();
-            let p = sqlterm::pred_term(&where_pred, t_src, &member_src, &mut next, &mut vals);
+            debug_assert!(
+                !where_pred.has_exists(),
+                "a row slice predicate has no `EXISTS`"
+            );
+            let at = sqlterm::PredicateSrcs {
+                tir,
+                base: t_src,
+                outer: sel.joins.len() + 1,
+                member_src: &member_src,
+            };
+            let p = sqlterm::pred_term(&where_pred, &at, &mut next, &mut vals);
             plain.push(WherePart::Pred(p));
             params.extend(vals.into_iter().map(SliceBind::Where));
         }
@@ -2702,7 +2737,13 @@ fn build_count_slice(
         };
         let mut next = params.len();
         let mut vals = Vec::new();
-        let p = sqlterm::pred_term(&cand.pred, 0, &member_src, &mut next, &mut vals);
+        let at = sqlterm::PredicateSrcs {
+            tir,
+            base: 0,
+            outer: sel.joins.len() + 1,
+            member_src: &member_src,
+        };
+        let p = sqlterm::pred_term(&cand.pred, &at, &mut next, &mut vals);
         sel.wheres.push(WherePart::Pred(p));
         params.extend(vals.into_iter().map(SliceBind::Where));
     }
@@ -2816,6 +2857,16 @@ fn shift_pred(p: &crate::sqlterm::Pred, by: usize) -> crate::sqlterm::Pred {
         Pred::IsNull(s, c, neg) => Pred::IsNull(s - by, c.clone(), *neg),
         Pred::And(a, b) => Pred::And(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
         Pred::Or(a, b) => Pred::Or(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
+        Pred::CmpCol(s1, c1, op, s2, c2) => {
+            Pred::CmpCol(s1 - by, c1.clone(), *op, s2 - by, c2.clone())
+        }
+        Pred::Exists(t, p, pol, l, neg) => Pred::Exists(
+            t.clone(),
+            Box::new(shift_pred(p, by)),
+            pol.clone(),
+            l.clone(),
+            *neg,
+        ),
     }
 }
 
@@ -3332,6 +3383,12 @@ fn slice_read_policy_deps(tir: &TirProgram, slice: &RouteSlice) -> BTreeSet<Stri
     };
     if checks_table_policy {
         deps.extend(table_read_policy_deps(tir, slice.table));
+    }
+    // Every correlated `EXISTS` checks its inner table's read question.
+    let mut inner = Vec::new();
+    slice.where_pred.exists_tables(&mut inner);
+    for t in inner {
+        deps.extend(table_read_policy_deps(tir, t));
     }
     for tag_name in &slice.joined_tags {
         let t_idx = tir.tag_by_name[tag_name];

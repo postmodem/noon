@@ -782,6 +782,10 @@ pub fn build_harness(
         let Some(rq) = super::js::find_derive_or_query_rq(tir, d) else {
             continue;
         };
+        // A nested `.any?()` reads tables beyond the given rows.
+        if !super::js::nested_any_tables(tir, rq).is_empty() {
+            continue;
+        }
         let row_ty = match &rq.source.kind {
             crate::tir::RelSourceKind::Entity(e) => crate::tir::Ty::Entity(*e),
             crate::tir::RelSourceKind::Scope(s) => crate::tir::Ty::Scope(*s),
@@ -1169,7 +1173,7 @@ mod tests {
             }
         }
         eprintln!("checked {functions} functions");
-        assert_eq!(functions, 193, "functions checked");
+        assert_eq!(functions, 196, "functions checked");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

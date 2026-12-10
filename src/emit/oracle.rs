@@ -523,7 +523,8 @@ function watch(store) {
     return apply.call(this, items);
   };
 }
-// The server's derive values for the client's route, by derive key, or null.
+// The server's render of the client's route: its reader, holding the derive
+// values by key and the loaded counts, or null.
 function serverDerives(app, host, c) {
   if (!c.path || c.lastStatus !== "ok") return null;
   const raw = host.sql.raw;
@@ -540,7 +541,7 @@ function serverDerives(app, host, c) {
     if (snap.status !== "ok" || snap.route !== c.store.route) return null;
     __lastReader = null;
     app.renderRouteSSR(matched, snap);
-    return __lastReader === null ? null : __lastReader.memos;
+    return __lastReader;
   } finally {
     if (saved) raw.run("UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?", [saved.expires_at, saved.token_hash]);
   }
@@ -580,9 +581,20 @@ export async function step({ app, host, clients, raw, lineNo }) {
       if (canon(mine) !== canon(full)) __deriveFail(node.name, c.name, lineNo, "incremental vs full", canon(mine), canon(full));
       __checked.full.add(node.name);
     }
-    if (!synced || nodes.length === 0) continue;
-    const memos = serverDerives(app, host, c);
-    if (memos === null) continue;
+    // A count loaded as a slice is server-computed: its value is compared with
+    // the count of a fresh load.
+    const aggs = [...c.store.derives.values()].filter((n) => n.kind === "aggregate");
+    if (!synced || (nodes.length === 0 && aggs.length === 0)) continue;
+    const reader = serverDerives(app, host, c);
+    if (reader === null) continue;
+    const memos = reader.memos;
+    for (const node of aggs) {
+      if (!reader.hasAggregate(node.key)) continue;
+      const theirs = reader.getAggregate(node.key);
+      if (canon(node.value) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(node.value), canon(theirs));
+      __checked.full.add(node.name);
+      __checked.server.add(node.name);
+    }
     for (const node of nodes) {
       if (node.spec.usesLocal || !memos.has(node.key)) continue;
       const mine = node.kind === "relational" ? node.rows : node.count;

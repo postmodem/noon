@@ -23,7 +23,7 @@ mutations (3):
     routes:
       /docs/:doc slice 2 Para: keyed (_scope)
         frame wire: [id, kind, text]
-      /docs/:doc slice 3 Para (count: BodyCount): requery (+1 statement on write)
+      /docs/:doc slice 3 Para (count: BodyCount): requery on [para] (+1 statement on write)
         frame wire: [count]
   mutation SetNote(para: Para, note: Option<String>)
     statements: 8 (envelope 6, body 2)
@@ -56,7 +56,7 @@ route /docs/:doc -> DocView
        sql: SELECT COUNT(*) AS count FROM "para" AS t WHERE t."_scope" = ? AND t."kind" = ?
        wire: [count]
        index: INDEX idx_para__scope (count)
-       maintenance: requery
+       maintenance: requery on [para]
   index warnings: 0
 
 derives (2):

@@ -108,6 +108,16 @@ inductive Slot where
   | present (sel : Select) (src : Nat) (c : Col) (subj : Nat) (b : SqlB)
   | image (tbl : Table) (b : SqlB)
   | viewer (v : ViewerStmt) (b : SqlB)
+  /-- The policy boolean of a relational `EXISTS` over table `tbl`, about
+  the `EXISTS` row. -/
+  | existsPol (tbl : Table) (b : SqlB)
+
+/-- The policy booleans of a filter's relational `EXISTS` in text order: a
+nested `EXISTS` before the policy boolean of the one around it. -/
+def SqlPred.slots : SqlPred → List Slot
+  | .exists tbl p b _ => p.slots ++ [.existsPol tbl b]
+  | .and a b | .or a b => a.slots ++ b.slots
+  | _ => []
 
 def Select.slots (sel : Select) : List Slot :=
   sel.projs.filterMap (fun p =>
@@ -115,10 +125,10 @@ def Select.slots (sel : Select) : List Slot :=
       | .present src c subj b _ => some (.present sel src c subj b)
       | .named b _ => some (.named sel b)
       | _ => none)
-    ++ sel.wheres.filterMap (fun w =>
+    ++ sel.wheres.flatMap (fun w =>
       match w with
-      | .policy b => some (.part sel b)
-      | .pred _ => none)
+      | .policy b => [.part sel b]
+      | .pred p => p.slots)
 
 /-- The policy booleans of a statement in text order. -/
 def Stmt.slots : Stmt → List Slot
@@ -182,6 +192,10 @@ def Slot.ok (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) : Slot
   | .viewer v b, .question q =>
     decide (S.authUser = some v.user) && decide (v.user = S.rowTable q.table)
       && checkViewer (lower S R q) b
+  | .existsPol tbl b, .question q =>
+    decide (tbl = S.rowTable q.table) && decide (q.action = .read) && !q.own
+      && check (lower S R q) b
+  | .existsPol _ b, .plain => decide (b = .tt)
   | _, _ => false
 
 /-- What a labeled policy boolean guarantees, for every database satisfying
@@ -193,6 +207,11 @@ def Slot.Sound (S : Schema) (R : Rules) (rb : List Question) (joined : Bool) :
   | _, .atom q _ => q ∈ rb
   | .part _ _, .join => joined = true
   | .present _ _ _ _ b, .plain => b = .tt
+  | .existsPol _ b, .plain => b = .tt
+  | .existsPol tbl b, .question q =>
+    q.action = .read ∧ q.own = false ∧
+    ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w → ∀ r ∈ w.db tbl,
+      b.eval w.db (env.benv r []) = .ofBool (meaning S R w q r)
   | .guard tbl key b, .question q =>
     ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
       guardEval w.db env tbl key b
@@ -252,6 +271,7 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
   | plain =>
     cases s with
     | present _ _ _ _ _ => simpa [Slot.ok, Slot.Sound] using h
+    | existsPol _ _ => simpa [Slot.ok, Slot.Sound] using h
     | _ => simp [Slot.ok] at h
   | byId q =>
     cases s with
@@ -366,6 +386,13 @@ theorem Slot.ok_sound {S : Schema} {R : Rules} {rb : List Question} {joined : Bo
       cases ht
       rw [huser] at hmem
       exact viewer_bridge hf hc hu (hf.wf.subjOK hmem)
+    | existsPol tbl b =>
+      simp only [Slot.ok, Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at h
+      obtain ⟨⟨⟨htbl, hact⟩, hown⟩, hc⟩ := h
+      refine ⟨hact, hown, ?_⟩
+      intro w env hf henv r hr
+      rw [htbl] at hr
+      exact emitted_sound hf hc (hf.wf.subjOK hr) (henv.agree r []) rfl rfl
 
 /-! ## Join slices -/
 
@@ -375,40 +402,58 @@ def SqlPred.noSrc0 : SqlPred → Bool
   | .cmp src _ _ _ | .inList src _ _ | .isNull src _ _ | .inSelect src _ _ _ _ =>
     decide (0 < src)
   | .and a b | .or a b => a.noSrc0 && b.noSrc0
+  | .cmpCol s1 _ _ s2 _ => decide (0 < s1) && decide (0 < s2)
+  | .exists _ p _ _ => p.noSrc0
 
-theorem SqlPred.eval_noSrc0 (db : DB) (params : List Val) (x y : Row) (rest : List Row) :
-    ∀ {p : SqlPred}, p.noSrc0 = true →
-      p.eval db params (x :: rest) = p.eval db params (y :: rest)
-  | .tt, _ => rfl
-  | .ff, _ => rfl
-  | .cmp src c op v, h => by
+theorem SqlPred.eval_noSrc0 (db : DB) (env : QEnv) (x y : Row) :
+    ∀ {p : SqlPred} (rest : List Row), p.noSrc0 = true →
+      p.eval db env (x :: rest) = p.eval db env (y :: rest)
+  | .tt, _, _ => rfl
+  | .ff, _, _ => rfl
+  | .cmp src c op v, _, h => by
     simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
     cases src with
     | zero => exact absurd h (Nat.lt_irrefl 0)
     | succ k => rfl
-  | .inList src c vs, h => by
+  | .inList src c vs, _, h => by
     simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
     cases src with
     | zero => exact absurd h (Nat.lt_irrefl 0)
     | succ k => rfl
-  | .isNull src c neg, h => by
+  | .isNull src c neg, _, h => by
     simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
     cases src with
     | zero => exact absurd h (Nat.lt_irrefl 0)
     | succ k => rfl
-  | .inSelect src c tbl key p, h => by
+  | .inSelect src c tbl key p, _, h => by
     simp only [SqlPred.noSrc0, decide_eq_true_eq] at h
     cases src with
     | zero => exact absurd h (Nat.lt_irrefl 0)
     | succ k => rfl
-  | .and a b, h => by
+  | .and a b, rest, h => by
     simp only [SqlPred.noSrc0, Bool.and_eq_true] at h
-    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db params x y rest h.1,
-      SqlPred.eval_noSrc0 db params x y rest h.2]
-  | .or a b, h => by
+    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db env x y rest h.1,
+      SqlPred.eval_noSrc0 db env x y rest h.2]
+  | .or a b, rest, h => by
     simp only [SqlPred.noSrc0, Bool.and_eq_true] at h
-    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db params x y rest h.1,
-      SqlPred.eval_noSrc0 db params x y rest h.2]
+    simp only [SqlPred.eval, SqlPred.eval_noSrc0 db env x y rest h.1,
+      SqlPred.eval_noSrc0 db env x y rest h.2]
+  | .cmpCol s1 c1 op s2 c2, _, h => by
+    simp only [SqlPred.noSrc0, Bool.and_eq_true, decide_eq_true_eq] at h
+    obtain ⟨h1, h2⟩ := h
+    cases s1 with
+    | zero => exact absurd h1 (Nat.lt_irrefl 0)
+    | succ k1 =>
+      cases s2 with
+      | zero => exact absurd h2 (Nat.lt_irrefl 0)
+      | succ k2 => rfl
+  | .exists tbl p pol neg, rest, h => by
+    simp only [SqlPred.noSrc0] at h
+    rw [SqlPred.eval_exists, SqlPred.eval_exists]
+    congr 2
+    apply any_congr_mem
+    intro r _
+    rw [List.cons_append, List.cons_append, SqlPred.eval_noSrc0 db env x y (rest ++ [r]) h]
 
 /-- The policy parts of a `WHERE`. -/
 def condsOf (ws : List WherePart) : List SqlB :=
@@ -419,10 +464,10 @@ def condsOf (ws : List WherePart) : List SqlB :=
 
 /-- Whether the relational filters of a `WHERE` hold on the rows of sources
 1, 2, … of a tuple. -/
-def predsHold (db : DB) (ws : List WherePart) (params : List Val) (rest : List Row) : Bool :=
+def predsHold (db : DB) (ws : List WherePart) (env : QEnv) (rest : List Row) : Bool :=
   ws.all fun w =>
     match w with
-    | .pred p => (p.eval db params ([] :: rest)).isTrue
+    | .pred p => (p.eval db env ([] :: rest)).isTrue
     | .policy _ => true
 
 /-- A join on source `k + 1` as a join on source `k`. -/
@@ -487,7 +532,7 @@ def Select.JoinSound (S : Schema) (R : Rules) (sel : Select) (q : Question) : Pr
     ∧ ∀ (w : World) (env : QEnv), Fits S w → env.Fits S w →
       ((sel.kept w.db env).map fun tup => tup.drop 1).Perm
         ((sel.sliceTuples w.db).filter fun rest =>
-          meaning S R w q (rest.getD 0 []) && predsHold w.db sel.wheres env.params rest)
+          meaning S R w q (rest.getD 0 []) && predsHold w.db sel.wheres env rest)
 
 theorem evalAll_isTrue (db : DB) (ρ : BEnv) (cs : List SqlB) :
     (evalAll db ρ cs).isTrue = cs.all fun c => (c.eval db ρ).isTrue := by
@@ -615,13 +660,13 @@ theorem wheres_join_holds {db : DB} {env : QEnv} {sel : Select} (hsubj : sel.sub
           | .policy _ => true) = true →
       ws.all (·.holds db env sel (p :: rest))
         = ((evalAll db (env.benv (rest.getD 0 []) [p]) (condsOf ws)).isTrue
-            && predsHold db ws env.params rest)
+            && predsHold db ws env rest)
   | [], _ => rfl
   | .pred pr :: ws, h => by
     simp only [List.all_cons, Bool.and_eq_true] at h
     have ih := wheres_join_holds (db := db) (env := env) hsubj hloc p rest ws h.2
-    have hp : pr.eval db env.params (p :: rest) = pr.eval db env.params ([] :: rest) :=
-      SqlPred.eval_noSrc0 db env.params p [] rest h.1
+    have hp : pr.eval db env (p :: rest) = pr.eval db env ([] :: rest) :=
+      SqlPred.eval_noSrc0 db env p [] rest h.1
     simp only [List.all_cons, WherePart.holds, condsOf, List.filterMap_cons, predsHold, hp] at ih ⊢
     rw [ih, Bool.and_left_comm]
   | .policy b :: ws, h => by
@@ -647,7 +692,7 @@ theorem Select.kept_join_slice {db : DB} {env : QEnv} {sel : Select} {src : Sour
       = (db src.tbl).flatMap fun p => ((db j.tbl).flatMap (sliceExt db js)).filter fun rest =>
           ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
             && ((andList (condsOf sel.wheres)).eval db (env.benv (rest.getD 0 []) [p])).isTrue)
-            && predsHold db sel.wheres env.params rest := by
+            && predsHold db sel.wheres env rest := by
   simp only [Select.kept]
   rw [Select.tuples_join_slice hsrc hj hleft hon hjs]
   simp only [List.filter_flatMap, List.map_flatMap]
@@ -702,7 +747,7 @@ theorem Select.joinOK_sound {S : Schema} {R : Rules} {sel : Select} {l : JoinLab
             ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
               && ((andList (condsOf sel.wheres)).eval w.db
                     (env.benv (rest.getD 0 []) [p])).isTrue)
-              && predsHold w.db sel.wheres env.params rest).length ≤ 1 := by
+              && predsHold w.db sel.wheres env rest).length ≤ 1 := by
         intro rest _
         apply length_filter_le_one
         refine List.Pairwise.imp ?_ (policy_row_pairwise hf.wf env (sc := j.col) htd hidxm huniq
@@ -717,10 +762,10 @@ theorem Select.joinOK_sound {S : Schema} {R : Rules} {sel : Select} {l : JoinLab
               ((Val.eq3 ((rest.getD 0 []).col j.col) (p.col j.onCol)).isTrue
                 && ((andList (condsOf sel.wheres)).eval w.db
                       (env.benv (rest.getD 0 []) [p])).isTrue)
-                && predsHold w.db sel.wheres env.params rest)
+                && predsHold w.db sel.wheres env rest)
           = ((w.db j.tbl).flatMap (sliceExt w.db js)).filter fun rest =>
               meaning S R w l.q (rest.getD 0 [])
-                && predsHold w.db sel.wheres env.params rest := by
+                && predsHold w.db sel.wheres env rest := by
         apply List.filter_congr
         intro rest hrest
         obtain ⟨t, ht, hrt⟩ := List.mem_flatMap.mp hrest
@@ -934,9 +979,27 @@ def Gate.constsOk (n : Nat) : Option Gate → Bool
   | some g => g.cond.constsOk n
   | none => true
 
+/-- Whether every relational `EXISTS` of a statement checks its inner
+table's read question: none of its policy booleans is labeled `plain`. -/
+def StmtEntry.existsChecked (e : StmtEntry) : Bool :=
+  (e.stmt.slots.zip e.labels).all fun p =>
+    match p with
+    | (.existsPol _ _, .plain) => false
+    | _ => true
+
+/-- Whether every statement of a load, by its index, checks the inner read
+question of each relational `EXISTS`. -/
+def Certificate.existsChecked (c : Certificate) (stmts : List Nat) : Bool :=
+  stmts.all fun i =>
+    match c.stmt? i with
+    | some e => e.existsChecked
+    | none => false
+
 /-- Item 5 of the certificate check for one route: its load passes
 `Route.low`, its stated reveal points are those of `revealedBy`, its gates print
-to its `guardText`, and every constant they name is in the schema. -/
+to its `guardText`, every constant they name is in the schema, and every
+relational `EXISTS` of its statements checks its inner table's read
+question. -/
 def RouteLoad.ok (c : Certificate) (r : RouteLoad) : Bool :=
   match c.load? r.stmts with
   | some load =>
@@ -944,15 +1007,19 @@ def RouteLoad.ok (c : Certificate) (r : RouteLoad) : Bool :=
     Route.low c.schema load && revealed.subset r.reveals && r.reveals.subset revealed &&
       Bytes.eqb (renderRouteGuard c.names c.schema r) r.guardText &&
       Gate.constsOk c.schema.consts.length r.guard.unauth &&
-      Gate.constsOk c.schema.consts.length r.guard.auth
+      Gate.constsOk c.schema.consts.length r.guard.auth &&
+      c.existsChecked r.stmts
   | none => false
 
 /-- What a route's load guarantees: it passes `Route.low` (no writes, `auth`
 entity and id are not `server`, and no non-policy read of `server` data), its
 stated reveal points are exactly the `server` columns and tables its policy
-booleans and policy statements read, and on any two databases that are equal
+booleans and policy statements read, on any two databases that are equal
 once every other `server` column and table is erased, every request observes
-the same results. -/
+the same results, its gates print to its `guardText`, the guarded load
+observes the same outcome on any two such databases, and no statement of the
+load has a relational `EXISTS` whose inner policy boolean is labeled
+`plain`. -/
 def RouteLoad.Sound (c : Certificate) (r : RouteLoad) : Prop :=
   ∃ load, c.load? r.stmts = some load
     ∧ Route.low c.schema load = true
@@ -963,18 +1030,26 @@ def RouteLoad.Sound (c : Certificate) (r : RouteLoad) : Prop :=
     ∧ (∀ (db₁ db₂ : DB), erase c.schema r.reveals db₁ = erase c.schema r.reveals db₂ →
         ∀ req : Request,
           Load.exec c.schema r.guard load db₁ req = Load.exec c.schema r.guard load db₂ req)
+    ∧ ∀ i ∈ r.stmts, ∃ e, c.stmt? i = some e ∧ e.existsChecked = true
 
 theorem RouteLoad.ok_sound {c : Certificate} {r : RouteLoad} (h : r.ok c = true) : r.Sound c := by
   simp only [RouteLoad.ok] at h
   split at h
   · rename_i load hload
     simp only [Bool.and_eq_true] at h
-    obtain ⟨⟨⟨⟨⟨hlow, h1⟩, h2⟩, htext⟩, _⟩, _⟩ := h
-    exact ⟨load, hload, hlow, Reads.sub_of_subset h1, Reads.sub_of_subset h2,
+    obtain ⟨⟨⟨⟨⟨⟨hlow, h1⟩, h2⟩, htext⟩, _⟩, _⟩, hex⟩ := h
+    refine ⟨load, hload, hlow, Reads.sub_of_subset h1, Reads.sub_of_subset h2,
       fun _ _ heq req => confinement_of_sub hlow (Reads.sub_of_subset h1) heq req,
       (Bytes.eqb_iff_eq _ _).mp htext,
       fun _ _ heq req =>
-        route_guard_confinement_of_sub r.guard hlow (Reads.sub_of_subset h1) heq req⟩
+        route_guard_confinement_of_sub r.guard hlow (Reads.sub_of_subset h1) heq req, ?_⟩
+    intro i hi
+    simp only [Certificate.existsChecked, List.all_eq_true] at hex
+    have := hex i hi
+    split at this
+    · rename_i e he
+      exact ⟨e, he, this⟩
+    · cases this
   · cases h
 
 /-! ## The certificate check and what it guarantees -/

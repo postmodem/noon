@@ -259,6 +259,35 @@ partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
     let (a, params) ← genPred false (depth - 1) params
     return (.inSelect 0 col (nm "t0") key a, params)
 
+/-- A filter over the sources `srcs` (tables by source, the rows of enclosing
+relational `EXISTS` last), with column-to-column comparisons across them and
+nested `EXISTS` / `NOT EXISTS` whose policy boolean is about their own row. -/
+partial def genExistsPred (srcs : List String) (depth : Nat) (params : List Val) :
+    Rnd (SqlPred × List Val) := do
+  let k ← next (if depth == 0 then 4 else 7)
+  let c ← genCls
+  let s ← next srcs.length
+  let t := srcs.getD s "t0"
+  let col := nm (← pick (clsCols t c))
+  match k with
+  | 0 | 1 =>
+    let (v, params) ← genPVal c params
+    return (.cmp s col (← pick ops) v, params)
+  | 2 =>
+    let s2 ← next srcs.length
+    let col2 := nm (← pick (clsCols (srcs.getD s2 "t0") c))
+    return (.cmpCol s col (← pick ops) s2 col2, params)
+  | 3 => return (.isNull s col (← chance 1 2), params)
+  | 4 | 5 =>
+    let tbl ← pick #["t0", "t1", "t2", "t3"]
+    let (p, params) ← genExistsPred (srcs ++ [tbl]) (depth - 1) params
+    let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
+    return (.exists (nm tbl) p pol (← chance 1 2), params)
+  | _ =>
+    let (a, params) ← genExistsPred srcs (depth - 1) params
+    let (b, params) ← genExistsPred srcs (depth - 1) params
+    return ((if (← chance 1 2) then .and a b else .or a b), params)
+
 def genEnv (params : List Val) : Rnd QEnv := do
   let present ← chance 2 3
   let viewerId ← if present then pure (Val.text (Bytes.ofString (← pick texts))) else pure .null
@@ -295,7 +324,14 @@ def genSelect : Rnd Case := do
   let mut wheres : List WherePart := []
   let nw ← next 3
   for _ in [0:nw] do
-    if unaliased || (← chance 1 2) then
+    if !unaliased && (← chance 1 3) then
+      let tbl ← pick #["t0", "t1", "t2", "t3"]
+      let srcs := if join then ["t0", "t2"] else ["t0"]
+      let (p, ps) ← genExistsPred (srcs ++ [tbl]) 2 params
+      params := ps
+      let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
+      wheres := wheres ++ [.pred (.exists (nm tbl) p pol (← chance 1 2))]
+    else if unaliased || (← chance 1 2) then
       let (p, ps) ← genPred join 2 params
       params := ps
       wheres := wheres ++ [.pred p]

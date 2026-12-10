@@ -1477,6 +1477,26 @@ theorem where_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
     (by simp [Select.benv, QEnv.benv, hloc])]
   simp
 
+/-- **Relational `EXISTS`.** With the inner table's read question as its
+policy boolean, `EXISTS (SELECT 1 FROM tbl AS eN WHERE p AND b LIMIT 1)` is
+true exactly when some row of `tbl` passes `p` (over the outer sources and
+the row) and the question's meaning is true on it, and `NOT EXISTS` exactly
+when no row does; neither is ever unknown. -/
+theorem exists_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
+    {b : SqlB} (hc : check (lower S R q) b = true) {env : QEnv} (henv : env.Fits S w)
+    {tbl : Table} (htbl : tbl = S.rowTable q.table) (p : SqlPred) (srcs : List Row)
+    (neg : Bool) :
+    (SqlPred.exists tbl p b neg).eval w.db env srcs
+      = .ofBool (((w.db tbl).any fun r =>
+          (p.eval w.db env (srcs ++ [r])).isTrue && meaning S R w q r) != neg) := by
+  rw [SqlPred.eval_exists]
+  congr 2
+  apply any_congr_mem
+  intro r hr
+  rw [htbl] at hr
+  rw [emitted_sound hf hc (hf.wf.subjOK hr) (henv.agree r []) rfl rfl]
+  cases meaning S R w q r <;> rfl
+
 theorem joinStep_head {db : DB} {T : Table} (j : Join) {tups : List (List Row)}
     (h : ∀ tup ∈ tups, ∃ r rest, tup = r :: rest ∧ r ∈ db T) :
     ∀ tup ∈ joinStep db j tups, ∃ r rest, tup = r :: rest ∧ r ∈ db T := by

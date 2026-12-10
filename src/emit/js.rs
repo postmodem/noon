@@ -12,7 +12,8 @@ use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
 use crate::rir::{RirProgram, RouteSliceKind, sql_table_name};
 use crate::sql_pred::{
-    SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, simplify_pred,
+    ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_predicate_in,
+    simplify_pred,
 };
 use crate::sqlterm;
 use crate::tir::{
@@ -621,6 +622,7 @@ impl<'a> JsEmitter<'a> {
                 if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let can_incremental_count = rq.is_count
                         && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
+                        && nested_any_tables(self.tir, &rq).is_empty()
                         && self.upstream_emits_row_deltas(&rq.source.kind);
                     if can_incremental_count {
                         let spec_js = self.emit_client_relational_count_spec(&rq, info.uses_viewer);
@@ -967,7 +969,11 @@ impl<'a> JsEmitter<'a> {
             _ => None,
         };
 
+        // A nested `.any?()` reads its inner tables, whose writes the
+        // incremental path does not see.
+        let nested_tables = nested_any_tables(self.tir, rq);
         let needs_full = matches!(inherited_compare, Some(None))
+            || !nested_tables.is_empty()
             || !self.upstream_emits_row_deltas(&rq.source.kind)
             || rq.stages.iter().any(|s| {
                 matches!(
@@ -1036,6 +1042,12 @@ impl<'a> JsEmitter<'a> {
         for st in &rq.stages {
             if let RelStage::Join { target, .. } = st {
                 extra_tables.push(format!("{:?}", self.tir.table_name(*target)));
+            }
+        }
+        for t in nested_tables {
+            let q = format!("{t:?}");
+            if !extra_tables.contains(&q) {
+                extra_tables.push(q);
             }
         }
         let has_select = rq
@@ -1599,7 +1611,14 @@ impl<'a> JsEmitter<'a> {
                 RelStage::Join { .. } => break,
                 RelStage::Where { params, cond, .. } => {
                     let row_param = params.first().map(String::as_str).unwrap_or("__r");
-                    let (p, ex) = extract_sql_pred(self.tir, row_param, tref, &env, cond);
+                    let (p, ex) = extract_sql_predicate_in(
+                        self.tir,
+                        row_param,
+                        tref,
+                        &env,
+                        cond,
+                        ExistsMode::Plain,
+                    );
                     preds.push(p);
                     if !ex {
                         exact_all_filters = false;
@@ -1656,7 +1675,13 @@ impl<'a> JsEmitter<'a> {
         if !pushed_pred.is_true() {
             let mut next = bind_exprs.len();
             let mut vals = Vec::new();
-            let p = sqlterm::pred_term(&pushed_pred, 0, &member_src, &mut next, &mut vals);
+            let at = sqlterm::PredicateSrcs {
+                tir: self.tir,
+                base: 0,
+                outer: base.joins.len() + 1,
+                member_src: &member_src,
+            };
+            let p = sqlterm::pred_term(&pushed_pred, &at, &mut next, &mut vals);
             base.wheres.push(sqlterm::WherePart::Pred(p));
             for b in vals {
                 bind_exprs.push(self.emit_sql_val_bind_js(&b));
@@ -1756,7 +1781,14 @@ impl<'a> JsEmitter<'a> {
                 let mut extra_binds = Vec::new();
                 if let Some(ac) = any_cond {
                     let row_param = any_params.first().map(String::as_str).unwrap_or("__r");
-                    let (ap, ex) = extract_sql_pred(self.tir, row_param, tref, &env, ac);
+                    let (ap, ex) = extract_sql_predicate_in(
+                        self.tir,
+                        row_param,
+                        tref,
+                        &env,
+                        ac,
+                        ExistsMode::Plain,
+                    );
                     if ex && !ap.is_true() {
                         let mut a_tags = BTreeSet::new();
                         let mut a_comps = BTreeSet::new();
@@ -1764,13 +1796,13 @@ impl<'a> JsEmitter<'a> {
                         if a_tags.is_empty() && a_comps.is_empty() {
                             let mut next = bind_exprs.len();
                             let mut vals = Vec::new();
-                            extra = Some(sqlterm::pred_term(
-                                &ap,
-                                0,
-                                &member_src,
-                                &mut next,
-                                &mut vals,
-                            ));
+                            let at = sqlterm::PredicateSrcs {
+                                tir: self.tir,
+                                base: 0,
+                                outer: base.joins.len() + 1,
+                                member_src: &member_src,
+                            };
+                            extra = Some(sqlterm::pred_term(&ap, &at, &mut next, &mut vals));
                             for b in vals {
                                 extra_binds.push(self.emit_sql_val_bind_js(&b));
                             }
@@ -3274,6 +3306,37 @@ impl<'a> JsEmitter<'a> {
     fn expr_ty_at(&self, span: crate::source::Span) -> Ty {
         self.tir.expr_types.get(&span).cloned().unwrap_or(Ty::Error)
     }
+}
+
+/// The tables of every nested `.any?()` chain in a `.where` (or `.any?`)
+/// block of `rq`, nested ones included, in name order.
+pub(super) fn nested_any_tables(tir: &TirProgram, rq: &RelationalQuery) -> Vec<String> {
+    let mut blocks = Vec::new();
+    for st in &rq.stages {
+        match st {
+            RelStage::Where { cond, .. }
+            | RelStage::Any {
+                cond: Some(cond), ..
+            } => blocks.push(cond.span),
+            _ => {}
+        }
+    }
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for (span, inner) in &tir.relational_queries {
+        if inner.is_any
+            && blocks
+                .iter()
+                .any(|b| b.file == span.file && b.start <= span.start && span.end <= b.end)
+        {
+            out.extend(
+                inner
+                    .active_tables
+                    .iter()
+                    .map(|t| tir.table_name(*t).to_string()),
+            );
+        }
+    }
+    out.into_iter().collect()
 }
 
 pub(super) fn find_derive_or_query_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {

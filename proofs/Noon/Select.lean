@@ -69,18 +69,26 @@ def PVal.val (params : List Val) : PVal → Val
 
 /-- A relational filter over one row per source. The subquery of `IN
 (SELECT …)` returns its key column of the rows of its table that pass its
-own filter. -/
-def SqlPred.eval (db : DB) (params : List Val) : SqlPred → List Row → TV
+own filter. A relational `EXISTS` asks whether a row of its table, as the
+next source, passes its filter and, as the subject, its policy boolean; the
+subquery returns at most one row (`LIMIT 1`), and `EXISTS` is never
+unknown. -/
+def SqlPred.eval (db : DB) (env : QEnv) : SqlPred → List Row → TV
   | .tt, _ => .tt
   | .ff, _ => .ff
-  | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val params)
-  | .inList src c vs, srcs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val params))
+  | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val env.params)
+  | .inList src c vs, srcs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val env.params))
   | .isNull src c neg, srcs => .ofBool (decide ((srcs.getD src []).col c = .null) != neg)
   | .inSelect src c tbl key p, srcs =>
     Val.in3 ((srcs.getD src []).col c)
-      (((db tbl).filter fun r => (p.eval db params [r]).isTrue).map (·.col key))
-  | .and a b, srcs => (a.eval db params srcs).and (b.eval db params srcs)
-  | .or a b, srcs => (a.eval db params srcs).or (b.eval db params srcs)
+      (((db tbl).filter fun r => (p.eval db env [r]).isTrue).map (·.col key))
+  | .and a b, srcs => (a.eval db env srcs).and (b.eval db env srcs)
+  | .or a b, srcs => (a.eval db env srcs).or (b.eval db env srcs)
+  | .cmpCol s1 c1 op s2 c2, srcs => op.eval ((srcs.getD s1 []).col c1) ((srcs.getD s2 []).col c2)
+  | .exists tbl p pol neg, srcs =>
+    .ofBool ((!(((db tbl).filter fun r =>
+        (p.eval db env (srcs ++ [r])).isTrue && (pol.eval db (env.benv r [])).isTrue).take 1).isEmpty)
+      != neg)
 
 /-- One join: each tuple with every matching row of the joined table, or,
 for a `LEFT JOIN` without a match, with an all-`NULL` row. -/
@@ -102,7 +110,7 @@ def Select.benv (sel : Select) (env : QEnv) (subj : Nat) (tup : List Row) : BEnv
   env.benv (tup.getD subj []) (sel.locals.map (fun k => tup.getD k []))
 
 def WherePart.holds (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : WherePart → Bool
-  | .pred p => (p.eval db env.params tup).isTrue
+  | .pred p => (p.eval db env tup).isTrue
   | .policy b => (b.eval db (sel.benv env sel.subj tup)).isTrue
 
 /-- The tuples the `WHERE` keeps. -/
@@ -234,6 +242,16 @@ variable (db : DB) (ρ : BEnv)
     (SqlB.or a b).eval db ρ = (a.eval db ρ).or (b.eval db ρ) := rfl
 @[simp] theorem SqlB.eval_not (a : SqlB) : (SqlB.not a).eval db ρ = (a.eval db ρ).not := rfl
 end
+
+/-- A relational `EXISTS` asks whether any row of its table passes its filter
+and its policy boolean. -/
+theorem SqlPred.eval_exists (db : DB) (env : QEnv) (tbl : Table) (p : SqlPred) (pol : SqlB)
+    (neg : Bool) (srcs : List Row) :
+    (SqlPred.exists tbl p pol neg).eval db env srcs
+      = .ofBool (((db tbl).any fun r =>
+          (p.eval db env (srcs ++ [r])).isTrue && (pol.eval db (env.benv r [])).isTrue) != neg) := by
+  simp only [SqlPred.eval]
+  rw [exists_limit_one]
 
 @[simp] theorem TV.toVal_ofBool (b : Bool) : (TV.ofBool b).toVal = .int (if b then 1 else 0) := by
   cases b <;> rfl

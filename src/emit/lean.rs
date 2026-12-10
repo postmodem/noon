@@ -215,6 +215,7 @@ impl Lean<'_> {
             Alias::T => ".t".into(),
             Alias::U => ".u".into(),
             Alias::P(n) => format!("(.p {n})"),
+            Alias::E(n) => format!("(.e {n})"),
             Alias::Tag(t) => format!("(.tag {})", self.n(t)),
             Alias::Comp(t) => format!("(.comp {})", self.n(t)),
         }
@@ -242,6 +243,17 @@ impl Lean<'_> {
             Pred::IsNull(s, c, neg) => format!("(.isNull {s} {} {})", self.n(c), boolean(*neg)),
             Pred::And(a, b) => format!("(.and {} {})", self.pred(a), self.pred(b)),
             Pred::Or(a, b) => format!("(.or {} {})", self.pred(a), self.pred(b)),
+            Pred::CmpCol(s1, c1, op, s2, c2) => {
+                let c1 = self.n(c1);
+                let c2 = self.n(c2);
+                format!("(.cmpCol {s1} {c1} {} {s2} {c2})", cmp_op(*op))
+            }
+            Pred::Exists(t, p, pol, _, neg) => {
+                let t = self.n(t);
+                let p = self.pred(p);
+                let pol = self.b(pol);
+                format!("(.exists {t} {p} {pol} {})", boolean(*neg))
+            }
             Pred::InSelect(s, c, q) => {
                 // `a.c IN (SELECT t.key FROM tbl AS t WHERE p)`: the inner query has
                 // one key column and relational filters only.
@@ -1220,6 +1232,42 @@ impl ReadSet {
                 self.pred(a, tables);
                 self.pred(b, tables);
             }
+            Pred::CmpCol(s1, c1, _, s2, c2) => {
+                for (s, c) in [(s1, c1), (s2, c2)] {
+                    if let Some(t) = tables.get(*s) {
+                        self.cols.insert((t.clone(), c.clone()));
+                    }
+                }
+            }
+            Pred::Exists(t, p, ..) => {
+                self.tables.insert(t.clone());
+                let mut inner = tables.to_vec();
+                inner.push(t.clone());
+                self.pred(p, &inner);
+            }
+        }
+    }
+
+    /// What the policy booleans of a filter's relational `EXISTS` read
+    /// (`SqlPred.policyReads`).
+    fn predicate_policy(&mut self, p: &Pred, auth: Option<&str>) {
+        match p {
+            Pred::Exists(t, p, pol, ..) => {
+                self.predicate_policy(p, auth);
+                self.b(pol, t, &mut Vec::new(), auth);
+            }
+            Pred::And(a, b) | Pred::Or(a, b) => {
+                self.predicate_policy(a, auth);
+                self.predicate_policy(b, auth);
+            }
+            Pred::InSelect(_, _, q) => {
+                for w in &q.wheres {
+                    if let WherePart::Pred(p) = w {
+                        self.predicate_policy(p, auth);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1275,8 +1323,9 @@ impl ReadSet {
                     }
                 }
                 for w in &s.wheres {
-                    if let WherePart::Policy(b, _) = w {
-                        policy(self, s.subj, b);
+                    match w {
+                        WherePart::Policy(b, _) => policy(self, s.subj, b),
+                        WherePart::Pred(p) => self.predicate_policy(p, auth),
                     }
                 }
                 if !e.policy_of.is_empty() {
@@ -2001,8 +2050,11 @@ mod tests {
                             .count()
                             + s.wheres
                                 .iter()
-                                .filter(|w| matches!(w, WherePart::Policy(..)))
-                                .count()
+                                .map(|w| match w {
+                                    WherePart::Policy(..) => 1,
+                                    WherePart::Pred(p) => p.e_count(),
+                                })
+                                .sum::<usize>()
                     }
                     Stmt::Guard(..) => 1,
                     Stmt::Image(_, c) => c.len(),
@@ -2414,6 +2466,26 @@ mod tests {
                         }
                     }
                 }
+                Pred::CmpCol(_, _, op, _, _) => {
+                    add("SqlPred.cmpCol");
+                    add(&format!("CmpOp{}", cmp_op(*op)));
+                }
+                Pred::Exists(_, p, pol, l, neg) => {
+                    add("SqlPred.exists");
+                    if *neg {
+                        add("SqlPred.exists negated");
+                    }
+                    if p.e_count() > 0 {
+                        add("SqlPred.exists nested");
+                    }
+                    match l {
+                        Label::Plain => add("position exists plain"),
+                        _ if *pol == B::Tt => add("position exists policy tt"),
+                        _ => add("position exists policy"),
+                    }
+                    pred(p, add);
+                    sqlb(pol, add);
+                }
             }
         }
         fn js(b: &B, add: &mut dyn FnMut(&str)) {
@@ -2630,6 +2702,36 @@ mod tests {
             for b in bools {
                 if walk(b, f) {
                     return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Applies `f` to the policy boolean and label of the first relational
+    /// `EXISTS` labeled with a question and holding a policy.
+    fn edit_first_exists(entries: &mut [Entry], f: &mut dyn FnMut(&mut B, &mut Label)) -> bool {
+        fn walk(p: &mut Pred, f: &mut dyn FnMut(&mut B, &mut Label)) -> bool {
+            match p {
+                Pred::Exists(_, inner, pol, label, _) => {
+                    if matches!(label, Label::Question(_)) && *pol != B::Tt {
+                        f(pol, label);
+                        return true;
+                    }
+                    walk(inner, f)
+                }
+                Pred::And(a, c) | Pred::Or(a, c) => walk(a, f) || walk(c, f),
+                _ => false,
+            }
+        }
+        for e in entries {
+            if let Stmt::Select(s) = &mut e.stmt {
+                for w in &mut s.wheres {
+                    if let WherePart::Pred(p) = w
+                        && walk(p, f)
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -2882,6 +2984,24 @@ mod tests {
                 false
             }),
         ));
+        let exists = build(&root.join("tests/drive/v11_exists.noon"));
+        out.push((
+            "exists_policy_plain",
+            5,
+            emit(&exists, &mut |p| {
+                edit_first_exists(&mut p.entries, &mut |pol, label| {
+                    *pol = B::Tt;
+                    *label = Label::Plain;
+                })
+            }),
+        ));
+        out.push((
+            "exists_policy_dropped",
+            3,
+            emit(&exists, &mut |p| {
+                edit_first_exists(&mut p.entries, &mut |pol, _| *pol = B::Tt)
+            }),
+        ));
         let Ok(dir) = std::env::var("NOON_MUTANTS_DIR") else {
             return;
         };
@@ -2918,8 +3038,27 @@ mod tests {
             required.push(format!("SqlB.{c}"));
         }
         // `SqlPred.tt` (`1 = 1`) is never printed: the compiler drops true filters.
-        for c in ["ff", "cmp", "inList", "isNull", "and", "or", "inSelect"] {
+        for c in [
+            "ff",
+            "cmp",
+            "inList",
+            "isNull",
+            "and",
+            "or",
+            "inSelect",
+            "cmpCol",
+            "exists",
+            "exists negated",
+            "exists nested",
+        ] {
             required.push(format!("SqlPred.{c}"));
+        }
+        for p in [
+            "position exists policy",
+            "position exists policy tt",
+            "position exists plain",
+        ] {
+            required.push(p.to_string());
         }
         for op in [".eq", ".ne", ".is", ".isNot", ".lt", ".le", ".gt", ".ge"] {
             required.push(format!("CmpOp{op}"));

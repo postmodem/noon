@@ -1,0 +1,54 @@
+connect alice /feed/u1 -> ok
+dom alice:
+  <main>
+    <p>following: 3</p>
+    <p>others: 0</p>
+    <p>pinned: 1</p>
+    <p>fans of alice: 3</p>
+    <p>followed and pinned: 1</p>
+  </main>
+assert ssr_parity alice -> ok
+connect peek /feed/u2 -> ok
+dom peek:
+  <main>
+    <p>following: 0</p>
+    <p>others: 3</p>
+    <p>pinned: 1</p>
+    <p>fans of alice: 3</p>
+    <p>followed and pinned: 0</p>
+  </main>
+assert ssr_parity peek -> ok
+action alice Titles -> ok
+reply alice: {"status":"ok","value":["bob one","bob two","carol one"]}
+action alice BlockUser -> ok
+stats alice: statements=9 requests=1 wire_up=97 wire_down=131 dom_ops=3 renders=0
+reply alice: {"status":"ok","value":null,"frames":[{"s":2,"k":null,"n":1},{"s":3,"k":null,"n":2},{"s":4,"k":null,"n":2},{"s":5,"k":null,"n":1}]}
+dom alice:
+  <main>
+    <p>following: 2</p>
+    <p>others: 1</p>
+    <p>pinned: 1</p>
+    <p>fans of alice: 2</p>
+    <p>followed and pinned: 1</p>
+  </main>
+assert ssr_parity alice -> ok
+action alice RecordVisit -> ok
+assert statements alice == 4 -> ok
+reply alice: {"status":"ok","value":null}
+mutate alice Unfollow -> ok
+reply alice: {"status":"ok","frames":[{"s":2,"k":null,"n":0},{"s":3,"k":null,"n":0},{"s":4,"k":null,"n":0},{"s":5,"k":null,"n":3}]}
+dom alice:
+  <main>
+    <p>following: 0</p>
+    <p>others: 3</p>
+    <p>pinned: 1</p>
+    <p>fans of alice: 0</p>
+    <p>followed and pinned: 0</p>
+  </main>
+assert ssr_parity alice -> ok
+connect peek /boards/b1 -> ok
+dom peek:
+  <main>
+    <p>mine: 1</p>
+  </main>
+assert ssr_parity peek -> ok

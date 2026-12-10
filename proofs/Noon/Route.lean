@@ -294,41 +294,65 @@ theorem eraseTup_col (S : Schema) (R : Reads) (ts : List Table) (tup : List Row)
     exact eraseTup_sim S R ts tup k t hk c h
   | none => rw [eraseTup_none S R ts tup k hk]
 
+/-- Two statement environments agree on what stays visible. -/
+structure EnvSim (S : Schema) (R : Reads) (env env' : QEnv) : Prop where
+  params : env'.params = env.params
+  viewerId : env'.viewerId = env.viewerId
+  consts : env'.consts = env.consts
+  image : env'.image = env.image
+  viewerRow : ViewerRowSim S R env.viewerRow env'.viewerRow
+
+/-- A tuple with one more row, erased as a row of one more table. -/
+theorem eraseTup_snoc (S : Schema) (R : Reads) :
+    ∀ (ts : List Table) (tup : List Row) (t : Table) (r : Row), tup.length = ts.length →
+      eraseTup S R (ts ++ [t]) (tup ++ [r]) = eraseTup S R ts tup ++ [eraseRow S R t r]
+  | [], [], _, _, _ => by simp [eraseTup]
+  | [], _ :: _, _, _, h => by simp at h
+  | _ :: _, [], _, _, h => by simp at h
+  | t0 :: ts, r0 :: rs, t, r, h => by
+    simp only [List.cons_append, eraseTup, List.cons.injEq, true_and]
+    exact eraseTup_snoc S R ts rs t r (by simpa using h)
+
 /-- A relational filter evaluates the same on the erased database and tuple,
-when the columns it reads and the tables of its subqueries stay visible. -/
-theorem SqlPred.eval_erase {S : Schema} {R : Reads} (db : DB) (params : List Val) :
-    ∀ (p : SqlPred) (ts : List Table) (tup : List Row), colsShown S R (p.cols ts) = true →
+when the columns it reads, the tables of its subqueries, and what the policy
+booleans of its relational `EXISTS` read stay visible. -/
+theorem SqlPred.eval_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
+    (he : EnvSim S R env env') :
+    ∀ (p : SqlPred) (ts : List Table) (tup : List Row), tup.length = ts.length →
+      colsShown S R (p.cols ts) = true →
       p.subTables.all (fun t => R.showsTable S t) = true →
-      p.eval (erase S R db) params (eraseTup S R ts tup) = p.eval db params tup := by
+      R.shown S (p.policyReads S) = true →
+      p.eval (erase S R db) env' (eraseTup S R ts tup) = p.eval db env tup := by
   intro p
   induction p with
-  | tt => intro _ _ _ _; rfl
-  | ff => intro _ _ _ _; rfl
+  | tt => intro _ _ _ _ _ _; rfl
+  | ff => intro _ _ _ _ _ _; rfl
   | cmp src c op v =>
-    intro ts tup h _
+    intro ts tup _ h _ _
     simp only [SqlPred.eval]
-    rw [eraseTup_col S R ts tup src c h]
+    rw [eraseTup_col S R ts tup src c h, he.params]
   | inList src c vs =>
-    intro ts tup h _
+    intro ts tup _ h _ _
     simp only [SqlPred.eval]
-    rw [eraseTup_col S R ts tup src c h]
+    rw [eraseTup_col S R ts tup src c h, he.params]
   | isNull src c neg =>
-    intro ts tup h _
+    intro ts tup _ h _ _
     simp only [SqlPred.eval]
     rw [eraseTup_col S R ts tup src c h]
   | inSelect src c tbl key p ih =>
-    intro ts tup h ht
+    intro ts tup _ h ht hpo
     simp only [colsShown, SqlPred.cols, List.all_append, List.all_cons, Bool.and_eq_true] at h
     obtain ⟨hout, hkey, hin⟩ := h
     simp only [SqlPred.subTables, List.all_cons, Bool.and_eq_true] at ht
-    have hrow : ∀ r, p.eval (erase S R db) params [eraseRow S R tbl r] = p.eval db params [r] :=
-      fun r => by simpa [eraseTup] using ih [tbl] [r] hin ht.2
-    have hrows : ((erase S R db tbl).filter fun r => (p.eval (erase S R db) params [r]).isTrue).map
+    simp only [SqlPred.policyReads] at hpo
+    have hrow : ∀ r, p.eval (erase S R db) env' [eraseRow S R tbl r] = p.eval db env [r] :=
+      fun r => by simpa [eraseTup] using ih [tbl] [r] rfl hin ht.2 hpo
+    have hrows : ((erase S R db tbl).filter fun r => (p.eval (erase S R db) env' [r]).isTrue).map
           (·.col key)
-        = ((db tbl).filter fun r => (p.eval db params [r]).isTrue).map (·.col key) := by
+        = ((db tbl).filter fun r => (p.eval db env [r]).isTrue).map (·.col key) := by
       simp only [erase, ht.1, ite_true, List.filter_map, List.map_map]
-      have hfil : ((fun r => (p.eval (erase S R db) params [r]).isTrue) ∘ eraseRow S R tbl)
-          = fun r => (p.eval db params [r]).isTrue := by
+      have hfil : ((fun r => (p.eval (erase S R db) env' [r]).isTrue) ∘ eraseRow S R tbl)
+          = fun r => (p.eval db env [r]).isTrue := by
         funext r
         simp only [Function.comp, hrow]
       rw [hfil]
@@ -339,15 +363,42 @@ theorem SqlPred.eval_erase {S : Schema} {R : Reads} (db : DB) (params : List Val
     simp only [SqlPred.eval]
     rw [hrows, eraseTup_col S R ts tup src c hout]
   | and a b iha ihb =>
-    intro ts tup h ht
+    intro ts tup hlen h ht hpo
     simp only [colsShown, SqlPred.cols, List.all_append, Bool.and_eq_true] at h
     simp only [SqlPred.subTables, List.all_append, Bool.and_eq_true] at ht
-    simp [SqlPred.eval, iha ts tup h.1 ht.1, ihb ts tup h.2 ht.2]
+    simp only [SqlPred.policyReads] at hpo
+    rw [Reads.shown_append, Bool.and_eq_true] at hpo
+    simp [SqlPred.eval, iha ts tup hlen h.1 ht.1 hpo.1, ihb ts tup hlen h.2 ht.2 hpo.2]
   | or a b iha ihb =>
-    intro ts tup h ht
+    intro ts tup hlen h ht hpo
     simp only [colsShown, SqlPred.cols, List.all_append, Bool.and_eq_true] at h
     simp only [SqlPred.subTables, List.all_append, Bool.and_eq_true] at ht
-    simp [SqlPred.eval, iha ts tup h.1 ht.1, ihb ts tup h.2 ht.2]
+    simp only [SqlPred.policyReads] at hpo
+    rw [Reads.shown_append, Bool.and_eq_true] at hpo
+    simp [SqlPred.eval, iha ts tup hlen h.1 ht.1 hpo.1, ihb ts tup hlen h.2 ht.2 hpo.2]
+  | cmpCol s1 c1 op s2 c2 =>
+    intro ts tup _ h _ _
+    simp only [colsShown, SqlPred.cols, List.all_append, Bool.and_eq_true] at h
+    simp only [SqlPred.eval]
+    rw [eraseTup_col S R ts tup s1 c1 h.1, eraseTup_col S R ts tup s2 c2 h.2]
+  | «exists» tbl p pol neg ih =>
+    intro ts tup hlen h ht hpo
+    simp only [SqlPred.cols] at h
+    simp only [SqlPred.subTables, List.all_cons, Bool.and_eq_true] at ht
+    simp only [SqlPred.policyReads] at hpo
+    rw [Reads.shown_append, Bool.and_eq_true] at hpo
+    rw [SqlPred.eval_exists, SqlPred.eval_exists]
+    simp only [erase, ht.1, ite_true, List.any_map]
+    congr 2
+    apply any_congr_mem
+    intro r _
+    simp only [Function.comp]
+    have hsim : Sim S R ⟨tbl, []⟩ (env.benv r []) (env'.benv (eraseRow S R tbl r) []) :=
+      ⟨RowSim.erase S R tbl r, rfl, rfl, fun k t hk => by simp at hk, he.viewerId,
+        he.viewerRow, he.consts⟩
+    rw [← eraseTup_snoc S R ts tup tbl r hlen,
+      ih (ts ++ [tbl]) (tup ++ [r]) (by simp [hlen]) h ht.2 hpo.1,
+      SqlB.eval_erase db pol hsim hpo.2]
 
 @[simp] theorem eraseRow_nil (S : Schema) (R : Reads) (t : Table) : eraseRow S R t [] = [] := rfl
 
@@ -418,6 +469,32 @@ theorem joinStep_length {db : DB} {j : Join} {n : Nat} {tups : List (List Row)}
     obtain ⟨x, _, rfl⟩ := hin
     simp [this]
 
+theorem foldl_joins_length {db : DB} :
+    ∀ (js : List Join) (n : Nat) (tups : List (List Row)), (∀ tup ∈ tups, tup.length = n) →
+      ∀ tup ∈ js.foldl (fun tups j => joinStep db j tups) tups, tup.length = n + js.length
+  | [], n, tups, h => by simpa using h
+  | j :: js, n, tups, h => by
+    intro tup htup
+    simp only [List.foldl_cons] at htup
+    have := foldl_joins_length js (n + 1) (joinStep db j tups) (joinStep_length h) tup htup
+    simp only [List.length_cons]
+    omega
+
+/-- A tuple of a `SELECT` has one row per source. -/
+theorem Select.tuples_length {db : DB} {sel : Select} :
+    ∀ tup ∈ sel.tuples db, tup.length = sel.tables.length := by
+  intro tup htup
+  cases hsrc : sel.source with
+  | none =>
+    simp only [Select.tuples, hsrc] at htup
+    have := foldl_joins_length sel.joins 0 [[]] (by simp) tup htup
+    simp [Select.tables, hsrc, this]
+  | some s =>
+    simp only [Select.tuples, hsrc] at htup
+    have := foldl_joins_length sel.joins 1 ((db s.tbl).map fun r => [r]) (by simp) tup htup
+    simp [Select.tables, hsrc, this]
+    omega
+
 theorem foldl_joins_erase {S : Schema} {R : Reads} {db : DB} :
     ∀ (js : List Join) (pre : List Table) (tups : List (List Row)),
       (∀ tup ∈ tups, tup.length = pre.length) →
@@ -466,14 +543,6 @@ theorem Select.tuples_erase {S : Schema} {R : Reads} (db : DB) {sel : Select}
     simp [erase, hs, eraseTup, List.map_map]
 
 /-! ## Results of a `SELECT` under erasure -/
-
-/-- Two statement environments agree on what stays visible. -/
-structure EnvSim (S : Schema) (R : Reads) (env env' : QEnv) : Prop where
-  params : env'.params = env.params
-  viewerId : env'.viewerId = env.viewerId
-  consts : env'.consts = env.consts
-  image : env'.image = env.image
-  viewerRow : ViewerRowSim S R env.viewerRow env'.viewerRow
 
 /-- Whether the local rows of the policy booleans of a `SELECT` are sources
 of the statement. -/
@@ -556,14 +625,16 @@ theorem WherePart.holds_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEn
     (he : EnvSim S R env env') {sel : Select} (hloc : sel.localsOK = true) {w : WherePart}
     (hsc : w.scoped sel = true) (hpl : colsShown S R (w.plainCols sel.tables) = true)
     (hsub : w.subTables.all (fun t => R.showsTable S t) = true)
-    (hpo : R.shown S (w.policyReads S sel) = true) (tup : List Row) :
+    (hpo : R.shown S (w.policyReads S sel) = true) (tup : List Row)
+    (hlen : tup.length = sel.tables.length) :
     w.holds (erase S R db) env' sel (eraseTup S R sel.tables tup) = w.holds db env sel tup := by
   cases w with
   | pred p =>
     simp only [WherePart.plainCols] at hpl
     simp only [WherePart.subTables] at hsub
+    simp only [WherePart.policyReads] at hpo
     simp only [WherePart.holds]
-    rw [he.params, SqlPred.eval_erase db env.params p sel.tables tup hpl hsub]
+    rw [SqlPred.eval_erase db he p sel.tables tup hlen hpl hsub hpo]
   | policy b =>
     simp only [WherePart.scoped, decide_eq_true_eq] at hsc
     simp only [WherePart.policyReads] at hpo
@@ -668,12 +739,12 @@ theorem Select.kept_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
   rw [Select.tuples_erase db h.tables h.joins, List.filter_map]
   congr 1
   apply List.filter_congr
-  intro tup _
+  intro tup htup
   simp only [Function.comp]
   apply all_congr_mem
   intro w hwm
   obtain ⟨hsc, hpl, hsub, hpo⟩ := h.wheres w hwm
-  exact WherePart.holds_erase db he h.locals hsc hpl hsub hpo tup
+  exact WherePart.holds_erase db he h.locals hsc hpl hsub hpo tup (Select.tuples_length tup htup)
 
 theorem orderLe_erase {S : Schema} {R : Reads} (ts : List Table) (a b : List Row) :
     ∀ (ks : List OrderKey), ks.all (fun k => colsShown S R (srcCol ts k.src k.col)) = true →

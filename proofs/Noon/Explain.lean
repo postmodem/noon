@@ -44,7 +44,8 @@ def Failure.line (names : Names) (f : Failure) : String :=
     ++ ": " ++ f.message
 
 def Slot.bool : Slot → SqlB
-  | .guard _ _ b | .named _ b | .part _ b | .present _ _ _ _ b | .image _ b | .viewer _ b => b
+  | .guard _ _ b | .named _ b | .part _ b | .present _ _ _ _ b | .image _ b | .viewer _ b
+  | .existsPol _ b => b
 
 def Slot.describe : Slot → String
   | .guard .. => "guard"
@@ -53,6 +54,7 @@ def Slot.describe : Slot → String
   | .present .. => "presence column"
   | .image .. => "image column"
   | .viewer .. => "viewer column"
+  | .existsPol .. => "`EXISTS` policy"
 
 /-- Why a policy boolean is not what its label says. -/
 def explainSlot (c : Certificate) (i k : Nat) (joined : Bool) (s : Slot) (l : Label) :
@@ -63,7 +65,7 @@ def explainSlot (c : Certificate) (i k : Nat) (joined : Bool) (s : Slot) (l : La
       some ⟨3, some i, q, s!"policy boolean {k} ({s.describe}): {m}"⟩
     match l with
     | .atom q _ => fail (some q) "the question is not listed as decided row by row"
-    | .plain => fail none "a plain presence column must hold no policy"
+    | .plain => fail none s!"a plain {s.describe} must hold no policy"
     | .join => fail none "a join label on a statement without a join question"
     | .question q =>
       match lower c.schema c.rules q with
@@ -188,7 +190,15 @@ def explainRoute (c : Certificate) (r : RouteLoad) : Option Failure :=
             else if !(Gate.constsOk c.schema.consts.length r.guard.unauth &&
                 Gate.constsOk c.schema.consts.length r.guard.auth) then
               some ⟨5, none, none, s!"{path}: an auth gate names a constant the schema does not have"⟩
-            else none
+            else
+              match r.stmts.find? (fun i =>
+                  match c.stmt? i with
+                  | some e => !e.existsChecked
+                  | none => true) with
+              | some i =>
+                some ⟨5, some i, none,
+                  s!"{path}: a relational `EXISTS` does not check its inner table's read policy"⟩
+              | none => none
 
 /-- The first failing item of the certificate check, or `none` when
 `certify` accepts the certificate. -/
