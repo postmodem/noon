@@ -1,0 +1,41 @@
+synced entity Note {
+  title: String
+  rank: Int
+}
+
+policy Note {
+  allow [Action::Read, Action::Update] for Public
+}
+
+route "/?n" to Home(n: Int = 2) {}
+
+query Ranked(min: Int) -> [Note] {
+  Note.all()
+    .where { x => x.rank >= min }
+    .order { x => x.rank }
+}
+
+query Top(n: Int) -> [Note] {
+  Note.all()
+    .order(desc: true) { x => x.rank }
+    .limit(n)
+}
+
+derive Summary(min: Int) -> String {
+  Ranked(min: min).map { x => x.title }.join(" ")
+}
+
+derive TopSummary(n: Int) -> String {
+  Top(n: n).map { x => x.title }.join(" ")
+}
+
+view Home(n: Int) {
+  Main {
+    P("ranked #{Summary(min: n)}")
+    P("top #{TopSummary(n: n)}")
+  }
+}
+
+mutation Rerank(x: Note, rank: Int) {
+  x.update!(rank: rank)
+}

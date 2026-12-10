@@ -1204,18 +1204,22 @@ export function escapeTextarea(str) {
 
 // Decodes a route load in the wire shape by slice number, with the route's
 // schema table `wire[snap.route]`: each row slice's columns become rows of
-// its table (in slice order), each count slice's number is stored under its
-// derive key, and the viewer tuple becomes the viewer row.
+// its table (in slice order), each count slice's number and each `Query`
+// slice's rows are stored under its derive key (built after the viewer
+// tuple becomes the viewer row), and a `null` slot, a slice whose branch
+// did not run, is skipped.
 export function decodeSlices(wire, viewerOf, snap) {
   const tables = {};
   const aggregates = {};
-  if (snap.status !== "ok") return { tables, aggregates, viewer: null };
+  const querySlices = {};
+  if (snap.status !== "ok") return { tables, aggregates, querySlices, viewer: null };
   const specs = wire[snap.route] ?? [];
-  let counts = false;
+  const viewer = viewerOf(snap.viewer ?? null);
+  let keyed = false;
   for (let s = 0; s < specs.length; s++) {
     const spec = specs[s];
-    if (spec.count) {
-      counts = true;
+    if (spec.count || spec.query) {
+      keyed = true;
       continue;
     }
     const cols = snap.slices[s];
@@ -1224,13 +1228,23 @@ export function decodeSlices(wire, viewerOf, snap) {
     for (let i = 0; i < n; i++) rows[i] = spec.row(cols, i);
     tables[spec.table] = rows;
   }
-  if (counts) {
+  if (keyed) {
     const getRow = (table, id) => (tables[table] ?? []).find((r) => r.id === id) ?? null;
     for (let s = 0; s < specs.length; s++) {
-      if (specs[s].count) aggregates[specs[s].count(snap.params, getRow)] = snap.slices[s];
+      const spec = specs[s];
+      const v = snap.slices[s];
+      if (v === null || v === undefined) continue;
+      if (spec.count) {
+        aggregates[spec.count(snap.params, getRow, viewer)] = v;
+      } else if (spec.query) {
+        const n = v.length > 0 ? v[0].length : 0;
+        const rows = new Array(n);
+        for (let i = 0; i < n; i++) rows[i] = spec.row(v, i);
+        querySlices[spec.query(snap.params, getRow, viewer)] = rows;
+      }
     }
   }
-  return { tables, aggregates, viewer: viewerOf(snap.viewer ?? null) };
+  return { tables, aggregates, querySlices, viewer };
 }
 
 // The JSON text of a route load in the wire shape: the snapshot body and the
@@ -1260,14 +1274,16 @@ export function notFoundInitJson(schemaVersion, matched, path) {
 }
 
 // Read access to a route load's slice rows for server rendering: rows by
-// table in slice order, rows by id, the viewer, server-computed counts, and
-// client resources at their defaults. Client tags are empty and no action is
-// pending. `memo` evaluates each derive instance once per render.
+// table in slice order, rows by id, the viewer, server-computed counts and
+// `Query` slice rows, and client resources at their defaults. Client tags
+// are empty and no action is pending. `memo` evaluates each derive instance
+// once per render.
 export class SliceReader {
   constructor(snap, resources, wire, viewerOf) {
     const d = decodeSlices(wire, viewerOf, snap);
     this.slices = d.tables;
     this.aggregates = d.aggregates;
+    this.querySlices = d.querySlices;
     this.viewer = d.viewer;
     this.resources = resources;
     this.byId = new Map();
@@ -1306,6 +1322,14 @@ export class SliceReader {
 
   getAggregate(key) {
     return this.aggregates[key] ?? 0;
+  }
+
+  hasQuerySlice(key) {
+    return Object.hasOwn(this.querySlices, key);
+  }
+
+  getQuerySlice(key) {
+    return this.querySlices[key] ?? [];
   }
 
   memo(key, compute) {

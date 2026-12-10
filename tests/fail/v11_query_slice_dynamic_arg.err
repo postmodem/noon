@@ -1,0 +1,21 @@
+error: `Page(...)` cannot load as a route slice: dynamic argument `offset`
+  --> tests/fail/v11_query_slice_dynamic_arg.noon:42:5
+   |
+42 |     Page(offset: Ui.skip).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^^^^^^^^^^^^^ load `Page` without `.offset` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_dynamic_arg.noon:26:1
+   |
+26 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------
+
+error: `ByHandleCount(...)` cannot load as a route slice: dynamic argument `handle`
+  --> tests/fail/v11_query_slice_dynamic_arg.noon:43:13
+   |
+43 |     P("by #{ByHandleCount(handle: Ui.handle)}")
+   |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ load `ByHandleCount` without `.any?()` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_dynamic_arg.noon:26:1
+   |
+26 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

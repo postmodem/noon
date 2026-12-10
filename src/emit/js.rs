@@ -473,6 +473,24 @@ impl<'a> JsEmitter<'a> {
         self.emit_nir_style(s)
     }
 
+    /// For a query some route loads as `Query` slices: whether it returns
+    /// one row (`.first()`) and whether its rows are tuples.
+    pub(super) fn query_slice_derive(&self, name: &str) -> Option<(bool, bool)> {
+        self.rir
+            .routes
+            .iter()
+            .flat_map(|r| &r.slices)
+            .find_map(|s| match &s.kind {
+                RouteSliceKind::Query {
+                    derive_name,
+                    first,
+                    tuple,
+                    ..
+                } if derive_name == name => Some((*first, *tuple)),
+                _ => None,
+            })
+    }
+
     fn client_reachable_derives(&self) -> HashSet<usize> {
         let mut reached = HashSet::new();
         let mut stack: Vec<usize> = Vec::new();
@@ -617,8 +635,16 @@ impl<'a> JsEmitter<'a> {
                 key_parts.push(format!("idOf({jp})"));
             }
 
-            let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
-            if info.kind == DeriveKind::Relational {
+            let key_expr = format!("JSON.stringify([{}])", key_parts.join(", "));
+            if let Some((first, tuple)) = self.query_slice_derive(&info.name) {
+                // Loaded as `Query` slices: only the server's rows.
+                out.push_str(&format!(
+                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalQuerySliceDerive({:?}, __key, {first}, {tuple});\n}}\n\n",
+                    info.name,
+                    param_names.join(", "),
+                    info.name
+                ));
+            } else if info.kind == DeriveKind::Relational {
                 if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let can_incremental_count = rq.is_count
                         && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
@@ -659,13 +685,13 @@ impl<'a> JsEmitter<'a> {
                     let dep_name = &self.tir.derives[dep_idx].name;
                     let dep_params = &self.tir.derives[dep_idx].params;
                     if dep_params.is_empty() {
-                        dep_keys.push(format!("[{dep_name:?}].join(\":\")"));
+                        dep_keys.push(format!("JSON.stringify([{dep_name:?}])"));
                     } else if dep_params.len() == info.params.len() {
                         let mut dk = vec![format!("{dep_name:?}")];
                         for (pn, _) in &info.params {
                             dk.push(format!("idOf({})", js_var(pn)));
                         }
-                        dep_keys.push(format!("[{}].join(\":\")", dk.join(", ")));
+                        dep_keys.push(format!("JSON.stringify([{}])", dk.join(", ")));
                     }
                 }
                 let body = self.nir_body(self.nir.derive_fns[&d_idx], FxCtx::Store, 6);
@@ -729,13 +755,20 @@ impl<'a> JsEmitter<'a> {
                 param_names.push(jp.clone());
                 key_parts.push(format!("idOf({jp})"));
             }
-            let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
+            let key_expr = format!("JSON.stringify([{}])", key_parts.join(", "));
             let head = format!(
                 "function ssr_derive_{}({}) {{\n  const __key = {key_expr};\n",
                 info.name,
                 param_names.join(", ")
             );
-            if info.kind == DeriveKind::Relational {
+            if let Some((first, _)) = self.query_slice_derive(&info.name) {
+                // Loaded as `Query` slices: the server's rows, never the
+                // chain over slice rows.
+                let one = if first { "__r[0] ?? null" } else { "__r" };
+                out.push_str(&format!(
+                    "{head}  return __store.memo(__key, () => {{\n    const __r = __store.hasQuerySlice(__key) ? __store.getQuerySlice(__key) : [];\n    return {one};\n  }});\n}}\n\n"
+                ));
+            } else if info.kind == DeriveKind::Relational {
                 if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let agg = if rq.is_count {
                         "  if (__store.hasAggregate(__key)) return __store.getAggregate(__key);\n"
@@ -901,7 +934,7 @@ impl<'a> JsEmitter<'a> {
                 };
                 (
                     "null".to_string(),
-                    format!("[{}].join(\":\")", key_parts.join(", ")),
+                    format!("JSON.stringify([{}])", key_parts.join(", ")),
                     format!("derive_{target}({})", call_args.join(", ")),
                     inner_ty,
                 )
@@ -1203,7 +1236,7 @@ impl<'a> JsEmitter<'a> {
                 };
                 (
                     "null".to_string(),
-                    format!("[{}].join(\":\")", key_parts.join(", ")),
+                    format!("JSON.stringify([{}])", key_parts.join(", ")),
                     format!("derive_{target}({})", call_args.join(", ")),
                     inner_ty,
                 )
@@ -1367,6 +1400,9 @@ impl<'a> JsEmitter<'a> {
                 }
             }
             SqlVal::Const { const_idx, .. } => self.tir.consts[*const_idx].name.clone(),
+            SqlVal::Computed(e) => route_bind_js(self.tir, e, "matched.params"),
+            SqlVal::ViewerId => "__viewer.id".into(),
+            SqlVal::ViewerCol { col, .. } => format!("__viewer.user.{col}"),
         }
     }
 
@@ -1384,10 +1420,11 @@ impl<'a> JsEmitter<'a> {
             SqlVal::Int(_) => return raw,
             SqlVal::Float(_) => return raw,
             SqlVal::Bool(b) => return if *b { "1".to_string() } else { "0".to_string() },
-            SqlVal::Str(_) => return raw,
+            SqlVal::Str(_) | SqlVal::Computed(_) | SqlVal::ViewerId => return raw,
             SqlVal::RouteParam { ty, .. }
             | SqlVal::QueryParam { ty, .. }
-            | SqlVal::Const { ty, .. } => ty,
+            | SqlVal::Const { ty, .. }
+            | SqlVal::ViewerCol { ty, .. } => ty,
         };
         match ty {
             Ty::Bool => format!("(({raw}) ? 1 : 0)"),
@@ -3532,12 +3569,17 @@ fn json_str(s: &str) -> String {
 /// name, `intNeg`, and `strCmp`, with every compound operand parenthesized
 /// (`renderRouteGuard` in `proofs/Noon/Cert.lean` prints the same text).
 pub(crate) fn guard_js(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
+    guard_js_in(tir, e, "matched.params")
+}
+
+/// `guard_js` with route parameters read from the object `params`.
+pub(crate) fn guard_js_in(tir: &TirProgram, e: &crate::tir::GuardExpr, params: &str) -> String {
     use crate::tir::{GuardCmp, GuardExpr as G};
     let operand = |x: &G| {
         if matches!(x, G::Not(_) | G::And(..) | G::Or(..) | G::Cmp(..)) {
-            format!("({})", guard_js(tir, x))
+            format!("({})", guard_js_in(tir, x, params))
         } else {
-            guard_js(tir, x)
+            guard_js_in(tir, x, params)
         }
     };
     match e {
@@ -3546,9 +3588,9 @@ pub(crate) fn guard_js(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
         G::Str(s) => json_str(s),
         G::Variant(ei, vi) => json_str(&tir.enums[*ei].variants[*vi].name),
         G::None => "null".into(),
-        G::Param(n) => format!("matched.params[{}]", json_str(n)),
+        G::Param(n) => format!("{params}[{}]", json_str(n)),
         G::Const(i) => tir.consts[*i].name.clone(),
-        G::Neg(x) => format!("intNeg({})", guard_js(tir, x)),
+        G::Neg(x) => format!("intNeg({})", guard_js_in(tir, x, params)),
         G::Not(x) => format!("!{}", operand(x)),
         G::And(a, b) => format!("{} && {}", operand(a), operand(b)),
         G::Or(a, b) => format!("{} || {}", operand(a), operand(b)),
@@ -3566,6 +3608,67 @@ pub(crate) fn guard_js(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
             } else {
                 format!("{} {js_op} {}", operand(a), operand(b))
             }
+        }
+    }
+}
+
+/// A route bind expression as JavaScript with route parameters read from
+/// `params`: checked `intAdd`/`intSub`/`intMul`/`intNeg` and `?:` over
+/// guard expressions.
+pub(crate) fn route_bind_js(
+    tir: &TirProgram,
+    e: &crate::sql_pred::RouteBindExpr,
+    params: &str,
+) -> String {
+    use crate::sql_pred::RouteBindExpr as R;
+    match e {
+        R::Val(SqlVal::Int(n)) => n.to_string(),
+        R::Val(SqlVal::RouteParam { param_name, .. }) => {
+            format!("{params}[{}]", json_str(param_name))
+        }
+        R::Val(SqlVal::Const { const_idx, .. }) => tir.consts[*const_idx].name.clone(),
+        R::Val(SqlVal::Computed(x)) => route_bind_js(tir, x, params),
+        R::Val(_) => "null".into(),
+        R::Neg(x) => format!("intNeg({})", route_bind_js(tir, x, params)),
+        R::Add(a, b) => format!(
+            "intAdd({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::Sub(a, b) => format!(
+            "intSub({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::Mul(a, b) => format!(
+            "intMul({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::If(c, a, b) => format!(
+            "(({}) ? {} : {})",
+            guard_js_in(tir, c, params),
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+    }
+}
+
+/// A slice's branch condition as JavaScript over `matched.params` and the
+/// server's `__viewer` (present when it resolved and may read its own row).
+pub(crate) fn branch_cond_js(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
+    use crate::sql_pred::BranchCond as C;
+    match c {
+        C::Guard(g) => format!("({})", guard_js(tir, g)),
+        C::ViewerPresent => "(__viewer !== null && __viewer.readOk)".into(),
+        C::ViewerAbsent => "!(__viewer !== null && __viewer.readOk)".into(),
+        C::And(xs) => {
+            let parts: Vec<String> = xs.iter().map(|x| branch_cond_js(tir, x)).collect();
+            format!("({})", parts.join(" && "))
+        }
+        C::Or(xs) => {
+            let parts: Vec<String> = xs.iter().map(|x| branch_cond_js(tir, x)).collect();
+            format!("({})", parts.join(" || "))
         }
     }
 }

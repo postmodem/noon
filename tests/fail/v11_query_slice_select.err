@@ -1,0 +1,10 @@
+error: `Ranked(...)` cannot load as a route slice: `.select` field `bumped` is not a direct column
+  --> tests/fail/v11_query_slice_select.noon:31:3
+   |
+31 |   Ranked(n: page).each(key: { r => r.title }) { r => P("#{r.title} #{r.bumped}") }
+   |   ^^^^^^^^^^^^^^^ load `Ranked` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_select.noon:21:1
+   |
+21 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

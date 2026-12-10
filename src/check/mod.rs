@@ -48,6 +48,11 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     if errors.is_empty() {
         confine::check_flows(&mut tir, &mut errors);
     }
+    // Route planning: every route query call that pages, deduplicates, or
+    // filters by a nested `.any?()` loads in SQL or is reported here.
+    if errors.is_empty() {
+        errors.extend(crate::rir::build(&tir).diagnostics);
+    }
 
     if errors.is_empty() {
         Ok(tir)

@@ -52,6 +52,10 @@ export class ClientStore {
     this.instances = new Map();
     // Map<AggregateKey, number> for server-computed scalar count slices
     this.aggregates = new Map();
+    // Map<DeriveKey, rows> for server-computed `Query` slices (a page, distinct
+    // tuples, or `EXISTS`-filtered rows), and the key each slot holds
+    this.querySlices = new Map();
+    this.querySlotKeys = new Map();
     // Map<TagName, Set<id>>
     this.localTags = new Map();
     // Authenticated viewer (projected non-server User row or null)
@@ -162,6 +166,8 @@ export class ClientStore {
     this.tables.clear();
     this.instances.clear();
     this.aggregates.clear();
+    this.querySlices.clear();
+    this.querySlotKeys.clear();
     this.localTags.clear();
     this.derives.clear();
     this.viewer = null;
@@ -178,6 +184,14 @@ export class ClientStore {
 
   getAggregate(key) {
     return this.aggregates.get(key) ?? 0;
+  }
+
+  hasQuerySlice(key) {
+    return this.querySlices.has(key);
+  }
+
+  getQuerySlice(key) {
+    return this.querySlices.get(key) ?? [];
   }
 
   getRow(table, id) {
@@ -253,11 +267,12 @@ export class ClientStore {
 
   // Applies, in order and as one batch, route loads (`{ snapshot }`) and reply
   // frame sets (`{ frames, viewer, route }`): `u` upserts rows by id, `r`
-  // removes ids, and `all` replaces a slice instance's rows; `n` sets a count;
-  // `viewer` replaces the viewer. A table holds a row while any slice instance
-  // holds it, and table, count, and viewer changes are computed from the
-  // resulting rows and flushed once. Returns `{ notFound }`, true when a reply
-  // carried `route: "not_found"`.
+  // removes ids, and `all` replaces a slice instance's rows (or a `Query`
+  // slice's rows); `n` sets a count; `viewer` replaces the viewer. A `null`
+  // slot is a slice whose branch did not run. A table holds a row while any
+  // slice instance holds it, and table, count, `Query` slice, and viewer
+  // changes are computed from the resulting rows and flushed once. Returns
+  // `{ notFound }`, true when a reply carried `route: "not_found"`.
   applyBatch(items) {
     const touched = new Map();
     const touch = (table, id) => {
@@ -270,6 +285,8 @@ export class ClientStore {
     let snapshotApplied = false;
     let aggregatesReplaced = null;
     const aggregateSets = new Map();
+    let queriesReplaced = null;
+    const querySets = new Map();
     let viewer = undefined;
     let notFound = false;
 
@@ -282,33 +299,57 @@ export class ClientStore {
         this.instances.clear();
         copied.clear();
         aggregateSets.clear();
+        querySets.clear();
         this.route = snap.route ?? null;
         this.params = snap.params ?? {};
+        // The viewer first: `Count` and `Query` keys may read it.
+        viewer = this.viewerOf(snap.viewer ?? null);
         const specs = this.wire[this.route] ?? [];
         for (let i = 0; i < specs.length; i++) {
           const spec = specs[i];
-          if (spec.count) continue;
+          if (spec.count || spec.query) continue;
           const rows = decodeRows(spec, snap.slices[i]);
           this.instances.set(i + 1, { table: spec.table, key: undefined, rows });
           copied.add(i + 1);
           for (const id of rows.keys()) touch(spec.table, id);
         }
         aggregatesReplaced = new Map();
+        queriesReplaced = new Map();
+        this.querySlotKeys = new Map();
         for (let i = 0; i < specs.length; i++) {
+          const v = snap.slices[i];
+          if (v === null || v === undefined) continue;
           if (specs[i].count) {
-            aggregatesReplaced.set(specs[i].count(this.params, getRow), snap.slices[i]);
+            aggregatesReplaced.set(specs[i].count(this.params, getRow, viewer), v);
+          } else if (specs[i].query) {
+            const key = specs[i].query(this.params, getRow, viewer);
+            queriesReplaced.set(key, decodeQueryRows(specs[i], v));
+            this.querySlotKeys.set(i + 1, key);
           }
         }
-        viewer = this.viewerOf(snap.viewer ?? null);
         snapshotApplied = true;
         continue;
       }
       const specs = this.wire[this.route] ?? [];
+      // The viewer a reply's keys read: the one it carries, else the current one.
+      const keyViewer = Object.prototype.hasOwnProperty.call(item, "viewer")
+        ? this.viewerOf(item.viewer)
+        : viewer !== undefined
+          ? viewer
+          : this.viewer;
       for (const f of item.frames ?? []) {
         const spec = specs[f.s - 1];
         if (!spec) continue;
         if (spec.count) {
-          aggregateSets.set(spec.count(this.params, getRow), f.n);
+          aggregateSets.set(spec.count(this.params, getRow, keyViewer), f.n);
+          continue;
+        }
+        if (spec.query) {
+          const key = spec.query(this.params, getRow, keyViewer);
+          const prev = this.querySlotKeys.get(f.s);
+          if (prev !== undefined && prev !== key) querySets.set(prev, null);
+          querySets.set(key, decodeQueryRows(spec, f.all));
+          this.querySlotKeys.set(f.s, key);
           continue;
         }
         let inst = this.instances.get(f.s);
@@ -392,6 +433,28 @@ export class ClientStore {
       }
     }
 
+    // `Query` slice keys whose rows changed, compared structurally.
+    const querySliceDeltas = new Set();
+    if (queriesReplaced !== null) {
+      for (const [k, rows] of queriesReplaced) {
+        if (!this.querySlices.has(k) || !structuralEq(this.querySlices.get(k), rows)) {
+          querySliceDeltas.add(k);
+        }
+      }
+      for (const k of this.querySlices.keys()) {
+        if (!queriesReplaced.has(k)) querySliceDeltas.add(k);
+      }
+      this.querySlices = queriesReplaced;
+    }
+    for (const [k, rows] of querySets) {
+      if (rows === null) {
+        if (this.querySlices.delete(k)) querySliceDeltas.add(k);
+      } else if (!this.querySlices.has(k) || !structuralEq(this.querySlices.get(k), rows)) {
+        this.querySlices.set(k, rows);
+        querySliceDeltas.add(k);
+      }
+    }
+
     const viewerChanged = viewer !== undefined && !structuralEq(this.viewer, viewer);
     if (viewer !== undefined) this.viewer = viewer;
     if (viewerChanged) {
@@ -400,12 +463,8 @@ export class ClientStore {
     }
     if (snapshotApplied) this.awaitingSessionSync = false;
 
-    const sweepBefore = snapshotApplied && this.onFlush ? this._deriveSeq : -1;
-    this.propagateDeltas(tableDeltas, null, viewerChanged, aggregateDeltas);
+    this.propagateDeltas(tableDeltas, null, viewerChanged, aggregateDeltas, querySliceDeltas);
     this.flush();
-    if (sweepBefore >= 0) {
-      this._sweepUnusedDerives(sweepBefore);
-    }
     return { notFound };
   }
 
@@ -414,29 +473,13 @@ export class ClientStore {
     node.lastUsed = this._deriveSeq;
   }
 
+  // Registers a derive node under its key (`JSON.stringify([name, ...args])`),
+  // recording its argument count in `node.params`.
   _registerDerive(key, node) {
+    node.params = JSON.parse(key).length - 1;
     this._touchDerive(node);
     this.derives.set(key, node);
     this._evictOverflowDerives(key);
-  }
-
-  _sweepUnusedDerives(beforeSeq) {
-    const pinned = this._pinnedDeriveKeys(beforeSeq);
-    for (const [k, node] of this.derives) {
-      if (k.includes(":") && (node.lastUsed ?? 0) <= beforeSeq && !pinned.has(k)) {
-        this.derives.delete(k);
-      }
-    }
-  }
-
-  _pinnedDeriveKeys(minSeq) {
-    const pinned = new Set();
-    for (const [k, node] of this.derives) {
-      if ((node.lastUsed ?? 0) > minSeq || !k.includes(":")) {
-        this._collectDeriveDeps(node, pinned);
-      }
-    }
-    return pinned;
   }
 
   _collectDeriveDeps(node, out) {
@@ -452,6 +495,9 @@ export class ClientStore {
     }
   }
 
+  // Keeps the cache within `maxDerives`: evicts the least recently used
+  // parameterized derive (`node.params > 0`) that `keepKey` does not depend
+  // on; a derive with no parameters stays pinned.
   _evictOverflowDerives(keepKey) {
     while (this.derives.size > this.maxDerives) {
       const keep = new Set([keepKey]);
@@ -459,7 +505,7 @@ export class ClientStore {
       let victimKey = null;
       let victimSeq = Infinity;
       for (const [k, node] of this.derives) {
-        if (!k.includes(":") || keep.has(k)) continue;
+        if (!(node.params > 0) || keep.has(k)) continue;
         const seq = node.lastUsed ?? 0;
         if (seq < victimSeq) {
           victimSeq = seq;
@@ -499,6 +545,28 @@ export class ClientStore {
       this._touchDerive(node);
     }
     return node.value;
+  }
+
+  // A query loaded as a `Query` slice: its rows as the server computed them
+  // (the row or `null` with `isFirst`); `[]` for a key no slice loaded. The
+  // node follows the slice's rows in place as reply frames change them.
+  evalQuerySliceDerive(name, key, isFirst, isTuple) {
+    this.ensureStats(name);
+    let node = this.derives.get(key);
+    if (!node || node.kind !== "query_slice") {
+      node = {
+        kind: "query_slice",
+        name,
+        key,
+        first: isFirst,
+        tuple: isTuple,
+        rows: this.getQuerySlice(key).slice(),
+      };
+      this._registerDerive(key, node);
+    } else {
+      this._touchDerive(node);
+    }
+    return isFirst ? (node.rows[0] ?? null) : node.rows;
   }
 
   evalRelationalCountDerive(name, key, spec) {
@@ -564,9 +632,16 @@ export class ClientStore {
   }
 
   // Updates every registered derive in registration (topological) order from
-  // table changes, a client-side change (`local`), a viewer change, and
-  // server count changes, recording each changed derive in the change set.
-  propagateDeltas(tableDeltas, local, viewerChanged = false, aggregateDeltas = new Set()) {
+  // table changes, a client-side change (`local`), a viewer change, server
+  // count changes, and `Query` slice changes, recording each changed derive in
+  // the change set.
+  propagateDeltas(
+    tableDeltas,
+    local,
+    viewerChanged = false,
+    aggregateDeltas = new Set(),
+    querySliceDeltas = new Set(),
+  ) {
     const deriveDeltas = new Map();
     const changedNames = new Set();
     const localChanged = local !== null;
@@ -580,7 +655,23 @@ export class ClientStore {
 
     for (const node of this.derives.values()) {
       const stats = this.ensureStats(node.name);
-      if (node.kind === "aggregate") {
+      if (node.kind === "query_slice") {
+        if (querySliceDeltas.has(node.key)) {
+          const nextRows = this.getQuerySlice(node.key);
+          const outDeltas =
+            node.tuple || node.first
+              ? structuralEq(node.rows, nextRows)
+                ? []
+                : [{ op: "update" }]
+              : diffRowArrays(node.rows, nextRows);
+          if (outDeltas.length > 0) {
+            replaceRows(node, nextRows.slice());
+            stats.recomputations += 1;
+            stats.deltas += outDeltas.length;
+            changed(node, outDeltas);
+          }
+        }
+      } else if (node.kind === "aggregate") {
         if (aggregateDeltas.has(node.key)) {
           const nextVal = this.getAggregate(node.key);
           if (nextVal !== node.value) {
@@ -832,6 +923,15 @@ function decodeRows(spec, cols) {
     const row = spec.row(cols, i);
     rows.set(row.id, row);
   }
+  return rows;
+}
+
+// Rows of a `Query` slice in slice order, from its columns in the slice's
+// `wire:` order.
+function decodeQueryRows(spec, cols) {
+  const n = cols && cols.length > 0 ? cols[0].length : 0;
+  const rows = new Array(n);
+  for (let i = 0; i < n; i++) rows[i] = spec.row(cols, i);
   return rows;
 }
 

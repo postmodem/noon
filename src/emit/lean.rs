@@ -2121,6 +2121,22 @@ mod tests {
                 // the interned entry in `b.plan.entries` (what actually enters
                 // the certificate) preserves its full wire projection.
                 for s in &r.slices {
+                    // A slice binds only viewer columns the load observes.
+                    for bind in &s.binds {
+                        if let crate::rir::SliceBind::Where(v)
+                        | crate::rir::SliceBind::Limit(v)
+                        | crate::rir::SliceBind::Offset(v) = bind
+                            && let crate::sql_pred::SqlVal::ViewerCol { col, .. } = v
+                        {
+                            assert!(
+                                viewer_wire.contains(col),
+                                "{} {}: slice `{}` binds unobserved viewer column `{col}`",
+                                b.name,
+                                r.path,
+                                s.sql
+                            );
+                        }
+                    }
                     let pos = texts.iter().position(|&t| t == &s.sql).unwrap_or_else(|| {
                         panic!(
                             "{} {}: slice `{}` is not in the load",

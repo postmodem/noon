@@ -412,6 +412,8 @@ impl<'a> JsEmitter<'a> {
             SliceBind::Scope => scope_js.to_string(),
             SliceBind::Where(v) => self.emit_sql_val_bind_js(v),
             SliceBind::Policy(b) => self.bind_js(b, ""),
+            SliceBind::Limit(v) => format!("checkLimit({})", self.emit_sql_val_raw_js(v)),
+            SliceBind::Offset(v) => format!("checkOffset({})", self.emit_sql_val_raw_js(v)),
         }
     }
 
@@ -905,7 +907,7 @@ impl<'a> JsEmitter<'a> {
                 rp.slices.len()
             ));
             for (k, slice) in rp.slices.iter().enumerate() {
-                out.push_str(&self.emit_slice_load(slice, k));
+                out.push_str(&self.emit_slice_load(slice, k, true));
             }
             out.push_str(&format!(
                 "      __host.sql.exec({commit});\n      return {{ status: \"ok\", route: matched.name, params: matched.params, viewer: {snap_viewer}, slices }};\n    }} catch (err) {{\n      try {{ __host.sql.exec({rollback}); }} catch {{}}\n      throw err;\n    }}\n  }}\n"
@@ -916,9 +918,32 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    pub(super) fn emit_slice_load(&mut self, slice: &crate::rir::RouteSlice, k: usize) -> String {
-        let mut out = String::from("      {\n");
-        let mut ind = "        ".to_string();
+    /// A slice's statement into `slices[k]`. With `gated`, a `Query` or
+    /// `Count` slice whose branch condition is false runs no statement and
+    /// leaves `null` in its slot.
+    pub(super) fn emit_slice_load(
+        &mut self,
+        slice: &crate::rir::RouteSlice,
+        k: usize,
+        gated: bool,
+    ) -> String {
+        let Some(cond) = slice.branch.as_ref().filter(|_| gated) else {
+            return self.emit_slice_body(slice, k, "        ");
+        };
+        let cond_js = super::js::branch_cond_js(self.tir, cond);
+        self.cf_push();
+        let body = self.emit_slice_body(slice, k, "          ");
+        let ran = self.cf_pop();
+        self.cf_node(CountNode::Alt(vec![ran, CountNode::Seq(Vec::new())]));
+        format!(
+            "      if ({cond_js}) {{\n{body}      }} else {{\n        slices[{k}] = null;\n      }}\n"
+        )
+    }
+
+    fn emit_slice_body(&mut self, slice: &crate::rir::RouteSlice, k: usize, ind0: &str) -> String {
+        let outer = &ind0[2..];
+        let mut out = format!("{outer}{{\n");
+        let mut ind = ind0.to_string();
         let mut scope_js = String::new();
         let mut guard_close = String::new();
         match &slice.scope_binding {
@@ -929,7 +954,7 @@ impl<'a> JsEmitter<'a> {
                 let v = self.emit_sql_val_raw_js(val);
                 out.push_str(&self.scope_check_js(*scope_idx, &v, &ind));
                 let empty = match &slice.kind {
-                    RouteSliceKind::Rows => format!(
+                    RouteSliceKind::Rows | RouteSliceKind::Query { .. } => format!(
                         "slices[{k}] = [{}];",
                         vec!["[]"; slice.wire_tuple.len()].join(", ")
                     ),
@@ -951,6 +976,10 @@ impl<'a> JsEmitter<'a> {
             .collect();
         let s = self.stmt(slice.term.clone());
         match &slice.kind {
+            // A page of rows or tuples, in the slice's `wire:` columns.
+            RouteSliceKind::Query { .. } => {
+                out.push_str(&self.emit_rows_slice(slice, k, &s, &binds, &ind));
+            }
             RouteSliceKind::Rows => {
                 out.push_str(&self.emit_rows_slice(slice, k, &s, &binds, &ind));
                 let hook = self.oracle_slice(slice, &scope_js, &format!("slices[{k}][0]"), false);
@@ -1061,7 +1090,7 @@ impl<'a> JsEmitter<'a> {
             ));
         }
         out.push_str(&guard_close);
-        out.push_str("      }\n");
+        out.push_str(&format!("{outer}}}\n"));
         out
     }
 

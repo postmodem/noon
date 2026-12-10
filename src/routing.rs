@@ -182,7 +182,13 @@ impl<'a> Builder<'a> {
                 }
                 Expr::new(image_ty(ty), ExprKind::ConstRef(*const_idx))
             }
-            SqlVal::QueryParam { .. } => return None,
+            // Values computed at load time or read from the viewer are not
+            // known to routing; a slice binding them re-runs on every write
+            // to its tables instead.
+            SqlVal::QueryParam { .. }
+            | SqlVal::Computed(_)
+            | SqlVal::ViewerId
+            | SqlVal::ViewerCol { .. } => return None,
         })
     }
 
@@ -466,6 +472,9 @@ pub fn table_routing(tir: &TirProgram, rp: &RoutePlan, t: TableRef) -> Option<Ta
                             Stmt::If(mn, vec![push(effect(no, kn, "requery"))], Vec::new()),
                         ],
                     ));
+                }
+                RouteSliceKind::Query { .. } => {
+                    unreachable!("a `Query` slice is not routed by row image")
                 }
             }
         } else if s.maintenance.requery_on().iter().any(|x| x == tname) {

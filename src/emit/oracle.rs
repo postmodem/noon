@@ -584,7 +584,10 @@ export async function step({ app, host, clients, raw, lineNo }) {
     // A count loaded as a slice is server-computed: its value is compared with
     // the count of a fresh load.
     const aggs = [...c.store.derives.values()].filter((n) => n.kind === "aggregate");
-    if (!synced || (nodes.length === 0 && aggs.length === 0)) continue;
+    // A `Query` slice is server-computed: its rows are compared with a fresh
+    // load's, never with a local evaluation.
+    const queries = [...c.store.derives.values()].filter((n) => n.kind === "query_slice");
+    if (!synced || (nodes.length === 0 && aggs.length === 0 && queries.length === 0)) continue;
     const reader = serverDerives(app, host, c);
     if (reader === null) continue;
     const memos = reader.memos;
@@ -598,6 +601,13 @@ export async function step({ app, host, clients, raw, lineNo }) {
     for (const node of nodes) {
       if (node.spec.usesLocal || !memos.has(node.key)) continue;
       const mine = node.kind === "relational" ? node.rows : node.count;
+      const theirs = memos.get(node.key);
+      if (canon(mine) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(mine), canon(theirs));
+      __checked.server.add(node.name);
+    }
+    for (const node of queries) {
+      if (!memos.has(node.key)) continue;
+      const mine = node.first ? (node.rows[0] ?? null) : node.rows;
       const theirs = memos.get(node.key);
       if (canon(mine) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(mine), canon(theirs));
       __checked.server.add(node.name);
@@ -867,19 +877,31 @@ process.stdout.write(`meaning: ${databases} databases, ${decisions} decisions ag
         }
         // Every relational derive of the corpus was compared, incremental
         // against full and client against server, in some step.
+        // `Query` slice derives are compared client against server only.
         let mut corpus = std::collections::BTreeSet::new();
+        let mut queries = std::collections::BTreeSet::new();
         for (_, d) in &built {
             let client = std::fs::read_to_string(d.join("client.mjs")).unwrap();
-            for pat in ["evalRelationalDerive(\"", "evalRelationalCountDerive(\""] {
+            for (pat, query) in [
+                ("evalRelationalDerive(\"", false),
+                ("evalRelationalCountDerive(\"", false),
+                ("evalQuerySliceDerive(\"", true),
+            ] {
                 for (i, _) in client.match_indices(pat) {
                     let rest = &client[i + pat.len()..];
-                    corpus.insert(rest[..rest.find('"').unwrap()].to_string());
+                    let name = rest[..rest.find('"').unwrap()].to_string();
+                    if query {
+                        queries.insert(name);
+                    } else {
+                        corpus.insert(name);
+                    }
                 }
             }
         }
         assert!(corpus.len() >= 20, "{corpus:?}");
         assert_eq!(full, corpus);
-        assert_eq!(server, corpus);
+        let both: std::collections::BTreeSet<String> = corpus.union(&queries).cloned().collect();
+        assert_eq!(server, both);
         let _ = std::fs::remove_dir_all(&base);
     }
 

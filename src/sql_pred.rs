@@ -64,9 +64,158 @@ pub enum SqlVal {
         const_idx: usize,
         ty: Ty,
     },
+    /// A route bind expression over route parameters and constants.
+    Computed(Box<RouteBindExpr>),
+    /// The viewer's id (also the viewer's user row as an entity value).
+    ViewerId,
+    /// A non-`server` column of the viewer's user row.
+    ViewerCol {
+        col: String,
+        ty: Ty,
+    },
+}
+
+/// An `Int` route bind expression: `+`, `-`, `*`, unary `-`, and
+/// `if`/`else` over guard expressions, with literals, `Int` route
+/// parameters, and `Int` constants at the leaves.
+#[derive(Clone, Debug)]
+pub enum RouteBindExpr {
+    Val(SqlVal),
+    Neg(Box<RouteBindExpr>),
+    Add(Box<RouteBindExpr>, Box<RouteBindExpr>),
+    Sub(Box<RouteBindExpr>, Box<RouteBindExpr>),
+    Mul(Box<RouteBindExpr>, Box<RouteBindExpr>),
+    If(
+        crate::tir::GuardExpr,
+        Box<RouteBindExpr>,
+        Box<RouteBindExpr>,
+    ),
+}
+
+impl RouteBindExpr {
+    /// The printed form, which keys the expression.
+    pub fn canon_key(&self) -> String {
+        match self {
+            RouteBindExpr::Val(v) => v.canon_key(),
+            RouteBindExpr::Neg(x) => format!("NEG({})", x.canon_key()),
+            RouteBindExpr::Add(a, b) => format!("ADD({},{})", a.canon_key(), b.canon_key()),
+            RouteBindExpr::Sub(a, b) => format!("SUB({},{})", a.canon_key(), b.canon_key()),
+            RouteBindExpr::Mul(a, b) => format!("MUL({},{})", a.canon_key(), b.canon_key()),
+            RouteBindExpr::If(c, a, b) => {
+                format!("IF({c:?},{},{})", a.canon_key(), b.canon_key())
+            }
+        }
+    }
+}
+
+/// A static condition under which a route slice runs: a guard expression
+/// over route parameters and constants, or the viewer's presence.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BranchCond {
+    Guard(crate::tir::GuardExpr),
+    ViewerPresent,
+    ViewerAbsent,
+    And(Vec<BranchCond>),
+    Or(Vec<BranchCond>),
+}
+
+impl BranchCond {
+    pub fn key(&self) -> String {
+        match self {
+            BranchCond::Guard(g) => format!("G{g:?}"),
+            BranchCond::ViewerPresent => "V+".into(),
+            BranchCond::ViewerAbsent => "V-".into(),
+            BranchCond::And(xs) => {
+                let ks: Vec<String> = xs.iter().map(BranchCond::key).collect();
+                format!("AND({})", ks.join(","))
+            }
+            BranchCond::Or(xs) => {
+                let ks: Vec<String> = xs.iter().map(BranchCond::key).collect();
+                format!("OR({})", ks.join(","))
+            }
+        }
+    }
+
+    pub fn negate(&self) -> BranchCond {
+        match self {
+            BranchCond::Guard(g) => {
+                use crate::tir::{GuardCmp, GuardExpr as G};
+                BranchCond::Guard(match g {
+                    G::Not(x) => (**x).clone(),
+                    G::Cmp(GuardCmp::Eq, s, a, b) => G::Cmp(GuardCmp::Ne, *s, a.clone(), b.clone()),
+                    G::Cmp(GuardCmp::Ne, s, a, b) => G::Cmp(GuardCmp::Eq, *s, a.clone(), b.clone()),
+                    other => G::Not(Box::new(other.clone())),
+                })
+            }
+            BranchCond::ViewerPresent => BranchCond::ViewerAbsent,
+            BranchCond::ViewerAbsent => BranchCond::ViewerPresent,
+            BranchCond::And(xs) => BranchCond::Or(xs.iter().map(BranchCond::negate).collect()),
+            BranchCond::Or(xs) => BranchCond::And(xs.iter().map(BranchCond::negate).collect()),
+        }
+    }
+
+    /// The conjunction of `conds`, flattened and deduplicated; `None` when
+    /// it is always true.
+    pub fn all(conds: &[BranchCond]) -> Option<BranchCond> {
+        let mut out: Vec<BranchCond> = Vec::new();
+        for c in conds {
+            let parts = match c {
+                BranchCond::And(xs) => xs.clone(),
+                other => vec![other.clone()],
+            };
+            for p in parts {
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
+        match out.len() {
+            0 => None,
+            1 => out.pop(),
+            _ => Some(BranchCond::And(out)),
+        }
+    }
+
+    /// The disjunction of the conditions a slice is reached under (`None`
+    /// for an unconditional reach); `None` when one reach is unconditional.
+    pub fn any(conds: &[Option<BranchCond>]) -> Option<BranchCond> {
+        let mut out: Vec<BranchCond> = Vec::new();
+        for c in conds {
+            let c = c.as_ref()?;
+            if !out.contains(c) {
+                out.push(c.clone());
+            }
+        }
+        match out.len() {
+            0 => None,
+            1 => out.pop(),
+            _ => Some(BranchCond::Or(out)),
+        }
+    }
 }
 
 impl SqlVal {
+    /// Whether the value is an `Int`.
+    pub fn is_int(&self) -> bool {
+        match self {
+            SqlVal::Int(_) | SqlVal::Computed(_) => true,
+            SqlVal::RouteParam { ty, .. }
+            | SqlVal::QueryParam { ty, .. }
+            | SqlVal::Const { ty, .. }
+            | SqlVal::ViewerCol { ty, .. } => *ty == Ty::Int,
+            _ => false,
+        }
+    }
+
+    /// Whether the value is computed from the route at load time or read
+    /// from the viewer: it binds only in `Query` and `Count` slices.
+    pub fn is_route_bind(&self) -> bool {
+        matches!(
+            self,
+            SqlVal::Computed(_) | SqlVal::ViewerId | SqlVal::ViewerCol { .. }
+        )
+    }
+
     pub fn canon_key(&self) -> String {
         match self {
             SqlVal::Int(n) => format!("I:{n}"),
@@ -80,6 +229,9 @@ impl SqlVal {
                 format!("QP:{name}:{}", col.as_deref().unwrap_or(""))
             }
             SqlVal::Const { const_idx, .. } => format!("C:{const_idx}"),
+            SqlVal::Computed(e) => format!("X:{}", e.canon_key()),
+            SqlVal::ViewerId => "VI".into(),
+            SqlVal::ViewerCol { col, .. } => format!("VC:{col}"),
         }
     }
 
@@ -87,7 +239,8 @@ impl SqlVal {
         match self {
             SqlVal::RouteParam { ty, .. }
             | SqlVal::QueryParam { ty, .. }
-            | SqlVal::Const { ty, .. } => matches!(ty, Ty::Option(_)),
+            | SqlVal::Const { ty, .. }
+            | SqlVal::ViewerCol { ty, .. } => matches!(ty, Ty::Option(_)),
             _ => false,
         }
     }
@@ -271,6 +424,21 @@ impl SqlPred {
         }
     }
 
+    /// Whether a value of the predicate is computed at load time or read
+    /// from the viewer.
+    pub fn has_route_bind(&self) -> bool {
+        match self {
+            SqlPred::Eq { val, .. }
+            | SqlPred::Neq { val, .. }
+            | SqlPred::Is { val, .. }
+            | SqlPred::Cmp { val, .. } => val.is_route_bind(),
+            SqlPred::In { vals, .. } => vals.iter().any(SqlVal::is_route_bind),
+            SqlPred::Exists { predicate, .. } => predicate.has_route_bind(),
+            SqlPred::And(ps) | SqlPred::Or(ps) => ps.iter().any(SqlPred::has_route_bind),
+            _ => false,
+        }
+    }
+
     /// The inner tables of every correlated `EXISTS`, nested ones included.
     pub fn exists_tables(&self, out: &mut Vec<TableRef>) {
         match self {
@@ -303,6 +471,8 @@ impl Eq for SqlPred {}
 #[derive(Clone, Debug)]
 pub enum SubstVal {
     Sql(SqlVal),
+    /// The viewer's user row, bound by `Some(me)` on `Viewer.current()`.
+    Viewer,
     Dynamic,
 }
 
@@ -329,8 +499,267 @@ fn is_sql_scalar_ty(tir: &TirProgram, ty: &Ty) -> bool {
 }
 
 /// Evaluates an expression in a substitution environment to a static/bindable `SqlVal`,
-/// respecting depth-0/1/2 rules for route/query entity parameters.
+/// respecting depth-0/1/2 rules for route/query entity parameters. Route
+/// bind expressions and viewer values never evaluate (see `eval_route_val`).
 pub fn eval_sql_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr) -> Option<SqlVal> {
+    eval_val(tir, env, expr, false)
+}
+
+/// `eval_sql_val`, also evaluating `Int` route bind expressions (`+`, `-`,
+/// `*`, unary `-`, `if`/`else` over guard expressions) and the viewer's id
+/// and non-`server` columns, which `Query` and `Count` slices bind.
+pub fn eval_route_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr) -> Option<SqlVal> {
+    eval_val(tir, env, expr, true)
+}
+
+/// A route bind expression leaf or node of an `Int` value.
+pub fn bind_expr(v: SqlVal) -> Option<RouteBindExpr> {
+    if !v.is_int()
+        || matches!(
+            v,
+            SqlVal::ViewerCol { .. }
+                | SqlVal::QueryParam { .. }
+                | SqlVal::RouteParam { col: Some(_), .. }
+        )
+    {
+        return None;
+    }
+    Some(match v {
+        SqlVal::Computed(e) => *e,
+        other => RouteBindExpr::Val(other),
+    })
+}
+
+/// The value of a block that is one expression statement.
+fn block_value(b: &ast::Block) -> Option<&ast::Expr> {
+    match b.stmts.as_slice() {
+        [
+            ast::Stmt {
+                kind: ast::StmtKind::Expr(e),
+                ..
+            },
+        ] => Some(e),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is `Viewer.current()`.
+pub fn is_viewer_current(expr: &ast::Expr) -> bool {
+    match &expr.kind {
+        ast::ExprKind::Field { target, field } => {
+            matches!(&target.kind, ast::ExprKind::TypeRef(t) if t == "Viewer")
+                && field.name == "current"
+        }
+        ast::ExprKind::MethodCall {
+            target,
+            method,
+            args,
+            ..
+        } => {
+            matches!(&target.kind, ast::ExprKind::TypeRef(t) if t == "Viewer")
+                && method.name == "current"
+                && args.is_empty()
+        }
+        _ => false,
+    }
+}
+
+/// A guard expression over route parameters and constants: literals, unit
+/// variants, `None`, `Some(..)`, route parameters that are not entities or
+/// scopes, constants, unary `-`/`!`, comparisons, `&&`, and `||`.
+pub fn static_guard(
+    tir: &TirProgram,
+    env: &SubstEnv,
+    expr: &ast::Expr,
+) -> Option<crate::tir::GuardExpr> {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    fn text(ty: &Ty) -> bool {
+        match ty {
+            Ty::Option(i) => text(i),
+            Ty::String | Ty::Id(_) => true,
+            _ => false,
+        }
+    }
+    let ty_of = |g: &G| -> Option<Ty> {
+        match g {
+            G::Str(_) => Some(Ty::String),
+            G::Param(p) => env.values().find_map(|v| match v {
+                SubstVal::Sql(SqlVal::RouteParam {
+                    param_name,
+                    col: None,
+                    ty,
+                }) if param_name == p => Some(ty.clone()),
+                _ => None,
+            }),
+            G::Const(i) => Some(tir.consts[*i].ty.clone()),
+            _ => None,
+        }
+    };
+    match &expr.kind {
+        ast::ExprKind::Int(n) => Some(G::Int(*n)),
+        ast::ExprKind::Bool(b) => Some(G::Bool(*b)),
+        ast::ExprKind::Str(parts) => {
+            let mut s = String::new();
+            for p in parts {
+                match p {
+                    StrPart::Lit(t) => s.push_str(t),
+                    StrPart::Expr(..) => return None,
+                }
+            }
+            Some(G::Str(s))
+        }
+        ast::ExprKind::TypeRef(n) if n == "None" => Some(G::None),
+        ast::ExprKind::Call { callee, args, .. }
+            if matches!(&callee.kind, ast::ExprKind::TypeRef(n) if n == "Some")
+                && args.len() == 1
+                && args[0].name.is_none() =>
+        {
+            static_guard(tir, env, &args[0].value)
+        }
+        ast::ExprKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            ..
+        } if args.is_empty() => {
+            let &ei = tir.enum_by_name.get(&enum_name.name)?;
+            if !tir.enums[ei].is_unit {
+                return None;
+            }
+            let vi = tir.enums[ei]
+                .variants
+                .iter()
+                .position(|v| v.name == variant.name)?;
+            Some(G::Variant(ei, vi))
+        }
+        ast::ExprKind::Var(v) => match env.get(v) {
+            Some(SubstVal::Sql(SqlVal::RouteParam {
+                param_name,
+                col: None,
+                ty,
+            })) if !matches!(ty, Ty::Entity(_) | Ty::Scope(_)) => {
+                Some(G::Param(param_name.clone()))
+            }
+            _ => None,
+        },
+        ast::ExprKind::Const(name) => {
+            let &ci = tir.const_by_name.get(name)?;
+            is_sql_scalar_ty(tir, &tir.consts[ci].ty).then_some(G::Const(ci))
+        }
+        ast::ExprKind::Unary { op, expr: inner } => {
+            let x = Box::new(static_guard(tir, env, inner)?);
+            Some(match op {
+                UnaryOp::Neg => G::Neg(x),
+                UnaryOp::Not => G::Not(x),
+            })
+        }
+        ast::ExprKind::Binary { op, left, right } => {
+            let cmp = match op {
+                BinaryOp::Eq => Some(GuardCmp::Eq),
+                BinaryOp::Ne => Some(GuardCmp::Ne),
+                BinaryOp::Lt => Some(GuardCmp::Lt),
+                BinaryOp::Le => Some(GuardCmp::Le),
+                BinaryOp::Gt => Some(GuardCmp::Gt),
+                BinaryOp::Ge => Some(GuardCmp::Ge),
+                BinaryOp::And | BinaryOp::Or => None,
+                _ => return None,
+            };
+            let l = Box::new(static_guard(tir, env, left)?);
+            let r = Box::new(static_guard(tir, env, right)?);
+            Some(match (op, cmp) {
+                (BinaryOp::And, _) => G::And(l, r),
+                (BinaryOp::Or, _) => G::Or(l, r),
+                (_, Some(c)) => {
+                    let s = [&l, &r].iter().any(|g| ty_of(g).is_some_and(|t| text(&t)));
+                    G::Cmp(c, s, l, r)
+                }
+                _ => return None,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn eval_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr, binds: bool) -> Option<SqlVal> {
+    if binds {
+        match &expr.kind {
+            ast::ExprKind::Binary { op, left, right }
+                if matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) =>
+            {
+                let l = eval_val(tir, env, left, true)?;
+                let r = eval_val(tir, env, right, true)?;
+                if let (SqlVal::Int(a), SqlVal::Int(b)) = (&l, &r) {
+                    let v = match op {
+                        BinaryOp::Add => a.checked_add(*b),
+                        BinaryOp::Sub => a.checked_sub(*b),
+                        _ => a.checked_mul(*b),
+                    }?;
+                    return (v.unsigned_abs() < (1u64 << 53)).then_some(SqlVal::Int(v));
+                }
+                let (l, r) = (Box::new(bind_expr(l)?), Box::new(bind_expr(r)?));
+                return Some(SqlVal::Computed(Box::new(match op {
+                    BinaryOp::Add => RouteBindExpr::Add(l, r),
+                    BinaryOp::Sub => RouteBindExpr::Sub(l, r),
+                    _ => RouteBindExpr::Mul(l, r),
+                })));
+            }
+            ast::ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => {
+                let v = eval_val(tir, env, inner, true)?;
+                if let SqlVal::Int(n) = v {
+                    return n.checked_neg().map(SqlVal::Int);
+                }
+                if v.is_int() {
+                    return Some(SqlVal::Computed(Box::new(RouteBindExpr::Neg(Box::new(
+                        bind_expr(v)?,
+                    )))));
+                }
+            }
+            ast::ExprKind::If {
+                cond,
+                then_block,
+                else_block: Some(else_block),
+            } => {
+                let c = static_guard(tir, env, cond)?;
+                let a = bind_expr(eval_val(tir, env, block_value(then_block)?, true)?)?;
+                let b = bind_expr(eval_val(tir, env, block_value(else_block)?, true)?)?;
+                return Some(SqlVal::Computed(Box::new(RouteBindExpr::If(
+                    c,
+                    Box::new(a),
+                    Box::new(b),
+                ))));
+            }
+            ast::ExprKind::Var(v) => {
+                return match env.get(v) {
+                    Some(SubstVal::Sql(sv)) => Some(sv.clone()),
+                    Some(SubstVal::Viewer) => Some(SqlVal::ViewerId),
+                    _ => None,
+                };
+            }
+            ast::ExprKind::Field { target, field } => {
+                if let Some(SqlVal::ViewerId) = eval_val(tir, env, target, true) {
+                    if field.name == "id" {
+                        return Some(SqlVal::ViewerId);
+                    }
+                    let u = tir.auth_user?;
+                    let col = tir.entities[u]
+                        .columns
+                        .iter()
+                        .find(|c| c.name == field.name)?;
+                    if col.modifier == ColumnModifier::Server || !is_sql_scalar_ty(tir, &col.ty) {
+                        return None;
+                    }
+                    return Some(SqlVal::ViewerCol {
+                        col: col.name.clone(),
+                        ty: col.ty.clone(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
     match &expr.kind {
         ast::ExprKind::Int(n) => Some(SqlVal::Int(*n)),
         ast::ExprKind::Float(f) => Some(SqlVal::Float(*f)),
@@ -348,7 +777,7 @@ pub fn eval_sql_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr) -> Optio
         ast::ExprKind::Unary {
             op: UnaryOp::Neg,
             expr: inner,
-        } => match eval_sql_val(tir, env, inner)? {
+        } => match eval_val(tir, env, inner, binds)? {
             SqlVal::Int(n) => n.checked_neg().map(SqlVal::Int),
             SqlVal::Float(f) => Some(SqlVal::Float(-f)),
             _ => None,
@@ -379,11 +808,11 @@ pub fn eval_sql_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr) -> Optio
             }
         }
         ast::ExprKind::Var(v) => match env.get(v) {
-            Some(SubstVal::Sql(sv)) => Some(sv.clone()),
+            Some(SubstVal::Sql(sv)) if binds || !sv.is_route_bind() => Some(sv.clone()),
             _ => None,
         },
         ast::ExprKind::Field { target, field } => {
-            let base = eval_sql_val(tir, env, target)?;
+            let base = eval_val(tir, env, target, binds)?;
             match base {
                 SqlVal::RouteParam {
                     param_name,
@@ -662,6 +1091,27 @@ pub fn extract_sql_predicate_in(
         env,
         rows: vec![(row_param.to_string(), row_tref)],
         mode,
+        binds: false,
+    };
+    cx.predicate(expr)
+}
+
+/// `extract_sql_predicate_in` for a `Query` or `Count` slice: values may be
+/// route bind expressions and viewer values.
+pub fn extract_route_predicate(
+    tir: &TirProgram,
+    row_param: &str,
+    row_tref: TableRef,
+    env: &SubstEnv,
+    expr: &ast::Expr,
+    mode: ExistsMode,
+) -> (SqlPred, bool) {
+    let mut cx = PredicateCx {
+        tir,
+        env,
+        rows: vec![(row_param.to_string(), row_tref)],
+        mode,
+        binds: true,
     };
     cx.predicate(expr)
 }
@@ -673,6 +1123,8 @@ struct PredicateCx<'a> {
     env: &'a SubstEnv,
     rows: Vec<(String, TableRef)>,
     mode: ExistsMode,
+    /// Values may be route bind expressions and viewer values.
+    binds: bool,
 }
 
 impl PredicateCx<'_> {
@@ -705,7 +1157,7 @@ impl PredicateCx<'_> {
         if self.mentions_row(expr) {
             return None;
         }
-        eval_sql_val(self.tir, self.env, expr)
+        eval_val(self.tir, self.env, expr, self.binds)
     }
 
     /// A column of a row in scope: `(src, col, type, nullable)`.

@@ -198,8 +198,17 @@ impl<'a> JsEmitter<'a> {
 
         // Writes the change list does not carry (tags, components, and
         // `server` tables) re-run the slices whose read policy reads them; a
-        // count with a correlated `EXISTS` re-runs on a write to any of its
-        // tables.
+        // `Query` slice, or a count with a correlated `EXISTS`, re-runs on a
+        // write to any of its tables. A slice whose branch condition is false
+        // is skipped.
+        let gates: Vec<String> = rp
+            .slices
+            .iter()
+            .map(|s| match &s.branch {
+                Some(c) => format!("{} && ", super::js::branch_cond_js(tir, c)),
+                None => String::new(),
+            })
+            .collect();
         for (k, s) in rp.slices.iter().enumerate() {
             let other: Vec<String> = s
                 .maintenance
@@ -210,7 +219,8 @@ impl<'a> JsEmitter<'a> {
                 .collect();
             if !other.is_empty() {
                 body.push_str(&format!(
-                    "{ind}if (__txWrote(__tx, [{}])) __a[{k}].req = true;\n",
+                    "{ind}if ({}__txWrote(__tx, [{}])) __a[{k}].req = true;\n",
+                    gates[k],
                     other.join(", ")
                 ));
             }
@@ -259,7 +269,7 @@ impl<'a> JsEmitter<'a> {
         body.push_str(&format!("{ind}const frames = [];\n"));
         for (k, s) in rp.slices.iter().enumerate() {
             let no = k + 1;
-            let load = self.emit_slice_load(s, k);
+            let load = self.emit_slice_load(s, k, false);
             let reload = match s.kind {
                 RouteSliceKind::Rows => {
                     format!("frames.push({{ s: {no}, k: __k[{k}], all: slices[{k}] }});")
@@ -267,9 +277,14 @@ impl<'a> JsEmitter<'a> {
                 RouteSliceKind::Count { .. } => {
                     format!("frames.push({{ s: {no}, k: __k[{k}], n: slices[{k}] }});")
                 }
+                // The client rebuilds a `Query` slice's key.
+                RouteSliceKind::Query { .. } => {
+                    format!("frames.push({{ s: {no}, k: null, all: slices[{k}] }});")
+                }
             };
             body.push_str(&format!(
-                "{ind}if (__a[{k}].req) {{\n{load}{ind}  {reload}\n{ind}}}"
+                "{ind}if ({}__a[{k}].req) {{\n{load}{ind}  {reload}\n{ind}}}",
+                gates[k]
             ));
             if let RouteSliceKind::Rows = s.kind {
                 let wire = self.wire_fn(s, k);

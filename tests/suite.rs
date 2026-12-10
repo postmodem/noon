@@ -7381,7 +7381,7 @@ store.applyBatch([{ frames: [{ s: 2, k: "p", all: [["b9"], ["nine"]] }] }]);
 assert.deepEqual(store.getRows("Block").map((r) => r.id), ["b9"]);
 
 // Table changes reach relational derives as row deltas.
-const node = store.evalRelationalDerive("All", "All", {
+const node = store.evalRelationalDerive("All", JSON.stringify(["All"]), {
   sourceTable: "Block",
   matches: () => true,
   compare: (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
@@ -7390,7 +7390,7 @@ const node = store.evalRelationalDerive("All", "All", {
 assert.deepEqual(node.map((r) => r.id), ["b9"]);
 store.resetStepStats();
 store.applyBatch([{ frames: [{ s: 1, k: null, u: [["b0"], ["zero"]] }] }]);
-assert.deepEqual(store.evalRelationalDerive("All", "All", {}).map((r) => r.id), ["b0", "b9"]);
+assert.deepEqual(store.evalRelationalDerive("All", JSON.stringify(["All"]), {}).map((r) => r.id), ["b0", "b9"]);
 assert.deepEqual(store.getDeriveStats("All"), { recomputations: 1, deltas: 1 });
 
 // `route: "not_found"` is reported to the caller.
@@ -9535,7 +9535,7 @@ assert.equal(countPs(), 1, "duplicate-key shrink must not orphan DOM nodes");
 // 4. ClientStore evicts unreferenced parameterized derives beyond maxDerives.
 store.maxDerives = 16;
 for (let i = 0; i < 60; i++) {
-  store.evalRelationalDerive("ByPrefix", `ByPrefix:p_${i}`, {
+  store.evalRelationalDerive("ByPrefix", JSON.stringify(["ByPrefix", `p_${i}`]), {
     sourceTable: "Item",
     computeFull: () => [],
     matches: () => false,
@@ -10259,8 +10259,37 @@ policy Article {
   allow [Action::Read] for Public
 }
 
-query AllArticles() {
+synced entity Follow {
+  follower: Id<User>
+  followed: Id<User>
+}
+
+policy Follow {
+  allow [Action::Read] for Viewer { user, f => f.follower == user.id }
+}
+
+synced entity Post {
+  title: String
+  author: Id<User>
+}
+
+policy Post {
+  allow [Action::Read] for Public
+}
+
+query GlobalArticles(n: Int) -> [Article] {
   Article.all()
+    .order { a => a.title }
+    .limit(n)
+}
+
+query GlobalCount() -> Int {
+  Article.all().count()
+}
+
+query FollowingPosts(me: Id<User>) -> [Post] {
+  Post.all()
+    .where { p => Follow.all().where { f => f.follower == me && f.followed == p.author }.any?() }
 }
 
 route "/login" to Login {}
@@ -10276,8 +10305,20 @@ view Login {
 }
 
 view HomePage(feed: FeedTab, page: Int) {
-  AllArticles().each(key: { a => a.id }) { a =>
-    P(a.title)
+  match feed {
+    FeedTab::Global {
+      P("total #{GlobalCount()}")
+      GlobalArticles(n: page * 10).each(key: { a => a.id }) { a =>
+        P(a.title)
+      }
+    }
+    FeedTab::Following {
+      if Some(me) = Viewer.current() {
+        FollowingPosts(me: me.id).each(key: { p => p.id }) { p =>
+          P(p.title)
+        }
+      }
+    }
   }
 }
 "#,
@@ -10296,6 +10337,9 @@ const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime:
 await prepareRuntimeDb(host, app, { env: "dev" });
 host.sql.raw.run(`INSERT INTO "user"(id, email) VALUES ('u1', 'a@example.com')`);
 host.sql.raw.run("INSERT INTO article(id, title) VALUES ('a1', 'first')");
+host.sql.raw.run(`INSERT INTO "user"(id, email) VALUES ('u2', 'b@example.com')`);
+host.sql.raw.run("INSERT INTO follow(id, follower, followed) VALUES ('f1', 'u1', 'u2')");
+host.sql.raw.run("INSERT INTO post(id, title, author) VALUES ('p1', 'followed', 'u2')");
 host.sql.raw.run(
   "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
   [host.crypto.sha256Hex("tok"), "u1", 1700000000000, 1700000000000 + SESSION_IDLE_TTL_MS]
@@ -10325,17 +10369,26 @@ assert.deepEqual(calls, [], "a redirected request runs no statement");
 const blockedJson = await server.handleRequest({ method: "GET", url: "/?page=2&feed=following", headers: { accept: "application/vnd.noon+json" } });
 assert.deepEqual(JSON.parse(blockedJson.body), { status: "redirect", location: "/login" });
 
-// The public Global feed loads.
+// The statements of each feed's slices.
+const globalSlice = (s) => s.includes('FROM "article"');
+const followingSlice = (s) => s.includes('FROM "post"');
+
+// The public Global feed loads its slices and no Following slice.
 const open = await get("/");
 assert.equal(open.status, 200);
 assert.ok(open.body.includes("first"));
-assert.ok(calls.length > 0);
+assert.equal(calls.filter(globalSlice).length, 2, calls.join("\n"));
+assert.equal(calls.filter(followingSlice).length, 0, calls.join("\n"));
 
-// A signed-in viewer passes the gate: the viewer statement, then the load.
+// A signed-in viewer passes the gate: the viewer statement, then the
+// Following slices only (`0` Global slice statements).
 const mine = await get("/?feed=following", "noon_session=tok");
 assert.equal(mine.status, 200, mine.body);
-assert.ok(mine.body.includes("first"));
+assert.ok(mine.body.includes("followed"));
+assert.ok(!mine.body.includes("first"));
 assert.ok(calls[0].includes("noon_sessions") || calls[0].includes("\"user\""), calls[0]);
+assert.equal(calls.filter(globalSlice).length, 0, calls.join("\n"));
+assert.equal(calls.filter(followingSlice).length, 1, calls.join("\n"));
 
 // No route is served ungated.
 const { checkRouteAuthGate, ...ungated } = app;
@@ -10343,4 +10396,218 @@ assert.throws(() => createServerHandler(ungated, host, { css: "", client: "" }),
 host.sql.close();
 "#;
     run_bundle_script("v11_conditional_gate_http", &bundle, script);
+}
+
+/// A paginated route query loads only the requested page: the snapshot of
+/// `/` carries one 10-row `Query` slice and no slice with more `Article`
+/// rows, and a route that multiplies an unclamped `page` answers `500` on
+/// overflow.
+#[test]
+fn v11_paginated_snapshot() {
+    let (_dir, bundle) = build_v11_bundle(
+        "v11_paginated_snapshot",
+        r#"PAGE_SIZE = 10
+MAX_PAGE = 1000
+
+synced entity Article {
+  title: String
+  created_at: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+route "/?page" to HomePage(page: Int = 1) {}
+route "/raw?page" to RawPage(page: Int = 1) {}
+
+query GlobalArticles(offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query GlobalArticlesCount() -> Int {
+  Article.all().count()
+}
+
+view HomePage(page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  Main {
+    P("total #{GlobalArticlesCount()}")
+    GlobalArticles(offset: (safe_page - 1) * PAGE_SIZE, limit: PAGE_SIZE).each(key: { a => a.id }) { a =>
+      P(a.title)
+    }
+  }
+}
+
+view RawPage(page: Int) {
+  GlobalArticles(offset: page * PAGE_SIZE, limit: PAGE_SIZE).each(key: { a => a.id }) { a =>
+    P(a.title)
+  }
+}
+"#,
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, startHttpServer } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+for (let i = 1; i <= 25; i++) {
+  host.sql.raw.run("INSERT INTO article(id, title, created_at) VALUES (?, ?, ?)", [`a${String(i).padStart(2, "0")}`, `article ${i}`, i]);
+}
+const server = createServerHandler(app, host, { css: "", client: "" });
+const json = { accept: "application/vnd.noon+json" };
+
+const snap = JSON.parse((await server.handleRequest({ method: "GET", url: "/", headers: json })).body);
+assert.equal(snap.status, "ok");
+// Row slices are column arrays: the page is one slice of 10 rows, the
+// newest first, and no slice carries more `Article` rows.
+const rowSlices = snap.slices.filter((s) => Array.isArray(s));
+const sizes = rowSlices.map((s) => s[0].length);
+assert.deepEqual(sizes, [10], JSON.stringify(snap.slices));
+assert.deepEqual(rowSlices[0][0], ["a25", "a24", "a23", "a22", "a21", "a20", "a19", "a18", "a17", "a16"]);
+assert.ok(snap.slices.includes(25), JSON.stringify(snap.slices));
+
+const page3 = JSON.parse((await server.handleRequest({ method: "GET", url: "/?page=3", headers: json })).body);
+assert.deepEqual(page3.slices.filter((s) => Array.isArray(s)).map((s) => s[0]), [["a05", "a04", "a03", "a02", "a01"]]);
+
+// An unclamped `page * PAGE_SIZE` overflows: the load traps `IntOverflow`
+// before any slice statement, and the HTTP server answers `500`.
+await assert.rejects(
+  server.handleRequest({ method: "GET", url: "/raw?page=9007199254740991", headers: {} }),
+  (e) => e.code === "IntOverflow"
+);
+const fine = await server.handleRequest({ method: "GET", url: "/raw?page=1", headers: {} });
+assert.equal(fine.status, 200);
+assert.ok(fine.body.includes("article 15") && !fine.body.includes("article 16"), fine.body);
+const srv = startHttpServer(app, host, { css: "", client: "" }, 0);
+await new Promise((r) => srv.once("listening", r));
+try {
+  const res = await fetch(`http://127.0.0.1:${srv.address().port}/raw?page=9007199254740991`);
+  assert.equal(res.status, 500);
+  const ok = await fetch(`http://127.0.0.1:${srv.address().port}/?page=9007199254740991`);
+  assert.equal(ok.status, 200);
+} finally {
+  await new Promise((r) => srv.close(r));
+  host.sql.close();
+}
+"#;
+    run_bundle_script("v11_paginated_snapshot", &bundle, script);
+}
+
+/// Derive keys are the JSON text of the name and arguments: a `String`
+/// argument containing `:` and `None` vs. `Some("")` load and render as
+/// distinct calls, and the client store evicts parameterized derives under
+/// JSON keys once it exceeds `maxDerives`, keeping derives without
+/// parameters.
+#[test]
+fn v11_derive_keys_and_eviction() {
+    let (_dir, bundle) = build_v11_bundle(
+        "v11_derive_keys_and_eviction",
+        r#"synced entity Item {
+  a: String
+  b: String
+  note: Option<String>
+}
+
+policy Item {
+  allow [Action::Read] for Public
+}
+
+route "/" to Home {}
+route "/opt" to Opt {}
+
+query Pair(a: String, b: String) -> Int {
+  Item.all().where { i => i.a == a && i.b == b }.count()
+}
+
+query Noted(n: Option<String>) -> Int {
+  Item.all().where { i => i.note == n }.count()
+}
+
+view Home {
+  Main {
+    P("pq-r #{Pair(a: "p:q", b: "r")}")
+    P("p-qr #{Pair(a: "p", b: "q:r")}")
+  }
+}
+
+view Opt {
+  Main {
+    P("none #{Noted(n: None)}")
+    P("empty #{Noted(n: Some(""))}")
+  }
+}
+"#,
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const clientMod = await load("client.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+host.sql.raw.run("INSERT INTO item(id, a, b, note) VALUES ('i1', 'p:q', 'r', NULL)");
+host.sql.raw.run("INSERT INTO item(id, a, b, note) VALUES ('i2', 'p', 'q:r', '')");
+host.sql.raw.run("INSERT INTO item(id, a, b, note) VALUES ('i3', 'p', 'q:r', '')");
+const server = createServerHandler(app, host, { css: "", client: "" });
+
+// Server rendering keeps the four calls apart.
+const page = await server.handleRequest({ method: "GET", url: "/", headers: {} });
+assert.equal(page.status, 200);
+const opt = await server.handleRequest({ method: "GET", url: "/opt", headers: {} });
+assert.equal(opt.status, 200);
+for (const text of ["pq-r 1", "p-qr 2"]) assert.ok(page.body.includes(text), `${text} in ${page.body}`);
+for (const text of ["none 1", "empty 2"]) assert.ok(opt.body.includes(text), `${text} in ${opt.body}`);
+
+// The client store keys each count slice by the JSON text of its call.
+const snap = JSON.parse((await server.handleRequest({ method: "GET", url: "/", headers: { accept: "application/vnd.noon+json" } })).body);
+const store = clientMod.createStore();
+store.applyWireSnapshot(snap);
+assert.equal(store.getAggregate(JSON.stringify(["Pair", "p:q", "r"])), 1);
+assert.equal(store.getAggregate(JSON.stringify(["Pair", "p", "q:r"])), 2);
+assert.equal(store.aggregates.size, 2);
+
+// The client's own derives of `None` and `Some("")` are two nodes.
+const { createSimDocument, loadSsrBody } = await load("sim_dom.mjs");
+const init = JSON.parse(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/.exec(opt.body)[1]);
+const doc = createSimDocument();
+loadSsrBody(doc, opt.body);
+const optStore = clientMod.createStore();
+optStore.applyWireSnapshot(init);
+clientMod.mountRoute(doc.body, optStore, { clock: { now: () => 1700000000000 }, doc, countRender: () => {}, strictAdopt: true }, init);
+assert.equal(optStore.derives.get(JSON.stringify(["Noted", null])).count, 1);
+assert.equal(optStore.derives.get(JSON.stringify(["Noted", ""])).count, 2);
+assert.equal(optStore.derives.get(JSON.stringify(["Noted", null])).params, 1);
+
+// Eviction: parameterized derives are victims under JSON keys; a derive
+// with no parameters stays.
+store.maxDerives = 8;
+store.evalAggregateDerive("Zero", JSON.stringify(["Zero"]));
+for (let i = 0; i < 40; i++) {
+  store.evalAggregateDerive("Pair", JSON.stringify(["Pair", `x:${i}`, "y"]));
+}
+assert.ok(store.derives.size <= 8, `expected <= 8 derives, got ${store.derives.size}`);
+assert.ok(store.derives.has(JSON.stringify(["Zero"])));
+assert.equal(store.derives.get(JSON.stringify(["Zero"])).params, 0);
+assert.equal(store.derives.get(JSON.stringify(["Pair", "x:39", "y"])).params, 2);
+assert.ok(!store.derives.has(JSON.stringify(["Pair", "x:0", "y"])));
+host.sql.close();
+"#;
+    run_bundle_script("v11_derive_keys_and_eviction", &bundle, script);
 }

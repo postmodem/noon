@@ -1,0 +1,91 @@
+seed 11
+clock 1700000000000
+
+sql INSERT INTO user(id, handle) VALUES ('u1', 'alice')
+sql INSERT INTO user(id, handle) VALUES ('u2', 'bob')
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a01', 'article 1', 'u1', 1)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a02', 'article 2', 'u2', 2)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a03', 'article 3', 'u1', 3)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a04', 'article 4', 'u2', 4)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a05', 'article 5', 'u1', 5)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a06', 'article 6', 'u2', 6)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a07', 'article 7', 'u1', 7)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a08', 'article 8', 'u2', 8)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a09', 'article 9', 'u1', 9)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a10', 'article 10', 'u2', 10)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a11', 'article 11', 'u1', 11)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a12', 'article 12', 'u2', 12)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a13', 'article 13', 'u1', 13)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a14', 'article 14', 'u2', 14)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a15', 'article 15', 'u1', 15)
+sql INSERT INTO follow(id, follower, followed) VALUES ('f1', 'u1', 'u2')
+sql INSERT INTO favorite(id, user, article) VALUES ('v1', 'u1', 'a02')
+sql INSERT INTO favorite(id, user, article) VALUES ('v2', 'u1', 'a04')
+sql INSERT INTO favorite(id, user, article) VALUES ('v3', 'u2', 'a01')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t1', 'a15', 'solo')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t2', 'a15', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t3', 'a14', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t4', 'a02', 'rust')
+
+client alice as u1
+client bob as u2
+
+# Page 1 of the global feed: ten articles in SQL, the total, and the tags;
+# the following slices run no statement.
+connect alice /
+stats alice
+dom alice
+assert ssr_parity alice
+
+# Page 2 holds the other five: `.offset(10)` is applied once.
+connect alice /?page=2
+dom alice
+assert ssr_parity alice
+
+# Out-of-range pages clamp through the route bind expression.
+connect alice /?page=0
+path alice
+assert ssr_parity alice
+connect alice /?page=-5
+assert ssr_parity alice
+connect alice /?page=9007199254740991
+dom alice
+assert ssr_parity alice
+
+# Deleting an article on page 1 re-runs the page in the reply: article 5
+# moves up, the downstream titles follow, and the last `solo` tag goes.
+connect alice /
+mutate alice DeleteArticle {"a":"a15"}
+reply alice
+dom alice
+derive_stats alice PageTitles
+assert ssr_parity alice
+
+# While alice is on the global feed, her write carries frames for the
+# global slices only.
+mutate alice DeleteArticle {"a":"a13"}
+reply alice
+
+# The following feed: bob's articles and alice's favorites by handle.
+connect alice /?feed=following
+dom alice
+assert ssr_parity alice
+
+# Bob publishes; alice sees it after a refresh.
+connect bob /
+mutate bob Publish {"id":"a16","title":"article 16","author":"u2","at":16}
+refresh alice
+dom alice
+assert ssr_parity alice
+
+# Renaming herself re-runs the favorites, bound to the new handle.
+mutate alice Rename {"u":"u1","handle":"alicia"}
+reply alice
+dom alice
+assert ssr_parity alice
+
+# Unfollowing bob empties the following feed and its count in the reply.
+mutate alice Unfollow {"f":"f1"}
+reply alice
+dom alice
+assert ssr_parity alice

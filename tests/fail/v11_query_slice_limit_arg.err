@@ -1,0 +1,21 @@
+error: `Top(...)` cannot load as a route slice: `.limit` argument is not a route bind expression
+  --> tests/fail/v11_query_slice_limit_arg.noon:37:5
+   |
+37 |     Top(n: q).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^ load `Top` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?q`
+  --> tests/fail/v11_query_slice_limit_arg.noon:21:1
+   |
+21 | route "/?q" to Home(q: String = "") {}
+   | --------------------------------------
+
+error: `Skip(...)` cannot load as a route slice: `.offset` argument is not a route bind expression
+  --> tests/fail/v11_query_slice_limit_arg.noon:38:5
+   |
+38 |     Skip(n: q).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^^ load `Skip` without `.offset` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?q`
+  --> tests/fail/v11_query_slice_limit_arg.noon:21:1
+   |
+21 | route "/?q" to Home(q: String = "") {}
+   | --------------------------------------

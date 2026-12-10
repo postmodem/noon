@@ -302,6 +302,9 @@ pub fn format_plan(
         out.push_str(&format!("  slices ({}):\n", route.slices.len()));
         for (i, s) in route.slices.iter().enumerate() {
             out.push_str(&format!("    {}. {}\n", i + 1, s.name));
+            if let Some(c) = &s.branch {
+                out.push_str(&format!("       when: {}\n", branch_noon(tir, c)));
+            }
             out.push_str(&format!("       sql: {}\n", s.sql));
             out.push_str(&format!("       wire: [{}]\n", s.wire_tuple.join(", ")));
             out.push_str(&format!("       index: {}\n", s.index_used));
@@ -505,6 +508,32 @@ fn guard_noon(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
             };
             format!("{} {op} {}", operand(a), operand(b))
         }
+    }
+}
+
+/// A slice's branch condition in Noon syntax, with every compound operand
+/// parenthesized.
+fn branch_noon(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
+    use crate::sql_pred::BranchCond as C;
+    use crate::tir::GuardExpr as G;
+    let operand = |x: &C| {
+        let compound = match x {
+            C::And(_) | C::Or(_) => true,
+            C::Guard(g) => matches!(g, G::And(..) | G::Or(..)),
+            _ => false,
+        };
+        if compound {
+            format!("({})", branch_noon(tir, x))
+        } else {
+            branch_noon(tir, x)
+        }
+    };
+    match c {
+        C::Guard(g) => guard_noon(tir, g),
+        C::ViewerPresent => "Viewer.current() != None".into(),
+        C::ViewerAbsent => "Viewer.current() == None".into(),
+        C::And(xs) => xs.iter().map(operand).collect::<Vec<_>>().join(" && "),
+        C::Or(xs) => xs.iter().map(operand).collect::<Vec<_>>().join(" || "),
     }
 }
 
