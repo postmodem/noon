@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v11_exists.noon
+-- noon 0.11.1 certificate for v11_exists.noon
 -- schema_version 45c82616011aad8a, statements 44, stmt_table_sha256 7bb59813239d1218ba8ee108b81489722b53f801fe8d664230e475125e31512d
 import Noon
 open Noon

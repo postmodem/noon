@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v10_elements_and_style.noon
+-- noon 0.11.1 certificate for v10_elements_and_style.noon
 -- schema_version e71dbec5e44be8f8, statements 19, stmt_table_sha256 d4c0957a24a9002f5b31c58bdd4666003b649c6af6c26b0a2f9d9a1386ad45b5
 import Noon
 open Noon

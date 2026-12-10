@@ -25,7 +25,7 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.11.0, Lean 4.35.0, SQLite 3.54.0
+  noon 0.11.1, Lean 4.35.0, SQLite 3.54.0
   schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions

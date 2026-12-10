@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v08_cascades_and_joins.noon
+-- noon 0.11.1 certificate for v08_cascades_and_joins.noon
 -- schema_version 227bf1547fa9b91a, statements 33, stmt_table_sha256 2bd5287aad0da98bba95bccc6e85fe56550f1a6bc182a1a15033ac70895d2fd6
 import Noon
 open Noon

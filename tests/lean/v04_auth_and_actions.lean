@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v04_auth_and_actions.noon
+-- noon 0.11.1 certificate for v04_auth_and_actions.noon
 -- schema_version 48075fba65b7f528, statements 36, stmt_table_sha256 0b18223c15d83f3c09d3affc1db9b2e619583771aba6c3028503bca9aba227e3
 import Noon
 open Noon

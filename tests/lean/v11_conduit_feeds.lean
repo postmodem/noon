@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v11_conduit_feeds.noon
+-- noon 0.11.1 certificate for v11_conduit_feeds.noon
 -- schema_version 882c1aa5432ac6a1, statements 55, stmt_table_sha256 2754b2a6973c51ccc58dd8b4e514d0652ffa1ed6d86f6c45e0dea4064bcdc4c7
 import Noon
 open Noon

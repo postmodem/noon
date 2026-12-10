@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v08_confinement_results.noon
+-- noon 0.11.1 certificate for v08_confinement_results.noon
 -- schema_version 8ca8363034a9d36f, statements 29, stmt_table_sha256 ed629e9d0a4854ab80f62479fd905876c4254b1b0031a10d943261bc3073917b
 import Noon
 open Noon

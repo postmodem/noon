@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v08_bridge_hardening.noon
+-- noon 0.11.1 certificate for v08_bridge_hardening.noon
 -- schema_version fb84ec8892847a09, statements 50, stmt_table_sha256 3cc60e59791bc7d3a72d8f7b54546b53f64e17986183b7afadfe978a436ac585
 import Noon
 open Noon

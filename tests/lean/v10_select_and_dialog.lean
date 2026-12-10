@@ -1,4 +1,4 @@
--- noon 0.11.0 certificate for v10_select_and_dialog.noon
+-- noon 0.11.1 certificate for v10_select_and_dialog.noon
 -- schema_version 4e3d8209c812f264, statements 26, stmt_table_sha256 bea23f3d2a8c10b785cc85ead2419fbf76a5b8ffd238ffa04525f3a452d936ee
 import Noon
 open Noon
