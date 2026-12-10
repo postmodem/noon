@@ -80,10 +80,13 @@ theorem states it and tested everywhere else:
 ### Motivating example (Conduit home and tag feeds)
 
 ```
-enum FeedTab { Global, Following }
+enum FeedTab {
+  Global
+  Following
+}
 
-const PAGE_SIZE: Int = 10
-const MAX_PAGE: Int = 100000
+PAGE_SIZE = 10
+MAX_PAGE = 100000
 
 route "/login" to Login {}
 
@@ -2098,11 +2101,8 @@ Implemented in Noon `0.11.0`.
   `SqlVal::ViewerId` on its own as well as through `.id`.
 - **`noon drive`:** `path` is an inspection command, so `stats` and `assert`
   after it read the preceding step.
-- **The motivating example** compiles with its constants declared as
-  `PAGE_SIZE = 10` and its `enum` variants one per line, the `0.10`
-  declaration forms; `tests/drive/v11_conduit_feeds.noon` follows the
-  example in that form, with pages of 3 and the Tag, Author, and Favorited
-  feeds added.
+- **`tests/drive/v11_conduit_feeds.noon`** follows the motivating example
+  with pages of 3 and the Tag, Author, and Favorited feeds added.
 
 **Guarantees status changes:** none. Every claim of Section 7 holds with the
 status stated there; the server-action viewer-bind row is added as
