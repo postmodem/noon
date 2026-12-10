@@ -1,0 +1,273 @@
+schema_version: 882c1aa5432ac6a1
+tables: 0 scopes, 5 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id, username]
+statement table: 55 statements
+
+server actions (3):
+  - MyArticleCount -> Int (policy: Viewer)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT COUNT(*) AS count FROM "article" AS t WHERE t."author" = ?
+    args wire: []
+    writes: none
+    routes: none
+  - MyFeedTitles -> [String] (policy: Viewer)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t."id", t."title", t."author", t."created_at" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" LIMIT 1) ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ?
+    args wire: []
+    writes: none
+    routes: none
+  - NamesakeCount -> Int (policy: Viewer)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT COUNT(*) AS count FROM "user" AS t WHERE t."username" = ?
+    args wire: []
+    writes: none
+    routes: none
+
+reveal points: none
+
+mutations (6):
+  mutation DeleteArticle(a: Article)
+    statements: 11 (viewer 1, envelope 6, body 4)
+    body:
+      1. SELECT t."id", t."title", t."author", t."created_at", 1 AS read_ok, (? IS NOT NULL AND t."author" = ?) AS delete_ok FROM "article" AS t WHERE t."id" = ?
+      2. SELECT t."id", t."user", t."article" FROM "favorite" AS t WHERE t."article" = ?
+      3. SELECT t."id", t."article", t."tag" FROM "article_tag" AS t WHERE t."article" = ?
+      4. DELETE FROM "article" WHERE "id" = ?
+    args wire: [a: Id<Article>]
+    writes: Article (delete), ArticleTag (cascade delete), Favorite (cascade delete)
+    routes:
+      / slice 1 Article (count: FollowingArticlesCount): requery on [article, follow] (+1 statement on write)
+        frame wire: [count]
+      / slice 2 Article (count: GlobalArticlesCount): requery on [article] (+1 statement on write)
+        frame wire: [count]
+      / slice 3 Article (query: FollowingArticles): requery on [article, follow] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      / slice 4 Article (query: GlobalArticles): requery on [article] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      / slice 5 ArticleTag (query: PopularTags): requery on [article_tag] (+1 statement on write)
+        frame wire: [tag]
+      /profile/:username slice 1 Article (count: ArticlesByAuthorCount): requery on [article, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username slice 2 Article (query: ArticlesByAuthor): requery on [article, user] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      /profile/:username/favorites slice 1 Article (count: ArticlesFavoritedByCount): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username/favorites slice 2 Article (query: ArticlesFavoritedBy): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [id, title, created_at]
+      /tag/:tag slice 1 Article (count: ArticlesByTagCount): requery on [article, article_tag] (+1 statement on write)
+        frame wire: [count]
+      /tag/:tag slice 2 Article (query: ArticlesByTag): requery on [article, article_tag] (+1 statement on write)
+        frame wire: [id, title, created_at]
+  mutation FavoriteArticle(id: Id<Favorite>, user: Id<User>, article: Id<Article>)
+    statements: 8 (viewer 1, envelope 6, body 1)
+    body:
+      1. INSERT INTO "favorite"("id", "user", "article") VALUES (?, ?, ?)
+    args wire: [id: Id<Favorite>, user: Id<User>, article: Id<Article>]
+    writes: Favorite (insert: user, article)
+    routes:
+      /profile/:username/favorites slice 1 Article (count: ArticlesFavoritedByCount): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username/favorites slice 2 Article (query: ArticlesFavoritedBy): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [id, title, created_at]
+  mutation FollowUser(id: Id<Follow>, follower: Id<User>, followed: Id<User>)
+    statements: 8 (viewer 1, envelope 6, body 1)
+    body:
+      1. INSERT INTO "follow"("id", "follower", "followed") VALUES (?, ?, ?)
+    args wire: [id: Id<Follow>, follower: Id<User>, followed: Id<User>]
+    writes: Follow (insert: follower, followed)
+    routes:
+      / slice 1 Article (count: FollowingArticlesCount): requery on [article, follow] (+1 statement on write)
+        frame wire: [count]
+      / slice 3 Article (query: FollowingArticles): requery on [article, follow] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+  mutation Publish(id: Id<Article>, title: String, author: Id<User>, at: Int, tag_id: Id<ArticleTag>, tag: String)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. INSERT INTO "article"("id", "title", "author", "created_at") VALUES (?, ?, ?, ?)
+      2. INSERT INTO "article_tag"("id", "article", "tag") VALUES (?, ?, ?)
+    args wire: [id: Id<Article>, title: String, author: Id<User>, at: Int, tag_id: Id<ArticleTag>, tag: String]
+    writes: Article (insert: title, author, created_at), ArticleTag (insert: article, tag)
+    routes:
+      / slice 1 Article (count: FollowingArticlesCount): requery on [article, follow] (+1 statement on write)
+        frame wire: [count]
+      / slice 2 Article (count: GlobalArticlesCount): requery on [article] (+1 statement on write)
+        frame wire: [count]
+      / slice 3 Article (query: FollowingArticles): requery on [article, follow] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      / slice 4 Article (query: GlobalArticles): requery on [article] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      / slice 5 ArticleTag (query: PopularTags): requery on [article_tag] (+1 statement on write)
+        frame wire: [tag]
+      /profile/:username slice 1 Article (count: ArticlesByAuthorCount): requery on [article, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username slice 2 Article (query: ArticlesByAuthor): requery on [article, user] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+      /profile/:username/favorites slice 1 Article (count: ArticlesFavoritedByCount): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username/favorites slice 2 Article (query: ArticlesFavoritedBy): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [id, title, created_at]
+      /tag/:tag slice 1 Article (count: ArticlesByTagCount): requery on [article, article_tag] (+1 statement on write)
+        frame wire: [count]
+      /tag/:tag slice 2 Article (query: ArticlesByTag): requery on [article, article_tag] (+1 statement on write)
+        frame wire: [id, title, created_at]
+  mutation Unfavorite(f: Favorite)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t."id", t."user", t."article", 1 AS read_ok, (? IS NOT NULL AND t."user" = ?) AS delete_ok FROM "favorite" AS t WHERE t."id" = ?
+      2. DELETE FROM "favorite" WHERE "id" = ?
+    args wire: [f: Id<Favorite>]
+    writes: Favorite (delete)
+    routes:
+      /profile/:username/favorites slice 1 Article (count: ArticlesFavoritedByCount): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [count]
+      /profile/:username/favorites slice 2 Article (query: ArticlesFavoritedBy): requery on [article, favorite, user] (+1 statement on write)
+        frame wire: [id, title, created_at]
+  mutation Unfollow(f: Follow)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t."id", t."follower", t."followed", (? IS NOT NULL AND t."follower" = ?) AS read_ok, (? IS NOT NULL AND t."follower" = ?) AS delete_ok FROM "follow" AS t WHERE t."id" = ?
+      2. DELETE FROM "follow" WHERE "id" = ?
+    args wire: [f: Id<Follow>]
+    writes: Follow (delete)
+    routes:
+      / slice 1 Article (count: FollowingArticlesCount): requery on [article, follow] (+1 statement on write)
+        frame wire: [count]
+      / slice 3 Article (query: FollowingArticles): requery on [article, follow] (+1 statement on write)
+        frame wire: [id, title, author, created_at]
+
+route /?feed&page -> HomePage
+  query params: feed: FeedTab = FeedTab::Global, page: Int = 1
+  auth gate: unauthenticated if feed == FeedTab::Following -> /login
+  statements: at most 8 (viewer 1, transaction 2, slices at most 5)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (5):
+    1. Article (count: FollowingArticlesCount)
+       when: feed == FeedTab::Following && Viewer.current() != None
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" AND ? IS NOT NULL AND e1."follower" = ? LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, follow]
+    2. Article (count: GlobalArticlesCount)
+       when: feed == FeedTab::Global
+       sql: SELECT COUNT(*) AS count FROM "article" AS t
+       wire: [count]
+       index: PRIMARY KEY (article.id)
+       maintenance: requery on [article]
+    3. Article (query: FollowingArticles)
+       when: feed == FeedTab::Following && Viewer.current() != None
+       sql: SELECT t."id", t."title", t."author", t."created_at" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" AND ? IS NOT NULL AND e1."follower" = ? LIMIT 1) ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ? OFFSET ?
+       wire: [id, title, author, created_at]
+       index: INDEX idx_article_created_at (seek + tie-break sort)
+       maintenance: requery on [article, follow]
+    4. Article (query: GlobalArticles)
+       when: feed == FeedTab::Global
+       sql: SELECT t."id", t."title", t."author", t."created_at" FROM "article" AS t ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ? OFFSET ?
+       wire: [id, title, author, created_at]
+       index: INDEX idx_article_created_at (seek + tie-break sort)
+       maintenance: requery on [article]
+    5. ArticleTag (query: PopularTags)
+       sql: SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC
+       wire: [tag]
+       index: COVERING INDEX idx_article_tag_tag (seek + ordered)
+       maintenance: requery on [article_tag]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+route /editor -> Editor
+  auth gate: unauthenticated -> /login
+  statements: 1 (viewer 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+route /login -> Login
+  auth gate: authenticated -> /
+  statements: 1 (viewer 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+route /profile/:username?page -> ProfilePage
+  query params: page: Int = 1
+  statements: 5 (viewer 1, transaction 2, slices 2)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (2):
+    1. Article (count: ArticlesByAuthorCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "user" AS e1 WHERE e1."id" = t."author" AND e1."username" = ? LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, user]
+    2. Article (query: ArticlesByAuthor)
+       sql: SELECT t."id", t."title", t."author", t."created_at" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "user" AS e1 WHERE e1."id" = t."author" AND e1."username" = ? LIMIT 1) ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ? OFFSET ?
+       wire: [id, title, author, created_at]
+       index: INDEX idx_article_created_at (seek + tie-break sort)
+       maintenance: requery on [article, user]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+route /profile/:username/favorites?page -> FavoritesPage
+  query params: page: Int = 1
+  statements: 5 (viewer 1, transaction 2, slices 2)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (2):
+    1. Article (count: ArticlesFavoritedByCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "favorite" AS e1 WHERE e1."article" = t."id" AND EXISTS (SELECT 1 FROM "user" AS e2 WHERE e2."id" = e1."user" AND e2."username" = ? LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, favorite, user]
+    2. Article (query: ArticlesFavoritedBy)
+       sql: SELECT t."id", t."title", t."created_at" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "favorite" AS e1 WHERE e1."article" = t."id" AND EXISTS (SELECT 1 FROM "user" AS e2 WHERE e2."id" = e1."user" AND e2."username" = ? LIMIT 1) LIMIT 1) ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ? OFFSET ?
+       wire: [id, title, created_at]
+       index: INDEX idx_article_created_at (seek + tie-break sort)
+       maintenance: requery on [article, favorite, user]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+route /tag/:tag?page -> TagPage
+  query params: page: Int = 1
+  statements: 5 (viewer 1, transaction 2, slices 2)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (2):
+    1. Article (count: ArticlesByTagCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "article_tag" AS e1 WHERE e1."article" = t."id" AND e1."tag" = ? LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, article_tag]
+    2. Article (query: ArticlesByTag)
+       sql: SELECT t."id", t."title", t."created_at" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "article_tag" AS e1 WHERE e1."article" = t."id" AND e1."tag" = ? LIMIT 1) ORDER BY t."created_at" DESC, t."id" COLLATE BINARY ASC LIMIT ? OFFSET ?
+       wire: [id, title, created_at]
+       index: INDEX idx_article_created_at (seek + tie-break sort)
+       maintenance: requery on [article, article_tag]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+derives (11):
+  - ArticlesByAuthor: server (`Query` slice rows)
+  - ArticlesByAuthorCount: incremental (relational count)
+  - ArticlesByTag: server (`Query` slice rows)
+  - ArticlesByTagCount: incremental (relational count)
+  - ArticlesFavoritedBy: server (`Query` slice rows)
+  - ArticlesFavoritedByCount: incremental (relational count)
+  - FollowingArticles: server (`Query` slice rows)
+  - FollowingArticlesCount: incremental (relational count)
+  - GlobalArticles: server (`Query` slice rows)
+  - GlobalArticlesCount: incremental (relational count)
+  - PopularTags: server (`Query` slice rows)
+
+css: 0 atomic rules, 415 bytes

@@ -19,7 +19,7 @@ export class DriveError extends Error {}
 const STEP_COUNTERS = ["statements", "requests", "wire_up", "wire_down", "dom_ops", "renders"];
 
 // Lines that read the previous step's counters instead of starting a new step.
-const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "path", "tags", "derive_stats", "reply"]);
 
 // A promise with its resolve function.
 function deferred() {

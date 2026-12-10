@@ -545,10 +545,14 @@ fn block_value(b: &ast::Block) -> Option<&ast::Expr> {
 
 /// Whether `expr` is `Viewer.current()`.
 pub fn is_viewer_current(expr: &ast::Expr) -> bool {
+    is_viewer_effect(expr, "current")
+}
+
+/// Whether `expr` is `Viewer.<name>()`.
+fn is_viewer_effect(expr: &ast::Expr, name: &str) -> bool {
     match &expr.kind {
         ast::ExprKind::Field { target, field } => {
-            matches!(&target.kind, ast::ExprKind::TypeRef(t) if t == "Viewer")
-                && field.name == "current"
+            matches!(&target.kind, ast::ExprKind::TypeRef(t) if t == "Viewer") && field.name == name
         }
         ast::ExprKind::MethodCall {
             target,
@@ -557,11 +561,28 @@ pub fn is_viewer_current(expr: &ast::Expr) -> bool {
             ..
         } => {
             matches!(&target.kind, ast::ExprKind::TypeRef(t) if t == "Viewer")
-                && method.name == "current"
+                && method.name == name
                 && args.is_empty()
         }
         _ => false,
     }
+}
+
+/// A field of the viewer's user row as a bind: `id` is the viewer id, and a
+/// non-`server` scalar column is a viewer column.
+fn viewer_field(tir: &TirProgram, field: &str) -> Option<SqlVal> {
+    if field == "id" {
+        return Some(SqlVal::ViewerId);
+    }
+    let u = tir.auth_user?;
+    let col = tir.entities[u].columns.iter().find(|c| c.name == field)?;
+    if col.modifier == ColumnModifier::Server || !is_sql_scalar_ty(tir, &col.ty) {
+        return None;
+    }
+    Some(SqlVal::ViewerCol {
+        col: col.name.clone(),
+        ty: col.ty.clone(),
+    })
 }
 
 /// A guard expression over route parameters and constants: literals, unit
@@ -740,25 +761,22 @@ fn eval_val(tir: &TirProgram, env: &SubstEnv, expr: &ast::Expr, binds: bool) -> 
             }
             ast::ExprKind::Field { target, field } => {
                 if let Some(SqlVal::ViewerId) = eval_val(tir, env, target, true) {
-                    if field.name == "id" {
-                        return Some(SqlVal::ViewerId);
-                    }
-                    let u = tir.auth_user?;
-                    let col = tir.entities[u]
-                        .columns
-                        .iter()
-                        .find(|c| c.name == field.name)?;
-                    if col.modifier == ColumnModifier::Server || !is_sql_scalar_ty(tir, &col.ty) {
-                        return None;
-                    }
-                    return Some(SqlVal::ViewerCol {
-                        col: col.name.clone(),
-                        ty: col.ty.clone(),
-                    });
+                    return viewer_field(tir, &field.name);
                 }
             }
             _ => {}
         }
+    }
+    // `Viewer.required()` type-checks only directly inside a `server action`
+    // whose policy admits signed-in callers only, where `__viewer` is the
+    // caller's session record: its id and non-`server` columns bind.
+    if is_viewer_effect(expr, "required") {
+        return Some(SqlVal::ViewerId);
+    }
+    if let ast::ExprKind::Field { target, field } = &expr.kind
+        && is_viewer_effect(target, "required")
+    {
+        return viewer_field(tir, &field.name);
     }
     match &expr.kind {
         ast::ExprKind::Int(n) => Some(SqlVal::Int(*n)),

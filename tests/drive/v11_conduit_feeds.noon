@@ -1,0 +1,362 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+PAGE_SIZE = 3
+MAX_PAGE = 100000
+
+synced entity User {
+  username: String
+  bio: String
+
+  unique index [username]
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Viewer { user, u => u.id == user.id }
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  created_at: Int
+
+  index [created_at]
+}
+
+policy Article {
+  allow [Action::Read] for Public
+  allow [Action::Insert, Action::Delete] for Viewer { user, a => a.author == user.id }
+}
+
+synced entity Follow {
+  follower: Id<User>
+  followed: Id<User>
+
+  index [follower, followed]
+}
+
+policy Follow {
+  allow [Action::Read, Action::Insert, Action::Delete] for Viewer { user, f => f.follower == user.id }
+}
+
+synced entity Favorite {
+  user: Id<User>
+  article: Id<Article>
+
+  index [article, user]
+}
+
+policy Favorite {
+  allow [Action::Read] for Public
+  allow [Action::Insert, Action::Delete] for Viewer { user, f => f.user == user.id }
+}
+
+synced entity ArticleTag {
+  article: Id<Article>
+  tag: String
+
+  index [article, tag]
+  index [tag]
+}
+
+policy ArticleTag {
+  allow [Action::Read] for Public
+  allow [Action::Insert] for Viewer
+}
+
+route "/login" to Login {
+  when Route::Authenticated {
+    goto Routes::HomePage
+  }
+}
+
+route "/editor" to Editor {
+  when Route::Unauthenticated {
+    goto Routes::Login
+  }
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Login
+  }
+}
+
+route "/tag/:tag?page" to TagPage(tag: String, page: Int = 1) {}
+
+route "/profile/:username?page" to ProfilePage(username: String, page: Int = 1) {}
+
+route "/profile/:username/favorites?page" to FavoritesPage(username: String, page: Int = 1) {}
+
+query GlobalArticles(offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query GlobalArticlesCount() -> Int {
+  Article.all().count()
+}
+
+query FollowingArticles(me: Id<User>, offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me && f.followed == a.author }.any?()
+    }
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query FollowingArticlesCount(me: Id<User>) -> Int {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me && f.followed == a.author }.any?()
+    }
+    .count()
+}
+
+query ArticlesByTag(tag: String, offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .where { a => ArticleTag.all().where { t => t.article == a.id && t.tag == tag }.any?() }
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query ArticlesByTagCount(tag: String) -> Int {
+  Article.all()
+    .where { a => ArticleTag.all().where { t => t.article == a.id && t.tag == tag }.any?() }
+    .count()
+}
+
+query ArticlesByAuthor(username: String, offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .where { a => User.all().where { u => u.id == a.author && u.username == username }.any?() }
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query ArticlesByAuthorCount(username: String) -> Int {
+  Article.all()
+    .where { a => User.all().where { u => u.id == a.author && u.username == username }.any?() }
+    .count()
+}
+
+query ArticlesFavoritedBy(username: String, offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .where { a =>
+      Favorite.all().where { f =>
+        f.article == a.id &&
+          User.all().where { u => u.id == f.user && u.username == username }.any?()
+      }.any?()
+    }
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query ArticlesFavoritedByCount(username: String) -> Int {
+  Article.all()
+    .where { a =>
+      Favorite.all().where { f =>
+        f.article == a.id &&
+          User.all().where { u => u.id == f.user && u.username == username }.any?()
+      }.any?()
+    }
+    .count()
+}
+
+query PopularTags() -> [(tag: String)] {
+  ArticleTag.all()
+    .select { t => (tag: t.tag) }
+    .distinct()
+    .order { row => row.tag }
+}
+
+view Login {
+  P("sign in")
+}
+
+view Editor {
+  P("new article")
+}
+
+view HomePage(feed: FeedTab, page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  offset = (safe_page - 1) * PAGE_SIZE
+
+  Main {
+    Nav {
+      Link("Global Feed", to: Routes::HomePage)
+      Link("Your Feed", to: Routes::HomePage(feed: FeedTab::Following))
+    }
+    match feed {
+      FeedTab::Global {
+        ArticleList(articles: GlobalArticles(offset: offset, limit: PAGE_SIZE))
+        total = GlobalArticlesCount()
+        P("global page #{safe_page}, #{total} articles")
+        Footer {
+          if safe_page > 1 {
+            Link("Newer", to: Routes::HomePage(page: safe_page - 1))
+          }
+          if safe_page * PAGE_SIZE < total {
+            Link("Older", to: Routes::HomePage(page: safe_page + 1))
+          }
+        }
+      }
+      FeedTab::Following {
+        if Some(me) = Viewer.current() {
+          ArticleList(articles: FollowingArticles(me: me.id, offset: offset, limit: PAGE_SIZE))
+          total = FollowingArticlesCount(me: me.id)
+          P("following page #{safe_page}, #{total} articles")
+          Footer {
+            if safe_page > 1 {
+              Link("Newer", to: Routes::HomePage(feed: FeedTab::Following, page: safe_page - 1))
+            }
+            if safe_page * PAGE_SIZE < total {
+              Link("Older", to: Routes::HomePage(feed: FeedTab::Following, page: safe_page + 1))
+            }
+          }
+        }
+      }
+    }
+    Aside {
+      PopularTags().each(key: { t => t.tag }) { t =>
+        Link(t.tag, to: Routes::TagPage(tag: t.tag))
+      }
+    }
+  }
+}
+
+view TagPage(tag: String, page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  offset = (safe_page - 1) * PAGE_SIZE
+
+  Main {
+    H1("##{tag}")
+    ArticleList(articles: ArticlesByTag(tag: tag, offset: offset, limit: PAGE_SIZE))
+    total = ArticlesByTagCount(tag: tag)
+    P("tag page #{safe_page}, #{total} articles")
+    Footer {
+      if safe_page > 1 {
+        Link("Newer", to: Routes::TagPage(tag: tag, page: safe_page - 1))
+      }
+      if safe_page * PAGE_SIZE < total {
+        Link("Older", to: Routes::TagPage(tag: tag, page: safe_page + 1))
+      }
+    }
+  }
+}
+
+view ProfilePage(username: String, page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  offset = (safe_page - 1) * PAGE_SIZE
+
+  Main {
+    H1(username)
+    Nav {
+      Link("My Articles", to: Routes::ProfilePage(username: username))
+      Link("Favorited Articles", to: Routes::FavoritesPage(username: username))
+    }
+    ArticleList(articles: ArticlesByAuthor(username: username, offset: offset, limit: PAGE_SIZE))
+    total = ArticlesByAuthorCount(username: username)
+    P("author page #{safe_page}, #{total} articles")
+    Footer {
+      if safe_page > 1 {
+        Link("Newer", to: Routes::ProfilePage(username: username, page: safe_page - 1))
+      }
+      if safe_page * PAGE_SIZE < total {
+        Link("Older", to: Routes::ProfilePage(username: username, page: safe_page + 1))
+      }
+    }
+  }
+}
+
+view FavoritesPage(username: String, page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  offset = (safe_page - 1) * PAGE_SIZE
+
+  Main {
+    H1(username)
+    ArticleList(articles: ArticlesFavoritedBy(username: username, offset: offset, limit: PAGE_SIZE))
+    total = ArticlesFavoritedByCount(username: username)
+    P("favorites page #{safe_page}, #{total} articles")
+    Footer {
+      if safe_page > 1 {
+        Link("Newer", to: Routes::FavoritesPage(username: username, page: safe_page - 1))
+      }
+      if safe_page * PAGE_SIZE < total {
+        Link("Older", to: Routes::FavoritesPage(username: username, page: safe_page + 1))
+      }
+    }
+  }
+}
+
+view ArticleList(articles: [Article]) {
+  Ul {
+    articles.each(key: { a => a.id }) { a => Li(a.title) }
+  }
+}
+
+mutation Publish(id: Id<Article>, title: String, author: Id<User>, at: Int, tag_id: Id<ArticleTag>, tag: String) {
+  spawn Article(id: id, title: title, author: author, created_at: at)
+  spawn ArticleTag(id: tag_id, article: id, tag: tag)
+}
+
+mutation DeleteArticle(a: Article) {
+  a.despawn!()
+}
+
+mutation FollowUser(id: Id<Follow>, follower: Id<User>, followed: Id<User>) {
+  spawn Follow(id: id, follower: follower, followed: followed)
+}
+
+mutation Unfollow(f: Follow) {
+  f.despawn!()
+}
+
+mutation FavoriteArticle(id: Id<Favorite>, user: Id<User>, article: Id<Article>) {
+  spawn Favorite(id: id, user: user, article: article)
+}
+
+mutation Unfavorite(f: Favorite) {
+  f.despawn!()
+}
+
+server action MyArticleCount() -> Int {
+  Article.all().where { a => a.author == Viewer.required().id }.count()
+}
+
+policy MyArticleCount {
+  allow [Action::Call] for Viewer
+}
+
+server action MyFeedTitles() -> [String] {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == Viewer.required().id && f.followed == a.author }.any?()
+    }
+    .order(desc: true) { a => a.created_at }
+    .limit(PAGE_SIZE)
+    .map { a => a.title }
+}
+
+policy MyFeedTitles {
+  allow [Action::Call] for Viewer
+}
+
+server action NamesakeCount() -> Int {
+  User.all().where { u => u.username == Viewer.required().username }.count()
+}
+
+policy NamesakeCount {
+  allow [Action::Call] for Viewer
+}

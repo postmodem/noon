@@ -1,0 +1,197 @@
+seed 11
+clock 1700000000000
+
+sql INSERT INTO user(id, username, bio) VALUES ('u1', 'alice', '')
+sql INSERT INTO user(id, username, bio) VALUES ('u2', 'bob', '')
+sql INSERT INTO user(id, username, bio) VALUES ('u3', 'carol', '')
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a01', 'alice 1', 'u1', 1)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a02', 'bob 2', 'u2', 2)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a03', 'alice 3', 'u1', 3)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a04', 'bob 4', 'u2', 4)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a05', 'alice 5', 'u1', 5)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a06', 'bob 6', 'u2', 6)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a07', 'alice 7', 'u1', 7)
+sql INSERT INTO article(id, title, author, created_at) VALUES ('a08', 'carol 8', 'u3', 8)
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t1', 'a08', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t2', 'a07', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t3', 'a07', 'solo')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t4', 'a05', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t5', 'a02', 'news')
+sql INSERT INTO article_tag(id, article, tag) VALUES ('t6', 'a03', 'rust')
+sql INSERT INTO follow(id, follower, followed) VALUES ('f1', 'u1', 'u2')
+sql INSERT INTO follow(id, follower, followed) VALUES ('f2', 'u2', 'u1')
+sql INSERT INTO favorite(id, user, article) VALUES ('v1', 'u1', 'a02')
+sql INSERT INTO favorite(id, user, article) VALUES ('v2', 'u1', 'a04')
+sql INSERT INTO favorite(id, user, article) VALUES ('v3', 'u1', 'a06')
+sql INSERT INTO favorite(id, user, article) VALUES ('v4', 'u1', 'a08')
+sql INSERT INTO favorite(id, user, article) VALUES ('v5', 'u2', 'a01')
+
+client anon as public
+client alice as u1
+client bob as u2
+
+# The Global feed is public: page 1 of three loads in SQL with its total and
+# the tag list.
+connect anon /
+stats anon
+path anon
+dom anon
+assert ssr_parity anon
+
+# Pagination follows the canonical `?page=N` links and loads each page
+# directly.
+click anon footer a
+path anon
+dom anon
+assert ssr_parity anon
+click anon footer a:nth-of-type(2)
+path anon
+dom anon
+assert ssr_parity anon
+connect anon /?page=3
+assert statements anon == 5
+assert ssr_parity anon
+connect anon /?page=0
+path anon
+assert ssr_parity anon
+
+# Gates: the Following feed and the editor redirect a public client to the
+# sign-in page with no route statement, and the sign-in page sends a
+# signed-in client home.
+connect anon /?feed=following
+assert statements anon == 0
+path anon
+assert ssr_parity anon
+connect anon /?feed=following&page=2
+path anon
+assert ssr_parity anon
+connect anon /editor
+path anon
+assert ssr_parity anon
+connect alice /login
+path alice
+assert ssr_parity alice
+connect alice /editor
+path alice
+assert ssr_parity alice
+
+# Your Feed: the followed author's articles, with no Global slice statement.
+connect alice /
+assert statements alice == 6
+assert ssr_parity alice
+click alice nav a:nth-of-type(2)
+stats alice
+assert statements alice == 6
+path alice
+dom alice
+assert ssr_parity alice
+
+# The tag list links to the Tag feed, which pages by tag.
+click alice aside a
+stats alice
+path alice
+dom alice
+assert ssr_parity alice
+click alice footer a
+path alice
+dom alice
+assert ssr_parity alice
+
+# The Author feed of a profile, and its Favorited feed.
+connect anon /profile/alice
+stats anon
+dom anon
+assert ssr_parity anon
+click anon nav a:nth-of-type(2)
+path anon
+dom anon
+assert ssr_parity anon
+connect anon /profile/nobody
+dom anon
+assert ssr_parity anon
+
+# Page boundaries move in the writer's reply. On the Global feed, deleting
+# an article on page 1 pulls the next one up, updates the total, and drops
+# the `solo` tag, the deleted article's only one: three reply statements.
+connect alice /
+assert ssr_parity alice
+mutate alice DeleteArticle {"a":"a07"}
+stats alice
+assert statements alice == 14
+dom alice
+assert ssr_parity alice
+
+# While alice is on the Global feed, a follow writes only inactive slices:
+# her reply carries no frames and runs no reply statement.
+mutate alice FollowUser {"id":"f3","follower":"u1","followed":"u3"}
+reply alice
+assert statements alice == 8
+assert ssr_parity alice
+
+# On her Following feed, the new follow shows carol's article, the pages
+# keep `feed=following`, and unfollowing bob leaves carol's article alone.
+connect alice /?feed=following
+dom alice
+assert ssr_parity alice
+click alice footer a
+path alice
+dom alice
+assert ssr_parity alice
+click alice footer a
+path alice
+mutate alice Unfollow {"f":"f1"}
+assert statements alice == 11
+dom alice
+assert ssr_parity alice
+
+# On the Tag feed, a new tagged article enters page 1 and pushes the last
+# one to page 2.
+connect alice /tag/news
+dom alice
+assert ssr_parity alice
+mutate alice Publish {"id":"a09","title":"alice 9","author":"u1","at":9,"tag_id":"t7","tag":"news"}
+stats alice
+assert statements alice == 11
+dom alice
+assert ssr_parity alice
+click alice footer a
+path alice
+dom alice
+assert ssr_parity alice
+
+# On her Favorited feed, an unfavorite pulls page 2's article up.
+connect alice /profile/alice/favorites
+dom alice
+assert ssr_parity alice
+mutate alice Unfavorite {"f":"v4"}
+assert statements alice == 11
+dom alice
+assert ssr_parity alice
+
+# On her Author feed, a favorite changes nothing she sees: no frames.
+connect alice /profile/alice
+dom alice
+assert ssr_parity alice
+mutate alice FavoriteArticle {"id":"v6","user":"u1","article":"a05"}
+reply alice
+assert statements alice == 8
+assert ssr_parity alice
+
+# Another writer's article reaches alice after a refresh.
+connect alice /profile/bob
+assert ssr_parity alice
+mutate bob Publish {"id":"a10","title":"bob 10","author":"u2","at":10,"tag_id":"t8","tag":"rust"}
+refresh alice
+dom alice
+assert ssr_parity alice
+
+# Server actions bind the caller's id and columns in SQL.
+action alice MyArticleCount
+reply alice
+action alice MyFeedTitles
+reply alice
+action bob MyFeedTitles
+reply bob
+action alice NamesakeCount
+reply alice
+action anon MyArticleCount
