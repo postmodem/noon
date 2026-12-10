@@ -1,0 +1,58 @@
+seed 11
+clock 1700000000000
+
+sql INSERT INTO user(id, handle) VALUES ('u1', 'alice')
+sql INSERT INTO user(id, handle) VALUES ('u2', 'bob')
+sql INSERT INTO user(id, handle) VALUES ('u3', 'carol')
+sql INSERT INTO board(id, name, owner) VALUES ('b1', 'mine', 'u1')
+sql INSERT INTO board(id, name, owner) VALUES ('b2', 'theirs', 'u2')
+sql INSERT INTO article(id, title, author, board) VALUES ('a1', 'bob one', 'u2', 'b1')
+sql INSERT INTO article(id, title, author, board) VALUES ('a2', 'carol one', 'u3', 'b2')
+sql INSERT INTO article(id, title, author, board) VALUES ('a3', 'bob two', 'u2', 'b1')
+sql INSERT INTO follow(id, follower, followed) VALUES ('f1', 'u1', 'u2')
+sql INSERT INTO follow(id, follower, followed) VALUES ('f2', 'u2', 'u3')
+sql INSERT INTO follow(id, follower, followed) VALUES ('f3', 'u1', 'u3')
+sql INSERT INTO pin(id, _scope, article) VALUES ('p1', 'b1', 'a1')
+sql INSERT INTO pin(id, _scope, article) VALUES ('p2', 'b2', 'a2')
+
+client alice as u1
+client peek as u1
+
+# Counts run in SQL with `EXISTS`; the pin in bob's board is invisible to
+# alice through the board's read policy.
+connect alice /feed/u1
+dom alice
+assert ssr_parity alice
+
+# Bob's follows are not readable by alice: none of them counts.
+connect peek /feed/u2
+dom peek
+assert ssr_parity peek
+
+# A server action reads the follows without a policy.
+action alice Titles {"me":"u1"}
+reply alice
+
+# Blocking carol writes only a `server` table the follow policy reads: the
+# counts re-run in the reply.
+action alice BlockUser {"user":"u3"}
+stats alice
+reply alice
+dom alice
+assert ssr_parity alice
+
+# An unrelated `server` table: no frames and no reply statement.
+action alice RecordVisit {"note":"hello"}
+assert statements alice == 4
+reply alice
+
+# Unfollowing bob updates both counts in the reply.
+mutate alice Unfollow {"f":"f1"}
+reply alice
+dom alice
+assert ssr_parity alice
+
+# A scoped inner table under a route scope parameter.
+connect peek /boards/b1
+dom peek
+assert ssr_parity peek

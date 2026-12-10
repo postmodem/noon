@@ -1,0 +1,54 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+route "/?feed" to HomePage(feed: FeedTab = FeedTab::Global) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Other(feed: FeedTab::Following)
+  }
+}
+
+route "/other?feed" to Other(feed: FeedTab = FeedTab::Global) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::HomePage(feed: FeedTab::Following)
+  }
+}
+
+route "/safe?feed" to Safe(feed: FeedTab = FeedTab::Global) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Other(feed: FeedTab::Global)
+  }
+}
+
+route "/self?n" to SelfLoop(n: Int = 1) {
+  when Route::Authenticated if n > 0 {
+    goto Routes::SelfLoop(n: 2)
+  }
+}
+
+view HomePage(feed: FeedTab) {
+  P("home")
+}
+
+view Other(feed: FeedTab) {
+  P("other")
+}
+
+view Safe(feed: FeedTab) {
+  P("safe")
+}
+
+view SelfLoop(n: Int) {
+  P("self")
+}

@@ -1,0 +1,46 @@
+seed 11
+clock 1700000000000
+
+sql INSERT INTO "user"(id, email) VALUES ('u1', 'alice@example.com')
+
+client anon as public
+client alice as u1
+
+# The public gate fires only on the Following feed.
+connect anon /
+path anon
+assert ssr_parity anon
+connect anon /?feed=following
+path anon
+connect anon /?feed=following&page=2
+connect anon /?feed=bogus
+path anon
+click anon a
+path anon
+
+# The signed-in gate fires only on out-of-range pages; the Following feed is
+# open to the viewer.
+connect alice /?feed=following
+path alice
+assert ssr_parity alice
+connect alice /?page=4
+path alice
+dom alice
+connect alice /?page=-4&feed=following
+path alice
+connect alice /?page=3
+path alice
+connect alice /?page=-3
+path alice
+assert ssr_parity alice
+
+# A route with one gate: a `String` ordering and an `Option` comparison.
+connect anon /name/abc
+path anon
+connect anon /name/abc?q=x
+path anon
+connect anon /name/zed
+path anon
+connect alice /name/abc
+path alice
+assert ssr_parity alice

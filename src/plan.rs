@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{self, ColumnModifier, PolicyAudience, PolicyEffect, RouteAuthGateKind};
+use crate::ast::{self, ColumnModifier, PolicyAudience, PolicyEffect};
 use crate::migrate::CompiledMigrationSet;
 use crate::nir::{
     CountForm, CountNode, CountPart, Effect, Expr, ExprKind, Function, NirProgram, OwnerKind,
@@ -182,16 +182,45 @@ pub fn format_plan(
 
     for (r_idx, route) in rir.routes.iter().enumerate() {
         out.push('\n');
-        out.push_str(&format!("route {} -> {}\n", route.path, route.view_name));
+        let template = tir
+            .routes
+            .get(r_idx)
+            .map_or(route.path.as_str(), |r| r.template.as_str());
+        out.push_str(&format!("route {template} -> {}\n", route.view_name));
+        if let Some(r) = tir.routes.get(r_idx)
+            && !r.query.is_empty()
+        {
+            let qs: Vec<String> = r
+                .query
+                .iter()
+                .map(|q| {
+                    format!(
+                        "{}: {} = {}",
+                        q.name,
+                        q.ty.display(tir),
+                        query_default_text(tir, &q.ty, &q.default)
+                    )
+                })
+                .collect();
+            out.push_str(&format!("  query params: {}\n", qs.join(", ")));
+        }
 
-        let gate = tir.routes.get(r_idx).and_then(|r| r.auth_gate);
-        if let Some(gate) = gate {
-            let kind_str = match gate.kind {
-                RouteAuthGateKind::Unauthenticated => "unauthenticated",
-                RouteAuthGateKind::Authenticated => "authenticated",
+        let tr = tir.routes.get(r_idx);
+        for (kind_str, gate) in [
+            ("unauthenticated", tr.and_then(|r| r.unauth_gate.as_ref())),
+            ("authenticated", tr.and_then(|r| r.auth_gate.as_ref())),
+        ] {
+            let Some(gate) = gate else {
+                continue;
             };
-            let target_path = &tir.routes[gate.target_route_idx].path;
-            out.push_str(&format!("  auth gate: {kind_str} -> {target_path}\n"));
+            let cond = match &gate.cond {
+                Some(c) => format!(" if {}", guard_noon(tir, c)),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "  auth gate: {kind_str}{cond} -> {}\n",
+                gate.target_url
+            ));
         }
 
         // The route's own statements: one per hoisted guard, then the slices.
@@ -206,8 +235,10 @@ pub fn format_plan(
         if has_auth {
             parts.push(("viewer", server.viewer_form(true)));
         }
-        let redirected =
-            has_auth && gate.is_some_and(|g| g.kind == RouteAuthGateKind::Authenticated);
+        let redirected = has_auth
+            && tr
+                .and_then(|r| r.auth_gate.as_ref())
+                .is_some_and(|g| g.cond.is_none());
         if !redirected {
             let tx = if server.statements(OwnerKind::Route, &route.path).is_empty() {
                 0
@@ -271,6 +302,9 @@ pub fn format_plan(
         out.push_str(&format!("  slices ({}):\n", route.slices.len()));
         for (i, s) in route.slices.iter().enumerate() {
             out.push_str(&format!("    {}. {}\n", i + 1, s.name));
+            if let Some(c) = &s.branch {
+                out.push_str(&format!("       when: {}\n", branch_noon(tir, c)));
+            }
             out.push_str(&format!("       sql: {}\n", s.sql));
             out.push_str(&format!("       wire: [{}]\n", s.wire_tuple.join(", ")));
             out.push_str(&format!("       index: {}\n", s.index_used));
@@ -437,6 +471,89 @@ pub fn format_plan(
 }
 
 /// A server action's `reveals` entries in the order written.
+/// A route guard condition in Noon syntax, with every compound operand
+/// parenthesized as in its JavaScript.
+fn guard_noon(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    let operand = |x: &G| {
+        if matches!(x, G::Not(_) | G::And(..) | G::Or(..) | G::Cmp(..)) {
+            format!("({})", guard_noon(tir, x))
+        } else {
+            guard_noon(tir, x)
+        }
+    };
+    match e {
+        G::Int(n) => n.to_string(),
+        G::Bool(b) => b.to_string(),
+        G::Str(s) => json_string(s),
+        G::Variant(ei, vi) => format!(
+            "{}::{}",
+            tir.enums[*ei].name, tir.enums[*ei].variants[*vi].name
+        ),
+        G::None => "None".into(),
+        G::Param(n) => n.clone(),
+        G::Const(i) => tir.consts[*i].name.clone(),
+        G::Neg(x) => format!("-{}", operand(x)),
+        G::Not(x) => format!("!{}", operand(x)),
+        G::And(a, b) => format!("{} && {}", operand(a), operand(b)),
+        G::Or(a, b) => format!("{} || {}", operand(a), operand(b)),
+        G::Cmp(op, _, a, b) => {
+            let op = match op {
+                GuardCmp::Eq => "==",
+                GuardCmp::Ne => "!=",
+                GuardCmp::Lt => "<",
+                GuardCmp::Le => "<=",
+                GuardCmp::Gt => ">",
+                GuardCmp::Ge => ">=",
+            };
+            format!("{} {op} {}", operand(a), operand(b))
+        }
+    }
+}
+
+/// A slice's branch condition in Noon syntax, with every compound operand
+/// parenthesized.
+fn branch_noon(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
+    use crate::sql_pred::BranchCond as C;
+    use crate::tir::GuardExpr as G;
+    let operand = |x: &C| {
+        let compound = match x {
+            C::And(_) | C::Or(_) => true,
+            C::Guard(g) => matches!(g, G::And(..) | G::Or(..)),
+            _ => false,
+        };
+        if compound {
+            format!("({})", branch_noon(tir, x))
+        } else {
+            branch_noon(tir, x)
+        }
+    };
+    match c {
+        C::Guard(g) => guard_noon(tir, g),
+        C::ViewerPresent => "Viewer.current() != None".into(),
+        C::ViewerAbsent => "Viewer.current() == None".into(),
+        C::And(xs) => xs.iter().map(operand).collect::<Vec<_>>().join(" && "),
+        C::Or(xs) => xs.iter().map(operand).collect::<Vec<_>>().join(" || "),
+    }
+}
+
+/// A query parameter's default in Noon syntax.
+fn query_default_text(tir: &TirProgram, ty: &Ty, v: &crate::query_codec::QVal) -> String {
+    use crate::query_codec::QVal;
+    match (v, ty) {
+        (QVal::Str(s), _) => json_string(s),
+        (QVal::Int(n), _) => n.to_string(),
+        (QVal::Bool(b), _) => b.to_string(),
+        (QVal::Enum(i), Ty::Enum(e)) => {
+            format!(
+                "{}::{}",
+                tir.enums[*e].name, tir.enums[*e].variants[*i].name
+            )
+        }
+        _ => "None".into(),
+    }
+}
+
 fn reveal_list(tir: &TirProgram, action: &crate::tir::ServerActionInfo) -> String {
     let names: Vec<String> = action.reveals.iter().map(|s| s.display(tir)).collect();
     names.join(", ")

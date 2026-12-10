@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v10_elements_and_style.noon
+-- noon 0.11.0 certificate for v10_elements_and_style.noon
 -- schema_version e71dbec5e44be8f8, statements 19, stmt_table_sha256 d4c0957a24a9002f5b31c58bdd4666003b649c6af6c26b0a2f9d9a1386ad45b5
 import Noon
 open Noon
@@ -7,7 +7,7 @@ set_option maxRecDepth 4096
 set_option maxHeartbeats 0
 
 def names : Names := [
-  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [116, 97, 98, 108, 101], [110, 97, 109, 101], [112, 104, 111, 116, 111, 95, 117, 114, 108], [115, 110, 105, 112, 112, 101, 116], [109, 95, 98, 111, 100, 121], [114, 101, 97, 100, 95, 111, 107], [117, 112, 100, 97, 116, 101, 95, 111, 107]]]
+  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [116, 97, 98, 108, 101], [110, 97, 109, 101], [112, 104, 111, 116, 111, 95, 117, 114, 108], [115, 110, 105, 112, 112, 101, 116], [109, 95, 98, 111, 100, 121], [114, 101, 97, 100, 95, 111, 107], [117, 112, 100, 97, 116, 101, 95, 111, 107], [72, 111, 109, 101]]]
 
 def schema : Schema := {
   idCol := 0
@@ -217,7 +217,7 @@ def cert : Certificate := {
   stmts := [
   [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18]]
   decisions := []
-  routes := [⟨[47], [13, 5, 4, 17], ⟨[], []⟩⟩]
+  routes := [⟨[47], [13, 5, 4, 17], ⟨[], []⟩, 10, ⟨none, none⟩, []⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

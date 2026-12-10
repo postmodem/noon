@@ -1,0 +1,22 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {}
+route "/tag/:tag?page" to TagPage(tag: String, page: Int = 1) {}
+
+view HomePage(feed: FeedTab, page: Int) {
+  Link("empty", to: Routes::HomePage())
+  Link("unknown", to: Routes::HomePage(sort: 1))
+  Link("dup", to: Routes::HomePage(page: 1, page: 2))
+  Link("positional", to: Routes::HomePage(FeedTab::Global))
+  Link("type", to: Routes::HomePage(page: "2"))
+  Link("ok", to: Routes::HomePage(page: 2))
+}
+
+view TagPage(tag: String, page: Int) {
+  Link("bare", to: Routes::TagPage)
+  Link("missing", to: Routes::TagPage(page: 2))
+  Link("ok", to: Routes::TagPage(tag: tag))
+}

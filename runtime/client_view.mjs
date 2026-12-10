@@ -97,7 +97,7 @@ function mountView(views, routes, root, store, host, init, adopt, hooks = null) 
         const value = table ? store.getRow(table, raw) : raw;
         cx.params.push({ name: pname, table, raw, value });
         scope[pname] = value;
-        if (value === null) missing = true;
+        if (table && value === null) missing = true;
       }
     }
   }
@@ -163,7 +163,7 @@ function viewFlush(cx, ch) {
         names = addName(names, p.name, cols);
       }
     }
-    if (p.value === null) missing = true;
+    if (p.table && p.value === null) missing = true;
   }
   if (missing) {
     if (cx.top) {

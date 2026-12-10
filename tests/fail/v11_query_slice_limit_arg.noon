@@ -1,0 +1,40 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  rank: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+route "/?q" to Home(q: String = "") {}
+
+query Top(n: String) -> [Article] {
+  Article.all()
+    .order { a => a.rank }
+    .limit(n.length())
+}
+
+query Skip(n: String) -> [Article] {
+  Article.all()
+    .order { a => a.rank }
+    .offset(n.length())
+}
+
+view Home(q: String) {
+  Main {
+    Top(n: q).each(key: { a => a.id }) { a => P(a.title) }
+    Skip(n: q).each(key: { a => a.id }) { a => P(a.title) }
+  }
+}

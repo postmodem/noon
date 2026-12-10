@@ -1,0 +1,17 @@
+error: route path `/_noon/x` uses the reserved prefix `/_noon/`
+ --> tests/fail/v11_route_reserved_prefix.noon:1:7
+  |
+1 | route "/_noon/x" to A {}
+  |       ^^^^^^^^^^ `/_noon/` serves runtime endpoints; choose another first segment
+
+error: route path `/_noon/:id` uses the reserved prefix `/_noon/`
+ --> tests/fail/v11_route_reserved_prefix.noon:2:7
+  |
+2 | route "/_noon/:id" to B(id: String) {}
+  |       ^^^^^^^^^^^^ `/_noon/` serves runtime endpoints; choose another first segment
+
+error: route path `/_noon` uses the reserved prefix `/_noon/`
+ --> tests/fail/v11_route_reserved_prefix.noon:3:7
+  |
+3 | route "/_noon" to C {}
+  |       ^^^^^^^^ `/_noon/` serves runtime endpoints; choose another first segment

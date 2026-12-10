@@ -1,0 +1,32 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  rank: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+route "/?page" to Home(page: Int = 1) {}
+
+query Ranked(n: Int) -> [(title: String, bumped: Int)] {
+  Article.all()
+    .order { a => a.rank }
+    .limit(n)
+    .select { a => (title: a.title, bumped: a.rank + 1) }
+}
+
+view Home(page: Int) {
+  Ranked(n: page).each(key: { r => r.title }) { r => P("#{r.title} #{r.bumped}") }
+}

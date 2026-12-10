@@ -1,0 +1,53 @@
+error: query parameter `x` cannot have type `Float`
+  --> tests/fail/v11_route_types.noon:18:22
+   |
+18 | route "/a?x" to A(x: Float = 1.0) {}
+   |                      ^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`
+
+error: query parameter `n` cannot have type `Id<Note>`
+  --> tests/fail/v11_route_types.noon:19:22
+   |
+19 | route "/b?n" to B(n: Id<Note> = "x") {}
+   |                      ^^^^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`
+
+error: query parameter `p` cannot have type `Point`
+  --> tests/fail/v11_route_types.noon:20:22
+   |
+20 | route "/c?p" to C(p: Point = Point(x: 1)) {}
+   |                      ^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`
+
+error: query parameter `xs` cannot have type `[Int]`
+  --> tests/fail/v11_route_types.noon:21:24
+   |
+21 | route "/d?xs" to D(xs: [Int] = []) {}
+   |                        ^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`
+
+error: query parameter `s` cannot have type `Shape`
+  --> tests/fail/v11_route_types.noon:22:22
+   |
+22 | route "/e?s" to E(s: Shape = Shape::Square) {}
+   |                      ^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`
+
+error: path parameter `o` cannot have type `Option<String>`
+  --> tests/fail/v11_route_types.noon:23:23
+   |
+23 | route "/f/:o" to F(o: Option<String>) {}
+   |                       ^^^^^^^^^^^^^^ allowed path parameter types are `String`, `Int`, `Bool`, unit `enum`, `Id<E>`, `Entity`, and `Scope`
+
+error: path parameter `x` cannot have type `Float`
+  --> tests/fail/v11_route_types.noon:24:23
+   |
+24 | route "/g/:x" to G(x: Float) {}
+   |                       ^^^^^ allowed path parameter types are `String`, `Int`, `Bool`, unit `enum`, `Id<E>`, `Entity`, and `Scope`
+
+error: path parameter `s` cannot have type `Shape`
+  --> tests/fail/v11_route_types.noon:25:23
+   |
+25 | route "/h/:s" to H(s: Shape) {}
+   |                       ^^^^^ allowed path parameter types are `String`, `Int`, `Bool`, unit `enum`, `Id<E>`, `Entity`, and `Scope`
+
+error: query parameter `o` cannot have type `Option<Float>`
+  --> tests/fail/v11_route_types.noon:26:22
+   |
+26 | route "/i?o" to I(o: Option<Float> = None) {}
+   |                      ^^^^^^^^^^^^^ allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`

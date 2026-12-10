@@ -63,12 +63,15 @@ def SqlB.pure : SqlB → Bool
 
 /-! ## Aliases and the pieces of a `SELECT` -/
 
-/-- A table alias: `t`, `u`, `s`, `pN`, `tag_<table>`, or `comp_<table>`. -/
+/-- A table alias: `t`, `u`, `s`, `pN`, `eN`, `tag_<table>`, or `comp_<table>`. -/
 inductive Alias where
   | t
   | u
   | s
   | p (n : Nat)
+  /-- The row of a relational `EXISTS`, numbered in text order apart from
+  the `pN` of policy `EXISTS`. -/
+  | e (n : Nat)
   | tag (tbl : Table)
   | comp (tbl : Table)
   deriving DecidableEq, Repr
@@ -80,7 +83,9 @@ inductive PVal where
   deriving DecidableEq, Repr
 
 /-- A relational filter over the sources of a `SELECT`: source 0 is the
-`FROM` table and source `k` is the `k`-th join. -/
+`FROM` table and source `k` is the `k`-th join. Inside a relational
+`EXISTS`, the sources are those of the `SELECT` followed by the row of each
+enclosing `EXISTS`, outermost first. -/
 inductive SqlPred where
   /-- `1 = 1`. -/
   | tt
@@ -94,6 +99,13 @@ inductive SqlPred where
   | inSelect (src : Nat) (c : Col) (tbl : Table) (key : Col) (p : SqlPred)
   | and (a b : SqlPred)
   | or (a b : SqlPred)
+  /-- `a.c1 op b.c2`: a column of source `src1` compared with a column of
+  source `src2`. -/
+  | cmpCol (src1 : Nat) (c1 : Col) (op : CmpOp) (src2 : Nat) (c2 : Col)
+  /-- `EXISTS (SELECT 1 FROM tbl AS eN WHERE predicate AND pol LIMIT 1)`, or
+  `NOT EXISTS` when `neg`: `predicate` reads the outer sources and the row `eN`,
+  and `pol` is a policy boolean about `eN`; `pol = tt` prints no `AND`. -/
+  | exists (tbl : Table) (predicate : SqlPred) (pol : SqlB) (neg : Bool)
   deriving DecidableEq, Repr
 
 structure Source where
@@ -165,6 +177,8 @@ structure Select where
   offset : Option Lim
   /-- The result columns that reach a snapshot, a frame, or the viewer wire. -/
   wire : List Nat
+  /-- `SELECT DISTINCT`: one row per distinct projected tuple. -/
+  distinct : Bool := false
   deriving DecidableEq, Repr
 
 /-! ## Statements -/
@@ -248,6 +262,7 @@ def Alias.into (names : Names) : Alias → Bytes → Bytes
   | .u, acc => 117 :: acc
   | .s, acc => 115 :: acc
   | .p n, acc => 112 :: Bytes.natInto n acc
+  | .e n, acc => 101 :: Bytes.natInto n acc
   | .tag tbl, acc => b!"tag_" ++ (names.text tbl ++ acc)
   | .comp tbl, acc => b!"comp_" ++ (names.text tbl ++ acc)
 
@@ -362,30 +377,58 @@ def refInto (names : Names) (aliases : List (Option Alias)) (src : Nat) (c : Col
   | some a => colInto names a c acc
   | none => qIdentInto (names.text c) acc
 
+/-- The number of relational `EXISTS` in a filter: the aliases `e1`, `e2`,
+… it uses. A subquery of `IN (SELECT …)` numbers its own. -/
+def SqlPred.eCount : SqlPred → Nat
+  | .exists _ p _ _ => 1 + p.eCount
+  | .and a b | .or a b => a.eCount + b.eCount
+  | _ => 0
+
+/-- The number of policy `EXISTS` in the policy booleans of a filter's
+relational `EXISTS`: the aliases `p1`, `p2`, … they use. -/
+def SqlPred.existsCount : SqlPred → Nat
+  | .exists _ p pol _ => p.existsCount + pol.existsCount
+  | .and a b | .or a b => a.existsCount + b.existsCount
+  | _ => 0
+
 /-- A relational filter as SQL. An `OR` is in parentheses unless it is an
-operand of another `OR`. -/
+operand of another `OR`. `nextE` numbers the next relational `EXISTS` alias
+and `nextP` the next policy `EXISTS` alias, both in text order. -/
 def SqlPred.into (names : Names) (aliases : List (Option Alias)) :
-    SqlPred → Bool → Bytes → Bytes
-  | .tt, _, acc => b!"1 = 1" ++ acc
-  | .ff, _, acc => b!"0 = 1" ++ acc
-  | .cmp src c op v, _, acc => refInto names aliases src c (op.sql ++ v.into acc)
-  | .inList src c vs, _, acc =>
+    SqlPred → Bool → Nat → Nat → Bytes → Bytes
+  | .tt, _, _, _, acc => b!"1 = 1" ++ acc
+  | .ff, _, _, _, acc => b!"0 = 1" ++ acc
+  | .cmp src c op v, _, _, _, acc => refInto names aliases src c (op.sql ++ v.into acc)
+  | .inList src c vs, _, _, _, acc =>
     match vs with
     | [] => b!"0 = 1" ++ acc
     | vs => refInto names aliases src c
         (b!" IN (" ++ Bytes.joinInto b!", " PVal.into vs (41 :: acc))
-  | .isNull src c neg, _, acc =>
+  | .isNull src c neg, _, _, _, acc =>
     refInto names aliases src c ((if neg then b!" IS NOT NULL" else b!" IS NULL") ++ acc)
-  | .inSelect src c tbl key p, _, acc =>
+  | .inSelect src c tbl key p, _, _, _, acc =>
     refInto names aliases src c
       (b!" IN (SELECT " ++ colInto names .t key
         (b!" FROM " ++ qIdentInto (names.text tbl)
-          (b!" AS t WHERE " ++ p.into names [some .t] false (41 :: acc))))
-  | .and a b, _, acc =>
-    a.into names aliases false (b!" AND " ++ b.into names aliases false acc)
-  | .or a b, inOr, acc =>
+          (b!" AS t WHERE " ++ p.into names [some .t] false 1 1 (41 :: acc))))
+  | .and a b, _, nE, nP, acc =>
+    a.into names aliases false nE nP
+      (b!" AND " ++ b.into names aliases false (nE + a.eCount) (nP + a.existsCount) acc)
+  | .or a b, inOr, nE, nP, acc =>
     parenInto (!inOr)
-      (fun acc => a.into names aliases true (b!" OR " ++ b.into names aliases true acc)) acc
+      (fun acc => a.into names aliases true nE nP
+        (b!" OR " ++ b.into names aliases true (nE + a.eCount) (nP + a.existsCount) acc)) acc
+  | .cmpCol s1 c1 op s2 c2, _, _, _, acc =>
+    refInto names aliases s1 c1 (op.sql ++ refInto names aliases s2 c2 acc)
+  | .exists tbl p pol neg, _, nE, nP, acc =>
+    (if neg then b!"NOT EXISTS (SELECT 1 FROM " else b!"EXISTS (SELECT 1 FROM ") ++
+      qIdentInto (names.text tbl) (b!" AS " ++ (Alias.e nE).into names (b!" WHERE " ++
+        p.into names (aliases ++ [some (.e nE)]) false (nE + 1) nP
+          (match pol with
+           | .tt => b!" LIMIT 1)" ++ acc
+           | pol => b!" AND " ++
+              pol.into { names, subj := some (.e nE), viewer := none, locals := [] } 1
+                (nP + p.existsCount) (b!" LIMIT 1)" ++ acc))))
 
 def Select.aliases (sel : Select) : List (Option Alias) :=
   (match sel.source with
@@ -433,19 +476,27 @@ def projsInto (names : Names) (sel : Select) : List Proj → Nat → Bytes → B
   | p :: ps, next, acc =>
     p.into names sel next (b!", " ++ projsInto names sel ps (next + p.existsCount) acc)
 
+/-- The policy `EXISTS` of a `WHERE` part: those of a policy part, and those
+of the inner policies of a filter's relational `EXISTS`. -/
 def WherePart.existsCount : WherePart → Nat
-  | .pred _ => 0
+  | .pred p => p.existsCount
   | .policy b => b.existsCount
 
-def WherePart.into (names : Names) (sel : Select) : WherePart → Nat → Bytes → Bytes
-  | .pred p, _, acc => p.into names sel.aliases false acc
-  | .policy b, next, acc => b.into (sel.rctx names sel.subj) 1 next acc
+/-- The relational `EXISTS` of a `WHERE` part. -/
+def WherePart.eCount : WherePart → Nat
+  | .pred p => p.eCount
+  | .policy _ => 0
 
-def wheresInto (names : Names) (sel : Select) : List WherePart → Nat → Bytes → Bytes
-  | [], _, acc => acc
-  | [w], next, acc => w.into names sel next acc
-  | w :: ws, next, acc =>
-    w.into names sel next (b!" AND " ++ wheresInto names sel ws (next + w.existsCount) acc)
+def WherePart.into (names : Names) (sel : Select) : WherePart → Nat → Nat → Bytes → Bytes
+  | .pred p, next, nextE, acc => p.into names sel.aliases false nextE next acc
+  | .policy b, next, _, acc => b.into (sel.rctx names sel.subj) 1 next acc
+
+def wheresInto (names : Names) (sel : Select) : List WherePart → Nat → Nat → Bytes → Bytes
+  | [], _, _, acc => acc
+  | [w], next, nextE, acc => w.into names sel next nextE acc
+  | w :: ws, next, nextE, acc =>
+    w.into names sel next nextE
+      (b!" AND " ++ wheresInto names sel ws (next + w.existsCount) (nextE + w.eCount) acc)
 
 def Join.into (names : Names) (aliases : List (Option Alias)) (j : Join) (acc : Bytes) : Bytes :=
   (if j.left then b!" LEFT JOIN " else b!" JOIN ") ++ qIdentInto (names.text j.tbl) (b!" AS " ++
@@ -483,7 +534,7 @@ def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
         ((match sel.offset with
           | none => id
           | some o => fun acc => b!" OFFSET " ++ o.into acc) acc))
-  b!"SELECT " ++ projsInto names sel sel.projs next
+  b!"SELECT " ++ (if sel.distinct then b!"DISTINCT " else []) ++ projsInto names sel sel.projs next
     ((match sel.source with
       | none => id
       | some s => fun acc =>
@@ -496,7 +547,7 @@ def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
         | [] => id
         | ws => fun acc =>
           b!" WHERE " ++
-            wheresInto names sel ws (next + (sel.projs.map Proj.existsCount).sum) acc)
+            wheresInto names sel ws (next + (sel.projs.map Proj.existsCount).sum) 1 acc)
         tail))
 
 def TxCmd.into (names : Names) : TxCmd → Bytes → Bytes
@@ -628,11 +679,12 @@ def PVal.binds : PVal → List Bind
   | .lit _ => []
 
 def SqlPred.binds : SqlPred → List Bind
-  | .tt | .ff | .isNull _ _ _ => []
+  | .tt | .ff | .isNull _ _ _ | .cmpCol _ _ _ _ _ => []
   | .cmp _ _ _ v => v.binds
   | .inList _ _ vs => vs.flatMap PVal.binds
   | .inSelect _ _ _ _ p => p.binds
   | .and a b | .or a b => a.binds ++ b.binds
+  | .exists _ p pol _ => p.binds ++ pol.binds false true
 
 def Lim.binds : Lim → List Bind
   | .lit _ => []
@@ -845,6 +897,15 @@ def SqlPred.typed (S : Schema) (tables : List Table) : SqlPred → Bool
        | _, _ => false
      | none => false) && p.typed S [tbl]
   | .and a b | .or a b => a.typed S tables && b.typed S tables
+  | .cmpCol s1 c1 _ s2 c2 =>
+    match tables[s1]?, tables[s2]? with
+    | some t1, some t2 =>
+      match S.colInfo t1 c1, S.colInfo t2 c2 with
+      | some x, some y => decide (x.2.fam = y.2.fam)
+      | _, _ => false
+    | _, _ => false
+  | .exists tbl p pol _ =>
+    (S.table? tbl).isSome && p.typed S (tables ++ [tbl]) && pol.typed S { subj := tbl, locals := [] }
 
 /-- The typing context of the policy booleans of a `SELECT` asked of source
 `subj`. -/
@@ -868,6 +929,14 @@ whenever a policy boolean references it). -/
 def hasAlias (aliases : List (Option Alias)) (src : Nat) : Bool :=
   (aliases.getD src none).isSome
 
+/-- The source column a result column projects directly, if it does. -/
+def Proj.colOf : Proj → Option (Nat × Col)
+  | .col src c | .colAs src c _ => some (src, c)
+  | _ => none
+
+/-- Whether a `SELECT` is well-typed. `SELECT DISTINCT` projects columns
+directly and orders by projected columns only, so its rows and their order
+depend on the projected values alone. -/
 def Select.typed (S : Schema) (sel : Select) : Bool :=
   let tables := sel.tables
   let aliases := sel.aliases
@@ -893,9 +962,12 @@ def Select.typed (S : Schema) (sel : Select) : Bool :=
         | .one _ | .count _ => true)
     && sel.wheres.all (fun w =>
         match w with
-        | .pred p => p.typed S tables
+        | .pred p => p.typed S tables && (decide (p.eCount = 0) || aliases.all Option.isSome)
         | .policy b => policy sel.subj b)
     && sel.order.all (fun k => hasCol S tables k.src k.col)
+    && (!sel.distinct
+        || (sel.projs.all (fun p => p.colOf.isSome)
+            && sel.order.all (fun k => sel.projs.any (fun p => p.colOf == some (k.src, k.col)))))
 
 /-- Whether a statement is well-typed against the schema. The runtime's
 statements name only the runtime's tables. -/
@@ -971,6 +1043,11 @@ def SqlB.reads (S : Schema) : SqlB → TCtx → Reads
   | .and a b, cx | .or a b, cx => a.reads S cx ++ b.reads S cx
   | .not a, cx => a.reads S cx
 
+def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
+  match tables[src]? with
+  | some t => [(t, c)]
+  | none => []
+
 def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
   | .tt | .ff => []
   | .cmp src c _ _ | .inList src c _ | .isNull src c _ =>
@@ -982,17 +1059,23 @@ def SqlPred.cols (tables : List Table) : SqlPred → List (Table × Col)
      | some t => [(t, c)]
      | none => []) ++ (tbl, key) :: p.cols [tbl]
   | .and a b | .or a b => a.cols tables ++ b.cols tables
+  | .cmpCol s1 c1 _ s2 c2 => srcCol tables s1 c1 ++ srcCol tables s2 c2
+  | .exists tbl p _ _ => p.cols (tables ++ [tbl])
 
 /-- The tables whose rows the subqueries of a relational filter read. -/
 def SqlPred.subTables : SqlPred → List Table
   | .inSelect _ _ tbl _ p => tbl :: p.subTables
   | .and a b | .or a b => a.subTables ++ b.subTables
+  | .exists tbl p _ _ => tbl :: p.subTables
   | _ => []
 
-def srcCol (tables : List Table) (src : Nat) (c : Col) : List (Table × Col) :=
-  match tables[src]? with
-  | some t => [(t, c)]
-  | none => []
+/-- What the policy booleans of a filter's relational `EXISTS` read, each
+about its inner row. -/
+def SqlPred.policyReads (S : Schema) : SqlPred → Reads
+  | .exists tbl p pol _ => p.policyReads S ++ pol.reads S { subj := tbl, locals := [] }
+  | .and a b | .or a b => a.policyReads S ++ b.policyReads S
+  | .inSelect _ _ _ _ p => p.policyReads S
+  | _ => .none
 
 /-- What a policy boolean of a `SELECT`, asked of source `subj`, reads. -/
 def Select.boolReads (S : Schema) (sel : Select) (subj : Nat) (b : SqlB) : Reads :=
@@ -1008,7 +1091,7 @@ def Proj.policyReads (S : Schema) (sel : Select) : Proj → Reads
 
 def WherePart.policyReads (S : Schema) (sel : Select) : WherePart → Reads
   | .policy b => sel.boolReads S sel.subj b
-  | .pred _ => .none
+  | .pred p => p.policyReads S
 
 /-- What the policy booleans of a statement read. -/
 def Stmt.policyReads (S : Schema) : Stmt → Reads
@@ -1040,10 +1123,11 @@ def Proj.isPolicy : Proj → Bool
 
 /-- The result columns of a `SELECT` that what a client sees can depend on:
 the wire-projected columns and the policy columns. For a policy statement,
-every column. -/
+and for `SELECT DISTINCT`, whose rows depend on every projected value, every
+column. -/
 def Select.outIdx (sel : Select) (policy : Bool) : List Nat :=
   (List.range sel.projs.length).filter fun i =>
-    policy || sel.wire.contains i
+    policy || sel.distinct || sel.wire.contains i
       || (match sel.projs[i]? with
           | some p => p.isPolicy
           | none => false)

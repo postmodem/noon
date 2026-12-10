@@ -1,10 +1,10 @@
-error: route cannot declare both `when Route::Unauthenticated` and `when Route::Authenticated`
+error: route has both unconditional auth gates and can never be reached
   --> tests/fail/v04_route_auth_gates.noon:29:3
    |
 29 |   when Route::Authenticated { goto Routes::PageB }
-   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ keep only one auth redirect overlay per route
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ add `if <cond>` to at least one gate, or remove one
 
-error: route auth redirect target must be a zero-parameter `Routes::<View>`
+error: route auth redirect target must be a `Routes::<View>` with no path parameters
   --> tests/fail/v04_route_auth_gates.noon:33:38
    |
 33 |   when Route::Unauthenticated { goto Routes::ProjPage(proj: proj) }
@@ -20,4 +20,10 @@ error: redirect cycle detected on route `/b`
   --> tests/fail/v04_route_auth_gates.noon:24:3
    |
 24 |   when Route::Unauthenticated { goto Routes::PageA }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+
+error: redirect cycle detected on route `/both`
+  --> tests/fail/v04_route_auth_gates.noon:28:3
+   |
+28 |   when Route::Unauthenticated { goto Routes::PageA }
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route

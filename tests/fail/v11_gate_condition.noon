@@ -1,0 +1,70 @@
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+scope Project {
+  name: String
+}
+
+policy Project {
+  allow [Action::Read] for Public
+}
+
+function shout(s: String) -> String {
+  s.to_upper()
+}
+
+route "/login" to Login {}
+
+route "/p/:proj?flag" to ProjPage(proj: Project, flag: Bool = false) {
+  when Route::Unauthenticated if proj.name == "x" { goto Routes::Login }
+  when Route::NotFound {
+    P("missing")
+  }
+}
+
+route "/v?flag" to ViewerGate(flag: Bool = false) {
+  when Route::Unauthenticated if Viewer.current() == None { goto Routes::Login }
+}
+
+route "/f?name" to FnGate(name: String = "") {
+  when Route::Unauthenticated if shout(name) == "A" { goto Routes::Login }
+}
+
+route "/t?page" to TypeGate(page: Int = 1) {
+  when Route::Unauthenticated if page { goto Routes::Login }
+}
+
+route "/s?name" to InterpGate(name: String = "") {
+  when Route::Authenticated if name == "a#{name}" { goto Routes::Login }
+}
+
+view Login {
+  P("login")
+}
+
+view ProjPage(proj: Project, flag: Bool) {
+  P(proj.name)
+}
+
+view ViewerGate(flag: Bool) {
+  P("v")
+}
+
+view FnGate(name: String) {
+  P(name)
+}
+
+view TypeGate(page: Int) {
+  P("t")
+}
+
+view InterpGate(name: String) {
+  P(name)
+}

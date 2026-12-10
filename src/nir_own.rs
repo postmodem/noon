@@ -438,7 +438,10 @@ impl Flow<'_> {
                     | Op::ListFirst
                     | Op::ListLast
                     | Op::MapGet => st.contents(&a[0]),
-                    Op::ListSlice | Op::ListSortByKeys { .. } | Op::MapValues => {
+                    Op::ListSlice
+                    | Op::ListDistinct
+                    | Op::ListSortByKeys { .. }
+                    | Op::MapValues => {
                         let o: Objs = [fresh(0)].into();
                         let inner = st.contents(&a[0]);
                         st.add_contents(&o, &inner);

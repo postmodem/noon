@@ -1,0 +1,10 @@
+error: `Rest(...)` cannot load as a route slice: upstream `FirstFive` has `.limit`
+  --> tests/fail/v11_query_slice_upstream.noon:34:3
+   |
+34 |   Rest(n: page).each(key: { a => a.id }) { a => P(a.title) }
+   |   ^^^^^^^^^^^^^ load `Rest` without `.offset` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_upstream.noon:21:1
+   |
+21 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

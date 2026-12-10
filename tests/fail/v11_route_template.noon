@@ -1,0 +1,35 @@
+route "/a?x?y" to A(x: Int = 1) {}
+route "/b#frag" to B {}
+route "/c?" to C {}
+route "/d?&page" to D(page: Int = 1) {}
+route "/e?Feed&a=1&foo-bar" to E {}
+route "/f?page&page" to F(page: Int = 1) {}
+route "/g/:id?id" to G(id: String) {}
+
+view A(x: Int) {
+  P("a")
+}
+
+view B {
+  P("b")
+}
+
+view C {
+  P("c")
+}
+
+view D(page: Int) {
+  P("d")
+}
+
+view E {
+  P("e")
+}
+
+view F(page: Int) {
+  P("f")
+}
+
+view G(id: String) {
+  P("g")
+}

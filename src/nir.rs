@@ -259,6 +259,8 @@ pub enum Op {
     ListLen,
     ListGet,
     ListSlice,
+    /// The list without its repeated elements, keeping the first of each.
+    ListDistinct,
     ListFirst,
     ListLast,
     ListContains(EqKind),

@@ -1391,6 +1391,7 @@ impl JsEmitter<'_> {
             Op::ListLen => format!("({}).length", a[0]),
             Op::ListGet => call("listGet", &a),
             Op::ListSlice => call("listSlice", &a),
+            Op::ListDistinct => call("listDistinct", &a),
             Op::ListFirst => call("listFirst", &a),
             Op::ListLast => call("listLast", &a),
             Op::ListContains(k) => match k {

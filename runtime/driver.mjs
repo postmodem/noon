@@ -19,7 +19,7 @@ export class DriveError extends Error {}
 const STEP_COUNTERS = ["statements", "requests", "wire_up", "wire_down", "dom_ops", "renders"];
 
 // Lines that read the previous step's counters instead of starting a new step.
-const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+const INSPECTION_COMMANDS = new Set(["stats", "assert", "dom", "path", "tags", "derive_stats", "reply"]);
 
 // A promise with its resolve function.
 function deferred() {
@@ -468,6 +468,7 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
             ? JSON.parse(initMatch[1])
             : { status: ssrRes.status === 400 ? "bad_request" : "not_found", slices: {}, viewer: null };
           client.lastStatus = init.status;
+          client.path = init.path ?? client.path;
           client.mounted?.unmount();
           client.mounted = null;
           client.doc = new SimDocument();
@@ -890,6 +891,11 @@ export async function runDriveScript(app, clientMod, assets, scriptText) {
     } else if (cmd === "dom") {
       const client = getClient(rest);
       process.stdout.write(`dom ${rest}:\n${serializeSimDOM(client.doc.body, 1)}\n`);
+    } else if (cmd === "path") {
+      // path <name>: the client's canonical path and query
+      const m = /^(\S+)$/.exec(rest);
+      if (!m) throw new Error(`line ${lineNo + 1}: expected \`path <name>\``);
+      process.stdout.write(`path ${m[1]} -> ${getClient(m[1]).path ?? "none"}\n`);
     } else if (cmd === "tags") {
       const m = /^(\S+)\s+(\S+)$/.exec(rest);
       if (!m) throw new Error(`line ${lineNo + 1}: expected \`tags <name> <ClientTag>\``);

@@ -1,0 +1,170 @@
+connect alice / -> ok
+stats alice: statements=6 requests=1 wire_up=0 wire_down=1148 dom_ops=0 renders=2
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 15</p>
+    <p>article 15</p>
+    <p>article 14</p>
+    <p>article 13</p>
+    <p>article 12</p>
+    <p>article 11</p>
+    <p>article 10</p>
+    <p>article 9</p>
+    <p>article 8</p>
+    <p>article 7</p>
+    <p>article 6</p>
+    <p>titles article 15,article 14,article 13,article 12,article 11,article 10,article 9,article 8,article 7,article 6</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+      <span>solo</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+connect alice /?page=2 -> ok
+dom alice:
+  <main>
+    <p>page 2</p>
+    <p>total 15</p>
+    <p>article 5</p>
+    <p>article 4</p>
+    <p>article 3</p>
+    <p>article 2</p>
+    <p>article 1</p>
+    <p>titles article 5,article 4,article 3,article 2,article 1</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+      <span>solo</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+connect alice /?page=0 -> ok
+path alice -> /?page=0
+assert ssr_parity alice -> ok
+connect alice /?page=-5 -> ok
+assert ssr_parity alice -> ok
+connect alice /?page=9007199254740991 -> ok
+dom alice:
+  <main>
+    <p>page 100000</p>
+    <p>total 15</p>
+    <p>titles </p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+      <span>solo</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+connect alice / -> ok
+mutate alice DeleteArticle -> ok
+reply alice: {"status":"ok","frames":[{"s":2,"k":null,"n":14},{"s":5,"k":null,"all":[["a14","a13","a12","a11","a10","a09","a08","a07","a06","a05"],["article 14","article 13","article 12","article 11","article 10","article 9","article 8","article 7","article 6","article 5"],["u2","u1","u2","u1","u2","u1","u2","u1","u2","u1"],[14,13,12,11,10,9,8,7,6,5]]},{"s":6,"k":null,"all":[["news","rust"]]}]}
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 14</p>
+    <p>article 14</p>
+    <p>article 13</p>
+    <p>article 12</p>
+    <p>article 11</p>
+    <p>article 10</p>
+    <p>article 9</p>
+    <p>article 8</p>
+    <p>article 7</p>
+    <p>article 6</p>
+    <p>article 5</p>
+    <p>titles article 14,article 13,article 12,article 11,article 10,article 9,article 8,article 7,article 6,article 5</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+    </aside>
+  </main>
+derive_stats alice PageTitles: recomputations=1 deltas=1
+assert ssr_parity alice -> ok
+mutate alice DeleteArticle -> ok
+reply alice: {"status":"ok","frames":[{"s":2,"k":null,"n":13},{"s":5,"k":null,"all":[["a14","a12","a11","a10","a09","a08","a07","a06","a05","a04"],["article 14","article 12","article 11","article 10","article 9","article 8","article 7","article 6","article 5","article 4"],["u2","u2","u1","u2","u1","u2","u1","u2","u1","u2"],[14,12,11,10,9,8,7,6,5,4]]},{"s":6,"k":null,"all":[["news","rust"]]}]}
+connect alice /?feed=following -> ok
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 7</p>
+    <p>article 14</p>
+    <p>article 12</p>
+    <p>article 10</p>
+    <p>article 8</p>
+    <p>article 6</p>
+    <p>article 4</p>
+    <p>article 2</p>
+    <p>favorites of alice</p>
+    <p>fav article 2</p>
+    <p>fav article 4</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+connect bob / -> ok
+mutate bob Publish -> ok
+refresh alice -> ok
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 8</p>
+    <p>article 16</p>
+    <p>article 14</p>
+    <p>article 12</p>
+    <p>article 10</p>
+    <p>article 8</p>
+    <p>article 6</p>
+    <p>article 4</p>
+    <p>article 2</p>
+    <p>favorites of alice</p>
+    <p>fav article 2</p>
+    <p>fav article 4</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+mutate alice Rename -> ok
+reply alice: {"status":"ok","frames":[{"s":3,"k":null,"all":[["a02","a04"],["article 2","article 4"],["u2","u2"],[2,4]]}],"viewer":["u1","alicia"]}
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 8</p>
+    <p>article 16</p>
+    <p>article 14</p>
+    <p>article 12</p>
+    <p>article 10</p>
+    <p>article 8</p>
+    <p>article 6</p>
+    <p>article 4</p>
+    <p>article 2</p>
+    <p>favorites of alicia</p>
+    <p>fav article 2</p>
+    <p>fav article 4</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+mutate alice Unfollow -> ok
+reply alice: {"status":"ok","frames":[{"s":1,"k":null,"n":0},{"s":4,"k":null,"all":[[],[],[],[]]}]}
+dom alice:
+  <main>
+    <p>page 1</p>
+    <p>total 0</p>
+    <p>favorites of alicia</p>
+    <p>fav article 2</p>
+    <p>fav article 4</p>
+    <aside>
+      <span>news</span>
+      <span>rust</span>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok

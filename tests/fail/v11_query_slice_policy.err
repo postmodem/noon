@@ -1,0 +1,32 @@
+error: `Page(...)` cannot load as a route slice: read policy of `Article` is decided row by row
+  --> tests/fail/v11_query_slice_policy.noon:70:5
+   |
+70 |     Page(n: page).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^^^^^ load `Page` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_policy.noon:49:1
+   |
+49 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------
+
+error: `Followed(...)` cannot load as a route slice: read policy of `Follow` is decided row by row
+  --> tests/fail/v11_query_slice_policy.noon:72:7
+   |
+72 |       Followed(me: me.id).each(key: { x => x.id }) { x => P(x.title) }
+   |       ^^^^^^^^^^^^^^^^^^^ load `Followed` without `.any?()` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_policy.noon:49:1
+   |
+49 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------
+
+error: `Latest(...)` cannot load as a route slice: member policy of `Featured` is decided row by row
+  --> tests/fail/v11_query_slice_policy.noon:74:5
+   |
+74 |     Latest(n: page).each(key: { x => x.id }) { x => P("#{x.title} #{x.has?(Featured)}") }
+   |     ^^^^^^^^^^^^^^^ load `Latest` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_policy.noon:49:1
+   |
+49 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

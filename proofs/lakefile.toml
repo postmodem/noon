@@ -17,6 +17,10 @@ name = "safeurl-diff"
 root = "Diff.SafeUrl"
 
 [[lean_exe]]
+name = "querycodec-diff"
+root = "Diff.QueryCodec"
+
+[[lean_exe]]
 name = "keybind-diff"
 root = "Diff.KeyBind"
 

@@ -1,0 +1,147 @@
+connect alice / -> ok
+path alice -> /
+dom alice:
+  <main>
+    <p>feed Global page 1</p>
+    <nav>
+      <a href="/">Global</a>
+      <a href="/?feed=following">Following</a>
+      <a href="/?feed=following&page=2">Following 2</a>
+      <a href="/">Defaults</a>
+      <a href="/?page=2">Next</a>
+      <a href="/?feed=most-recent">Recent</a>
+      <a href="/tag/rust">Tag</a>
+      <a href="/tag/a%20b%26c%2F%C3%A9?page=2">Tag 2</a>
+    </nav>
+    <button type="button">Go</button>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /?feed=following
+assert ssr_parity alice -> ok
+path alice -> /?feed=following&page=2
+dom alice:
+  <main>
+    <p>feed Following page 2</p>
+    <nav>
+      <a href="/">Global</a>
+      <a href="/?feed=following">Following</a>
+      <a href="/?feed=following&page=2">Following 2</a>
+      <a href="/">Defaults</a>
+      <a href="/?feed=following&page=3">Next</a>
+      <a href="/?feed=most-recent">Recent</a>
+      <a href="/tag/rust">Tag</a>
+      <a href="/tag/a%20b%26c%2F%C3%A9?page=2">Tag 2</a>
+    </nav>
+    <button type="button">Go</button>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /?feed=following&page=3
+assert ssr_parity alice -> ok
+path alice -> /
+path alice -> /?feed=most-recent
+assert ssr_parity alice -> ok
+path alice -> /tag/a%20b%26c%2F%C3%A9?page=2
+dom alice:
+  <main>
+    <p>tag a b&c/é page 2</p>
+    <a href="/tag/a%20b%26c%2F%C3%A9?page=3">Older</a>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /tag/a%20b%26c%2F%C3%A9?page=3
+assert ssr_parity alice -> ok
+connect alice / -> ok
+path alice -> /tag/go?page=3
+assert ssr_parity alice -> ok
+connect alice /?utm=x&page=2 -> ok
+path alice -> /?page=2
+assert ssr_parity alice -> ok
+connect alice /?page=2&page=3 -> ok
+path alice -> /?page=2
+connect alice /?page=abc&feed=bogus -> ok
+path alice -> /
+connect alice /?feed=most-recent&page=+7 -> ok
+path alice -> /?feed=most-recent
+connect alice /?page=-9007199254740991&feed=following -> ok
+path alice -> /?feed=following&page=-9007199254740991
+dom alice:
+  <main>
+    <p>feed Following page -9007199254740991</p>
+    <nav>
+      <a href="/">Global</a>
+      <a href="/?feed=following">Following</a>
+      <a href="/?feed=following&page=2">Following 2</a>
+      <a href="/">Defaults</a>
+      <a href="/?feed=following&page=-9007199254740990">Next</a>
+      <a href="/?feed=most-recent">Recent</a>
+      <a href="/tag/rust">Tag</a>
+      <a href="/tag/a%20b%26c%2F%C3%A9?page=2">Tag 2</a>
+    </nav>
+    <button type="button">Go</button>
+  </main>
+assert ssr_parity alice -> ok
+connect alice /tag//%72ust/ -> ok
+path alice -> /tag/rust
+assert ssr_parity alice -> ok
+connect alice /t%61g/a+b?page=02 -> ok
+path alice -> /tag/a%2Bb
+dom alice:
+  <main>
+    <p>tag a+b page 1</p>
+    <a href="/tag/a%2Bb?page=2">Older</a>
+  </main>
+connect alice /a/7 -> ok
+dom alice:
+  <p>num 8</p>
+path alice -> /a/7
+connect alice /b/c -> ok
+dom alice:
+  <p>pair b c</p>
+connect alice /a/xyz -> not_found
+connect alice /a/-0 -> not_found
+connect alice /a/%FF -> bad_request
+connect alice /a/%00 -> bad_request
+connect alice /flag/true -> ok
+dom alice:
+  <p>flag true</p>
+connect alice /flag/yes -> not_found
+connect alice /feed/most-recent -> ok
+dom alice:
+  <p>tab MostRecent</p>
+  <a href="/feed/most-recent">Self</a>
+assert ssr_parity alice -> ok
+connect alice /feed/MostRecent -> not_found
+connect alice /_noon -> not_found
+connect alice /_noon/x -> not_found
+connect alice /%5fnoon/x -> not_found
+connect alice /%5Fnoon -> not_found
+connect alice //x/y -> bad_request
+connect alice /tag/%2e%2e -> bad_request
+connect alice /tag/.. -> bad_request
+connect alice /tag/. -> bad_request
+connect alice /search -> ok
+path alice -> /search
+dom alice:
+  <main>
+    <p>q=</p>
+    <p>no author</p>
+    <span>clicks 0</span>
+    <button type="button">Click</button>
+  </main>
+assert ssr_parity alice -> ok
+dom alice:
+  <main>
+    <p>q=</p>
+    <p>no author</p>
+    <span>clicks 1</span>
+    <button type="button">Click</button>
+  </main>
+connect alice /search?author=&q=a%2Bb -> ok
+path alice -> /search?q=a%2Bb&author=
+dom alice:
+  <main>
+    <p>q=a+b</p>
+    <p>author=</p>
+    <span>clicks 0</span>
+    <button type="button">Click</button>
+  </main>
+assert ssr_parity alice -> ok

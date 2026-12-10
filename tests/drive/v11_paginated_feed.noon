@@ -1,0 +1,181 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+PAGE_SIZE = 10
+MAX_PAGE = 100000
+
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+  allow [Action::Update] for Viewer { user, u => u.id == user.id }
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  created_at: Int
+
+  index [created_at]
+}
+
+policy Article {
+  allow [Action::Read] for Public
+  allow [Action::Insert, Action::Delete] for Viewer { user, a => a.author == user.id }
+}
+
+synced entity Follow {
+  follower: Id<User>
+  followed: Id<User>
+
+  index [follower, followed]
+}
+
+policy Follow {
+  allow [Action::Read] for Viewer { user, f => f.follower == user.id }
+  allow [Action::Delete] for Viewer { user, f => f.follower == user.id }
+}
+
+synced entity Favorite {
+  user: Id<User>
+  article: Id<Article>
+}
+
+policy Favorite {
+  allow [Action::Read] for Public
+}
+
+synced entity ArticleTag {
+  article: Id<Article>
+  tag: String
+
+  index [article, tag]
+}
+
+policy ArticleTag {
+  allow [Action::Read] for Public
+}
+
+route "/login" to Login {}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Login
+  }
+}
+
+query GlobalArticles(offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query GlobalArticlesCount() -> Int {
+  Article.all().count()
+}
+
+query FollowingArticles(me: Id<User>, offset: Int, limit: Int) -> [Article] {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me && f.followed == a.author }.any?()
+    }
+    .order(desc: true) { a => a.created_at }
+    .offset(offset)
+    .limit(limit)
+}
+
+query FollowingArticlesCount(me: Id<User>) -> Int {
+  Article.all()
+    .where { a =>
+      Follow.all().where { f => f.follower == me && f.followed == a.author }.any?()
+    }
+    .count()
+}
+
+query FavoritedBy(handle: String, limit: Int) -> [Article] {
+  Article.all()
+    .where { a =>
+      Favorite.all().where { f =>
+        f.article == a.id &&
+          User.all().where { u => u.id == f.user && u.handle == handle }.any?()
+      }.any?()
+    }
+    .order { a => a.title }
+    .limit(limit)
+}
+
+query PopularTags() -> [(tag: String)] {
+  ArticleTag.all()
+    .select { t => (tag: t.tag) }
+    .distinct()
+    .order { row => row.tag }
+}
+
+derive PageTitles(offset: Int) -> String {
+  GlobalArticles(offset: offset, limit: PAGE_SIZE).map { a => a.title }.join(",")
+}
+
+view Login {
+  P("login")
+}
+
+view HomePage(feed: FeedTab, page: Int) {
+  safe_page = if page < 1 { 1 } else if page > MAX_PAGE { MAX_PAGE } else { page }
+  offset = (safe_page - 1) * PAGE_SIZE
+
+  Main {
+    P("page #{safe_page}")
+    match feed {
+      FeedTab::Global {
+        ArticleFeed(
+          articles: GlobalArticles(offset: offset, limit: PAGE_SIZE),
+          total: GlobalArticlesCount(),
+        )
+        P("titles #{PageTitles(offset: offset)}")
+      }
+      FeedTab::Following {
+        if Some(me) = Viewer.current() {
+          ArticleFeed(
+            articles: FollowingArticles(me: me.id, offset: offset, limit: PAGE_SIZE),
+            total: FollowingArticlesCount(me: me.id),
+          )
+          P("favorites of #{me.handle}")
+          FavoritedBy(handle: me.handle, limit: 3).each(key: { a => a.id }) { a =>
+            P("fav #{a.title}")
+          }
+        }
+      }
+    }
+    Aside {
+      PopularTags().each(key: { t => t.tag }) { t => Span(t.tag) }
+    }
+  }
+}
+
+view ArticleFeed(articles: [Article], total: Int) {
+  P("total #{total}")
+  articles.each(key: { a => a.id }) { a => P(a.title) }
+}
+
+mutation DeleteArticle(a: Article) {
+  a.despawn!()
+}
+
+mutation Unfollow(f: Follow) {
+  f.despawn!()
+}
+
+mutation Publish(id: Id<Article>, title: String, author: Id<User>, at: Int) {
+  spawn Article(id: id, title: title, author: author, created_at: at)
+}
+
+mutation Rename(u: User, handle: String) {
+  u.update!(handle: handle)
+}

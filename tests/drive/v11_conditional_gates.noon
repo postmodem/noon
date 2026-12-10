@@ -1,0 +1,51 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+MAX_PAGE = 3
+
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+route "/login" to Login {}
+route "/welcome?from" to Welcome(from: String = "") {}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Login
+  }
+  when Route::Authenticated if page > MAX_PAGE || page < -MAX_PAGE {
+    goto Routes::HomePage(feed: FeedTab::Following)
+  }
+}
+
+route "/name/:who?q" to Named(who: String, q: Option<String> = None) {
+  when Route::Unauthenticated if who < "m" && q != Some("x") {
+    goto Routes::Welcome(from: "name")
+  }
+}
+
+view Login {
+  P("login")
+}
+
+view Welcome(from: String) {
+  P("welcome from #{from}")
+}
+
+view HomePage(feed: FeedTab, page: Int) {
+  P("home #{feed} #{page}")
+  Link("Mine", to: Routes::HomePage(feed: FeedTab::Following))
+}
+
+view Named(who: String, q: Option<String>) {
+  P("named #{who}")
+}

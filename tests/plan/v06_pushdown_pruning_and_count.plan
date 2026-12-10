@@ -22,12 +22,12 @@ route /dashboard -> Dashboard
        sql: SELECT COUNT(*) AS count FROM "private_note" AS t WHERE ? IS NOT NULL AND t."owner" = ?
        wire: [count]
        index: PRIMARY KEY (private_note.id) (policy-filtered count)
-       maintenance: requery
+       maintenance: requery on [private_note]
     3. Task (count: ClosedCount)
        sql: SELECT COUNT(*) AS count FROM "task" AS t WHERE t."status" = ?
        wire: [count]
        index: COVERING INDEX idx_task_status (count)
-       maintenance: requery
+       maintenance: requery on [task]
   index warnings: 0
 
 route /projects/:p -> ProjectDetail

@@ -7,8 +7,10 @@ use crate::ast::{self, ColumnModifier, NullsOrder, PolicyAction, SortDir, Storag
 use crate::sha256;
 use crate::source::Span;
 use crate::sql_pred::{
-    SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds, collect_pred_joins, eval_sql_val,
-    extract_index_constraints, extract_sql_pred, pred_covers, simplify_pred,
+    BranchCond, ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, coalesce_preds,
+    collect_pred_joins, eval_route_val, eval_sql_val, extract_index_constraints,
+    extract_route_predicate, extract_sql_pred, extract_sql_predicate_in, is_viewer_current,
+    pred_covers, simplify_pred, static_guard,
 };
 use crate::tir::*;
 
@@ -19,6 +21,8 @@ pub struct RirProgram {
     pub schema_version: String,
     pub routes: Vec<RoutePlan>,
     pub derives: Vec<DerivePlan>,
+    /// Route query calls that cannot load as route slices.
+    pub diagnostics: Vec<crate::diag::Diagnostic>,
 }
 
 #[derive(Clone, Debug)]
@@ -60,6 +64,16 @@ pub enum RouteSliceKind {
         residual_filtered: bool,
         rq_span: Option<Span>,
         derive_params: Vec<(String, Ty)>,
+    },
+    /// One route query call loaded in SQL: its page, distinct tuples, or
+    /// `EXISTS`-filtered rows, keyed by the call's arguments.
+    Query {
+        derive_name: String,
+        arg_vals: Vec<SqlVal>,
+        /// The call returns `Option<E>` (`.first()`).
+        first: bool,
+        /// The rows are `.select` tuples (no `id`).
+        tuple: bool,
     },
 }
 
@@ -103,6 +117,9 @@ pub struct RouteSlice {
     pub point: Option<crate::sqlterm::Entry>,
     /// How the slice is kept current after a write.
     pub maintenance: Maintenance,
+    /// The static condition under which a `Query` or `Count` slice runs;
+    /// `None` when it always runs.
+    pub branch: Option<BranchCond>,
 }
 
 impl RouteSlice {
@@ -120,6 +137,31 @@ impl RouteSlice {
             }
         }
         out
+    }
+
+    /// A `Query` slice, or a `Count` slice with a correlated `EXISTS` or a
+    /// value computed at load time or read from the viewer: any write to a
+    /// table of its `requery` set, its own table included, re-runs it, and
+    /// no write is routed by row image.
+    pub fn requeries_on_own_table(&self) -> bool {
+        match self.kind {
+            RouteSliceKind::Query { .. } => true,
+            RouteSliceKind::Count { .. } => {
+                self.where_pred.has_exists() || self.where_pred.has_route_bind()
+            }
+            RouteSliceKind::Rows => false,
+        }
+    }
+
+    /// Whether the slice reads the viewer's columns (`requery` on the
+    /// `auth` table).
+    fn binds_viewer_col(&self) -> bool {
+        self.binds.iter().any(|b| match b {
+            SliceBind::Where(v) | SliceBind::Limit(v) | SliceBind::Offset(v) => {
+                matches!(v, SqlVal::ViewerCol { .. })
+            }
+            _ => false,
+        })
     }
 }
 
@@ -165,7 +207,10 @@ impl std::fmt::Display for Maintenance {
                 }
                 Ok(())
             }
-            Maintenance::Requery { .. } => write!(f, "requery"),
+            Maintenance::Requery { on } => {
+                let on: Vec<String> = on.iter().map(|t| sql_table_name(t)).collect();
+                write!(f, "requery on [{}]", on.join(", "))
+            }
         }
     }
 }
@@ -174,11 +219,19 @@ impl std::fmt::Display for Maintenance {
 fn maintenance_of(tir: &TirProgram, slice: &RouteSlice) -> Maintenance {
     let deps: Vec<String> = slice_read_policy_deps(tir, slice).into_iter().collect();
     match &slice.kind {
-        RouteSliceKind::Count { .. } => {
+        RouteSliceKind::Count { .. } | RouteSliceKind::Query { .. } => {
             let mut on: BTreeSet<String> = deps.into_iter().collect();
             on.insert(slice.table_name.clone());
+            let mut inner = Vec::new();
+            slice.where_pred.exists_tables(&mut inner);
+            on.extend(inner.iter().map(|t| tir.table_name(*t).to_string()));
             on.extend(slice.joined_tags.iter().cloned());
             on.extend(slice.joined_components.iter().map(|(c, _)| c.clone()));
+            if slice.binds_viewer_col()
+                && let Some(u) = tir.auth_user
+            {
+                on.insert(tir.entities[u].name.clone());
+            }
             Maintenance::Requery {
                 on: on.into_iter().collect(),
             }
@@ -260,6 +313,10 @@ pub enum SliceBind {
     Scope,
     Where(SqlVal),
     Policy(crate::policy_sql::Bind),
+    /// A `LIMIT` count (traps `InvalidLimit` when negative).
+    Limit(SqlVal),
+    /// An `OFFSET` count (traps `InvalidOffset` when negative).
+    Offset(SqlVal),
 }
 
 /// The read filter a route slice of `tref` needs after the hoisted guards:
@@ -365,14 +422,29 @@ pub fn build(tir: &TirProgram) -> RirProgram {
     let schema_version = compute_schema_version_from_tir(tir);
 
     let mut routes = Vec::new();
+    let mut diagnostics: Vec<crate::diag::Diagnostic> = Vec::new();
     for (r_idx, route) in tir.routes.iter().enumerate() {
-        routes.push(plan_route(tir, r_idx, route));
+        let (plan, diags) = plan_route(tir, r_idx, route);
+        routes.push(plan);
+        // A call reached from several routes is reported once.
+        for d in diags {
+            if !diagnostics
+                .iter()
+                .any(|x| x.span == d.span && x.message == d.message)
+            {
+                diagnostics.push(d);
+            }
+        }
     }
 
     let mut derives = Vec::new();
     for &d_idx in &tir.derive_order {
         let info = &tir.derives[d_idx];
+        let query_slice = routes.iter().flat_map(|r| &r.slices).any(|s| {
+            matches!(&s.kind, RouteSliceKind::Query { derive_name, .. } if *derive_name == info.name)
+        });
         let mode = match info.kind {
+            _ if query_slice => "server (`Query` slice rows)".to_string(),
             DeriveKind::Relational if is_single_table_relational_count_derive(tir, d_idx) => {
                 "incremental (relational count)".to_string()
             }
@@ -396,6 +468,7 @@ pub fn build(tir: &TirProgram) -> RirProgram {
         schema_version,
         routes,
         derives,
+        diagnostics,
     }
 }
 
@@ -882,14 +955,63 @@ struct CountCandidate {
     arg_vals: Vec<SqlVal>,
     rq_span: Span,
     derive_params: Vec<(String, Ty)>,
+    branch: Option<BranchCond>,
+}
+
+/// A route query call's shape in SQL: its base table, filter, order, page,
+/// and projection.
+#[derive(Clone, Debug)]
+struct QueryShape {
+    table: TableRef,
+    scope_binding: Option<SliceScopeBinding>,
+    pred: SqlPred,
+    /// `(column, descending, nulls)` in key order.
+    order: Vec<OrderByKey>,
+    limit: Option<SqlVal>,
+    offset: Option<SqlVal>,
+    /// The `.select` fields: `(field, column)`.
+    select: Option<Vec<(String, String)>>,
+    distinct: bool,
+    first: bool,
+}
+
+#[derive(Clone, Debug)]
+struct QueryCandidate {
+    derive_idx: usize,
+    derive_name: String,
+    shape: QueryShape,
+    arg_vals: Vec<SqlVal>,
+    branch: Option<BranchCond>,
+    call_span: Span,
+    feature: &'static str,
+}
+
+/// A route query call that cannot load as a route slice: the condition it
+/// fails first (Section 5.3 order).
+#[derive(Clone, Debug)]
+struct Refusal {
+    derive_name: String,
+    call_span: Span,
+    feature: &'static str,
+    reason: String,
 }
 
 struct RouteCollector<'a> {
     tir: &'a TirProgram,
     row_consumers: BTreeMap<TableRef, Vec<RowConsumer>>,
     count_candidates: Vec<CountCandidate>,
+    query_candidates: Vec<QueryCandidate>,
+    refusals: Vec<Refusal>,
     row_reach_tables: BTreeSet<TableRef>,
     visited: BTreeSet<String>,
+    /// The views and derives being visited, by index and environment.
+    active: BTreeSet<String>,
+    /// The static branch conditions around the expression being visited.
+    branch: Vec<BranchCond>,
+    /// Derives reached as `Query` or `Count` candidates (or refused).
+    candidate_derives: BTreeSet<usize>,
+    /// Derives reached through any other call.
+    other_derives: BTreeSet<usize>,
 }
 
 impl<'a> RouteCollector<'a> {
@@ -898,8 +1020,14 @@ impl<'a> RouteCollector<'a> {
             tir,
             row_consumers: BTreeMap::new(),
             count_candidates: Vec::new(),
+            query_candidates: Vec::new(),
+            refusals: Vec::new(),
             row_reach_tables: BTreeSet::new(),
             visited: BTreeSet::new(),
+            active: BTreeSet::new(),
+            branch: Vec::new(),
+            candidate_derives: BTreeSet::new(),
+            other_derives: BTreeSet::new(),
         }
     }
 
@@ -908,10 +1036,38 @@ impl<'a> RouteCollector<'a> {
             .iter()
             .map(|(k, v)| match v {
                 SubstVal::Sql(sv) => format!("{k}={}", sv.canon_key()),
+                SubstVal::Viewer => format!("{k}=@viewer"),
                 SubstVal::Dynamic => format!("{k}=*"),
             })
             .collect();
         parts.join(";")
+    }
+
+    /// The current branch condition.
+    fn current_branch(&self) -> Option<BranchCond> {
+        BranchCond::all(&self.branch)
+    }
+
+    fn branch_key(&self) -> String {
+        self.current_branch().map(|b| b.key()).unwrap_or_default()
+    }
+
+    /// Visits a block under an extra branch condition (`None`: no extra
+    /// condition).
+    fn visit_block_under(
+        &mut self,
+        cond: Option<BranchCond>,
+        block: &ast::Block,
+        env: &mut SubstEnv,
+    ) {
+        let pushed = cond.is_some();
+        if let Some(c) = cond {
+            self.branch.push(c);
+        }
+        self.visit_block(block, env);
+        if pushed {
+            self.branch.pop();
+        }
     }
 
     fn record_row_consumer(
@@ -933,16 +1089,50 @@ impl<'a> RouteCollector<'a> {
     }
 
     fn visit_view(&mut self, v_idx: usize, env: &SubstEnv) {
-        let key = format!("V:{v_idx}:{}", Self::env_key(env));
-        if !self.visited.insert(key) {
+        let frame = format!("V:{v_idx}:{}", Self::env_key(env));
+        let key = format!("{frame}:{}", self.branch_key());
+        if self.active.contains(&frame) || !self.visited.insert(key) {
             return;
         }
         self.row_reach_tables
             .extend(self.tir.views[v_idx].direct_read_tables.iter().copied());
         if let Some(vdecl) = find_view_decl(self.tir, v_idx) {
+            self.active.insert(frame.clone());
             let mut local_env = env.clone();
             self.visit_block(&vdecl.body, &mut local_env);
+            self.active.remove(&frame);
         }
+    }
+
+    /// The environment of a call: each parameter's argument as a route
+    /// value, or `Dynamic`; and the first parameter without a static value.
+    fn call_env(
+        &self,
+        params: &[(String, Ty)],
+        call_args: &[ast::CallArg],
+        caller_env: &SubstEnv,
+    ) -> (SubstEnv, Vec<SqlVal>, Option<String>) {
+        let mut child_env = SubstEnv::new();
+        let mut vals = Vec::with_capacity(params.len());
+        let mut dynamic = None;
+        for (i, (pname, _)) in params.iter().enumerate() {
+            let val_opt = call_args
+                .iter()
+                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
+                .or_else(|| call_args.get(i).filter(|a| a.name.is_none()))
+                .and_then(|a| eval_route_val(self.tir, caller_env, &a.value));
+            match val_opt {
+                Some(sv) => {
+                    vals.push(sv.clone());
+                    child_env.insert(pname.clone(), SubstVal::Sql(sv));
+                }
+                None => {
+                    dynamic.get_or_insert_with(|| pname.clone());
+                    child_env.insert(pname.clone(), SubstVal::Dynamic);
+                }
+            }
+        }
+        (child_env, vals, dynamic)
     }
 
     fn visit_query(&mut self, q_idx: usize, env: &SubstEnv) {
@@ -963,27 +1153,62 @@ impl<'a> RouteCollector<'a> {
         d_idx: usize,
         call_args: &[ast::CallArg],
         caller_env: &SubstEnv,
+        call_span: Span,
     ) {
         let dinfo = &self.tir.derives[d_idx];
-        let mut child_env = SubstEnv::new();
-        let mut static_args = Vec::with_capacity(dinfo.params.len());
-        let mut all_args_static = true;
-        for (i, (pname, _)) in dinfo.params.iter().enumerate() {
-            let val_opt = call_args
-                .iter()
-                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
-                .or_else(|| call_args.get(i).filter(|a| a.name.is_none()))
-                .and_then(|a| eval_sql_val(self.tir, caller_env, &a.value));
-            match val_opt {
-                Some(sv) => {
-                    static_args.push(sv.clone());
-                    child_env.insert(pname.clone(), SubstVal::Sql(sv));
+        let (child_env, static_args, dynamic) = self.call_env(&dinfo.params, call_args, caller_env);
+        let all_args_static = dynamic.is_none();
+
+        // A call that pages, deduplicates, or filters by a nested `.any?()`
+        // loads as a `Query` or `Count` slice, or is refused.
+        if dinfo.kind == DeriveKind::Relational
+            && let Some(rq) = find_derive_rq(self.tir, d_idx)
+            && let Some(feature) = query_feature(self.tir, rq)
+        {
+            self.candidate_derives.insert(d_idx);
+            let derive_name = dinfo.name.clone();
+            let refuse = |reason: String| Refusal {
+                derive_name: derive_name.clone(),
+                call_span,
+                feature,
+                reason,
+            };
+            if let Some(p) = dynamic {
+                self.refusals
+                    .push(refuse(format!("dynamic argument `{p}`")));
+                return;
+            }
+            match self.query_shape(rq, &child_env, rq.is_count) {
+                Err((_, reason)) => self.refusals.push(refuse(reason)),
+                Ok(shape) if rq.is_count => {
+                    let branch = self.current_branch();
+                    self.count_candidates.push(CountCandidate {
+                        derive_idx: d_idx,
+                        derive_name,
+                        table: shape.table,
+                        scope_binding: shape.scope_binding,
+                        pred: shape.pred,
+                        exact_pred: true,
+                        arg_vals: static_args,
+                        rq_span: rq.span,
+                        derive_params: dinfo.params.clone(),
+                        branch,
+                    });
                 }
-                None => {
-                    all_args_static = false;
-                    child_env.insert(pname.clone(), SubstVal::Dynamic);
+                Ok(shape) => {
+                    let branch = self.current_branch();
+                    self.query_candidates.push(QueryCandidate {
+                        derive_idx: d_idx,
+                        derive_name,
+                        shape,
+                        arg_vals: static_args,
+                        branch,
+                        call_span,
+                        feature,
+                    });
                 }
             }
+            return;
         }
 
         // Check if this is an eligible single-table relational `.count` derive.
@@ -992,12 +1217,15 @@ impl<'a> RouteCollector<'a> {
             && is_single_table_relational_count_derive(self.tir, d_idx)
             && let Some(cand) = self.try_extract_count_candidate(d_idx, &child_env, &static_args)
         {
+            self.candidate_derives.insert(d_idx);
             self.count_candidates.push(cand);
             return;
         }
+        self.other_derives.insert(d_idx);
 
-        let key = format!("D:{d_idx}:{}", Self::env_key(&child_env));
-        if !self.visited.insert(key) {
+        let frame = format!("D:{d_idx}:{}", Self::env_key(&child_env));
+        let key = format!("{frame}:{}", self.branch_key());
+        if self.active.contains(&frame) || !self.visited.insert(key) {
             return;
         }
 
@@ -1005,6 +1233,7 @@ impl<'a> RouteCollector<'a> {
         self.row_reach_tables
             .extend(dinfo.direct_read_tables.iter().copied());
         if let Some(dbody) = find_derive_body(self.tir, d_idx) {
+            self.active.insert(frame.clone());
             if dinfo.kind == DeriveKind::Relational
                 && let Some(ast::Stmt {
                     kind: ast::StmtKind::Expr(expr),
@@ -1017,7 +1246,268 @@ impl<'a> RouteCollector<'a> {
                 let mut local_env = child_env;
                 self.visit_block(dbody, &mut local_env);
             }
+            self.active.remove(&frame);
         }
+    }
+
+    /// The SQL shape of a route query call to `rq` with arguments `env`, or
+    /// the first Section 5.3 condition it fails and why. A count checks
+    /// conditions 2, 3, 5, and 6.
+    fn query_shape(
+        &self,
+        rq: &RelationalQuery,
+        env: &SubstEnv,
+        count: bool,
+    ) -> Result<QueryShape, (u8, String)> {
+        let tir = self.tir;
+        // The chain's levels, outermost first, each with its environment.
+        let mut levels: Vec<(&RelationalQuery, SubstEnv, Option<usize>)> = Vec::new();
+        let mut cur = rq;
+        let mut cur_env = env.clone();
+        let mut cur_idx: Option<usize> = None;
+        loop {
+            levels.push((cur, cur_env.clone(), cur_idx));
+            match &cur.source.kind {
+                RelSourceKind::Derive { idx, args } => {
+                    let up = &tir.derives[*idx];
+                    let Some(up_rq) = find_derive_rq(tir, *idx) else {
+                        return Err((3, "`.where` does not lower to SQL".into()));
+                    };
+                    let (up_env, _, dynamic) = self.call_env(&up.params, args, &cur_env);
+                    if let Some(p) = dynamic {
+                        return Err((1, format!("dynamic argument `{p}`")));
+                    }
+                    cur = up_rq;
+                    cur_env = up_env;
+                    cur_idx = Some(*idx);
+                }
+                _ => break,
+            }
+        }
+        // Condition 2: a table root and no `.join`.
+        for (lv, _, _) in &levels {
+            for st in &lv.stages {
+                if let RelStage::Join { target, .. } = st {
+                    return Err((2, format!("it joins `{}`", tir.table_name(*target))));
+                }
+            }
+        }
+        let (root, root_env, _) = levels.last().expect("a level");
+        let tref = match root.source.kind {
+            RelSourceKind::Entity(e) => TableRef::Entity(e),
+            RelSourceKind::Scope(s) => TableRef::Scope(s),
+            RelSourceKind::Derive { .. } => unreachable!("the root level has a table source"),
+        };
+        let scope_binding = match tref {
+            TableRef::Entity(e) => match tir.entities[e].scope {
+                Some(sc_idx) => {
+                    let sv = root
+                        .source
+                        .scope
+                        .as_ref()
+                        .and_then(|sc| eval_sql_val(tir, root_env, sc));
+                    match sv {
+                        Some(sv) => Some(sql_val_to_scope_binding(sv, sc_idx)),
+                        None => return Err((1, "dynamic argument `scope`".into())),
+                    }
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        // Condition 3: every filter is exact in SQL, and the order keys are
+        // columns.
+        let where_err = || (3, "`.where` does not lower to SQL".to_string());
+        let mut preds = Vec::new();
+        let mut plain = Vec::new();
+        for (lv, lv_env, _) in &levels {
+            for &wf in lv.source.with_filters.iter() {
+                match wf {
+                    TableRef::Tag(t)
+                        if tir.tags[t].tier == TagTier::Synced && !tir.tags[t].has_policy =>
+                    {
+                        preds.push(SqlPred::HasTag(t));
+                    }
+                    TableRef::Component(c)
+                        if tir.components[c].tier == StorageTier::Synced
+                            && !tir.components[c].has_policy =>
+                    {
+                        preds.push(SqlPred::HasComp(c));
+                    }
+                    _ => return Err(where_err()),
+                }
+            }
+            for &wf in lv.source.without_filters.iter() {
+                match wf {
+                    TableRef::Tag(t)
+                        if tir.tags[t].tier == TagTier::Synced && !tir.tags[t].has_policy =>
+                    {
+                        preds.push(SqlPred::WithoutTag(t));
+                    }
+                    TableRef::Component(c)
+                        if tir.components[c].tier == StorageTier::Synced
+                            && !tir.components[c].has_policy =>
+                    {
+                        preds.push(SqlPred::WithoutComp(c));
+                    }
+                    _ => return Err(where_err()),
+                }
+            }
+            for st in &lv.stages {
+                if let RelStage::Where { params, cond, .. } = st {
+                    let row_param = params.first().map(String::as_str).unwrap_or("__r");
+                    let (p, ex) = extract_route_predicate(
+                        tir,
+                        row_param,
+                        tref,
+                        lv_env,
+                        cond,
+                        ExistsMode::Plain,
+                    );
+                    if !ex {
+                        return Err(where_err());
+                    }
+                    plain.push(p);
+                    let (p, ex) = extract_route_predicate(
+                        tir,
+                        row_param,
+                        tref,
+                        lv_env,
+                        cond,
+                        ExistsMode::Checked,
+                    );
+                    preds.push(p);
+                    if !ex {
+                        // The inner read question of an `EXISTS` has no SQL
+                        // form (condition 5, checked below).
+                        preds.push(SqlPred::False);
+                    }
+                }
+            }
+        }
+        let order = if count {
+            Vec::new()
+        } else {
+            query_order(
+                tir,
+                &levels.iter().map(|(l, _, _)| *l).collect::<Vec<_>>(),
+                tref,
+            )
+            .ok_or((3, "`.order` key does not lower to SQL".to_string()))?
+        };
+        // Condition 4: `.offset` and `.limit` counts are route bind
+        // expressions.
+        let mut limit = None;
+        let mut offset = None;
+        if !count {
+            for st in &rq.stages {
+                let (count_expr, name) = match st {
+                    RelStage::Offset { count, .. } => (count, "offset"),
+                    RelStage::Limit { count, .. } => (count, "limit"),
+                    _ => continue,
+                };
+                let v = eval_route_val(tir, env, count_expr)
+                    .filter(|v| crate::sql_pred::bind_expr(v.clone()).is_some())
+                    .ok_or((
+                        4,
+                        format!("`.{name}` argument is not a route bind expression"),
+                    ))?;
+                if name == "offset" {
+                    offset = Some(v);
+                } else {
+                    limit = Some(v);
+                }
+            }
+        }
+        // Condition 5: the read policies of the base table and of every
+        // `EXISTS` inner table lower to SQL.
+        let scope_bound = scope_binding.is_some();
+        if matches!(slice_read_filter(tir, tref, false, scope_bound), Some(None)) {
+            return Err((
+                5,
+                format!(
+                    "read policy of `{}` is decided row by row",
+                    tir.table_name(tref)
+                ),
+            ));
+        }
+        let plain_pred = simplify_pred(SqlPred::And(plain));
+        let mut inner = Vec::new();
+        plain_pred.exists_tables(&mut inner);
+        for t in inner {
+            if crate::policy_sql::Translator::new(tir)
+                .question(t, PolicyAction::Read)
+                .is_none()
+            {
+                return Err((
+                    5,
+                    format!(
+                        "read policy of `{}` is decided row by row",
+                        tir.table_name(t)
+                    ),
+                ));
+            }
+        }
+        // Condition 6: no upstream query pages, projects, or deduplicates.
+        for (lv, _, idx) in levels.iter().skip(1) {
+            let name = &tir.derives[idx.expect("an upstream derive")].name;
+            for st in &lv.stages {
+                let stage = match st {
+                    RelStage::Limit { .. } => "limit",
+                    RelStage::Offset { .. } => "offset",
+                    RelStage::Select { .. } => "select",
+                    RelStage::Distinct { .. } => "distinct",
+                    RelStage::Join { .. } => "join",
+                    _ => continue,
+                };
+                return Err((6, format!("upstream `{name}` has `.{stage}`")));
+            }
+        }
+        let pred = simplify_pred(SqlPred::And(preds));
+        if matches!(pred, SqlPred::False) && !matches!(plain_pred, SqlPred::False) {
+            return Err(where_err());
+        }
+        // Condition 7: entity rows or a tuple of direct columns.
+        let mut select = None;
+        let mut distinct = false;
+        if !count {
+            if rq.is_any {
+                return Err((7, "it returns `Bool`, not rows".into()));
+            }
+            for st in &rq.stages {
+                match st {
+                    RelStage::Select { params, fields, .. } => {
+                        let p = params.first().map(String::as_str).unwrap_or("__r");
+                        let mut out = Vec::new();
+                        for (k, e) in fields {
+                            match direct_column(tir, tref, p, e) {
+                                Some(c) => out.push((k.clone(), c)),
+                                None => {
+                                    return Err((
+                                        7,
+                                        format!("`.select` field `{k}` is not a direct column"),
+                                    ));
+                                }
+                            }
+                        }
+                        select = Some(out);
+                    }
+                    RelStage::Distinct { .. } => distinct = true,
+                    _ => {}
+                }
+            }
+        }
+        Ok(QueryShape {
+            table: tref,
+            scope_binding,
+            pred,
+            order,
+            limit,
+            offset,
+            select,
+            distinct,
+            first: rq.is_first,
+        })
     }
 
     fn try_extract_count_candidate(
@@ -1042,6 +1532,7 @@ impl<'a> RouteCollector<'a> {
             arg_vals: arg_vals.to_vec(),
             rq_span: rq.span,
             derive_params: self.tir.derives[d_idx].params.clone(),
+            branch: self.current_branch(),
         })
     }
 
@@ -1085,6 +1576,7 @@ impl<'a> RouteCollector<'a> {
                                 | RelStage::Limit { .. }
                                 | RelStage::Offset { .. }
                                 | RelStage::Select { .. }
+                                | RelStage::Distinct { .. }
                         )
                     })
                 {
@@ -1096,7 +1588,13 @@ impl<'a> RouteCollector<'a> {
                         .iter()
                         .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
                         .or_else(|| args.get(i).filter(|a| a.name.is_none()))
-                        .and_then(|a| eval_sql_val(self.tir, env, &a.value))
+                        .and_then(|a| {
+                            if for_count {
+                                eval_route_val(self.tir, env, &a.value)
+                            } else {
+                                eval_sql_val(self.tir, env, &a.value)
+                            }
+                        })
                     {
                         up_env.insert(pname.clone(), SubstVal::Sql(sv));
                     } else {
@@ -1163,7 +1661,19 @@ impl<'a> RouteCollector<'a> {
         for st in &rq.stages {
             if let RelStage::Where { params, cond, .. } = st {
                 let row_param = params.first().map(String::as_str).unwrap_or("__r");
-                let (p, ex) = extract_sql_pred(self.tir, row_param, tref, env, cond);
+                // A count slice runs a nested `.any?()` as a correlated
+                // `EXISTS` with the inner table's read question; a row slice
+                // keeps it as a residual.
+                let mode = if for_count {
+                    ExistsMode::Checked
+                } else {
+                    ExistsMode::Off
+                };
+                let (p, ex) = if for_count {
+                    extract_route_predicate(self.tir, row_param, tref, env, cond, mode)
+                } else {
+                    extract_sql_predicate_in(self.tir, row_param, tref, env, cond, mode)
+                };
                 let (p_safe, safe_ex) = strip_policy_without_preds(self.tir, p);
                 preds.push(p_safe);
                 if !ex || !safe_ex {
@@ -1221,9 +1731,14 @@ impl<'a> RouteCollector<'a> {
                 self.record_row_consumer(tref, sb, pred, order_by);
             }
             RelSourceKind::Derive { idx, args } => {
-                self.visit_derive_call(*idx, args, env);
-                // Also record order_by if this downstream derive orders the upstream table.
-                if let Some((tref, sb, pred, _)) = self.flatten_single_table_rq(rq, env, false) {
+                self.visit_derive_call(*idx, args, env, rq.source.span);
+                // Also record order_by if this downstream derive orders the upstream table
+                // (an upstream that loads as a `Query` slice reads no table here).
+                let upstream_query = find_derive_rq(self.tir, *idx)
+                    .is_some_and(|up| query_feature(self.tir, up).is_some());
+                if !upstream_query
+                    && let Some((tref, sb, pred, _)) = self.flatten_single_table_rq(rq, env, false)
+                {
                     let order_by = extract_rq_order_by(self.tir, rq, tref);
                     if order_by.is_some() {
                         self.record_row_consumer(tref, sb, pred, order_by);
@@ -1294,10 +1809,19 @@ impl<'a> RouteCollector<'a> {
 
     fn visit_stmt(&mut self, stmt: &ast::Stmt, env: &mut SubstEnv) {
         match &stmt.kind {
-            ast::StmtKind::Assign { target, value, .. } => {
+            ast::StmtKind::Assign {
+                target, value, op, ..
+            } => {
                 self.visit_expr(value, env);
                 if let ast::AssignTarget::Local(ident) = target {
-                    if let Some(sv) = eval_sql_val(self.tir, env, value) {
+                    // An immutable `=` binding carries route bind expressions
+                    // and viewer values; a mutable one only plain values.
+                    let sv = if *op == ast::AssignOp::Assign {
+                        eval_route_val(self.tir, env, value)
+                    } else {
+                        eval_sql_val(self.tir, env, value)
+                    };
+                    if let Some(sv) = sv {
                         env.insert(ident.name.clone(), SubstVal::Sql(sv));
                     } else {
                         env.insert(ident.name.clone(), SubstVal::Dynamic);
@@ -1312,23 +1836,8 @@ impl<'a> RouteCollector<'a> {
                 }
                 // Check if this element is actually a child view call!
                 if let Some(&child_v_idx) = self.tir.view_by_name.get(&name.name) {
-                    let mut child_env = SubstEnv::new();
                     let child_params = &self.tir.views[child_v_idx].params;
-                    for (i, (pname, _)) in child_params.iter().enumerate() {
-                        let val_opt = args
-                            .iter()
-                            .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
-                            .or_else(|| args.get(i).filter(|a| a.name.is_none()))
-                            .and_then(|a| eval_sql_val(self.tir, env, &a.value));
-                        match val_opt {
-                            Some(sv) => {
-                                child_env.insert(pname.clone(), SubstVal::Sql(sv));
-                            }
-                            None => {
-                                child_env.insert(pname.clone(), SubstVal::Dynamic);
-                            }
-                        }
-                    }
+                    let (child_env, _, _) = self.call_env(child_params, args, env);
                     self.visit_view(child_v_idx, &child_env);
                 }
                 if let Some(b) = body {
@@ -1374,7 +1883,7 @@ impl<'a> RouteCollector<'a> {
         match &expr.kind {
             ast::ExprKind::TypeRef(_) => {
                 if let Some(&d_idx) = self.tir.zero_arg_derive_calls.get(&expr.span) {
-                    self.visit_derive_call(d_idx, &[], env);
+                    self.visit_derive_call(d_idx, &[], env, expr.span);
                 } else if let Some(&v_idx) = self.tir.zero_arg_view_calls.get(&expr.span) {
                     self.visit_view(v_idx, &SubstEnv::new());
                 }
@@ -1385,25 +1894,10 @@ impl<'a> RouteCollector<'a> {
                 }
                 if let ast::ExprKind::TypeRef(name) = &callee.kind {
                     if let Some(&d_idx) = self.tir.derive_by_name.get(name) {
-                        self.visit_derive_call(d_idx, args, env);
+                        self.visit_derive_call(d_idx, args, env, expr.span);
                     } else if let Some(&v_idx) = self.tir.view_by_name.get(name) {
-                        let mut child_env = SubstEnv::new();
                         let child_params = &self.tir.views[v_idx].params;
-                        for (i, (pname, _)) in child_params.iter().enumerate() {
-                            let val_opt = args
-                                .iter()
-                                .find(|a| a.name.as_ref().is_some_and(|n| &n.name == pname))
-                                .or_else(|| args.get(i).filter(|a| a.name.is_none()))
-                                .and_then(|a| eval_sql_val(self.tir, env, &a.value));
-                            match val_opt {
-                                Some(sv) => {
-                                    child_env.insert(pname.clone(), SubstVal::Sql(sv));
-                                }
-                                None => {
-                                    child_env.insert(pname.clone(), SubstVal::Dynamic);
-                                }
-                            }
-                        }
+                        let (child_env, _, _) = self.call_env(child_params, args, env);
                         self.visit_view(v_idx, &child_env);
                     } else if let Some(&q_idx) = self.tir.query_by_name.get(name) {
                         let mut q_env = SubstEnv::new();
@@ -1490,11 +1984,14 @@ impl<'a> RouteCollector<'a> {
                 else_block,
             } => {
                 self.visit_expr(cond, env);
+                // A static condition guards the `Query` and `Count` slices
+                // of each arm.
+                let c = static_guard(self.tir, env, cond).map(BranchCond::Guard);
                 let mut tenv = env.clone();
-                self.visit_block(then_block, &mut tenv);
+                self.visit_block_under(c.clone(), then_block, &mut tenv);
                 if let Some(eb) = else_block {
                     let mut eenv = env.clone();
-                    self.visit_block(eb, &mut eenv);
+                    self.visit_block_under(c.map(|c| c.negate()), eb, &mut eenv);
                 }
             }
             ast::ExprKind::IfLet {
@@ -1505,7 +2002,17 @@ impl<'a> RouteCollector<'a> {
                 self.visit_expr(value, env);
                 let mut child = env.clone();
                 shadow_pattern(pattern, &mut child);
-                self.visit_block(body, &mut child);
+                let subject = self.match_subject(value, env);
+                let arm = subject
+                    .as_ref()
+                    .and_then(|s| arm_cond(self.tir, s, std::slice::from_ref(pattern)));
+                let cond = arm.map(|(c, bind)| {
+                    if let Some((name, v)) = bind {
+                        child.insert(name, v);
+                    }
+                    c
+                });
+                self.visit_block_under(cond, body, &mut child);
             }
             ast::ExprKind::Case {
                 subject,
@@ -1513,16 +2020,49 @@ impl<'a> RouteCollector<'a> {
                 else_block,
             } => {
                 self.visit_expr(subject, env);
-                for arm in arms {
+                // Each arm's condition over a static subject, or none for
+                // every arm when one pattern is not static.
+                let subj = self.match_subject(subject, env);
+                type ArmCond = (Option<BranchCond>, Option<(String, SubstVal)>);
+                let conds: Option<Vec<ArmCond>> = subj.as_ref().and_then(|s| {
+                    let mut out: Vec<ArmCond> = Vec::new();
+                    let mut earlier: Vec<BranchCond> = Vec::new();
+                    for arm in arms {
+                        if arm
+                            .patterns
+                            .iter()
+                            .any(|p| matches!(p.kind, ast::PatternKind::Wildcard))
+                        {
+                            out.push((BranchCond::all(&earlier), None));
+                            continue;
+                        }
+                        let (c, bind) = arm_cond(self.tir, s, &arm.patterns)?;
+                        earlier.push(c.negate());
+                        out.push((Some(c), bind));
+                    }
+                    if else_block.is_some() {
+                        out.push((BranchCond::all(&earlier), None));
+                    }
+                    Some(out)
+                });
+                for (i, arm) in arms.iter().enumerate() {
                     let mut aenv = env.clone();
                     for pat in &arm.patterns {
                         shadow_pattern(pat, &mut aenv);
                     }
-                    self.visit_block(&arm.body, &mut aenv);
+                    let cond = conds.as_ref().and_then(|cs| {
+                        let (c, bind) = cs[i].clone();
+                        if let Some((name, v)) = bind {
+                            aenv.insert(name, v);
+                        }
+                        c
+                    });
+                    self.visit_block_under(cond, &arm.body, &mut aenv);
                 }
                 if let Some(eb) = else_block {
                     let mut eenv = env.clone();
-                    self.visit_block(eb, &mut eenv);
+                    let cond = conds.as_ref().and_then(|cs| cs[arms.len()].0.clone());
+                    self.visit_block_under(cond, eb, &mut eenv);
                 }
             }
             ast::ExprKind::Each {
@@ -1565,6 +2105,256 @@ impl<'a> RouteCollector<'a> {
             _ => {}
         }
     }
+}
+
+/// The subject of a `match` or `if Some(x) =` whose arms are static branch
+/// conditions: `Viewer.current()`, or a route parameter of unit `enum`,
+/// `Bool`, or `Option` type.
+enum MatchSubject {
+    Viewer,
+    Param { name: String, ty: Ty },
+}
+
+impl RouteCollector<'_> {
+    fn match_subject(&self, value: &ast::Expr, env: &SubstEnv) -> Option<MatchSubject> {
+        if is_viewer_current(value) {
+            return Some(MatchSubject::Viewer);
+        }
+        match eval_route_val(self.tir, env, value)? {
+            SqlVal::RouteParam {
+                param_name,
+                col: None,
+                ty,
+            } => {
+                let ok = match &ty {
+                    Ty::Option(_) | Ty::Bool => true,
+                    Ty::Enum(e) => self.tir.enums[*e].is_unit,
+                    _ => false,
+                };
+                ok.then_some(MatchSubject::Param {
+                    name: param_name,
+                    ty,
+                })
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The branch condition of a `match` arm (or `if Some(x) =`) on a static
+/// subject, and the binding its `Some(x)` pattern gives `x`; `None` when a
+/// pattern is not static.
+fn arm_cond(
+    tir: &TirProgram,
+    subject: &MatchSubject,
+    patterns: &[ast::Pattern],
+) -> Option<(BranchCond, Option<(String, SubstVal)>)> {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    let binding = |b: &ast::PatternBinding, v: SubstVal| match b {
+        ast::PatternBinding::Ident(id) => Some((id.name.clone(), v)),
+        ast::PatternBinding::Wildcard(_) => None,
+    };
+    match subject {
+        MatchSubject::Viewer => match patterns {
+            [
+                ast::Pattern {
+                    kind:
+                        ast::PatternKind::PreludePayload {
+                            variant,
+                            binding: b,
+                        },
+                    ..
+                },
+            ] if variant == "Some" => {
+                Some((BranchCond::ViewerPresent, binding(b, SubstVal::Viewer)))
+            }
+            [
+                ast::Pattern {
+                    kind: ast::PatternKind::PreludeUnit { name, .. },
+                    ..
+                },
+            ] if name == "None" => Some((BranchCond::ViewerAbsent, None)),
+            _ => None,
+        },
+        MatchSubject::Param { name, ty } => {
+            let param = || Box::new(G::Param(name.clone()));
+            let text = |t: &Ty| matches!(t, Ty::String | Ty::Id(_));
+            let mut guards = Vec::new();
+            let mut bind = None;
+            for p in patterns {
+                let g = match (&p.kind, ty) {
+                    (
+                        ast::PatternKind::PreludePayload {
+                            variant,
+                            binding: b,
+                        },
+                        Ty::Option(inner),
+                    ) if variant == "Some" => {
+                        if patterns.len() == 1 {
+                            bind = binding(
+                                b,
+                                SubstVal::Sql(SqlVal::RouteParam {
+                                    param_name: name.clone(),
+                                    col: None,
+                                    ty: (**inner).clone(),
+                                }),
+                            );
+                        }
+                        G::Cmp(GuardCmp::Ne, text(inner), param(), Box::new(G::None))
+                    }
+                    (ast::PatternKind::PreludeUnit { name: n, .. }, Ty::Option(inner))
+                        if n == "None" =>
+                    {
+                        G::Cmp(GuardCmp::Eq, text(inner), param(), Box::new(G::None))
+                    }
+                    (ast::PatternKind::Bool(b), Ty::Bool) => {
+                        G::Cmp(GuardCmp::Eq, false, param(), Box::new(G::Bool(*b)))
+                    }
+                    (
+                        ast::PatternKind::EnumVariant {
+                            enum_name,
+                            variant,
+                            fields,
+                            positional: None,
+                            ..
+                        },
+                        Ty::Enum(e),
+                    ) if fields.is_empty() && tir.enums[*e].name == enum_name.name => {
+                        let vi = tir.enums[*e]
+                            .variants
+                            .iter()
+                            .position(|v| v.name == variant.name)?;
+                        G::Cmp(GuardCmp::Eq, false, param(), Box::new(G::Variant(*e, vi)))
+                    }
+                    _ => return None,
+                };
+                guards.push(g);
+            }
+            let mut it = guards.into_iter();
+            let first = it.next()?;
+            let g = it.fold(first, |a, b| G::Or(Box::new(a), Box::new(b)));
+            Some((BranchCond::Guard(g), bind))
+        }
+    }
+}
+
+/// The feature that makes a route call of `rq` a `Query` or `Count`
+/// candidate: the first of `.offset`/`.limit` in its chain, `.distinct()`,
+/// or a nested `.any?()` in a `.where` of its chain or an upstream query it
+/// flattens.
+fn query_feature(tir: &TirProgram, rq: &RelationalQuery) -> Option<&'static str> {
+    for st in &rq.stages {
+        match st {
+            RelStage::Offset { .. } => return Some(".offset"),
+            RelStage::Limit { .. } => return Some(".limit"),
+            _ => {}
+        }
+    }
+    if rq
+        .stages
+        .iter()
+        .any(|s| matches!(s, RelStage::Distinct { .. }))
+    {
+        return Some(".distinct()");
+    }
+    let mut cur = rq;
+    let mut seen = BTreeSet::new();
+    loop {
+        if where_has_nested_any(tir, cur) {
+            return Some(".any?()");
+        }
+        match &cur.source.kind {
+            RelSourceKind::Derive { idx, .. } if seen.insert(*idx) => {
+                cur = find_derive_rq(tir, *idx)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Whether a `.where` of `rq` holds a nested `.any?()` chain.
+fn where_has_nested_any(tir: &TirProgram, rq: &RelationalQuery) -> bool {
+    rq.stages.iter().any(|st| {
+        let RelStage::Where { cond, .. } = st else {
+            return false;
+        };
+        let b = cond.span;
+        tir.relational_queries.iter().any(|(span, inner)| {
+            inner.is_any && b.file == span.file && b.start <= span.start && span.end <= b.end
+        })
+    })
+}
+
+/// The column a `.select` field or order key `p.col` names on `tref`.
+fn direct_column(tir: &TirProgram, tref: TableRef, p: &str, e: &ast::Expr) -> Option<String> {
+    let ast::ExprKind::Field { target, field } = &e.kind else {
+        return None;
+    };
+    if !matches!(&target.kind, ast::ExprKind::Var(v) if v == p) {
+        return None;
+    }
+    if field.name == "id" {
+        return Some("id".into());
+    }
+    tir.table_columns(tref)
+        .iter()
+        .find(|c| c.name == field.name && c.modifier != ColumnModifier::Server)
+        .map(|c| c.name.clone())
+}
+
+/// The `ORDER BY` keys of a query chain (its levels, outermost first) over
+/// `tref`: the outermost `.order`, keys over a `.select` tuple mapped to
+/// their columns; `None` when a key is not a column.
+fn query_order(
+    tir: &TirProgram,
+    levels: &[&RelationalQuery],
+    tref: TableRef,
+) -> Option<Vec<OrderByKey>> {
+    let cols = tir.table_columns(tref);
+    for lv in levels {
+        let mut select: Option<(&str, &[(String, ast::Expr)])> = None;
+        let mut keys_out = None;
+        for st in &lv.stages {
+            match st {
+                RelStage::Select { params, fields, .. } => {
+                    select = Some((params.first().map(String::as_str).unwrap_or("__r"), fields));
+                }
+                RelStage::Order { keys, .. } => {
+                    let mut out = Vec::new();
+                    for k in keys {
+                        let p = k.params.first().map(String::as_str).unwrap_or("__r");
+                        let col = match select {
+                            // A key over the projected tuple names a field.
+                            Some((sp, fields)) => {
+                                let ast::ExprKind::Field { target, field } = &k.expr.kind else {
+                                    return None;
+                                };
+                                if !matches!(&target.kind, ast::ExprKind::Var(v) if v == p) {
+                                    return None;
+                                }
+                                let (_, fe) = fields.iter().find(|(n, _)| *n == field.name)?;
+                                direct_column(tir, tref, sp, fe)?
+                            }
+                            None => direct_column(tir, tref, p, &k.expr)?,
+                        };
+                        let nullable = cols
+                            .iter()
+                            .find(|c| c.name == col)
+                            .is_some_and(|c| matches!(c.ty, Ty::Option(_)));
+                        let dir = if k.desc { SortDir::Desc } else { SortDir::Asc };
+                        let nulls = k.nulls.or(nullable.then_some(NullsOrder::Last));
+                        out.push((col, dir, nulls));
+                    }
+                    keys_out = Some(out);
+                }
+                _ => {}
+            }
+        }
+        if let Some(keys) = keys_out {
+            return Some(keys);
+        }
+    }
+    Some(Vec::new())
 }
 
 fn shadow_pattern(pat: &ast::Pattern, env: &mut SubstEnv) {
@@ -1725,7 +2515,11 @@ pub fn policy_has_row_read_condition(
         .any(|r| r.actions.contains(&PolicyAction::Read) && r.condition.is_some())
 }
 
-fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePlan {
+fn plan_route(
+    tir: &TirProgram,
+    route_idx: usize,
+    route: &RouteInfo,
+) -> (RoutePlan, Vec<crate::diag::Diagnostic>) {
     // 1. Collect all transitively reachable views, derives, queries, and defs from this route.
     let mut reach_views = BTreeSet::new();
     let mut v_stack = vec![route.view_idx];
@@ -1840,19 +2634,26 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
     }
     collector.visit_view(route.view_idx, &init_env);
 
-    // Also ensure any table directly read by a non-scalar derive or query is row-reachable.
-    let scalar_derive_idxs: BTreeSet<usize> = collector
-        .count_candidates
+    // Also ensure any table directly read by a reachable derive or query is
+    // row-reachable, except through a derive the collector reached only as
+    // a `Query` or `Count` candidate (and the upstreams it flattens).
+    let candidate_only = |d: usize| {
+        collector.candidate_derives.contains(&d) && !collector.other_derives.contains(&d)
+    };
+    let mut fallback_seen = BTreeSet::new();
+    let mut fallback: Vec<usize> = reach_views
         .iter()
-        .map(|c| c.derive_idx)
+        .flat_map(|&v| tir.views[v].called_derives.iter().copied())
         .collect();
-    for &d in &reach_derives {
-        if !scalar_derive_idxs.contains(&d) {
-            collector
-                .row_reach_tables
-                .extend(tir.derives[d].direct_read_tables.iter().copied());
+    let mut fallback_tables = BTreeSet::new();
+    while let Some(d) = fallback.pop() {
+        if !fallback_seen.insert(d) || candidate_only(d) {
+            continue;
         }
+        fallback_tables.extend(tir.derives[d].direct_read_tables.iter().copied());
+        fallback.extend(tir.derives[d].deps.iter().copied());
     }
+    collector.row_reach_tables.extend(fallback_tables);
     for &q in &reach_queries {
         collector
             .row_reach_tables
@@ -2007,7 +2808,26 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
             bk,
         ))
     });
-    count_candidates.dedup_by(|a, b| a.derive_idx == b.derive_idx && a.arg_vals == b.arg_vals);
+    // A call reached under several branches runs when any of them holds.
+    let mut merged: Vec<(CountCandidate, Vec<Option<BranchCond>>)> = Vec::new();
+    for c in count_candidates {
+        match merged.last_mut() {
+            Some((m, bs)) if m.derive_idx == c.derive_idx && m.arg_vals == c.arg_vals => {
+                bs.push(c.branch);
+            }
+            _ => {
+                let b = c.branch.clone();
+                merged.push((c, vec![b]));
+            }
+        }
+    }
+    let count_candidates: Vec<CountCandidate> = merged
+        .into_iter()
+        .map(|(mut c, bs)| {
+            c.branch = BranchCond::any(&bs);
+            c
+        })
+        .collect();
 
     for cand in count_candidates {
         let members_in_row_slice =
@@ -2018,7 +2838,10 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
                     !matches!(t, TableRef::Tag(_) | TableRef::Component(_))
                         || collector.row_reach_tables.contains(t)
                 });
+        // A count with a correlated `EXISTS` always loads as its own slice:
+        // its inner tables reach no row slice through it.
         let covered_by_row_slice = if members_in_row_slice
+            && !cand.pred.has_exists()
             && let Some((row_sb, row_pk, row_pred)) = row_slice_coverage.get(&cand.table)
         {
             row_pk.is_none() && row_sb == &cand.scope_binding && pred_covers(row_pred, &cand.pred)
@@ -2031,6 +2854,71 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         let cslice = build_count_slice(tir, &cand, &mut index_warnings);
         slices.push(cslice);
     }
+
+    // 8. One `Query` slice per distinct call, run when any branch it is
+    // reached under holds.
+    let mut query_candidates = collector.query_candidates;
+    query_candidates.sort_by(|a, b| {
+        let ak: Vec<String> = a.arg_vals.iter().map(SqlVal::canon_key).collect();
+        let bk: Vec<String> = b.arg_vals.iter().map(SqlVal::canon_key).collect();
+        (tir.table_name(a.shape.table), a.derive_name.as_str(), ak).cmp(&(
+            tir.table_name(b.shape.table),
+            b.derive_name.as_str(),
+            bk,
+        ))
+    });
+    let mut merged: Vec<(QueryCandidate, Vec<Option<BranchCond>>)> = Vec::new();
+    for c in query_candidates {
+        match merged.last_mut() {
+            Some((m, bs)) if m.derive_idx == c.derive_idx && m.arg_vals == c.arg_vals => {
+                bs.push(c.branch);
+            }
+            _ => {
+                let b = c.branch.clone();
+                merged.push((c, vec![b]));
+            }
+        }
+    }
+    let mut refusals = collector.refusals;
+    for (mut cand, bs) in merged {
+        cand.branch = BranchCond::any(&bs);
+        match build_query_slice(
+            tir,
+            &cand,
+            &read_cols_by_table,
+            &read_tags_for,
+            &read_comps_for,
+            &mut index_warnings,
+        ) {
+            Ok(s) => slices.push(s),
+            Err(reason) => refusals.push(Refusal {
+                derive_name: cand.derive_name.clone(),
+                call_span: cand.call_span,
+                feature: cand.feature,
+                reason,
+            }),
+        }
+    }
+    let diagnostics: Vec<crate::diag::Diagnostic> = refusals
+        .iter()
+        .map(|r| {
+            crate::diag::Diagnostic::new(
+                format!(
+                    "`{}(...)` cannot load as a route slice: {}",
+                    r.derive_name, r.reason
+                ),
+                r.call_span,
+            )
+            .label(format!(
+                "load `{}` without `{}` and page or filter the list in the view with `.slice(a, b)` or `.filter {{ ... }}`",
+                r.derive_name, r.feature
+            ))
+            .note(
+                format!("reached from route `{}`", route.template),
+                route.span,
+            )
+        })
+        .collect();
 
     for (i, slice) in slices.iter().enumerate() {
         for (table, eq, join) in &slice.policy_index_gaps {
@@ -2058,7 +2946,7 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         slice.maintenance = maintenance_of(tir, slice);
     }
 
-    RoutePlan {
+    let plan = RoutePlan {
         route_idx,
         path: route.path.clone(),
         view_name: tir.views[route.view_idx].name.clone(),
@@ -2068,7 +2956,8 @@ fn plan_route(tir: &TirProgram, route_idx: usize, route: &RouteInfo) -> RoutePla
         slices,
         pruned_components,
         index_warnings,
-    }
+    };
+    (plan, diagnostics)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2433,7 +3322,17 @@ fn build_table_slice(
         if !where_pred.is_true() {
             let mut next = params.len();
             let mut vals = Vec::new();
-            let p = sqlterm::pred_term(&where_pred, t_src, &member_src, &mut next, &mut vals);
+            debug_assert!(
+                !where_pred.has_exists(),
+                "a row slice predicate has no `EXISTS`"
+            );
+            let at = sqlterm::PredicateSrcs {
+                tir,
+                base: t_src,
+                outer: sel.joins.len() + 1,
+                member_src: &member_src,
+            };
+            let p = sqlterm::pred_term(&where_pred, &at, &mut next, &mut vals);
             plain.push(WherePart::Pred(p));
             params.extend(vals.into_iter().map(SliceBind::Where));
         }
@@ -2577,7 +3476,364 @@ fn build_table_slice(
         residual,
         point: Some(point_term),
         maintenance: Maintenance::Keyed { key: None },
+        branch: None,
     }
+}
+
+/// The `Query` slice of a route query call: its filter, the base table's
+/// read question, its order with tie-breakers, and its page in one
+/// statement; entity rows carry the route's columns, tags, and components
+/// of the table, tuples their projected columns. `Err` names a joined tag
+/// or component whose read policy is decided row by row.
+fn build_query_slice(
+    tir: &TirProgram,
+    cand: &QueryCandidate,
+    read_cols_by_table: &BTreeMap<TableRef, BTreeSet<String>>,
+    read_tags_for: &BTreeMap<TableRef, Vec<usize>>,
+    read_comps_for: &BTreeMap<TableRef, Vec<usize>>,
+    index_warnings: &mut Vec<String>,
+) -> Result<RouteSlice, String> {
+    use crate::sqlterm::{self, Alias, B, Label, Lim, Proj, WherePart};
+    let shape = &cand.shape;
+    let tref = shape.table;
+    let type_name = tir.table_name(tref).to_string();
+    let tbl = sql_table_name(&type_name);
+    let cols = tir.table_columns(tref);
+    let is_scoped = matches!(tref, TableRef::Entity(e) if tir.entities[e].scope.is_some());
+    let scope_bound = shape.scope_binding.is_some();
+    let mut sel = sqlterm::Select::from(&tbl, Some(Alias::T));
+    let mut projected: Vec<String> = Vec::new();
+    let mut wire_tuple: Vec<String> = Vec::new();
+    let mut joined_tags = Vec::new();
+    let mut joined_components = Vec::new();
+    let mut member_fallback: Vec<String> = Vec::new();
+    let mut member_srcs: Vec<(bool, usize)> = Vec::new();
+
+    let mut pred_tags = BTreeSet::new();
+    let mut pred_comps = BTreeSet::new();
+    collect_pred_joins(&shape.pred, &mut pred_tags, &mut pred_comps);
+    let (mut tag_idxs, mut comp_idxs): (Vec<usize>, Vec<usize>) = if shape.select.is_some() {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            read_tags_for.get(&tref).cloned().unwrap_or_default(),
+            read_comps_for.get(&tref).cloned().unwrap_or_default(),
+        )
+    };
+    let projected_tags = tag_idxs.clone();
+    let projected_comps = comp_idxs.clone();
+    for t in pred_tags {
+        if !tag_idxs.contains(&t) {
+            tag_idxs.push(t);
+        }
+    }
+    for c in pred_comps {
+        if !comp_idxs.contains(&c) {
+            comp_idxs.push(c);
+        }
+    }
+    tag_idxs.sort_by(|a, b| tir.tags[*a].name.cmp(&tir.tags[*b].name));
+    comp_idxs.sort_by(|a, b| tir.components[*a].name.cmp(&tir.components[*b].name));
+
+    match &shape.select {
+        Some(fields) => {
+            for (f, c) in fields {
+                sel.projs.push(Proj::ColAs(0, c.clone(), f.clone()));
+                projected.push(c.clone());
+                wire_tuple.push(f.clone());
+            }
+        }
+        None => {
+            let explicit_reads = read_cols_by_table.get(&tref);
+            projected.push("id".into());
+            if is_scoped
+                && (!scope_bound || explicit_reads.is_some_and(|set| set.contains("_scope")))
+            {
+                projected.push("_scope".into());
+            }
+            for col in cols {
+                if col.modifier != ColumnModifier::Server
+                    && explicit_reads.is_some_and(|set| set.contains(&col.name))
+                {
+                    projected.push(col.name.clone());
+                }
+            }
+            for c in &projected {
+                sel.projs.push(Proj::Col(0, c.clone()));
+            }
+            wire_tuple = projected.clone();
+        }
+    }
+    for &t_idx in &tag_idxs {
+        let tname = &tir.tags[t_idx].name;
+        let t_sql = sql_table_name(tname);
+        sel.joins.push(sqlterm::Join {
+            left: true,
+            tbl: t_sql.clone(),
+            alias: Alias::Tag(t_sql.clone()),
+            col: "entity_id".into(),
+            on_src: 0,
+            on_col: "id".into(),
+        });
+        member_srcs.push((true, t_idx));
+        if !projected_tags.contains(&t_idx) {
+            continue;
+        }
+        let src = sel.joins.len();
+        let own = if tir.tags[t_idx].has_policy {
+            crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Tag(t_idx), PolicyAction::Read)
+        } else {
+            Some(crate::policy_sql::SqlB::True)
+        };
+        let (b, label) = match own {
+            Some(crate::policy_sql::SqlB::True) => (B::Tt, Label::Plain),
+            Some(q) => (
+                B::of(&q, &[]),
+                Label::Question(sqlterm::Question {
+                    table: t_sql.clone(),
+                    action: PolicyAction::Read,
+                    own: true,
+                }),
+            ),
+            None => {
+                member_fallback.push(tname.clone());
+                (B::Tt, Label::Plain)
+            }
+        };
+        sel.projs.push(Proj::Present(
+            src,
+            "entity_id".into(),
+            0,
+            b,
+            format!("has_{tname}"),
+            label,
+        ));
+        wire_tuple.push(format!("has_{tname}"));
+        joined_tags.push(tname.clone());
+    }
+    for &c_idx in &comp_idxs {
+        let comp = &tir.components[c_idx];
+        let c_sql = sql_table_name(&comp.name);
+        sel.joins.push(sqlterm::Join {
+            left: true,
+            tbl: c_sql.clone(),
+            alias: Alias::Comp(c_sql.clone()),
+            col: "entity_id".into(),
+            on_src: 0,
+            on_col: "id".into(),
+        });
+        member_srcs.push((false, c_idx));
+        if !projected_comps.contains(&c_idx) {
+            continue;
+        }
+        let src = sel.joins.len();
+        let own = if comp.has_policy {
+            crate::policy_sql::Translator::new(tir)
+                .own_question(TableRef::Component(c_idx), PolicyAction::Read)
+        } else {
+            Some(crate::policy_sql::SqlB::True)
+        };
+        let (b, label) = match own {
+            Some(crate::policy_sql::SqlB::True) => (B::Tt, Label::Plain),
+            Some(q) => (
+                B::of(&q, &[]),
+                Label::Question(sqlterm::Question {
+                    table: c_sql.clone(),
+                    action: PolicyAction::Read,
+                    own: true,
+                }),
+            ),
+            None => {
+                member_fallback.push(comp.name.clone());
+                (B::Tt, Label::Plain)
+            }
+        };
+        sel.projs.push(Proj::Present(
+            src,
+            "entity_id".into(),
+            src,
+            b,
+            format!("__has_{}", comp.name),
+            label,
+        ));
+        wire_tuple.push(format!("has_{}", comp.name));
+        let comp_reads = read_cols_by_table.get(&TableRef::Component(c_idx));
+        let mut c_cols = Vec::new();
+        for col in &comp.columns {
+            if col.modifier != ColumnModifier::Server
+                && comp_reads.is_some_and(|set| set.contains(&col.name))
+            {
+                sel.projs.push(Proj::ColAs(
+                    src,
+                    col.name.clone(),
+                    format!("{}_{}", c_sql, col.name),
+                ));
+                wire_tuple.push(format!("{}.{}", comp.name, col.name));
+                c_cols.push(col.name.clone());
+            }
+        }
+        joined_components.push((comp.name.clone(), c_cols));
+    }
+    if let Some(m) = member_fallback.first() {
+        return Err(format!("member policy of `{m}` is decided row by row"));
+    }
+    sel.wire = (0..sel.projs.len()).collect();
+
+    // The filter: the scope, the pushed predicate, and the read question.
+    let mut params: Vec<SliceBind> = Vec::new();
+    if is_scoped && scope_bound {
+        sel.wheres.push(WherePart::Pred(sqlterm::Pred::Cmp(
+            0,
+            "_scope".into(),
+            crate::policy_sql::CmpOp::Eq,
+            sqlterm::PVal::Bind(params.len()),
+        )));
+        params.push(SliceBind::Scope);
+    }
+    if !shape.pred.is_true() {
+        let member_src = |is_tag: bool, idx: usize| {
+            1 + member_srcs
+                .iter()
+                .position(|m| *m == (is_tag, idx))
+                .expect("a joined member")
+        };
+        let mut next = params.len();
+        let mut vals = Vec::new();
+        let at = sqlterm::PredicateSrcs {
+            tir,
+            base: 0,
+            outer: sel.joins.len() + 1,
+            member_src: &member_src,
+        };
+        let p = sqlterm::pred_term(&shape.pred, &at, &mut next, &mut vals);
+        sel.wheres.push(WherePart::Pred(p));
+        params.extend(vals.into_iter().map(SliceBind::Where));
+    }
+    let mut policy_index_gaps: Vec<(String, Vec<String>, bool)> = Vec::new();
+    match slice_read_filter(tir, tref, false, scope_bound) {
+        Some(Some(f)) if f != crate::policy_sql::SqlB::True => {
+            for (t, eq) in crate::policy_sql::unsupported_policy_lookups(tir, &f, None) {
+                policy_index_gaps.push((t, eq, false));
+            }
+            sel.wheres.push(WherePart::Policy(
+                B::of(&f, &[]),
+                Label::Question(sqlterm::Question {
+                    table: tbl.clone(),
+                    action: PolicyAction::Read,
+                    own: is_scoped && scope_bound,
+                }),
+            ));
+        }
+        Some(None) => {
+            return Err(format!(
+                "read policy of `{type_name}` is decided row by row"
+            ));
+        }
+        _ => {}
+    }
+
+    // The order: the query's keys, then `id` (or, under `DISTINCT`, the
+    // other projected columns) as tie-breakers.
+    let mut order_by = shape.order.clone();
+    if shape.distinct {
+        for c in &projected {
+            if !order_by.iter().any(|(k, _, _)| k == c) {
+                let nullable = cols
+                    .iter()
+                    .find(|ci| &ci.name == c)
+                    .is_some_and(|ci| matches!(ci.ty, Ty::Option(_)));
+                order_by.push((
+                    c.clone(),
+                    SortDir::Asc,
+                    nullable.then_some(NullsOrder::Last),
+                ));
+            }
+        }
+    } else if order_by.last().is_none_or(|(c, _, _)| c != "id") {
+        order_by.push(("id".to_string(), SortDir::Asc, None));
+    }
+    sel.order = order_by
+        .iter()
+        .map(|(col, dir, nulls)| sqlterm::OrderKey {
+            src: 0,
+            col: col.clone(),
+            collate: col == "id" || is_string_col(cols, col),
+            desc: *dir == SortDir::Desc,
+            nulls: nulls.as_ref().map(|n| *n == NullsOrder::First),
+        })
+        .collect();
+    sel.distinct = shape.distinct;
+    match (&shape.limit, &shape.offset) {
+        (Some(l), o) => {
+            sel.limit = Some(Lim::Bind(params.len()));
+            params.push(SliceBind::Limit(l.clone()));
+            if let Some(o) = o {
+                sel.offset = Some(Lim::Bind(params.len()));
+                params.push(SliceBind::Offset(o.clone()));
+            }
+        }
+        (None, Some(o)) => {
+            sel.limit = Some(Lim::Lit(if shape.first { 1 } else { -1 }));
+            sel.offset = Some(Lim::Bind(params.len()));
+            params.push(SliceBind::Offset(o.clone()));
+        }
+        (None, None) => {
+            if shape.first {
+                sel.limit = Some(Lim::Lit(1));
+            }
+        }
+    }
+    let has_joins = !sel.joins.is_empty();
+    let term = sqlterm::Entry::new(sel.stmt());
+    let binds = slice_binds(&term.stmt, &params);
+    let sql = term.stmt.sql();
+    let (index_used, maybe_warn) = analyze_index(
+        tir,
+        tref,
+        is_scoped,
+        scope_bound,
+        false,
+        &shape.pred,
+        &order_by,
+        &projected,
+        has_joins,
+        false,
+    );
+    if let Some(w) = maybe_warn {
+        index_warnings.push(w);
+    }
+    Ok(RouteSlice {
+        kind: RouteSliceKind::Query {
+            derive_name: cand.derive_name.clone(),
+            arg_vals: cand.arg_vals.clone(),
+            first: shape.first,
+            tuple: shape.select.is_some(),
+        },
+        name: format!("{type_name} (query: {})", cand.derive_name),
+        table: tref,
+        table_name: type_name,
+        scope_binding: shape.scope_binding.clone(),
+        pk_param: None,
+        where_pred: shape.pred.clone(),
+        projected_columns: projected,
+        joined_tags,
+        joined_components,
+        sql,
+        term,
+        wire_tuple,
+        index_used,
+        order_by,
+        binds,
+        policy_fallback: false,
+        member_fallback: Vec::new(),
+        policy_index_gaps,
+        candidates: None,
+        residual: None,
+        point: None,
+        maintenance: Maintenance::Requery { on: Vec::new() },
+        branch: cand.branch.clone(),
+    })
 }
 
 fn build_count_slice(
@@ -2702,7 +3958,13 @@ fn build_count_slice(
         };
         let mut next = params.len();
         let mut vals = Vec::new();
-        let p = sqlterm::pred_term(&cand.pred, 0, &member_src, &mut next, &mut vals);
+        let at = sqlterm::PredicateSrcs {
+            tir,
+            base: 0,
+            outer: sel.joins.len() + 1,
+            member_src: &member_src,
+        };
+        let p = sqlterm::pred_term(&cand.pred, &at, &mut next, &mut vals);
         sel.wheres.push(WherePart::Pred(p));
         params.extend(vals.into_iter().map(SliceBind::Where));
     }
@@ -2789,6 +4051,7 @@ fn build_count_slice(
         residual: None,
         point: None,
         maintenance: Maintenance::Requery { on: Vec::new() },
+        branch: cand.branch.clone(),
     }
 }
 
@@ -2816,6 +4079,16 @@ fn shift_pred(p: &crate::sqlterm::Pred, by: usize) -> crate::sqlterm::Pred {
         Pred::IsNull(s, c, neg) => Pred::IsNull(s - by, c.clone(), *neg),
         Pred::And(a, b) => Pred::And(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
         Pred::Or(a, b) => Pred::Or(Box::new(shift_pred(a, by)), Box::new(shift_pred(b, by))),
+        Pred::CmpCol(s1, c1, op, s2, c2) => {
+            Pred::CmpCol(s1 - by, c1.clone(), *op, s2 - by, c2.clone())
+        }
+        Pred::Exists(t, p, pol, l, neg) => Pred::Exists(
+            t.clone(),
+            Box::new(shift_pred(p, by)),
+            pol.clone(),
+            l.clone(),
+            *neg,
+        ),
     }
 }
 
@@ -3329,9 +4602,22 @@ fn slice_read_policy_deps(tir: &TirProgram, slice: &RouteSlice) -> BTreeSet<Stri
                         _ => false,
                     })
         }
+        RouteSliceKind::Query { .. } => match slice.table {
+            TableRef::Scope(_) => true,
+            TableRef::Entity(e_idx) => {
+                slice.scope_binding.is_none() || tir.entities[e_idx].has_policy
+            }
+            _ => false,
+        },
     };
     if checks_table_policy {
         deps.extend(table_read_policy_deps(tir, slice.table));
+    }
+    // Every correlated `EXISTS` checks its inner table's read question.
+    let mut inner = Vec::new();
+    slice.where_pred.exists_tables(&mut inner);
+    for t in inner {
+        deps.extend(table_read_policy_deps(tir, t));
     }
     for tag_name in &slice.joined_tags {
         let t_idx = tir.tag_by_name[tag_name];

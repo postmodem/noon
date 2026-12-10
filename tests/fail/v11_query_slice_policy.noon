@@ -1,0 +1,76 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+function shown?(title: String) -> Bool {
+  title.length() > 0
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  rank: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public { a => shown?(a.title) }
+}
+
+synced entity Note {
+  title: String
+  author: Id<User>
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+synced entity Follow {
+  follower: Id<User>
+  followed: Id<User>
+}
+
+policy Follow {
+  allow [Action::Read] for Viewer { user, f => f.follower == user.id && shown?(user.handle) }
+}
+
+synced tag Featured on Note
+
+policy Featured {
+  allow [Action::Read] for Public { n => shown?(n.title) }
+}
+
+route "/?page" to Home(page: Int = 1) {}
+
+query Page(n: Int) -> [Article] {
+  Article.all()
+    .order { a => a.rank }
+    .limit(n)
+}
+
+query Followed(me: Id<User>) -> [Note] {
+  Note.all()
+    .where { x => Follow.all().where { f => f.follower == me && f.followed == x.author }.any?() }
+}
+
+query Latest(n: Int) -> [Note] {
+  Note.all()
+    .order { x => x.title }
+    .limit(n)
+}
+
+view Home(page: Int) {
+  Main {
+    Page(n: page).each(key: { a => a.id }) { a => P(a.title) }
+    if Some(me) = Viewer.current() {
+      Followed(me: me.id).each(key: { x => x.id }) { x => P(x.title) }
+    }
+    Latest(n: page).each(key: { x => x.id }) { x => P("#{x.title} #{x.has?(Featured)}") }
+  }
+}

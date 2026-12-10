@@ -1,0 +1,80 @@
+schema_version: 355ce88904489899
+tables: 0 scopes, 2 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 24 statements
+
+server actions (3):
+  - Sources -> [String] (policy: Public)
+    reveals [ArticleTag.source]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."source" AS source FROM "article_tag" AS t ORDER BY t."source" COLLATE BINARY ASC
+    args wire: []
+    writes: none
+    routes: none
+  - Tags -> [String] (policy: Public)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC
+    args wire: []
+    writes: none
+    routes: none
+  - Top -> [String] (policy: Public)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."tag" AS label, t."weight" AS weight FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY DESC, t."weight" ASC NULLS LAST LIMIT ?
+    args wire: []
+    writes: none
+    routes: none
+
+reveal points (1):
+  - server action Sources: reveals [ArticleTag.source]
+
+mutations (1):
+  mutation Untag(t: ArticleTag)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t."id", t."article", t."tag", t."weight", t."source", 1 AS read_ok, (? IS NOT NULL) AS delete_ok FROM "article_tag" AS t WHERE t."id" = ?
+      2. DELETE FROM "article_tag" WHERE "id" = ?
+    args wire: [t: Id<ArticleTag>]
+    writes: ArticleTag (delete)
+    routes:
+      / slice 1 ArticleTag (query: FirstTag): requery on [article_tag] (+1 statement on write)
+        frame wire: [tag]
+      / slice 2 ArticleTag (query: PopularTags): requery on [article_tag] (+1 statement on write)
+        frame wire: [tag]
+      / slice 3 ArticleTag (query: TopTags): requery on [article_tag] (+1 statement on write)
+        frame wire: [label, weight]
+
+route / -> Home
+  statements: 6 (viewer 1, transaction 2, slices 3)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (3):
+    1. ArticleTag (query: FirstTag)
+       sql: SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC LIMIT 1
+       wire: [tag]
+       index: FULL SCAN
+       maintenance: requery on [article_tag]
+    2. ArticleTag (query: PopularTags)
+       sql: SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC
+       wire: [tag]
+       index: FULL SCAN
+       maintenance: requery on [article_tag]
+    3. ArticleTag (query: TopTags)
+       sql: SELECT DISTINCT t."tag" AS label, t."weight" AS weight FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY DESC, t."weight" ASC NULLS LAST LIMIT ?
+       wire: [label, weight]
+       index: FULL SCAN
+       maintenance: requery on [article_tag]
+  index warnings: 2
+    - table `ArticleTag` lacks an index covering its filter/sort order (consider `index [tag, weight]`)
+    - table `ArticleTag` lacks an index covering its filter/sort order (consider `index [tag]`)
+
+derives (3):
+  - FirstTag: server (`Query` slice rows)
+  - PopularTags: server (`Query` slice rows)
+  - TopTags: server (`Query` slice rows)
+
+css: 0 atomic rules, 415 bytes

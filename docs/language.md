@@ -1,4 +1,4 @@
-# Noon Language Reference (`0.10`)
+# Noon Language Reference (`0.11`)
 
 Noon (`.noon`) is a compiled full-stack web language spanning multi-file
 modules, SQLite schemas, declarative authorization policies, SQL queries,
@@ -177,7 +177,7 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
 | `[T]` | Ordered list with `.length()`, `[i]`, `.slice(a, b)`, statement-only `.push!(x)` (mutable local only), `.first() -> Option<T>`, `.last() -> Option<T>`, `.contains?(x)`, `.join(sep)` (on `[String]`), `.any? { x => ... }`, `.all? { x => ... }`, `.filter { x => ... }`, `.map { x => ... }`, `.group_by { x => ... } -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] { x => ... }` |
 | `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty()`, `.get(k) -> Option<V>`, `.has?(k)`, `.length()`, `.keys()`, `.values()`, `.entries() -> [(key: K, value: V)]`, and statement-only `.set!(k, v)` / `.remove!(k)` on mutable locals |
 | `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
-| `(a: T, b: U)` | Named tuple (at least 2 fields; positional tuples do not exist) |
+| `(a: T, b: U)` | Named tuple (at least 1 field: `(tag: String)`; positional tuples do not exist) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
 | `struct Name` | Named record constructed via `Name(field: val, ...)` (or `Name()` when every field has a default) |
 
@@ -382,6 +382,29 @@ query OrderedBlocks(script: Screenplay) {
   `.select { ... => (k: v, ...) }`, and terminals `.first()`, `.count() -> Int`
   (scalar `SELECT COUNT(*)` slices), or bare `.any?()` (in `policy`,
   `predicate`, and relational `.where`).
+- `.select { r => (k: r.col, ...) }.distinct()` keeps one row per distinct
+  projected tuple (`SELECT DISTINCT`): it follows `.select` directly on a
+  single-table `Table.all()`/`Table.in(scope)` chain whose fields are columns,
+  and `.order { row => row.k }`, `.offset`, `.limit`, and `.first()` follow it;
+  rows are ordered by the `.order` keys, then by the other projected fields
+  ascending.
+- A nested `Inner.all().where { i => ... }.any?()` (or
+  `Inner.in(scope).where { ... }.any?()`, or its negation `!...any?()`)
+  inside a relational `.where` is a correlated SQL `EXISTS` (`NOT EXISTS`):
+  its predicate compares inner columns with values or with columns of the
+  enclosing rows (`f.followed == a.author`), and it may nest. On a route,
+  the subquery also checks the inner table's read policy, so a row the
+  viewer cannot read never satisfies it; server actions and server
+  functions run it with server authority.
+  ```
+  query FollowingArticles(me: Id<User>, offset: Int, limit: Int) -> [Article] {
+    Article.all()
+      .where { a => Follow.all().where { f => f.follower == me && f.followed == a.author }.any?() }
+      .order(desc: true) { a => a.created_at }
+      .offset(offset)
+      .limit(limit)
+  }
+  ```
 - Rejects local bindings, `client resource` reads, and `client tag` reads
   (including inside `with:`/`without:`). Optional `-> Type` is inferred when
   omitted.
@@ -469,7 +492,8 @@ derive ScriptMetrics(script: Screenplay) {
 - Runs with server authority: may read/write `server` and `synced` tables, call
   `Id.new()`, `Instant.now()`, `query`s, `server function`s,
   `Viewer.current()`, `Viewer.required()` (when `policy` allows `for Viewer`
-  only), `Password.hash(String) -> String`,
+  only; in a relational `.where`, `Viewer.required().id` and its
+  non-`server` columns bind in SQL), `Password.hash(String) -> String`,
   `Password.verify?(String, Option<String>) -> Bool`, `Session.create!(User)`,
   `Session.revoke!()`, and `Session.revoke_all!(User)`.
 - `Password.hash` and `Password.verify?` must execute before any database write
@@ -657,20 +681,82 @@ route "/scripts/:script" to ScriptWorkspace(script: Screenplay) {
 }
 ```
 
+```
+enum FeedTab {
+  Global
+  Following
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following { goto Routes::Login }
+}
+
+route "/tag/:tag?page" to TagPage(tag: String, page: Int = 1) {}
+```
+
 - Every `route` declaration uses `to` and takes `{ ... }` (even when empty:
   `route "/about" to AboutPage {}`).
+- **Template:** `"/<segment>/:<param>[?<q>&<q>...]"` with `snake_case` query
+  names, at most one `?`, and no `#`. The route's parameter list names every
+  path parameter, then every query parameter, in that order (the view takes
+  the same list without defaults). A path parameter is a `scope`, an
+  `entity`, `String`, `Id<T>`, `Int`, `Bool`, or a unit `enum`, and has no
+  default. A query parameter is `String`, `Int`, `Bool`, a unit `enum`, or
+  `Option` of one of these or of `Id<T>`, and declares a constant default
+  (`page: Int = 1`; every `Option` defaults to `None`).
+- **Query parsing is total:** a missing key, a value that does not parse, or
+  an unknown key falls back to the default; the first occurrence of a
+  repeated key wins; `+` reads as a space. `Int` is canonical decimal
+  (`0`, `-12`, no leading zeros or `+`) within ±(2⁵³−1), `Bool` is
+  `true`/`false`, and a unit `enum` is its kebab-case wire name
+  (`FeedTab::Following` is `following`, `SortBy::MostRecent` is
+  `most-recent`; two variants with one wire name are a compile error). A
+  present `Option` key is `Some` (`?author=` is `Some("")`; an empty
+  `Option<Id<T>>` is `None`).
+- **Path matching fails closed:** a route is chosen by URL shape alone (the
+  number of segments and the static segments), static segments before
+  `:param`. When a typed `Int`, `Bool`, or `enum` segment does not parse, the
+  request answers `404` and no other route is tried. Two routes with one
+  shape (`"/"` and `"/?page"`) are a compile error, as are two whose shapes
+  overlap with neither more specific (`/:s/b` and `/a/:n`) are a compile
+  error that names a URL both match, and a route under the reserved `/_noon/`
+  prefix is a compile error.
+- **Canonical URLs:** `Routes::ViewName` (a route with no path parameters, all
+  query parameters at their defaults) or `Routes::ViewName(param: val, ...)`
+  (named arguments; every path parameter required, query parameters
+  optional). A URL lists query parameters in declared order, omits every one
+  equal to its default (`Routes::HomePage(feed: FeedTab::Global, page: 1)`
+  is `"/"`), and percent-encodes with uppercase hex (`%20`, never `+`).
+  `Routes::*` traps `InvalidRoute` when a path parameter encodes to an empty
+  segment, `.`, or `..`, or when the first segment would be `_noon`.
 - Closed `when Route::*` overlays:
-  - `when Route::Authenticated { goto Routes::Target }` or
-    `when Route::Unauthenticated { goto Routes::Target }` (at most one auth
-    overlay; `Target` must be a zero-parameter route with no redirect cycle).
+  - `when Route::Unauthenticated [if <condition>] { goto <target> }` and
+    `when Route::Authenticated [if <condition>] { goto <target> }`: at most
+    one gate of each kind, not both unconditional. The condition is a `Bool`
+    over route parameters (not `entity` or `scope` ones), constants,
+    literals, unit variants, `None`, `Some(...)`, unary `-`/`!`,
+    comparisons, `&&`, and `||`; it cannot call functions or read
+    `Viewer.current()`. The target is a `Routes::<View>` with no path
+    parameters whose query arguments are constants, and no chain of gates
+    may redirect in a cycle. Gates run before any route statement: a request
+    a gate redirects runs none.
   - `when Route::Loading { ... }` (optional; static markup only).
   - `when Route::NotFound { ... }` (**required** on routes with a `scope` or
     `entity` parameter, optional otherwise; static markup only).
-- Routes match in canonical specificity order (static segments before `:param`);
-  ambiguous routes are compile errors.
-- Typed route targets use `Routes::ViewName` (zero params) or
-  `Routes::ViewName(param: val, ...)` (named args; traps `InvalidRoute` if a
-  parameter encodes to an empty segment).
+- **Route query calls:** a `query` call reached from a route's view that uses
+  `.offset`/`.limit`, `.distinct()`, or a nested `.any?()` in `.where` loads
+  only its own rows in SQL (a `Query` slice; a `.count()` with a nested
+  `.any?()` is a `Count` slice). Its arguments must be literals, constants,
+  route parameters, the viewer's id or non-`server` columns (`me.id` inside
+  `if Some(me) = Viewer.current()`), or route bind expressions: `Int`
+  `+`/`-`/`*` and `if`/`else if`/`else` over guard conditions, through
+  immutable view locals (`offset = (safe_page - 1) * PAGE_SIZE`). A slice
+  under a static branch (an `if` or `match` on route parameters, or on
+  `Viewer.current()` presence) runs only when the branch is taken. A call
+  that cannot load this way is a compile error naming the reason
+  (`` `GlobalArticles(...)` cannot load as a route slice: dynamic argument
+  `offset` ``); write the query without `.offset`/`.limit` and page or filter
+  the list in the view with `.slice(a, b)` or `.filter { ... }`.
 
 ### `view` & built-in HTML elements
 
@@ -881,6 +967,14 @@ evaluation order; a failing row aborts and rolls back the migration
     `at most N`, `at most N + k*len(p)`, or `unbounded (...)`). Statements,
     `writes:`, and `routes:` from called `server function`s propagate into their
     calling `server action`.
+  - A route prints its full template, a `query params:` line with types and
+    defaults, and one `auth gate:` line per gate
+    (`auth gate: unauthenticated if feed == FeedTab::Following -> /login`). A
+    `Query` or `Count` slice under a static branch prints `when: <condition>`
+    and counts toward `statements: at most N`; `Query` and `EXISTS` `Count`
+    slices print `maintenance: requery on [<tables>]`, and a mutation or
+    server action writing one of those tables lists the slice under
+    `routes:` with `(+1 statement on write)`.
   - A server action with `reveals [...]` prints `reveals [<entries>]` under its
     signature; `reveal points (<n>):` lists every action's `reveals [...]` and
     `Password.verify?` call sites (`server action Login: Password.verify? hash

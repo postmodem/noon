@@ -1,0 +1,414 @@
+connect anon / -> ok
+stats anon: statements=5 requests=1 wire_up=0 wire_down=881 dom_ops=0 renders=2
+path anon -> /
+dom anon:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>carol 8</li>
+      <li>alice 7</li>
+      <li>bob 6</li>
+    </ul>
+    <p>global page 1, 8 articles</p>
+    <footer>
+      <a href="/?page=2">Older</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+      <a href="/tag/solo">solo</a>
+    </aside>
+  </main>
+assert ssr_parity anon -> ok
+path anon -> /?page=2
+dom anon:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>alice 5</li>
+      <li>bob 4</li>
+      <li>alice 3</li>
+    </ul>
+    <p>global page 2, 8 articles</p>
+    <footer>
+      <a href="/">Newer</a>
+      <a href="/?page=3">Older</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+      <a href="/tag/solo">solo</a>
+    </aside>
+  </main>
+assert ssr_parity anon -> ok
+path anon -> /?page=3
+dom anon:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>bob 2</li>
+      <li>alice 1</li>
+    </ul>
+    <p>global page 3, 8 articles</p>
+    <footer>
+      <a href="/?page=2">Newer</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+      <a href="/tag/solo">solo</a>
+    </aside>
+  </main>
+assert ssr_parity anon -> ok
+connect anon /?page=3 -> ok
+assert statements anon == 5 -> ok
+assert ssr_parity anon -> ok
+connect anon /?page=0 -> ok
+path anon -> /?page=0
+assert ssr_parity anon -> ok
+connect anon /?feed=following -> redirect /login -> ok
+assert statements anon == 0 -> ok
+path anon -> /login
+assert ssr_parity anon -> ok
+connect anon /?feed=following&page=2 -> redirect /login -> ok
+path anon -> /login
+assert ssr_parity anon -> ok
+connect anon /editor -> redirect /login -> ok
+path anon -> /login
+assert ssr_parity anon -> ok
+connect alice /login -> redirect / -> ok
+path alice -> /
+assert ssr_parity alice -> ok
+connect alice /editor -> ok
+path alice -> /editor
+assert ssr_parity alice -> ok
+connect alice / -> ok
+assert statements alice == 6 -> ok
+assert ssr_parity alice -> ok
+stats alice: statements=6 requests=1 wire_up=0 wire_down=883 dom_ops=0 renders=2
+assert statements alice == 6 -> ok
+path alice -> /?feed=following
+dom alice:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>bob 6</li>
+      <li>bob 4</li>
+      <li>bob 2</li>
+    </ul>
+    <p>following page 1, 3 articles</p>
+    <footer />
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+      <a href="/tag/solo">solo</a>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+stats alice: statements=5 requests=1 wire_up=0 wire_down=675 dom_ops=0 renders=2
+path alice -> /tag/news
+dom alice:
+  <main>
+    <h1>#news</h1>
+    <ul>
+      <li>carol 8</li>
+      <li>alice 7</li>
+      <li>alice 5</li>
+    </ul>
+    <p>tag page 1, 4 articles</p>
+    <footer>
+      <a href="/tag/news?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /tag/news?page=2
+dom alice:
+  <main>
+    <h1>#news</h1>
+    <ul>
+      <li>bob 2</li>
+    </ul>
+    <p>tag page 2, 4 articles</p>
+    <footer>
+      <a href="/tag/news">Newer</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+connect anon /profile/alice -> ok
+stats anon: statements=4 requests=1 wire_up=0 wire_down=813 dom_ops=0 renders=2
+dom anon:
+  <main>
+    <h1>alice</h1>
+    <nav>
+      <a href="/profile/alice">My Articles</a>
+      <a href="/profile/alice/favorites">Favorited Articles</a>
+    </nav>
+    <ul>
+      <li>alice 7</li>
+      <li>alice 5</li>
+      <li>alice 3</li>
+    </ul>
+    <p>author page 1, 4 articles</p>
+    <footer>
+      <a href="/profile/alice?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity anon -> ok
+path anon -> /profile/alice/favorites
+dom anon:
+  <main>
+    <h1>alice</h1>
+    <ul>
+      <li>carol 8</li>
+      <li>bob 6</li>
+      <li>bob 4</li>
+    </ul>
+    <p>favorites page 1, 4 articles</p>
+    <footer>
+      <a href="/profile/alice/favorites?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity anon -> ok
+connect anon /profile/nobody -> ok
+dom anon:
+  <main>
+    <h1>nobody</h1>
+    <nav>
+      <a href="/profile/nobody">My Articles</a>
+      <a href="/profile/nobody/favorites">Favorited Articles</a>
+    </nav>
+    <ul />
+    <p>author page 1, 0 articles</p>
+    <footer />
+  </main>
+assert ssr_parity anon -> ok
+connect alice / -> ok
+assert ssr_parity alice -> ok
+mutate alice DeleteArticle -> ok
+stats alice: statements=14 requests=1 wire_up=137 wire_down=190 dom_ops=7 renders=0
+assert statements alice == 14 -> ok
+dom alice:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>carol 8</li>
+      <li>bob 6</li>
+      <li>alice 5</li>
+    </ul>
+    <p>global page 1, 7 articles</p>
+    <footer>
+      <a href="/?page=2">Older</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+mutate alice FollowUser -> ok
+reply alice: {"status":"ok"}
+assert statements alice == 8 -> ok
+assert ssr_parity alice -> ok
+connect alice /?feed=following -> ok
+dom alice:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>carol 8</li>
+      <li>bob 6</li>
+      <li>bob 4</li>
+    </ul>
+    <p>following page 1, 4 articles</p>
+    <footer>
+      <a href="/?feed=following&page=2">Older</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /?feed=following&page=2
+dom alice:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>bob 2</li>
+    </ul>
+    <p>following page 2, 4 articles</p>
+    <footer>
+      <a href="/?feed=following">Newer</a>
+    </footer>
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /?feed=following
+mutate alice Unfollow -> ok
+assert statements alice == 11 -> ok
+dom alice:
+  <main>
+    <nav>
+      <a href="/">Global Feed</a>
+      <a href="/?feed=following">Your Feed</a>
+    </nav>
+    <ul>
+      <li>carol 8</li>
+    </ul>
+    <p>following page 1, 1 articles</p>
+    <footer />
+    <aside>
+      <a href="/tag/news">news</a>
+      <a href="/tag/rust">rust</a>
+    </aside>
+  </main>
+assert ssr_parity alice -> ok
+connect alice /tag/news -> ok
+dom alice:
+  <main>
+    <h1>#news</h1>
+    <ul>
+      <li>carol 8</li>
+      <li>alice 5</li>
+      <li>bob 2</li>
+    </ul>
+    <p>tag page 1, 3 articles</p>
+    <footer />
+  </main>
+assert ssr_parity alice -> ok
+mutate alice Publish -> ok
+stats alice: statements=11 requests=1 wire_up=206 wire_down=134 dom_ops=11 renders=0
+assert statements alice == 11 -> ok
+dom alice:
+  <main>
+    <h1>#news</h1>
+    <ul>
+      <li>alice 9</li>
+      <li>carol 8</li>
+      <li>alice 5</li>
+    </ul>
+    <p>tag page 1, 4 articles</p>
+    <footer>
+      <a href="/tag/news?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+path alice -> /tag/news?page=2
+dom alice:
+  <main>
+    <h1>#news</h1>
+    <ul>
+      <li>bob 2</li>
+    </ul>
+    <p>tag page 2, 4 articles</p>
+    <footer>
+      <a href="/tag/news">Newer</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+connect alice /profile/alice/favorites -> ok
+dom alice:
+  <main>
+    <h1>alice</h1>
+    <ul>
+      <li>carol 8</li>
+      <li>bob 6</li>
+      <li>bob 4</li>
+    </ul>
+    <p>favorites page 1, 4 articles</p>
+    <footer>
+      <a href="/profile/alice/favorites?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+mutate alice Unfavorite -> ok
+assert statements alice == 11 -> ok
+dom alice:
+  <main>
+    <h1>alice</h1>
+    <ul>
+      <li>bob 6</li>
+      <li>bob 4</li>
+      <li>bob 2</li>
+    </ul>
+    <p>favorites page 1, 3 articles</p>
+    <footer />
+  </main>
+assert ssr_parity alice -> ok
+connect alice /profile/alice -> ok
+dom alice:
+  <main>
+    <h1>alice</h1>
+    <nav>
+      <a href="/profile/alice">My Articles</a>
+      <a href="/profile/alice/favorites">Favorited Articles</a>
+    </nav>
+    <ul>
+      <li>alice 9</li>
+      <li>alice 5</li>
+      <li>alice 3</li>
+    </ul>
+    <p>author page 1, 4 articles</p>
+    <footer>
+      <a href="/profile/alice?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+mutate alice FavoriteArticle -> ok
+reply alice: {"status":"ok"}
+assert statements alice == 8 -> ok
+assert ssr_parity alice -> ok
+connect alice /profile/bob -> ok
+assert ssr_parity alice -> ok
+mutate bob Publish -> ok
+refresh alice -> ok
+dom alice:
+  <main>
+    <h1>bob</h1>
+    <nav>
+      <a href="/profile/bob">My Articles</a>
+      <a href="/profile/bob/favorites">Favorited Articles</a>
+    </nav>
+    <ul>
+      <li>bob 10</li>
+      <li>bob 6</li>
+      <li>bob 4</li>
+    </ul>
+    <p>author page 1, 4 articles</p>
+    <footer>
+      <a href="/profile/bob?page=2">Older</a>
+    </footer>
+  </main>
+assert ssr_parity alice -> ok
+action alice MyArticleCount -> ok
+reply alice: {"status":"ok","value":4}
+action alice MyFeedTitles -> ok
+reply alice: {"status":"ok","value":["carol 8"]}
+action bob MyFeedTitles -> ok
+reply bob: {"status":"ok","value":["alice 9","alice 5","alice 3"]}
+action alice NamesakeCount -> ok
+reply alice: {"status":"ok","value":1}
+action anon MyArticleCount -> denied

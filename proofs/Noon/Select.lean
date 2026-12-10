@@ -69,18 +69,26 @@ def PVal.val (params : List Val) : PVal → Val
 
 /-- A relational filter over one row per source. The subquery of `IN
 (SELECT …)` returns its key column of the rows of its table that pass its
-own filter. -/
-def SqlPred.eval (db : DB) (params : List Val) : SqlPred → List Row → TV
+own filter. A relational `EXISTS` asks whether a row of its table, as the
+next source, passes its filter and, as the subject, its policy boolean; the
+subquery returns at most one row (`LIMIT 1`), and `EXISTS` is never
+unknown. -/
+def SqlPred.eval (db : DB) (env : QEnv) : SqlPred → List Row → TV
   | .tt, _ => .tt
   | .ff, _ => .ff
-  | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val params)
-  | .inList src c vs, srcs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val params))
+  | .cmp src c op v, srcs => op.eval ((srcs.getD src []).col c) (v.val env.params)
+  | .inList src c vs, srcs => Val.in3 ((srcs.getD src []).col c) (vs.map (·.val env.params))
   | .isNull src c neg, srcs => .ofBool (decide ((srcs.getD src []).col c = .null) != neg)
   | .inSelect src c tbl key p, srcs =>
     Val.in3 ((srcs.getD src []).col c)
-      (((db tbl).filter fun r => (p.eval db params [r]).isTrue).map (·.col key))
-  | .and a b, srcs => (a.eval db params srcs).and (b.eval db params srcs)
-  | .or a b, srcs => (a.eval db params srcs).or (b.eval db params srcs)
+      (((db tbl).filter fun r => (p.eval db env [r]).isTrue).map (·.col key))
+  | .and a b, srcs => (a.eval db env srcs).and (b.eval db env srcs)
+  | .or a b, srcs => (a.eval db env srcs).or (b.eval db env srcs)
+  | .cmpCol s1 c1 op s2 c2, srcs => op.eval ((srcs.getD s1 []).col c1) ((srcs.getD s2 []).col c2)
+  | .exists tbl p pol neg, srcs =>
+    .ofBool ((!(((db tbl).filter fun r =>
+        (p.eval db env (srcs ++ [r])).isTrue && (pol.eval db (env.benv r [])).isTrue).take 1).isEmpty)
+      != neg)
 
 /-- One join: each tuple with every matching row of the joined table, or,
 for a `LEFT JOIN` without a match, with an all-`NULL` row. -/
@@ -102,7 +110,7 @@ def Select.benv (sel : Select) (env : QEnv) (subj : Nat) (tup : List Row) : BEnv
   env.benv (tup.getD subj []) (sel.locals.map (fun k => tup.getD k []))
 
 def WherePart.holds (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : WherePart → Bool
-  | .pred p => (p.eval db env.params tup).isTrue
+  | .pred p => (p.eval db env tup).isTrue
   | .policy b => (b.eval db (sel.benv env sel.subj tup)).isTrue
 
 /-- The tuples the `WHERE` keeps. -/
@@ -162,13 +170,36 @@ def Proj.isCount : Proj → Bool
   | .count _ => true
   | _ => false
 
+/-- The elements of a list with one per key, the first of each, in order;
+`seen` holds the keys already kept. -/
+def dedupBy {α β} [DecidableEq β] (k : α → β) : List β → List α → List α
+  | _, [] => []
+  | seen, x :: xs =>
+    if seen.contains (k x) then dedupBy k seen xs else x :: dedupBy k (k x :: seen) xs
+
+/-- What `SELECT DISTINCT` compares of a tuple: the key of each projected
+value, so `NULL` equals `NULL` and numbers compare by value. -/
+def Select.rowKey (db : DB) (env : QEnv) (sel : Select) (tup : List Row) : List Key :=
+  sel.projs.map fun p => (p.eval db env sel tup).key
+
+/-- The kept tuples of a `SELECT DISTINCT` with one per distinct projected
+tuple, the first in table order; of any other `SELECT`, all of them. -/
+def Select.dedup (db : DB) (env : QEnv) (sel : Select) (tups : List (List Row)) :
+    List (List Row) :=
+  if sel.distinct then dedupBy (sel.rowKey db env) [] tups else tups
+
+/-- The tuples a `SELECT` returns rows of, before `LIMIT` and `OFFSET`: kept,
+made distinct, and sorted. -/
+def Select.sorted (db : DB) (env : QEnv) (sel : Select) : List (List Row) :=
+  (sel.dedup db env (sel.kept db env)).mergeSort (orderLe sel.order)
+
 /-- The result rows of a `SELECT`. `COUNT(*)` returns one row holding the
 number of kept tuples. -/
 def Select.eval (db : DB) (env : QEnv) (sel : Select) : List (List Val) :=
   if sel.projs.any Proj.isCount then
     sel.window env.params [[.int (sel.kept db env).length]]
   else
-    (sel.window env.params ((sel.kept db env).mergeSort (orderLe sel.order))).map fun tup =>
+    (sel.window env.params (sel.sorted db env)).map fun tup =>
       sel.projs.map (·.eval db env sel tup)
 
 /-- The `ok` of a guard statement: whether a row with the bound id passes `b`. -/
@@ -234,6 +265,82 @@ variable (db : DB) (ρ : BEnv)
     (SqlB.or a b).eval db ρ = (a.eval db ρ).or (b.eval db ρ) := rfl
 @[simp] theorem SqlB.eval_not (a : SqlB) : (SqlB.not a).eval db ρ = (a.eval db ρ).not := rfl
 end
+
+/-- A relational `EXISTS` asks whether any row of its table passes its filter
+and its policy boolean. -/
+theorem SqlPred.eval_exists (db : DB) (env : QEnv) (tbl : Table) (p : SqlPred) (pol : SqlB)
+    (neg : Bool) (srcs : List Row) :
+    (SqlPred.exists tbl p pol neg).eval db env srcs
+      = .ofBool (((db tbl).any fun r =>
+          (p.eval db env (srcs ++ [r])).isTrue && (pol.eval db (env.benv r [])).isTrue) != neg) := by
+  simp only [SqlPred.eval]
+  rw [exists_limit_one]
+
+/-! ## Pages -/
+
+/-- `LIMIT l OFFSET o` of a result list. -/
+def window {α} (o l : Nat) (xs : List α) : List α := (xs.drop o).take l
+
+/-- With both counts, `Select.window` is `window`. -/
+theorem Select.window_eq {α} (sel : Select) (params : List Val) (rows : List α) {o l : Nat}
+    (ho : sel.offset.bind (·.count params) = some o)
+    (hl : sel.limit.bind (·.count params) = some l) :
+    sel.window params rows = Noon.window o l rows := by
+  simp [Select.window, ho, hl, Noon.window]
+
+/-- A page holds at most `LIMIT` rows. -/
+theorem window_length_le {α} (o l : Nat) (xs : List α) : (window o l xs).length ≤ l := by
+  simp only [window, List.length_take]
+  omega
+
+/-- Every row of a page is a row of the list. -/
+theorem window_subset {α} {o l : Nat} {xs : List α} {x : α} (h : x ∈ window o l xs) : x ∈ xs :=
+  List.mem_of_mem_drop (List.mem_of_mem_take h)
+
+/-- A page of a sorted list is sorted. -/
+theorem window_sorted {α} {r : α → α → Prop} {o l : Nat} {xs : List α} (h : xs.Pairwise r) :
+    (window o l xs).Pairwise r :=
+  (h.sublist (List.drop_sublist o xs)).sublist (List.take_sublist l _)
+
+/-- Pages `0, 1, …, k - 1` of `n` rows each, one after another, are the
+first `k * n` rows of the list. -/
+theorem window_pages_partition {α} (n : Nat) (xs : List α) :
+    ∀ k : Nat, (List.range k).flatMap (fun p => window (p * n) n xs) = xs.take (k * n)
+  | 0 => by simp
+  | k + 1 => by
+    rw [List.range_succ, List.flatMap_append, window_pages_partition n xs k]
+    simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, window]
+    rw [Nat.succ_mul, List.take_add]
+
+/-- Every row `Select.window` returns is a row of its list. -/
+theorem Select.mem_window {α} {sel : Select} {params : List Val} {rows : List α} {x : α}
+    (h : x ∈ sel.window params rows) : x ∈ rows := by
+  simp only [Select.window] at h
+  split at h <;> split at h <;>
+    first
+    | exact h
+    | exact List.mem_of_mem_take h
+    | exact List.mem_of_mem_drop h
+    | exact List.mem_of_mem_drop (List.mem_of_mem_take h)
+
+theorem mem_dedupBy {α β} [DecidableEq β] {k : α → β} :
+    ∀ {l : List α} {seen : List β} {x : α}, x ∈ dedupBy k seen l → x ∈ l
+  | [], _, _, h => by simp [dedupBy] at h
+  | y :: ys, seen, x, h => by
+    simp only [dedupBy] at h
+    split at h
+    · exact List.mem_cons_of_mem _ (mem_dedupBy h)
+    · rcases List.mem_cons.mp h with rfl | h
+      · exact List.mem_cons_self
+      · exact List.mem_cons_of_mem _ (mem_dedupBy h)
+
+/-- Every tuple a `SELECT` returns rows of is a kept tuple. -/
+theorem Select.mem_sorted {db : DB} {env : QEnv} {sel : Select} {tup : List Row}
+    (h : tup ∈ sel.sorted db env) : tup ∈ sel.kept db env := by
+  simp only [Select.sorted, List.mem_mergeSort, Select.dedup] at h
+  split at h
+  · exact mem_dedupBy h
+  · exact h
 
 @[simp] theorem TV.toVal_ofBool (b : Bool) : (TV.ofBool b).toVal = .int (if b then 1 else 0) := by
   cases b <;> rfl

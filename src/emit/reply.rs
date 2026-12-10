@@ -32,8 +32,23 @@ impl<'a> JsEmitter<'a> {
                 continue;
             }
             out.push_str(&self.emit_route_reply(rp));
-            builders.push(rp.view_name.clone());
+            builders.push((rp.view_name.clone(), self.route_unlisted_deps(rp)));
         }
+        let all_deps: BTreeSet<String> = builders.iter().flat_map(|(_, d)| d.clone()).collect();
+        let quoted = |ds: &BTreeSet<String>| {
+            ds.iter()
+                .map(|d| format!("{d:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let early = if all_deps.is_empty() {
+            "  if (__tx.changes.length === 0) return null;\n".to_string()
+        } else {
+            format!(
+                "  if (__tx.changes.length === 0 && !__txWrote(__tx, [{}])) return null;\n",
+                quoted(&all_deps)
+            )
+        };
         let mut viewer = String::new();
         if let Some(u) = self.tir.auth_user {
             let uname = &self.tir.entities[u].name;
@@ -42,17 +57,50 @@ impl<'a> JsEmitter<'a> {
             );
         }
         out.push_str(&format!(
-            "// The frames, viewer tuple, and route outcome a reply carries for a\n// writer on `path`, built inside the writing transaction.\nfunction __replyFrames(__host, __viewer, __tx, path) {{\n  if (__tx.changes.length === 0) return null;\n  const changes = __foldChanges(__tx.changes);\n  const out = {{}};\n{viewer}  if (path === null) return out;\n  const matched = matchRoute(path);\n  if (matched === null || matched.badRequest || checkRouteAuthGate(matched, __viewer) !== null) return out;\n  let r = null;\n"
+            "// The frames, viewer tuple, and route outcome a reply carries for a\n// writer on `path`, built inside the writing transaction.\nfunction __replyFrames(__host, __viewer, __tx, path) {{\n{early}  const changes = __foldChanges(__tx.changes);\n  const out = {{}};\n{viewer}  if (path === null) return out;\n  const matched = matchRoute(path);\n  if (matched === null || matched.badRequest || checkRouteAuthGate(matched, __viewer) !== null) return out;\n  let r = null;\n"
         ));
-        for v in &builders {
+        for (v, deps) in &builders {
+            // With writes only outside the change list, a route's frames are
+            // built only when it reads one of those tables.
+            let cond = if all_deps.is_empty() {
+                format!("matched.name === {v:?}")
+            } else if deps.is_empty() {
+                format!("matched.name === {v:?} && __tx.changes.length > 0")
+            } else {
+                format!(
+                    "matched.name === {v:?} && (__tx.changes.length > 0 || __txWrote(__tx, [{}]))",
+                    quoted(deps)
+                )
+            };
             out.push_str(&format!(
-                "  if (matched.name === {v:?}) r = __reply_{v}(__host, __viewer, __tx, matched, changes);\n"
+                "  if ({cond}) r = __reply_{v}(__host, __viewer, __tx, matched, changes);\n"
             ));
         }
         out.push_str(
             "  if (r !== null) {\n    if (r.notFound) out.notFound = true;\n    else out.frames = r.frames;\n  }\n  return out;\n}\n\n",
         );
         out
+    }
+
+    /// The SQL names of the tables a route's read-revocation deps or any
+    /// slice's `requery` set name whose writes the change list does not
+    /// carry: `server` tables, tags, and components.
+    fn route_unlisted_deps(&self, rp: &RoutePlan) -> BTreeSet<String> {
+        let tir = self.tir;
+        let listed: BTreeSet<&str> = routing::routed_tables(tir)
+            .into_iter()
+            .map(|t| tir.table_name(t))
+            .collect();
+        rp.read_revocation_deps
+            .iter()
+            .chain(
+                rp.slices
+                    .iter()
+                    .flat_map(|s| s.maintenance.requery_on().iter()),
+            )
+            .filter(|t| !listed.contains(t.as_str()))
+            .map(|t| sql_table_name(t))
+            .collect()
     }
 
     /// The routing functions and the frame builder of one route.
@@ -149,18 +197,30 @@ impl<'a> JsEmitter<'a> {
         ));
 
         // Writes the change list does not carry (tags, components, and
-        // `server` tables) re-run the slices whose read policy reads them.
+        // `server` tables) re-run the slices whose read policy reads them; a
+        // `Query` slice, or a count with a correlated `EXISTS`, re-runs on a
+        // write to any of its tables. A slice whose branch condition is false
+        // is skipped.
+        let gates: Vec<String> = rp
+            .slices
+            .iter()
+            .map(|s| match &s.branch {
+                Some(c) => format!("{} && ", super::js::branch_cond_js(tir, c)),
+                None => String::new(),
+            })
+            .collect();
         for (k, s) in rp.slices.iter().enumerate() {
             let other: Vec<String> = s
                 .maintenance
                 .requery_on()
                 .iter()
-                .filter(|x| **x != s.table_name)
+                .filter(|x| s.requeries_on_own_table() || **x != s.table_name)
                 .map(|x| format!("{:?}", sql_table_name(x)))
                 .collect();
             if !other.is_empty() {
                 body.push_str(&format!(
-                    "{ind}if (__txWrote(__tx, [{}])) __a[{k}].req = true;\n",
+                    "{ind}if ({}__txWrote(__tx, [{}])) __a[{k}].req = true;\n",
+                    gates[k],
                     other.join(", ")
                 ));
             }
@@ -209,7 +269,7 @@ impl<'a> JsEmitter<'a> {
         body.push_str(&format!("{ind}const frames = [];\n"));
         for (k, s) in rp.slices.iter().enumerate() {
             let no = k + 1;
-            let load = self.emit_slice_load(s, k);
+            let load = self.emit_slice_load(s, k, false);
             let reload = match s.kind {
                 RouteSliceKind::Rows => {
                     format!("frames.push({{ s: {no}, k: __k[{k}], all: slices[{k}] }});")
@@ -217,9 +277,14 @@ impl<'a> JsEmitter<'a> {
                 RouteSliceKind::Count { .. } => {
                     format!("frames.push({{ s: {no}, k: __k[{k}], n: slices[{k}] }});")
                 }
+                // The client rebuilds a `Query` slice's key.
+                RouteSliceKind::Query { .. } => {
+                    format!("frames.push({{ s: {no}, k: null, all: slices[{k}] }});")
+                }
             };
             body.push_str(&format!(
-                "{ind}if (__a[{k}].req) {{\n{load}{ind}  {reload}\n{ind}}}"
+                "{ind}if ({}__a[{k}].req) {{\n{load}{ind}  {reload}\n{ind}}}",
+                gates[k]
             ));
             if let RouteSliceKind::Rows = s.kind {
                 let wire = self.wire_fn(s, k);

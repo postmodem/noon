@@ -1,6 +1,8 @@
 //! Schema tables of the columnar wire: for each route, slice number to the
-//! slice's table, `wire:` columns, and row builder (row slices) or count key
-//! (count slices), plus the viewer tuple's builder. `server.mjs` and
+//! slice's table, `wire:` columns, and row builder (row slices), count key
+//! (count slices), or row builder and key (`Query` slices; keys read the
+//! route parameters, the decoded rows, and the viewer), plus the viewer
+//! tuple's builder. `server.mjs` and
 //! `client.mjs` both print them, so server rendering and the client store
 //! decode a route load the same way.
 
@@ -52,19 +54,52 @@ fn slice_entry(js: &JsEmitter, slice: &RouteSlice, params: &[(String, Ty)]) -> S
             derive_name,
             arg_vals,
             ..
+        } => format!(
+            "{{ table: {}, cols: [{}], count: (params, getRow, viewer) => {} }}",
+            js_str(&slice.table_name),
+            cols.join(", "),
+            key_js(js, derive_name, arg_vals, params)
+        ),
+        RouteSliceKind::Query {
+            derive_name,
+            arg_vals,
+            first,
+            tuple,
         } => {
-            let mut key = vec![js_str(derive_name)];
-            for av in arg_vals {
-                key.push(format!("idOf({})", arg_js(js, av, params)));
-            }
+            let row = if *tuple {
+                let fields: Vec<String> = slice
+                    .wire_tuple
+                    .iter()
+                    .enumerate()
+                    .map(|(j, f)| format!("{f}: c[{j}][i]"))
+                    .collect();
+                format!("{{ {} }}", fields.join(", "))
+            } else {
+                row_builder(slice)
+            };
             format!(
-                "{{ table: {}, cols: [{}], count: (params, getRow) => [{}].join(\":\") }}",
+                "{{ table: {}, cols: [{}], row: (c, i) => ({row}), query: (params, getRow, viewer) => {}, first: {first}, tuple: {tuple} }}",
                 js_str(&slice.table_name),
                 cols.join(", "),
-                key.join(", ")
+                key_js(js, derive_name, arg_vals, params)
             )
         }
     }
+}
+
+/// The derive key of a `Count` or `Query` slice's call: the JSON text of
+/// the derive name and the arguments' ids, as `derive_<Name>` builds it.
+fn key_js(
+    js: &JsEmitter,
+    derive_name: &str,
+    arg_vals: &[SqlVal],
+    params: &[(String, Ty)],
+) -> String {
+    let mut key = vec![js_str(derive_name)];
+    for av in arg_vals {
+        key.push(format!("idOf({})", arg_js(js, av, params)));
+    }
+    format!("JSON.stringify([{}])", key.join(", "))
 }
 
 /// A store row from column arrays `c` at row `i`: the selected columns, a
@@ -130,6 +165,9 @@ fn arg_js(js: &JsEmitter, av: &SqlVal, params: &[(String, Ty)]) -> String {
             }
         }
         SqlVal::QueryParam { .. } => "null".into(),
+        SqlVal::Computed(e) => super::js::route_bind_js(js.tir, e, "params"),
+        SqlVal::ViewerId => "viewer.id".into(),
+        SqlVal::ViewerCol { col, .. } => format!("viewer.{col}"),
         other => js.emit_sql_val_raw_js(other),
     }
 }

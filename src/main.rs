@@ -24,6 +24,9 @@ mod parser;
 mod plan;
 mod policy_sql;
 mod prove;
+// The decoding half of the codec serves its unit tests and the differential harness.
+#[allow(dead_code)]
+mod query_codec;
 mod regex_vm;
 mod rir;
 mod routing;

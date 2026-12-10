@@ -1,0 +1,33 @@
+connect anon / -> ok
+path anon -> /
+assert ssr_parity anon -> ok
+connect anon /?feed=following -> redirect /login -> ok
+path anon -> /login
+connect anon /?feed=following&page=2 -> redirect /login -> ok
+connect anon /?feed=bogus -> ok
+path anon -> /
+path anon -> /login
+connect alice /?feed=following -> ok
+path alice -> /?feed=following
+assert ssr_parity alice -> ok
+connect alice /?page=4 -> redirect /?feed=following -> ok
+path alice -> /?feed=following
+dom alice:
+  <p>home Following 1</p>
+  <a href="/?feed=following">Mine</a>
+connect alice /?page=-4&feed=following -> redirect /?feed=following -> ok
+path alice -> /?feed=following
+connect alice /?page=3 -> ok
+path alice -> /?page=3
+connect alice /?page=-3 -> ok
+path alice -> /?page=-3
+assert ssr_parity alice -> ok
+connect anon /name/abc -> redirect /welcome?from=name -> ok
+path anon -> /welcome?from=name
+connect anon /name/abc?q=x -> ok
+path anon -> /name/abc?q=x
+connect anon /name/zed -> ok
+path anon -> /name/zed
+connect alice /name/abc -> ok
+path alice -> /name/abc
+assert ssr_parity alice -> ok

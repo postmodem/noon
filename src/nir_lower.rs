@@ -13,6 +13,7 @@ use crate::ast::{
 };
 use crate::diag::Diagnostic;
 use crate::nir::*;
+use crate::query_codec::QVal;
 
 use crate::ast::ColumnModifier;
 use crate::tir::{DeriveKind, EntityOp, MapMutOp, PolicyTarget, TableRef, TirProgram, Ty};
@@ -1071,6 +1072,10 @@ pub fn lower_rel_eval(
     };
     let mut sorted = presorted || matches!(rq.source.kind, RelSourceKind::Derive { .. });
     let mut projected = false;
+    let distinct = rq
+        .stages
+        .iter()
+        .any(|s| matches!(s, RelStage::Distinct { .. }));
     let mut joins = 0;
     let mut result: Option<Expr> = None;
     for st in &rq.stages {
@@ -1196,6 +1201,42 @@ pub fn lower_rel_eval(
                     });
                 }
                 fl.pop_scope();
+                // Distinct tuples: the projected fields no key names, in
+                // order, ascending with `None` last.
+                if distinct
+                    && projected
+                    && let Type::Tuple(fields) = items.ty.clone()
+                {
+                    let named: Vec<&str> = keys
+                        .iter()
+                        .filter_map(|k| match &k.expr.kind {
+                            ast::ExprKind::Field { target, field }
+                                if matches!(&target.kind, ast::ExprKind::Var(p) if k.params.first() == Some(p)) =>
+                            {
+                                Some(field.name.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (fi, (fname, fty)) in fields.iter().enumerate() {
+                        if named.contains(&fname.as_str()) {
+                            continue;
+                        }
+                        let l = fl.acc(fty, &mut out);
+                        let it = Expr::local(items.ty.clone(), item);
+                        body.push(Stmt::ListPush {
+                            local: l,
+                            value: Expr::op(fty.clone(), Op::TupleField(fi), vec![it]),
+                            owned: false,
+                        });
+                        lists.push(l);
+                        specs.push(SortKey {
+                            ty: sort_key_ty(fty),
+                            desc: false,
+                            nulls_first: false,
+                        });
+                    }
+                }
                 for (i, rt) in items.active.clone().iter().enumerate() {
                     let Type::Row { table, .. } = rt else {
                         continue;
@@ -1279,8 +1320,46 @@ pub fn lower_rel_eval(
                     span: Some(rq.span),
                 });
                 items.list = Expr::local(Type::List(Box::new(tup.clone())), acc);
-                items.ty = tup;
+                items.ty = tup.clone();
+                items.active = vec![tup];
+                items.tupled = false;
                 projected = true;
+            }
+            RelStage::Distinct { .. } => {
+                let ty = Type::List(Box::new(items.ty.clone()));
+                let distinct = Expr::op(ty, Op::ListDistinct, vec![items.list.clone()]);
+                items.list = fl.hold(distinct, &mut out);
+                // Distinct tuples in the order of their fields, ascending
+                // with `None` last; a later `.order` sorts again.
+                if let Type::Tuple(fields) = items.ty.clone() {
+                    let item = fl.temp(items.ty.clone(), false);
+                    let mut body = Vec::new();
+                    let mut lists = Vec::new();
+                    let mut specs = Vec::new();
+                    for (fi, (_, fty)) in fields.iter().enumerate() {
+                        let l = fl.acc(fty, &mut out);
+                        let it = Expr::local(items.ty.clone(), item);
+                        body.push(Stmt::ListPush {
+                            local: l,
+                            value: Expr::op(fty.clone(), Op::TupleField(fi), vec![it]),
+                            owned: false,
+                        });
+                        lists.push(l);
+                        specs.push(SortKey {
+                            ty: sort_key_ty(fty),
+                            desc: false,
+                            nulls_first: false,
+                        });
+                    }
+                    out.push(Stmt::For {
+                        var: item,
+                        list: items.list.clone(),
+                        body,
+                        span: Some(rq.span),
+                    });
+                    items.list = fl.sort_multi(&items, specs, lists, &mut out);
+                    sorted = true;
+                }
             }
             RelStage::First { .. } => {
                 if !sorted && !projected {
@@ -2433,9 +2512,7 @@ impl<'a> FnLower<'a> {
                 if enum_name.name == "Routes" {
                     let v_idx = self.tir.view_by_name[&variant.name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    let params = self.tir.routes[r_idx].params.clone();
-                    let xs = self.ordered_args(&params, args, out);
-                    let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
+                    let xs = self.route_args(r_idx, args, out);
                     return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 if enum_name.name == "Stamped" {
@@ -2722,7 +2799,8 @@ impl<'a> FnLower<'a> {
                 ("Routes", view_name) => {
                     let v_idx = self.tir.view_by_name[view_name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    return Expr::op(ty, Op::RouteUrl(r_idx), Vec::new());
+                    let xs = self.route_args(r_idx, &[], &mut Vec::new());
+                    return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 _ => {}
             }
@@ -2900,9 +2978,7 @@ impl<'a> FnLower<'a> {
                 ("Routes", view_name) => {
                     let v_idx = self.tir.view_by_name[view_name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    let params = self.tir.routes[r_idx].params.clone();
-                    let xs = self.ordered_args(&params, args, out);
-                    let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
+                    let xs = self.route_args(r_idx, args, out);
                     return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 (_, "get" | "must_get")
@@ -3044,6 +3120,48 @@ impl<'a> FnLower<'a> {
             xs.push(self.expr(&a.value, out));
         }
         Expr::op(ty, o, xs)
+    }
+
+    /// The arguments of `Routes::<View>(...)` in parameter order, each omitted
+    /// query parameter at its declared default; rows become their ids.
+    fn route_args(&mut self, r_idx: usize, args: &[CallArg], out: &mut Vec<Stmt>) -> Vec<Expr> {
+        let route = &self.tir.routes[r_idx];
+        let params = route.params.clone();
+        let query = route.query.clone();
+        let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
+        for (i, a) in args.iter().enumerate() {
+            let v = self.expr(&a.value, out);
+            let pos = match &a.name {
+                Some(k) => params.iter().position(|(n, _)| n == &k.name),
+                None => Some(i),
+            };
+            if let Some(p) = pos
+                && p < slots.len()
+            {
+                slots[p] = Some(v);
+            }
+        }
+        slots
+            .into_iter()
+            .zip(&params)
+            .map(|(s, (pn, pt))| {
+                let x = s.unwrap_or_else(|| {
+                    let q = query
+                        .iter()
+                        .find(|q| &q.name == pn)
+                        .expect("a default for every omitted route argument");
+                    let v = match &q.default {
+                        QVal::Str(s) => Value::Str(s.clone()),
+                        QVal::Int(n) => Value::Int(*n),
+                        QVal::Bool(b) => Value::Bool(*b),
+                        QVal::Enum(i) => Value::Variant(*i, Vec::new()),
+                        QVal::None => Value::None,
+                    };
+                    Expr::lit(nir_type(pt), v)
+                });
+                self.to_id(x)
+            })
+            .collect()
     }
 
     fn ordered_args(

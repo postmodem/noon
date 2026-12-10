@@ -1,0 +1,35 @@
+seed 11
+clock 1700000000000
+
+sql INSERT INTO note(id, title, rank) VALUES ('n1', 'one', 1)
+sql INSERT INTO note(id, title, rank) VALUES ('n2', 'two', 2)
+sql INSERT INTO note(id, title, rank) VALUES ('n3', 'three', 3)
+
+client ann as public
+
+connect ann /
+dom ann
+
+# An unchanged refresh keeps every subscribed derive: nothing recomputes.
+refresh ann
+derive_stats ann Summary
+derive_stats ann TopSummary
+derive_stats ann Ranked
+derive_stats ann Top
+dom ann
+assert ssr_parity ann
+
+# A write recomputes the derives that read it, once.
+mutate ann Rerank {"x":"n1","rank":5}
+derive_stats ann Summary
+derive_stats ann TopSummary
+dom ann
+assert ssr_parity ann
+
+# A refresh after another client's write brings the new rows.
+sql UPDATE note SET rank = 0 WHERE id = 'n3'
+refresh ann
+derive_stats ann Summary
+derive_stats ann TopSummary
+dom ann
+assert ssr_parity ann

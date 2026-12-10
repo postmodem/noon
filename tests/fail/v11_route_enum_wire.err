@@ -1,0 +1,17 @@
+error: enum `Mode` variants `XHtml` and `Xhtml` share URL wire name `xhtml`
+  --> tests/fail/v11_route_enum_wire.noon:13:28
+   |
+13 | route "/a?mode" to A(mode: Mode = Mode::XHtml) {}
+   |                            ^^^^ rename one variant so their kebab-case names differ
+
+error: enum `Sort` variants `MOSTRecent` and `Mostrecent` share URL wire name `mostrecent`
+  --> tests/fail/v11_route_enum_wire.noon:14:29
+   |
+14 | route "/b/:sort" to B(sort: Sort) {}
+   |                             ^^^^ rename one variant so their kebab-case names differ
+
+error: enum `Mode` variants `XHtml` and `Xhtml` share URL wire name `xhtml`
+  --> tests/fail/v11_route_enum_wire.noon:15:28
+   |
+15 | route "/c?mode" to C(mode: Option<Mode> = None) {}
+   |                            ^^^^^^^^^^^^ rename one variant so their kebab-case names differ

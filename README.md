@@ -25,7 +25,7 @@ a pinned Lean kernel checks it. You never write a proof.
 ```text
 $ nix run .#prove -- examples/screenplay.noon
 certificate screenplay.noon
-  noon 0.10.0, Lean 4.35.0, SQLite 3.54.0
+  noon 0.11.0, Lean 4.35.0, SQLite 3.54.0
   schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc…
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
@@ -33,7 +33,7 @@ proved (kernel-checked; re-checked in a separate process):
   every policy position is checked: 0 decided row by row
   route loads send server data only through reveal points: 4 of 4 routes
   statement texts and DDL are the printed forms of the proved terms: 47 statements
-  OrderKey, SafeUrl, and KeyBind models: invariants proved in Lean
+  OrderKey, SafeUrl, KeyBind, and QueryCodec models: invariants proved in Lean
 tested:
   server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
   …
@@ -204,6 +204,9 @@ unauthorized rows.
 `query` declarations compile into flat parameterized SQL slices per route,
 with exact column pruning and `NULL`-safe filters; N+1 queries are compile
 errors, and `derive` computations update incrementally from row-level deltas.
+Routes declare typed path and query parameters with defaults
+(`route "/tag/:tag?page"`), and a paginated, deduplicated, or `EXISTS`-filtered
+query loads only the requested page in SQL, or fails to compile and says why.
 
 ### Row deltas and surgical DOM updates
 
@@ -305,7 +308,7 @@ Lean's core library only.
 | Read this | For |
 | --- | --- |
 | [`docs/guarantees.md`](docs/guarantees.md) | What is proved, tested, assumed, and not claimed, and how to check a certificate by hand |
-| [`docs/language.md`](docs/language.md) | The `0.10` language reference |
+| [`docs/language.md`](docs/language.md) | The `0.11` language reference |
 | [`docs/principles.md`](docs/principles.md) | What Noon is for, and the design principles behind it |
 | [`docs/building.md`](docs/building.md) | Building, the Nix flake, and CLI usage |
 | [`docs/runtime.md`](docs/runtime.md) | Node 22.16+ SQLite runtime, wire format, replies, client views, and `SimDOM` |

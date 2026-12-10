@@ -1,0 +1,62 @@
+schema_version: 15bcfdb66b2f9903
+tables: 0 scopes, 2 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 19 statements
+
+reveal points: none
+
+route /?feed&page -> HomePage
+  query params: feed: FeedTab = FeedTab::Global, page: Int = 1
+  auth gate: unauthenticated if feed == FeedTab::Following -> /login
+  auth gate: authenticated if (page > MAX_PAGE) || (page < -MAX_PAGE) -> /?feed=following
+  statements: 4 (viewer 1, transaction 2, slices 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Article
+       sql: SELECT t."id", t."title" FROM "article" AS t ORDER BY t."id" COLLATE BINARY ASC
+       wire: [id, title]
+       index: PRIMARY KEY (article.id)
+       maintenance: keyed
+  index warnings: 0
+
+route /by/:who?q -> ByName
+  query params: q: Option<String> = None
+  auth gate: unauthenticated if (!(who >= "m")) && (q == "x") -> /login
+  statements: 1 (viewer 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+route /flagged?flag -> Flagged
+  query params: flag: Bool = false
+  auth gate: unauthenticated if flag == true -> /login
+  statements: 1 (viewer 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (0):
+  index warnings: 0
+
+route /login -> Login
+  auth gate: authenticated -> /
+  statements: 1 (viewer 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. Article
+       sql: SELECT t."id", t."title" FROM "article" AS t ORDER BY t."id" COLLATE BINARY ASC
+       wire: [id, title]
+       index: PRIMARY KEY (article.id)
+       maintenance: keyed
+  index warnings: 0
+
+derives (1):
+  - AllArticles: incremental (relational filter/sort)
+
+css: 0 atomic rules, 415 bytes

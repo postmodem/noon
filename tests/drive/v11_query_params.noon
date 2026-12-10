@@ -1,0 +1,75 @@
+enum FeedTab {
+  Global
+  Following
+  MostRecent
+}
+
+client resource Ui {
+  clicks: Int = 0
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {}
+route "/tag/:tag?page" to TagPage(tag: String, page: Int = 1) {}
+route "/search?q&author" to SearchPage(q: String = "", author: Option<String> = None) {}
+route "/a/:n" to Num(n: Int) {}
+route "/flag/:on" to Flag(on: Bool) {}
+route "/feed/:tab" to Tab(tab: FeedTab) {}
+route "/:s/:t" to Pair(s: String, t: String) {}
+route "/:s" to Single(s: String) {}
+
+view HomePage(feed: FeedTab, page: Int) {
+  Main {
+    P("feed #{feed} page #{page}")
+    Nav {
+      Link("Global", to: Routes::HomePage)
+      Link("Following", to: Routes::HomePage(feed: FeedTab::Following))
+      Link("Following 2", to: Routes::HomePage(feed: FeedTab::Following, page: 2))
+      Link("Defaults", to: Routes::HomePage(feed: FeedTab::Global, page: 1))
+      Link("Next", to: Routes::HomePage(feed: feed, page: page + 1))
+      Link("Recent", to: Routes::HomePage(feed: FeedTab::MostRecent))
+      Link("Tag", to: Routes::TagPage(tag: "rust"))
+      Link("Tag 2", to: Routes::TagPage(tag: "a b&c/é", page: 2))
+    }
+    Button("Go", on_click: { goto Routes::TagPage(tag: "go", page: 3) })
+  }
+}
+
+view TagPage(tag: String, page: Int) {
+  Main {
+    P("tag #{tag} page #{page}")
+    Link("Older", to: Routes::TagPage(tag: tag, page: page + 1))
+  }
+}
+
+view SearchPage(q: String, author: Option<String>) {
+  Main {
+    P("q=#{q}")
+    match author {
+      Some(a) { P("author=#{a}") }
+      None { P("no author") }
+    }
+    Span("clicks #{Ui.clicks}")
+    Button("Click", on_click: { Ui.clicks <- Ui.clicks + 1 })
+  }
+}
+
+view Num(n: Int) {
+  P("num #{n + 1}")
+}
+
+view Flag(on: Bool) {
+  P("flag #{on}")
+}
+
+view Tab(tab: FeedTab) {
+  P("tab #{tab}")
+  Link("Self", to: Routes::Tab(tab: tab))
+}
+
+view Pair(s: String, t: String) {
+  P("pair #{s} #{t}")
+}
+
+view Single(s: String) {
+  P("single #{s}")
+}

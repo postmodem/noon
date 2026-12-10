@@ -182,7 +182,13 @@ impl<'a> Builder<'a> {
                 }
                 Expr::new(image_ty(ty), ExprKind::ConstRef(*const_idx))
             }
-            SqlVal::QueryParam { .. } => return None,
+            // Values computed at load time or read from the viewer are not
+            // known to routing; a slice binding them re-runs on every write
+            // to its tables instead.
+            SqlVal::QueryParam { .. }
+            | SqlVal::Computed(_)
+            | SqlVal::ViewerId
+            | SqlVal::ViewerCol { .. } => return None,
         })
     }
 
@@ -227,7 +233,7 @@ impl<'a> Builder<'a> {
         match p {
             SqlPred::True => lit_bool(true),
             SqlPred::False => lit_bool(false),
-            SqlPred::BoolCol { col, expected } => {
+            SqlPred::BoolCol { col, expected, .. } => {
                 let ty = self.col_ty(t, col);
                 let a = field(row, col, ty);
                 self.strict(a, lit_bool(*expected), eq)
@@ -246,7 +252,9 @@ impl<'a> Builder<'a> {
                     }),
                 }
             }
-            SqlPred::Is { col, val, negated } => {
+            SqlPred::Is {
+                col, val, negated, ..
+            } => {
                 let ty = self.col_ty(t, col);
                 let Some(b) = self.val(val, &ty) else {
                     return lit_bool(true);
@@ -254,7 +262,7 @@ impl<'a> Builder<'a> {
                 let e = self.null_safe_eq(field(row, col, ty), b);
                 if *negated { not(e) } else { e }
             }
-            SqlPred::Cmp { col, op, val } => {
+            SqlPred::Cmp { col, op, val, .. } => {
                 let ty = self.col_ty(t, col);
                 let Some(b) = self.val(val, &ty) else {
                     return lit_bool(true);
@@ -274,7 +282,7 @@ impl<'a> Builder<'a> {
                     Expr::op(Type::Bool, Op::Cmp(k, o), vec![x, y])
                 })
             }
-            SqlPred::In { col, vals } => {
+            SqlPred::In { col, vals, .. } => {
                 let ty = self.col_ty(t, col);
                 let mut e = lit_bool(false);
                 for v in vals.iter().rev() {
@@ -286,11 +294,11 @@ impl<'a> Builder<'a> {
                 }
                 e
             }
-            SqlPred::IsNull(col) => {
+            SqlPred::IsNull(_, col) => {
                 let ty = self.col_ty(t, col);
                 not(is_some(field(row, col, ty)))
             }
-            SqlPred::IsNotNull(col) => {
+            SqlPred::IsNotNull(_, col) => {
                 let ty = self.col_ty(t, col);
                 is_some(field(row, col, ty))
             }
@@ -301,6 +309,9 @@ impl<'a> Builder<'a> {
             SqlPred::HasComp(i) | SqlPred::WithoutComp(i) => {
                 let f = field(row, &format!("has_{}", tir.components[*i].name), bool_ty());
                 eq(f, lit_bool(matches!(p, SqlPred::HasComp(_))))
+            }
+            SqlPred::CmpCol { .. } | SqlPred::Exists { .. } => {
+                unreachable!("a slice with a correlated `EXISTS` is not routed by row image")
             }
             SqlPred::And(ps) => {
                 let mut it = ps.iter().rev();
@@ -418,6 +429,10 @@ pub fn table_routing(tir: &TirProgram, rp: &RoutePlan, t: TableRef) -> Option<Ta
     )];
     for (i, s) in rp.slices.iter().enumerate() {
         let no = i + 1;
+        if s.requeries_on_own_table() {
+            // Re-run by the frame builder on any write to its tables.
+            continue;
+        }
         if s.table == t {
             let mo = {
                 let m = b.pred(t, slice_pred(s), &po);
@@ -457,6 +472,9 @@ pub fn table_routing(tir: &TirProgram, rp: &RoutePlan, t: TableRef) -> Option<Ta
                             Stmt::If(mn, vec![push(effect(no, kn, "requery"))], Vec::new()),
                         ],
                     ));
+                }
+                RouteSliceKind::Query { .. } => {
+                    unreachable!("a `Query` slice is not routed by row image")
                 }
             }
         } else if s.maintenance.requery_on().iter().any(|x| x == tname) {
@@ -523,14 +541,14 @@ pub fn policy_cols(tir: &TirProgram, t: TableRef) -> Option<BTreeSet<String>> {
 
 fn pred_cols(p: &SqlPred, out: &mut BTreeSet<String>) {
     match p {
-        SqlPred::BoolCol { col, .. }
-        | SqlPred::Eq { col, .. }
-        | SqlPred::Neq { col, .. }
-        | SqlPred::Is { col, .. }
-        | SqlPred::Cmp { col, .. }
-        | SqlPred::In { col, .. }
-        | SqlPred::IsNull(col)
-        | SqlPred::IsNotNull(col) => {
+        SqlPred::BoolCol { src: 0, col, .. }
+        | SqlPred::Eq { src: 0, col, .. }
+        | SqlPred::Neq { src: 0, col, .. }
+        | SqlPred::Is { src: 0, col, .. }
+        | SqlPred::Cmp { src: 0, col, .. }
+        | SqlPred::In { src: 0, col, .. }
+        | SqlPred::IsNull(0, col)
+        | SqlPred::IsNotNull(0, col) => {
             out.insert(col.clone());
         }
         SqlPred::And(ps) | SqlPred::Or(ps) => {
@@ -627,7 +645,16 @@ pub fn planned_routes(
             let mut routed = false;
             let mut requery = false;
             let relevant = relevant_cols(tir, s);
-            for w in writes {
+            if s.requeries_on_own_table() {
+                routed = writes.iter().any(|w| {
+                    s.maintenance
+                        .requery_on()
+                        .iter()
+                        .any(|x| x == tir.table_name(w.table))
+                });
+                requery = routed;
+            }
+            for w in writes.iter().filter(|_| !s.requeries_on_own_table()) {
                 let name = tir.table_name(w.table);
                 if s.maintenance.requery_on().iter().any(|x| x == name) {
                     let own = w.table == s.table;

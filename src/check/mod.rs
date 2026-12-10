@@ -2,6 +2,7 @@
 
 pub(crate) mod confine;
 mod expr;
+mod routes;
 mod view;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -46,6 +47,11 @@ pub fn check(program: ast::Program) -> Result<TirProgram, Vec<Diagnostic>> {
     confine::check_reveals(&mut tir, &mut errors);
     if errors.is_empty() {
         confine::check_flows(&mut tir, &mut errors);
+    }
+    // Route planning: every route query call that pages, deduplicates, or
+    // filters by a nested `.any?()` loads in SQL or is reported here.
+    if errors.is_empty() {
+        errors.extend(crate::rir::build(&tir).diagnostics);
     }
 
     if errors.is_empty() {
@@ -1537,9 +1543,9 @@ pub(crate) fn resolve_type(
         },
         ast::TypeKind::List(inner) => Ty::List(Box::new(resolve_type(tir, inner, errors))),
         ast::TypeKind::NamedTuple(fields) => {
-            if fields.len() < 2 {
+            if fields.is_empty() {
                 errors.push(Diagnostic::new(
-                    "named tuple type requires at least 2 fields",
+                    "named tuple type requires at least 1 field",
                     ty.span,
                 ));
             }
@@ -3713,7 +3719,22 @@ fn check_client_viewer_policy(tir: &TirProgram, errors: &mut Vec<Diagnostic>) {
     }
 }
 
-pub fn route_specificity_key(path: &str) -> (Vec<(bool, String)>, usize) {
+/// The codec scalar of a route parameter type and whether it is an `Option`.
+pub fn route_scalar(tir: &TirProgram, ty: &Ty) -> (crate::query_codec::Scalar, bool) {
+    routes::scalar_of(tir, ty)
+}
+
+/// The codec schema of a route's query parameters, in `?` order.
+pub fn route_query_schema(
+    tir: &TirProgram,
+    query: &[QueryParamInfo],
+) -> Vec<crate::query_codec::QParam> {
+    routes::query_schema(tir, query)
+}
+
+/// The specificity order key of a route template's path part (before `?`).
+pub fn route_specificity_key(template: &str) -> (Vec<(bool, String)>, usize) {
+    let path = template.split('?').next().unwrap_or("");
     let segs: Vec<(bool, String)> = path
         .split('/')
         .filter(|s| !s.is_empty())
@@ -3733,16 +3754,28 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
     // First register all routes so `Routes.ViewName(...)` resolves inside every view.
     let mut seen_paths: HashMap<Vec<String>, Span> = HashMap::new();
     let mut seen_skeletons: HashMap<Vec<Option<String>>, (String, Span)> = HashMap::new();
+    let mut earlier_paths: Vec<(String, Span)> = Vec::new();
+    let const_exprs = routes::const_exprs(items);
     for item in items {
         if let ast::ItemKind::Route(r) = &item.kind {
-            if !r.path.starts_with('/') {
+            let tpl = routes::split_template(&r.path, r.path_span, errors);
+            let path = tpl.path.clone();
+            if !path.starts_with('/') {
                 errors.push(
                     Diagnostic::new("route path must start with `/`", r.path_span)
                         .label("prefix the path with `/`"),
                 );
             }
-            let norm_segs: Vec<String> = r
-                .path
+            if path.split('/').find(|s| !s.is_empty()) == Some("_noon") {
+                errors.push(
+                    Diagnostic::new(
+                        format!("route path `{path}` uses the reserved prefix `/_noon/`"),
+                        r.path_span,
+                    )
+                    .label("`/_noon/` serves runtime endpoints; choose another first segment"),
+                );
+            }
+            let norm_segs: Vec<String> = path
                 .split('/')
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
@@ -3759,7 +3792,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                 .collect();
             if let Some(&prev) = seen_paths.get(&norm_segs) {
                 errors.push(
-                    Diagnostic::new(format!("duplicate route path `{}`", r.path), r.path_span)
+                    Diagnostic::new(format!("duplicate route path `{path}`"), r.path_span)
                         .note("first declared here", prev),
                 );
             } else {
@@ -3767,21 +3800,19 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                 if let Some((prev_path, prev_span)) = seen_skeletons.get(&skeleton) {
                     errors.push(
                         Diagnostic::new(
-                            format!(
-                                "ambiguous route path `{}`; conflicts with `{prev_path}`",
-                                r.path
-                            ),
+                            format!("ambiguous route path `{path}`; conflicts with `{prev_path}`"),
                             r.path_span,
                         )
                         .label("routes cannot share the same static and `:param` segment positions")
                         .note("first declared here", *prev_span),
                     );
                 } else {
-                    seen_skeletons.insert(skeleton, (r.path.clone(), r.path_span));
+                    seen_skeletons.insert(skeleton, (path.clone(), r.path_span));
+                    routes::check_crossed_overlap(&path, r.path_span, &earlier_paths, errors);
                 }
             }
-            let path_params: Vec<String> = r
-                .path
+            earlier_paths.push((path.clone(), r.path_span));
+            let path_params: Vec<String> = path
                 .split('/')
                 .filter_map(|seg| seg.strip_prefix(':').map(str::to_string))
                 .collect();
@@ -3814,7 +3845,16 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                     ep,
                 ));
             }
-            let params = resolve_params(tir, &r.params, errors);
+            let plain_params: Vec<ast::Param> = r
+                .params
+                .iter()
+                .map(|p| ast::Param {
+                    name: p.name.clone(),
+                    ty: p.ty.clone(),
+                    span: p.span,
+                })
+                .collect();
+            let params = resolve_params(tir, &plain_params, errors);
             for ((pn, pty), ast_p) in params.iter().zip(r.params.iter()) {
                 if !pty.is_error() && is_server_only_type(tir, pty) {
                     errors.push(
@@ -3841,17 +3881,192 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                     );
                 }
             }
-            for (pn, _) in &params {
-                if !path_params.iter().any(|pp| pp == pn) {
-                    errors.push(Diagnostic::new(
-                        format!(
-                            "route parameter `{pn}` does not appear as `:{pn}` in path `{}`",
-                            r.path
-                        ),
-                        r.path_span,
-                    ));
+            for q in &tpl.query {
+                if !declared_names.contains(q.as_str()) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("route query parameter `?{q}` is missing from parameter list"),
+                            r.path_span,
+                        )
+                        .label(format!(
+                            "add `{q}: <Type> = <default>` after `to {}`",
+                            r.view.name
+                        )),
+                    );
                 }
             }
+            let mut seen_query = false;
+            let mut query_infos: Vec<(String, QueryParamInfo)> = Vec::new();
+            for ((pn, pty), ast_p) in params.iter().zip(r.params.iter()) {
+                let is_path = path_params.iter().any(|pp| pp == pn);
+                let is_query = tpl.query.iter().any(|q| q == pn);
+                if !is_path && !is_query {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("route parameter `{pn}` does not appear in `{}`", r.path),
+                            r.path_span,
+                        )
+                        .label(format!("add `:{pn}` to the path or `?{pn}` to the query")),
+                    );
+                    continue;
+                }
+                if is_path {
+                    if let Some(d) = &ast_p.default {
+                        errors.push(
+                            Diagnostic::new(
+                                format!("path parameter `{pn}` cannot have a default value"),
+                                d.span,
+                            )
+                            .label("only query parameters after `?` take default values"),
+                        );
+                    }
+                    if !pty.is_error() && !routes::path_type_ok(tir, pty) {
+                        errors.push(
+                            Diagnostic::new(
+                                format!(
+                                    "path parameter `{pn}` cannot have type `{}`",
+                                    pty.display(tir)
+                                ),
+                                ast_p.ty.span,
+                            )
+                            .label("allowed path parameter types are `String`, `Int`, `Bool`, unit `enum`, `Id<E>`, `Entity`, and `Scope`"),
+                        );
+                    } else if !pty.is_error() {
+                        routes::check_wire_names(tir, pty, ast_p.ty.span, errors);
+                    }
+                    continue;
+                }
+                if !seen_query
+                    && params[params.iter().position(|(n, _)| n == pn).unwrap() + 1..]
+                        .iter()
+                        .any(|(n, _)| path_params.iter().any(|pp| pp == n))
+                {
+                    errors.push(Diagnostic::new(
+                        format!("query parameter `{pn}` must follow all path parameters"),
+                        ast_p.span,
+                    ));
+                }
+                seen_query = true;
+                if !pty.is_error() && !routes::query_type_ok(tir, pty) {
+                    errors.push(
+                        Diagnostic::new(
+                            format!(
+                                "query parameter `{pn}` cannot have type `{}`",
+                                pty.display(tir)
+                            ),
+                            ast_p.ty.span,
+                        )
+                        .label("allowed query parameter types are `String`, `Int`, `Bool`, unit `enum`, and `Option<...>`"),
+                    );
+                    continue;
+                }
+                if !pty.is_error() {
+                    routes::check_wire_names(tir, pty, ast_p.ty.span, errors);
+                }
+                let Some(d) = &ast_p.default else {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("query parameter `{pn}` must have a default value"),
+                            ast_p.span,
+                        )
+                        .label(format!(
+                            "add a constant default, e.g. `{pn}: Int = 1` or `{pn}: Option<String> = None`"
+                        )),
+                    );
+                    continue;
+                };
+                let option_inner = match pty {
+                    Ty::Option(inner) => Some(inner),
+                    _ => None,
+                };
+                let is_some_call = matches!(&d.kind, ast::ExprKind::Call { callee, .. }
+                    if matches!(&callee.kind, ast::ExprKind::TypeRef(n) if n == "Some"));
+                if let Some(inner) = option_inner
+                    && is_some_call
+                {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Option` query parameter `{pn}` must default to `None`"),
+                            d.span,
+                        )
+                        .label(format!(
+                            "use `= None` or drop `Option` and use `{} = <default>`",
+                            inner.display(tir)
+                        )),
+                    );
+                    continue;
+                }
+                if !routes::is_default_form(d) {
+                    errors.push(Diagnostic::new(
+                        format!("query parameter `{pn}` default must be a compile-time constant"),
+                        d.span,
+                    ));
+                    continue;
+                }
+                if pty.is_error() {
+                    continue;
+                }
+                let got = {
+                    let mut checker = expr::ExprChecker::new(tir, expr::ContextKind::Const, errors);
+                    checker.check_expr(d, Some(pty))
+                };
+                if got.is_error() {
+                    continue;
+                }
+                if &got != pty {
+                    errors.push(Diagnostic::new(
+                        format!(
+                            "default of query parameter `{pn}` has type `{}`, expected `{}`",
+                            got.display(tir),
+                            pty.display(tir)
+                        ),
+                        d.span,
+                    ));
+                    continue;
+                }
+                let value = routes::ConstEval::new(tir, &const_exprs).eval(d);
+                let Some(value) = value else {
+                    errors.push(Diagnostic::new(
+                        format!("query parameter `{pn}` default must be a compile-time constant"),
+                        d.span,
+                    ));
+                    continue;
+                };
+                if let Some(inner) = option_inner
+                    && value != crate::query_codec::QVal::None
+                {
+                    errors.push(
+                        Diagnostic::new(
+                            format!("`Option` query parameter `{pn}` must default to `None`"),
+                            d.span,
+                        )
+                        .label(format!(
+                            "use `= None` or drop `Option` and use `{} = <default>`",
+                            inner.display(tir)
+                        )),
+                    );
+                    continue;
+                }
+                query_infos.push((
+                    pn.clone(),
+                    QueryParamInfo {
+                        name: pn.clone(),
+                        ty: pty.clone(),
+                        default: value,
+                    },
+                ));
+            }
+            // The query schema in template `?` order.
+            let query: Vec<QueryParamInfo> = tpl
+                .query
+                .iter()
+                .filter_map(|q| {
+                    query_infos
+                        .iter()
+                        .find(|(n, _)| n == q)
+                        .map(|(_, i)| i.clone())
+                })
+                .collect();
 
             if let Some(&view_idx) = tir.view_by_name.get(&r.view.name) {
                 let view_params = &tir.views[view_idx].params;
@@ -3896,10 +4111,13 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
                 }
                 let r_idx = tir.routes.len();
                 tir.routes.push(RouteInfo {
-                    path: r.path.clone(),
+                    path: path.clone(),
+                    template: r.path.clone(),
                     path_params,
                     view_idx,
                     params,
+                    query,
+                    unauth_gate: None,
                     auth_gate: None,
                     has_loading: r.loading.is_some(),
                     has_not_found: r.not_found.is_some(),
@@ -3928,190 +4146,7 @@ fn check_routes_and_views(tir: &mut TirProgram, items: &[ast::Item], errors: &mu
         tir.route_by_view.entry(r.view_idx).or_insert(r_idx);
     }
 
-    // Validate `unauthenticated:` / `authenticated:` route auth gates and detect redirect cycles.
-    for item in items {
-        if let ast::ItemKind::Route(r) = &item.kind
-            && let Some(&view_idx) = tir.view_by_name.get(&r.view.name)
-            && let Some(&r_idx) = tir.route_by_view.get(&view_idx)
-        {
-            if r.auth_gates.is_empty() {
-                continue;
-            }
-            if tir.auth_user.is_none() {
-                errors.push(
-                    Diagnostic::new(
-                        "route auth redirect requires an `auth <UserEntity>` declaration",
-                        r.auth_gates[0].span,
-                    )
-                    .label("declare `auth <UserEntity>` at top level"),
-                );
-                continue;
-            }
-            let has_unauth = r
-                .auth_gates
-                .iter()
-                .any(|g| g.kind == ast::RouteAuthGateKind::Unauthenticated);
-            let has_auth = r
-                .auth_gates
-                .iter()
-                .any(|g| g.kind == ast::RouteAuthGateKind::Authenticated);
-            if has_unauth && has_auth {
-                errors.push(
-                    Diagnostic::new(
-                        "route cannot declare both `when Route::Unauthenticated` and `when Route::Authenticated`",
-                        r.auth_gates[1].span,
-                    )
-                    .label("keep only one auth redirect overlay per route"),
-                );
-                continue;
-            }
-            if r.auth_gates.len() > 1 {
-                let label = if has_unauth {
-                    "duplicate `when Route::Unauthenticated` overlay on `route`"
-                } else {
-                    "duplicate `when Route::Authenticated` overlay on `route`"
-                };
-                errors.push(Diagnostic::new(label, r.auth_gates[1].span));
-                continue;
-            }
-            let gate = &r.auth_gates[0];
-            let target_route_idx = match &gate.target.kind {
-                ast::ExprKind::EnumVariant {
-                    enum_name,
-                    variant,
-                    args,
-                    empty_parens,
-                } if enum_name.name == "Routes" => {
-                    if let Some(ep) = empty_parens {
-                        errors.push(empty_parens_variant_diag(
-                            &format!("Routes::{}", variant.name),
-                            *ep,
-                        ));
-                        None
-                    } else if !args.is_empty() {
-                        errors.push(
-                            Diagnostic::new(
-                                "route auth redirect target must be a zero-parameter `Routes::<View>`",
-                                gate.target.span,
-                            )
-                            .label("use `Routes::<View>` targeting a route with no `:param` segments"),
-                        );
-                        None
-                    } else if let Some(&tv_idx) = tir.view_by_name.get(&variant.name) {
-                        if let Some(&tr_idx) = tir.route_by_view.get(&tv_idx) {
-                            if !tir.routes[tr_idx].params.is_empty() {
-                                errors.push(
-                                    Diagnostic::new(
-                                        "route auth redirect target must be a zero-parameter `Routes::<View>`",
-                                        gate.target.span,
-                                    )
-                                    .label("use `Routes::<View>` targeting a route with no `:param` segments"),
-                                );
-                                None
-                            } else {
-                                Some(tr_idx)
-                            }
-                        } else {
-                            errors.push(Diagnostic::new(
-                                format!("view `{}` has no `route` declaration", variant.name),
-                                variant.span,
-                            ));
-                            None
-                        }
-                    } else {
-                        errors.push(Diagnostic::new(
-                            format!("unknown route view `Routes::{}`", variant.name),
-                            variant.span,
-                        ));
-                        None
-                    }
-                }
-                ast::ExprKind::Field { target, field } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
-                {
-                    errors.push(
-                        Diagnostic::new(
-                            format!("`Routes.{}` is not valid route syntax", field.name),
-                            gate.target.span,
-                        )
-                        .label(format!(
-                            "use `Routes::{}` instead of `Routes.{}`",
-                            field.name, field.name
-                        )),
-                    );
-                    None
-                }
-                ast::ExprKind::MethodCall { target, method, .. } if matches!(&target.kind, ast::ExprKind::TypeRef(tn) if tn == "Routes") =>
-                {
-                    errors.push(
-                        Diagnostic::new(
-                            format!("`Routes.{}` is not valid route syntax", method.name),
-                            gate.target.span,
-                        )
-                        .label(format!(
-                            "use `Routes::{}` instead of `Routes.{}`",
-                            method.name, method.name
-                        )),
-                    );
-                    None
-                }
-                _ => {
-                    errors.push(
-                        Diagnostic::new(
-                            "route auth redirect target must be a zero-parameter `Routes::<View>`",
-                            gate.target.span,
-                        )
-                        .label("use `Routes::<View>` targeting a route with no `:param` segments"),
-                    );
-                    None
-                }
-            };
-            if let Some(tr_idx) = target_route_idx {
-                tir.routes[r_idx].auth_gate = Some(RouteAuthGateInfo {
-                    kind: gate.kind,
-                    target_route_idx: tr_idx,
-                    span: gate.span,
-                });
-            }
-        }
-    }
-
-    // Detect static redirect cycles separately for `unauthenticated:` and `authenticated:`.
-    let mut reported_cycle_routes = HashSet::new();
-    for start_idx in 0..tir.routes.len() {
-        let Some(start_gate) = tir.routes[start_idx].auth_gate else {
-            continue;
-        };
-        let kind = start_gate.kind;
-        let mut visited = HashSet::new();
-        visited.insert(start_idx);
-        let mut cur = start_gate.target_route_idx;
-        loop {
-            if cur == start_idx {
-                if reported_cycle_routes.insert(start_idx) {
-                    errors.push(
-                        Diagnostic::new(
-                            format!(
-                                "redirect cycle detected on route `{}`",
-                                tir.routes[start_idx].path
-                            ),
-                            start_gate.span,
-                        )
-                        .label(
-                            "break the cycle so auth redirects terminate at an unredirected route",
-                        ),
-                    );
-                }
-                break;
-            }
-            if !visited.insert(cur) {
-                break;
-            }
-            match tir.routes[cur].auth_gate {
-                Some(next_g) if next_g.kind == kind => cur = next_g.target_route_idx,
-                _ => break,
-            }
-        }
-    }
+    routes::check_gates(tir, items, &const_exprs, errors);
 
     // Forbid `Viewer` in route/view parameter types.
     for r in &tir.routes {

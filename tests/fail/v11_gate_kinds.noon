@@ -1,0 +1,56 @@
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+route "/login" to Login {}
+route "/home" to Home {}
+
+route "/dup" to Dup {
+  when Route::Unauthenticated { goto Routes::Login }
+  when Route::Unauthenticated { goto Routes::Home }
+}
+
+route "/dup2?x" to Dup2(x: Int = 1) {
+  when Route::Authenticated if x > 1 { goto Routes::Home }
+  when Route::Authenticated if x < 0 { goto Routes::Login }
+}
+
+route "/never" to Never {
+  when Route::Unauthenticated { goto Routes::Login }
+  when Route::Authenticated { goto Routes::Home }
+}
+
+route "/both?x" to Both(x: Int = 1) {
+  when Route::Unauthenticated { goto Routes::Login }
+  when Route::Authenticated if x == 2 { goto Routes::Home }
+}
+
+view Login {
+  P("login")
+}
+
+view Home {
+  P("home")
+}
+
+view Dup {
+  P("dup")
+}
+
+view Dup2(x: Int) {
+  P("dup2")
+}
+
+view Never {
+  P("never")
+}
+
+view Both(x: Int) {
+  P("both")
+}

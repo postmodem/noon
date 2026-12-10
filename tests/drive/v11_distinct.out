@@ -1,0 +1,31 @@
+connect alice / -> ok
+dom alice:
+  <main>
+    <p>lean</p>
+    <p>rust</p>
+    <p>zig</p>
+    <p>top zig/1</p>
+    <p>top rust/1</p>
+    <p>top rust/2</p>
+    <p>first lean</p>
+  </main>
+assert ssr_parity alice -> ok
+action alice Tags -> ok
+reply alice: {"status":"ok","value":["lean","rust","zig"]}
+action alice Top -> ok
+reply alice: {"status":"ok","value":["zig/1","rust/1","rust/2"]}
+action alice Sources -> ok
+reply alice: {"status":"ok","value":["feed","import"]}
+mutate alice Untag -> ok
+dom alice:
+  <main>
+    <p>lean</p>
+    <p>rust</p>
+    <p>top rust/1</p>
+    <p>top rust/2</p>
+    <p>top lean/-</p>
+    <p>first lean</p>
+  </main>
+assert ssr_parity alice -> ok
+action alice Top -> ok
+reply alice: {"status":"ok","value":["rust/1","rust/2","lean/-"]}

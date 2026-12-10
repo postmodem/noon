@@ -1,0 +1,67 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+MAX_PAGE = 100
+
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+synced entity Article {
+  title: String
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+query AllArticles() {
+  Article.all()
+}
+
+route "/login" to Login {
+  when Route::Authenticated { goto Routes::HomePage }
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following { goto Routes::Login }
+  when Route::Authenticated if page > MAX_PAGE || page < -MAX_PAGE {
+    goto Routes::HomePage(feed: FeedTab::Following)
+  }
+}
+
+route "/flagged?flag" to Flagged(flag: Bool = false) {
+  when Route::Unauthenticated if flag == true { goto Routes::Login }
+}
+
+route "/by/:who?q" to ByName(who: String, q: Option<String> = None) {
+  when Route::Unauthenticated if !(who >= "m") && q == Some("x") { goto Routes::Login }
+}
+
+view Login {
+  AllArticles().each(key: { a => a.id }) { a =>
+    P(a.title)
+  }
+}
+
+view HomePage(feed: FeedTab, page: Int) {
+  AllArticles().each(key: { a => a.id }) { a =>
+    P(a.title)
+  }
+}
+
+view ByName(who: String, q: Option<String>) {
+  P(who)
+}
+
+view Flagged(flag: Bool) {
+  P("flagged")
+}

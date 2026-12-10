@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for v10_on_key_plan.noon
+-- noon 0.11.0 certificate for v10_on_key_plan.noon
 -- schema_version 14522fa44b7678a4, statements 14, stmt_table_sha256 4b7ad5908903e6287bd5f7173f327cfad3e655836efcb305451c04d500bf8005
 import Noon
 open Noon
@@ -7,7 +7,7 @@ set_option maxRecDepth 4096
 set_option maxHeartbeats 0
 
 def names : Names := [
-  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [109, 95, 98, 111, 100, 121]]]
+  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [109, 95, 98, 111, 100, 121], [70, 101, 101, 100], [80, 108, 97, 105, 110]]]
 
 def schema : Schema := {
   idCol := 0
@@ -142,7 +142,7 @@ def cert : Certificate := {
   stmts := [
   [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13]]
   decisions := []
-  routes := [⟨[47, 102, 101, 101, 100], [], ⟨[], []⟩⟩, ⟨[47, 112, 108, 97, 105, 110], [], ⟨[], []⟩⟩]
+  routes := [⟨[47, 102, 101, 101, 100], [], ⟨[], []⟩, 4, ⟨none, none⟩, []⟩, ⟨[47, 112, 108, 97, 105, 110], [], ⟨[], []⟩, 5, ⟨none, none⟩, []⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

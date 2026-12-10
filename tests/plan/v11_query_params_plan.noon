@@ -1,0 +1,43 @@
+enum FeedTab {
+  Global
+  Following
+}
+
+DEFAULT_PAGE = 1
+
+synced entity Article {
+  title: String
+  tag: String
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+query ArticlesTagged(tag: String) {
+  Article.all().where { a => a.tag == tag }
+}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = DEFAULT_PAGE) {}
+route "/tag/:tag?page&sort" to TagPage(tag: String, page: Int = 1, sort: Option<FeedTab> = None) {}
+route "/search?q&author" to SearchPage(q: String = "", author: Option<String> = None) {}
+route "/n/:n/:on" to Num(n: Int, on: Bool) {}
+
+view HomePage(feed: FeedTab, page: Int) {
+  P("#{feed} #{page}")
+  Link("Following", to: Routes::HomePage(feed: FeedTab::Following))
+}
+
+view TagPage(tag: String, page: Int, sort: Option<FeedTab>) {
+  ArticlesTagged(tag: tag).each(key: { a => a.id }) { a =>
+    P(a.title)
+  }
+}
+
+view SearchPage(q: String, author: Option<String>) {
+  P(q)
+}
+
+view Num(n: Int, on: Bool) {
+  P("#{n} #{on}")
+}

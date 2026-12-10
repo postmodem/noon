@@ -1,0 +1,27 @@
+enum Mode {
+  XHtml
+  Xhtml
+}
+
+enum Sort {
+  MostRecent
+  Most2Recent
+  MOSTRecent
+  Mostrecent
+}
+
+route "/a?mode" to A(mode: Mode = Mode::XHtml) {}
+route "/b/:sort" to B(sort: Sort) {}
+route "/c?mode" to C(mode: Option<Mode> = None) {}
+
+view A(mode: Mode) {
+  P("a")
+}
+
+view B(sort: Sort) {
+  P("b")
+}
+
+view C(mode: Option<Mode>) {
+  P("c")
+}

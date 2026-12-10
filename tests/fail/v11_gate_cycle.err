@@ -1,0 +1,17 @@
+error: redirect cycle detected on route `/?feed`
+  --> tests/fail/v11_gate_cycle.noon:17:3
+   |
+17 |   when Route::Unauthenticated if feed == FeedTab::Following {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+
+error: redirect cycle detected on route `/other?feed`
+  --> tests/fail/v11_gate_cycle.noon:23:3
+   |
+23 |   when Route::Unauthenticated if feed == FeedTab::Following {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route
+
+error: redirect cycle detected on route `/self?n`
+  --> tests/fail/v11_gate_cycle.noon:35:3
+   |
+35 |   when Route::Authenticated if n > 0 {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ break the cycle so auth redirects terminate at an unredirected route

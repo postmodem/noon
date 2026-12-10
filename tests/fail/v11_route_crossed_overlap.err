@@ -1,0 +1,32 @@
+error: route paths `/:s/b` and `/a/:n` overlap with neither more specific
+ --> tests/fail/v11_route_crossed_overlap.noon:2:7
+  |
+2 | route "/:s/b" to B(s: String) {}
+  |       ^^^^^^^ both match `/a/b`; make one path static wherever the other is static
+note: first declared here
+ --> tests/fail/v11_route_crossed_overlap.noon:1:7
+  |
+1 | route "/a/:n" to A(n: Int) {}
+  |       -------
+
+error: route paths `/:q/y/:r` and `/x/:p/z` overlap with neither more specific
+ --> tests/fail/v11_route_crossed_overlap.noon:4:7
+  |
+4 | route "/:q/y/:r" to Y(q: String, r: String) {}
+  |       ^^^^^^^^^^ both match `/x/y/z`; make one path static wherever the other is static
+note: first declared here
+ --> tests/fail/v11_route_crossed_overlap.noon:3:7
+  |
+3 | route "/x/:p/z" to X(p: String) {}
+  |       ---------
+
+error: route paths `/m/:k` and `/:s/b` overlap with neither more specific
+ --> tests/fail/v11_route_crossed_overlap.noon:5:7
+  |
+5 | route "/m/:k" to M(k: String) {}
+  |       ^^^^^^^ both match `/m/b`; make one path static wherever the other is static
+note: first declared here
+ --> tests/fail/v11_route_crossed_overlap.noon:2:7
+  |
+2 | route "/:s/b" to B(s: String) {}
+  |       -------

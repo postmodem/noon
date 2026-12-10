@@ -1,0 +1,130 @@
+schema_version: 45c82616011aad8a
+tables: 1 scopes, 6 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id, handle]
+statement table: 44 statements
+
+server actions (3):
+  - BlockUser(user: Id<User>) -> Unit (policy: Viewer)
+    statements: 4 (viewer 1, transaction 2, body 1)
+    body:
+      1. INSERT INTO "block"("id", "user") VALUES (?, ?)
+    args wire: [user: Id<User>]
+    writes: Block (insert: user)
+    routes:
+      /feed/:me slice 2 Article (count: BothCount): requery on [article, block, board, follow, pin] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 3 Article (count: FanCount): requery on [article, block, follow, user] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 4 Article (count: FeedCount): requery on [article, block, follow] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 5 Article (count: OtherCount): requery on [article, block, follow] (+1 statement on write)
+        frame wire: [count]
+  - RecordVisit(note: String) -> Unit (policy: Viewer)
+    statements: 4 (viewer 1, transaction 2, body 1)
+    body:
+      1. INSERT INTO "visit"("id", "note") VALUES (?, ?)
+    args wire: [note: String]
+    writes: Visit (insert: note)
+    routes: none
+  - Titles(me: Id<User>) -> [String] (policy: Viewer)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT t."id", t."title", t."author", t."board" FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" LIMIT 1) ORDER BY t."title" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
+    args wire: [me: Id<User>]
+    writes: none
+    routes: none
+
+reveal points (1):
+  - policy Follow.read: reads Block
+
+mutations (1):
+  mutation Unfollow(f: Follow)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t."id", t."follower", t."followed", (? IS NOT NULL AND t."follower" = ? AND NOT EXISTS (SELECT 1 FROM "block" AS p1 WHERE p1."user" = t."followed" LIMIT 1)) AS read_ok, (? IS NOT NULL AND t."follower" = ?) AS delete_ok FROM "follow" AS t WHERE t."id" = ?
+      2. DELETE FROM "follow" WHERE "id" = ?
+    args wire: [f: Id<Follow>]
+    writes: Follow (delete)
+    routes:
+      /feed/:me slice 2 Article (count: BothCount): requery on [article, block, board, follow, pin] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 3 Article (count: FanCount): requery on [article, block, follow, user] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 4 Article (count: FeedCount): requery on [article, block, follow] (+1 statement on write)
+        frame wire: [count]
+      /feed/:me slice 5 Article (count: OtherCount): requery on [article, block, follow] (+1 statement on write)
+        frame wire: [count]
+
+route /boards/:board -> BoardView
+  statements: 6 (viewer 1, transaction 2, guards 1, slices 2)
+  hoisted guards (1):
+    - Board.read (board) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM "board" AS t WHERE t."id" = ? AND ? IS NOT NULL AND t."owner" = ?) AS ok
+  read-revocation deps: Board
+  write-policy deps: Board
+  slices (2):
+    1. Board
+       sql: SELECT t."id", t."name" FROM "board" AS t WHERE t."id" = ?
+       wire: [id, name]
+       index: PRIMARY KEY (board.id)
+       maintenance: keyed (id)
+    2. Article (count: BoardPinnedCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "pin" AS e1 WHERE e1."_scope" = ? AND e1."article" = t."id" AND EXISTS (SELECT 1 FROM "board" AS p1 WHERE p1."id" = e1."_scope" AND ? IS NOT NULL AND p1."owner" = ? LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, board, pin]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+route /feed/:me -> Feed
+  statements: 10 (viewer 1, transaction 2, guards 1, slices 6)
+  hoisted guards (1):
+    - User.read (me) via inline policy
+      sql: SELECT EXISTS (SELECT 1 FROM "user" AS t WHERE t."id" = ?) AS ok
+  read-revocation deps: Block, Board, User
+  write-policy deps: User
+  slices (6):
+    1. User
+       sql: SELECT t."id", t."handle" FROM "user" AS t WHERE t."id" = ?
+       wire: [id, handle]
+       index: PRIMARY KEY (user.id)
+       maintenance: keyed (id)
+    2. Article (count: BothCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" AND ? IS NOT NULL AND e1."follower" = ? AND NOT EXISTS (SELECT 1 FROM "block" AS p1 WHERE p1."user" = e1."followed" LIMIT 1) LIMIT 1) AND EXISTS (SELECT 1 FROM "pin" AS e2 WHERE e2."_scope" = t."board" AND e2."article" = t."id" AND EXISTS (SELECT 1 FROM "board" AS p2 WHERE p2."id" = e2."_scope" AND ? IS NOT NULL AND p2."owner" = ? LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, block, board, follow, pin]
+    3. Article (count: FanCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."followed" = t."author" AND EXISTS (SELECT 1 FROM "user" AS e2 WHERE e2."id" = e1."follower" AND e2."handle" = ? LIMIT 1) AND ? IS NOT NULL AND e1."follower" = ? AND NOT EXISTS (SELECT 1 FROM "block" AS p1 WHERE p1."user" = e1."followed" LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, block, follow, user]
+    4. Article (count: FeedCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" AND ? IS NOT NULL AND e1."follower" = ? AND NOT EXISTS (SELECT 1 FROM "block" AS p1 WHERE p1."user" = e1."followed" LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, block, follow]
+    5. Article (count: OtherCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE NOT EXISTS (SELECT 1 FROM "follow" AS e1 WHERE e1."follower" = ? AND e1."followed" = t."author" AND ? IS NOT NULL AND e1."follower" = ? AND NOT EXISTS (SELECT 1 FROM "block" AS p1 WHERE p1."user" = e1."followed" LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, block, follow]
+    6. Article (count: PinnedCount)
+       sql: SELECT COUNT(*) AS count FROM "article" AS t WHERE EXISTS (SELECT 1 FROM "pin" AS e1 WHERE e1."_scope" = t."board" AND e1."article" = t."id" AND EXISTS (SELECT 1 FROM "board" AS p1 WHERE p1."id" = e1."_scope" AND ? IS NOT NULL AND p1."owner" = ? LIMIT 1) LIMIT 1)
+       wire: [count]
+       index: FULL SCAN
+       maintenance: requery on [article, board, pin]
+  index warnings: 1
+    - table `Article` lacks an index covering its filter/sort order
+
+derives (7):
+  - BoardPinnedCount: incremental (relational count)
+  - BothCount: incremental (relational count)
+  - FanCount: incremental (relational count)
+  - FeedCount: incremental (relational count)
+  - FollowedTitles: incremental (relational filter/sort)
+  - OtherCount: incremental (relational count)
+  - PinnedCount: incremental (relational count)
+
+css: 0 atomic rules, 415 bytes

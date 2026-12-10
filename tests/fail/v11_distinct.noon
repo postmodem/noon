@@ -1,0 +1,84 @@
+synced entity Tag {
+  label: String
+  rank: Int
+  server note: String = ""
+}
+
+policy Tag {
+  allow [Action::Read] for Public
+}
+
+synced entity Link {
+  tag: Id<Tag>
+}
+
+policy Link {
+  allow [Action::Read] for Public
+}
+
+query Labels() -> [Tag] {
+  Tag.all()
+}
+
+query MissingParens() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label) }.distinct
+}
+
+query WithArgs() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label) }.distinct(1)
+}
+
+query NoSelect() -> [Tag] {
+  Tag.all().distinct()
+}
+
+query Twice() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label) }.distinct().distinct()
+}
+
+query FromQuery() -> [(label: String)] {
+  Labels().select { t => (label: t.label) }.distinct()
+}
+
+query OrderedFirst() -> [(label: String)] {
+  Tag.all().order { t => t.rank }.select { t => (label: t.label) }.distinct()
+}
+
+query Joined() -> [(label: String)] {
+  Tag.all()
+    .join(Link) { t, l => l.tag == t.id }
+    .select { t, l => (label: t.label) }
+    .distinct()
+}
+
+query Computed() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label.to_upper()) }.distinct()
+}
+
+query WhereAfter() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label) }.distinct().where { r => r.label != "" }
+}
+
+query CountAfter() {
+  Tag.all().select { t => (label: t.label) }.distinct().count()
+}
+
+query ComputedOrder() -> [(label: String)] {
+  Tag.all().select { t => (label: t.label) }.distinct().order { r => r.label.length() }
+}
+
+query ServerColumn() {
+  Tag.all().select { t => (note: t.note) }.distinct()
+}
+
+query JoinAfter() {
+  Tag.all().select { t => (label: t.label) }.distinct().join(Link) { r, l => l.tag == r.label }
+}
+
+query SelectAfter() {
+  Tag.all().select { t => (label: t.label) }.distinct().select { r => (x: r.label) }
+}
+
+predicate any_after?() {
+  Tag.all().select { t => (label: t.label) }.distinct().any?()
+}

@@ -475,7 +475,7 @@ export function reader(r) {
   __lastReader = r;
 }
 const __CLIENT_CMDS = new Set(["connect", "click", "input", "focus", "submit", "mutate", "action", "refresh", "hold", "release"]);
-const __INSPECT_CMDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+const __INSPECT_CMDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply", "path"]);
 const __clientState = new Map();
 const __checked = { full: new Set(), server: new Set() };
 let __fp = null;
@@ -523,7 +523,8 @@ function watch(store) {
     return apply.call(this, items);
   };
 }
-// The server's derive values for the client's route, by derive key, or null.
+// The server's render of the client's route: its reader, holding the derive
+// values by key and the loaded counts, or null.
 function serverDerives(app, host, c) {
   if (!c.path || c.lastStatus !== "ok") return null;
   const raw = host.sql.raw;
@@ -533,14 +534,14 @@ function serverDerives(app, host, c) {
   const saved = session ? raw.get("SELECT token_hash, expires_at FROM noon_sessions WHERE token_hash = ?", [session.tokenHash]) : null;
   try {
     const viewer = app.resolveViewer(h, session);
-    const matched = app.matchRoute(new URL(c.path, "http://127.0.0.1").pathname);
+    const matched = app.matchRoute(c.path);
     if (!matched || matched.badRequest) return null;
-    if (typeof app.checkRouteAuthGate === "function" && app.checkRouteAuthGate(matched, viewer) != null) return null;
+    if (app.checkRouteAuthGate(matched, viewer) !== null) return null;
     const snap = app.loadRouteSnapshot(h, viewer, matched);
     if (snap.status !== "ok" || snap.route !== c.store.route) return null;
     __lastReader = null;
     app.renderRouteSSR(matched, snap);
-    return __lastReader === null ? null : __lastReader.memos;
+    return __lastReader;
   } finally {
     if (saved) raw.run("UPDATE noon_sessions SET expires_at = ? WHERE token_hash = ?", [saved.expires_at, saved.token_hash]);
   }
@@ -580,12 +581,33 @@ export async function step({ app, host, clients, raw, lineNo }) {
       if (canon(mine) !== canon(full)) __deriveFail(node.name, c.name, lineNo, "incremental vs full", canon(mine), canon(full));
       __checked.full.add(node.name);
     }
-    if (!synced || nodes.length === 0) continue;
-    const memos = serverDerives(app, host, c);
-    if (memos === null) continue;
+    // A count loaded as a slice is server-computed: its value is compared with
+    // the count of a fresh load.
+    const aggs = [...c.store.derives.values()].filter((n) => n.kind === "aggregate");
+    // A `Query` slice is server-computed: its rows are compared with a fresh
+    // load's, never with a local evaluation.
+    const queries = [...c.store.derives.values()].filter((n) => n.kind === "query_slice");
+    if (!synced || (nodes.length === 0 && aggs.length === 0 && queries.length === 0)) continue;
+    const reader = serverDerives(app, host, c);
+    if (reader === null) continue;
+    const memos = reader.memos;
+    for (const node of aggs) {
+      if (!reader.hasAggregate(node.key)) continue;
+      const theirs = reader.getAggregate(node.key);
+      if (canon(node.value) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(node.value), canon(theirs));
+      __checked.full.add(node.name);
+      __checked.server.add(node.name);
+    }
     for (const node of nodes) {
       if (node.spec.usesLocal || !memos.has(node.key)) continue;
       const mine = node.kind === "relational" ? node.rows : node.count;
+      const theirs = memos.get(node.key);
+      if (canon(mine) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(mine), canon(theirs));
+      __checked.server.add(node.name);
+    }
+    for (const node of queries) {
+      if (!memos.has(node.key)) continue;
+      const mine = node.first ? (node.rows[0] ?? null) : node.rows;
       const theirs = memos.get(node.key);
       if (canon(mine) !== canon(theirs)) __deriveFail(node.name, c.name, lineNo, "client vs server", canon(mine), canon(theirs));
       __checked.server.add(node.name);
@@ -855,19 +877,31 @@ process.stdout.write(`meaning: ${databases} databases, ${decisions} decisions ag
         }
         // Every relational derive of the corpus was compared, incremental
         // against full and client against server, in some step.
+        // `Query` slice derives are compared client against server only.
         let mut corpus = std::collections::BTreeSet::new();
+        let mut queries = std::collections::BTreeSet::new();
         for (_, d) in &built {
             let client = std::fs::read_to_string(d.join("client.mjs")).unwrap();
-            for pat in ["evalRelationalDerive(\"", "evalRelationalCountDerive(\""] {
+            for (pat, query) in [
+                ("evalRelationalDerive(\"", false),
+                ("evalRelationalCountDerive(\"", false),
+                ("evalQuerySliceDerive(\"", true),
+            ] {
                 for (i, _) in client.match_indices(pat) {
                     let rest = &client[i + pat.len()..];
-                    corpus.insert(rest[..rest.find('"').unwrap()].to_string());
+                    let name = rest[..rest.find('"').unwrap()].to_string();
+                    if query {
+                        queries.insert(name);
+                    } else {
+                        corpus.insert(name);
+                    }
                 }
             }
         }
         assert!(corpus.len() >= 20, "{corpus:?}");
         assert_eq!(full, corpus);
-        assert_eq!(server, corpus);
+        let both: std::collections::BTreeSet<String> = corpus.union(&queries).cloned().collect();
+        assert_eq!(server, both);
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -12,7 +12,8 @@ use crate::nir::NirProgram;
 use crate::nir_lower::{Fragment, lower_fragment};
 use crate::rir::{RirProgram, RouteSliceKind, sql_table_name};
 use crate::sql_pred::{
-    SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_pred, simplify_pred,
+    ExistsMode, SqlPred, SqlVal, SubstEnv, SubstVal, collect_pred_joins, extract_sql_predicate_in,
+    simplify_pred,
 };
 use crate::sqlterm;
 use crate::tir::{
@@ -93,9 +94,10 @@ function __checkArgs(args, params) {
   const out = {};
   return __checkFields(args, params, out) ? out : __BAD;
 }
-const __PATH_FORBIDDEN_RE = /[?#\u0000-\u001f\u007f-\u009f]/;
 function __checkPath(p) {
-  return p === null || (typeof p === "string" && p.startsWith("/") && p.isWellFormed() && !__PATH_FORBIDDEN_RE.test(p) && Buffer.byteLength(p, "utf8") <= 2048);
+  if (p === null) return true;
+  const m = matchRoute(p);
+  return m === null || !m.badRequest;
 }
 function __checkEnvelope(p, keys) {
   if (p === null || typeof p !== "object" || Array.isArray(p)) return false;
@@ -283,46 +285,69 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    /// Route URL builders (`Routes.<ViewName>(args)`), sorted canonically by view name.
+    /// The route table in specificity order (`__ROUTE_TABLE`: each route's
+    /// name, path segments, and query schema) and the route URL builders
+    /// (`Routes.<ViewName>(args)`), sorted canonically by view name.
     pub(super) fn emit_routes(&self) -> String {
-        let mut out = String::from(
-            "function __routeSeg(v) {\n  const s = encodeURIComponent(idOf(v));\n  if (s.length === 0) throw new NoonTrap(\"InvalidRoute\");\n  return s;\n}\n\nexport const Routes = {\n",
-        );
-        let mut route_idxs: Vec<usize> = (0..self.tir.routes.len()).collect();
+        let tir = self.tir;
+        let mut out = String::from("const __ROUTE_TABLE = [\n");
+        for route in &tir.routes {
+            let vname = &tir.views[route.view_idx].name;
+            let segs: Vec<String> = route
+                .path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|seg| match seg.strip_prefix(':') {
+                    Some(pp) => {
+                        let ty = &route.params.iter().find(|(n, _)| n == pp).unwrap().1;
+                        format!("{{ p: {}, t: {} }}", json_str(pp), route_type_js(tir, ty))
+                    }
+                    None => json_str(seg),
+                })
+                .collect();
+            let query: Vec<String> = route
+                .query
+                .iter()
+                .map(|q| {
+                    format!(
+                        "{{ n: {}, t: {}, o: {}, d: {} }}",
+                        json_str(&q.name),
+                        route_type_js(tir, &q.ty),
+                        matches!(q.ty, Ty::Option(_)),
+                        route_default_js(tir, &q.ty, &q.default)
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "  {{ name: {}, segs: [{}], query: [{}] }},\n",
+                json_str(vname),
+                segs.join(", "),
+                query.join(", ")
+            ));
+        }
+        out.push_str("];\n\nexport const Routes = {\n");
+        let mut route_idxs: Vec<usize> = (0..tir.routes.len()).collect();
         route_idxs.sort_by(|a, b| {
-            let va = &self.tir.views[self.tir.routes[*a].view_idx].name;
-            let vb = &self.tir.views[self.tir.routes[*b].view_idx].name;
+            let va = &tir.views[tir.routes[*a].view_idx].name;
+            let vb = &tir.views[tir.routes[*b].view_idx].name;
             va.cmp(vb)
         });
         for r_idx in route_idxs {
-            let route = &self.tir.routes[r_idx];
-            let vname = &self.tir.views[route.view_idx].name;
+            let route = &tir.routes[r_idx];
+            let vname = &tir.views[route.view_idx].name;
             let pnames: Vec<String> = route.params.iter().map(|(n, _)| js_var(n)).collect();
-            let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
-            let expr = if segs.is_empty() {
-                "\"/\"".to_string()
-            } else {
-                let mut parts: Vec<String> = Vec::new();
-                let mut static_buf = String::new();
-                for seg in segs {
-                    if let Some(pp) = seg.strip_prefix(':') {
-                        static_buf.push('/');
-                        parts.push(format!("{static_buf:?}"));
-                        static_buf.clear();
-                        parts.push(format!("__routeSeg({})", js_var(pp)));
-                    } else {
-                        static_buf.push('/');
-                        static_buf.push_str(seg);
-                    }
-                }
-                if !static_buf.is_empty() {
-                    parts.push(format!("{static_buf:?}"));
-                }
-                parts.join(" + ")
-            };
+            let path_args: Vec<String> = route
+                .path
+                .split('/')
+                .filter_map(|s| s.strip_prefix(':'))
+                .map(js_var)
+                .collect();
+            let query_args: Vec<String> = route.query.iter().map(|q| js_var(&q.name)).collect();
             out.push_str(&format!(
-                "  {vname}({}) {{ return {expr}; }},\n",
-                pnames.join(", ")
+                "  {vname}({}) {{ return routeUrl(__ROUTE_TABLE[{r_idx}], [{}], [{}]); }},\n",
+                pnames.join(", "),
+                path_args.join(", "),
+                query_args.join(", ")
             ));
         }
         out.push_str("};\n\n");
@@ -446,6 +471,24 @@ impl<'a> JsEmitter<'a> {
     fn emit_style_fn(&mut self, st: &CheckedStyle) -> String {
         let s = self.nir.style_by_name[&st.name];
         self.emit_nir_style(s)
+    }
+
+    /// For a query some route loads as `Query` slices: whether it returns
+    /// one row (`.first()`) and whether its rows are tuples.
+    pub(super) fn query_slice_derive(&self, name: &str) -> Option<(bool, bool)> {
+        self.rir
+            .routes
+            .iter()
+            .flat_map(|r| &r.slices)
+            .find_map(|s| match &s.kind {
+                RouteSliceKind::Query {
+                    derive_name,
+                    first,
+                    tuple,
+                    ..
+                } if derive_name == name => Some((*first, *tuple)),
+                _ => None,
+            })
     }
 
     fn client_reachable_derives(&self) -> HashSet<usize> {
@@ -592,11 +635,20 @@ impl<'a> JsEmitter<'a> {
                 key_parts.push(format!("idOf({jp})"));
             }
 
-            let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
-            if info.kind == DeriveKind::Relational {
+            let key_expr = format!("JSON.stringify([{}])", key_parts.join(", "));
+            if let Some((first, tuple)) = self.query_slice_derive(&info.name) {
+                // Loaded as `Query` slices: only the server's rows.
+                out.push_str(&format!(
+                    "function derive_{}({}) {{\n  const __key = {key_expr};\n  return __store.evalQuerySliceDerive({:?}, __key, {first}, {tuple});\n}}\n\n",
+                    info.name,
+                    param_names.join(", "),
+                    info.name
+                ));
+            } else if info.kind == DeriveKind::Relational {
                 if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let can_incremental_count = rq.is_count
                         && !rq.stages.iter().any(|s| matches!(s, RelStage::Join { .. }))
+                        && nested_any_tables(self.tir, &rq).is_empty()
                         && self.upstream_emits_row_deltas(&rq.source.kind);
                     if can_incremental_count {
                         let spec_js = self.emit_client_relational_count_spec(&rq, info.uses_viewer);
@@ -633,13 +685,13 @@ impl<'a> JsEmitter<'a> {
                     let dep_name = &self.tir.derives[dep_idx].name;
                     let dep_params = &self.tir.derives[dep_idx].params;
                     if dep_params.is_empty() {
-                        dep_keys.push(format!("[{dep_name:?}].join(\":\")"));
+                        dep_keys.push(format!("JSON.stringify([{dep_name:?}])"));
                     } else if dep_params.len() == info.params.len() {
                         let mut dk = vec![format!("{dep_name:?}")];
                         for (pn, _) in &info.params {
                             dk.push(format!("idOf({})", js_var(pn)));
                         }
-                        dep_keys.push(format!("[{}].join(\":\")", dk.join(", ")));
+                        dep_keys.push(format!("JSON.stringify([{}])", dk.join(", ")));
                     }
                 }
                 let body = self.nir_body(self.nir.derive_fns[&d_idx], FxCtx::Store, 6);
@@ -703,13 +755,20 @@ impl<'a> JsEmitter<'a> {
                 param_names.push(jp.clone());
                 key_parts.push(format!("idOf({jp})"));
             }
-            let key_expr = format!("[{}].join(\":\")", key_parts.join(", "));
+            let key_expr = format!("JSON.stringify([{}])", key_parts.join(", "));
             let head = format!(
                 "function ssr_derive_{}({}) {{\n  const __key = {key_expr};\n",
                 info.name,
                 param_names.join(", ")
             );
-            if info.kind == DeriveKind::Relational {
+            if let Some((first, _)) = self.query_slice_derive(&info.name) {
+                // Loaded as `Query` slices: the server's rows, never the
+                // chain over slice rows.
+                let one = if first { "__r[0] ?? null" } else { "__r" };
+                out.push_str(&format!(
+                    "{head}  return __store.memo(__key, () => {{\n    const __r = __store.hasQuerySlice(__key) ? __store.getQuerySlice(__key) : [];\n    return {one};\n  }});\n}}\n\n"
+                ));
+            } else if info.kind == DeriveKind::Relational {
                 if let Some(rq) = find_derive_or_query_rq(self.tir, d_idx).cloned() {
                     let agg = if rq.is_count {
                         "  if (__store.hasAggregate(__key)) return __store.getAggregate(__key);\n"
@@ -875,7 +934,7 @@ impl<'a> JsEmitter<'a> {
                 };
                 (
                     "null".to_string(),
-                    format!("[{}].join(\":\")", key_parts.join(", ")),
+                    format!("JSON.stringify([{}])", key_parts.join(", ")),
                     format!("derive_{target}({})", call_args.join(", ")),
                     inner_ty,
                 )
@@ -943,7 +1002,11 @@ impl<'a> JsEmitter<'a> {
             _ => None,
         };
 
+        // A nested `.any?()` reads its inner tables, whose writes the
+        // incremental path does not see.
+        let nested_tables = nested_any_tables(self.tir, rq);
         let needs_full = matches!(inherited_compare, Some(None))
+            || !nested_tables.is_empty()
             || !self.upstream_emits_row_deltas(&rq.source.kind)
             || rq.stages.iter().any(|s| {
                 matches!(
@@ -953,6 +1016,7 @@ impl<'a> JsEmitter<'a> {
                         | RelStage::Limit { .. }
                         | RelStage::Select { .. }
                         | RelStage::First { .. }
+                        | RelStage::Distinct { .. }
                         | RelStage::Any { .. }
                         | RelStage::Count { .. }
                 )
@@ -1012,6 +1076,12 @@ impl<'a> JsEmitter<'a> {
         for st in &rq.stages {
             if let RelStage::Join { target, .. } = st {
                 extra_tables.push(format!("{:?}", self.tir.table_name(*target)));
+            }
+        }
+        for t in nested_tables {
+            let q = format!("{t:?}");
+            if !extra_tables.contains(&q) {
+                extra_tables.push(q);
             }
         }
         let has_select = rq
@@ -1166,7 +1236,7 @@ impl<'a> JsEmitter<'a> {
                 };
                 (
                     "null".to_string(),
-                    format!("[{}].join(\":\")", key_parts.join(", ")),
+                    format!("JSON.stringify([{}])", key_parts.join(", ")),
                     format!("derive_{target}({})", call_args.join(", ")),
                     inner_ty,
                 )
@@ -1330,6 +1400,9 @@ impl<'a> JsEmitter<'a> {
                 }
             }
             SqlVal::Const { const_idx, .. } => self.tir.consts[*const_idx].name.clone(),
+            SqlVal::Computed(e) => route_bind_js(self.tir, e, "matched.params"),
+            SqlVal::ViewerId => "__viewer.id".into(),
+            SqlVal::ViewerCol { col, .. } => format!("__viewer.user.{col}"),
         }
     }
 
@@ -1347,10 +1420,11 @@ impl<'a> JsEmitter<'a> {
             SqlVal::Int(_) => return raw,
             SqlVal::Float(_) => return raw,
             SqlVal::Bool(b) => return if *b { "1".to_string() } else { "0".to_string() },
-            SqlVal::Str(_) => return raw,
+            SqlVal::Str(_) | SqlVal::Computed(_) | SqlVal::ViewerId => return raw,
             SqlVal::RouteParam { ty, .. }
             | SqlVal::QueryParam { ty, .. }
-            | SqlVal::Const { ty, .. } => ty,
+            | SqlVal::Const { ty, .. }
+            | SqlVal::ViewerCol { ty, .. } => ty,
         };
         match ty {
             Ty::Bool => format!("(({raw}) ? 1 : 0)"),
@@ -1575,7 +1649,14 @@ impl<'a> JsEmitter<'a> {
                 RelStage::Join { .. } => break,
                 RelStage::Where { params, cond, .. } => {
                     let row_param = params.first().map(String::as_str).unwrap_or("__r");
-                    let (p, ex) = extract_sql_pred(self.tir, row_param, tref, &env, cond);
+                    let (p, ex) = extract_sql_predicate_in(
+                        self.tir,
+                        row_param,
+                        tref,
+                        &env,
+                        cond,
+                        ExistsMode::Plain,
+                    );
                     preds.push(p);
                     if !ex {
                         exact_all_filters = false;
@@ -1632,7 +1713,13 @@ impl<'a> JsEmitter<'a> {
         if !pushed_pred.is_true() {
             let mut next = bind_exprs.len();
             let mut vals = Vec::new();
-            let p = sqlterm::pred_term(&pushed_pred, 0, &member_src, &mut next, &mut vals);
+            let at = sqlterm::PredicateSrcs {
+                tir: self.tir,
+                base: 0,
+                outer: base.joins.len() + 1,
+                member_src: &member_src,
+            };
+            let p = sqlterm::pred_term(&pushed_pred, &at, &mut next, &mut vals);
             base.wheres.push(sqlterm::WherePart::Pred(p));
             for b in vals {
                 bind_exprs.push(self.emit_sql_val_bind_js(&b));
@@ -1656,6 +1743,20 @@ impl<'a> JsEmitter<'a> {
                 "(() => {{ const __c = __host.sql.get({sql:?}, [{}]); return __c ? Number(__c.count) : 0; }})()",
                 bind_exprs.join(", ")
             );
+        }
+
+        // `.select { ... }.distinct()`: `SELECT DISTINCT` over the projected
+        // columns, ordered by its keys and then the other projected columns.
+        if rq
+            .stages
+            .iter()
+            .any(|s| matches!(s, RelStage::Distinct { .. }))
+            && exact_all_filters
+            && !has_join
+            && self.table_mode()
+            && let Some(js) = self.emit_server_distinct_query(rq, tref, base.clone(), &bind_exprs)
+        {
+            return js;
         }
 
         // Check if all `.order` keys (if any) lower cleanly to SQL columns.
@@ -1732,7 +1833,14 @@ impl<'a> JsEmitter<'a> {
                 let mut extra_binds = Vec::new();
                 if let Some(ac) = any_cond {
                     let row_param = any_params.first().map(String::as_str).unwrap_or("__r");
-                    let (ap, ex) = extract_sql_pred(self.tir, row_param, tref, &env, ac);
+                    let (ap, ex) = extract_sql_predicate_in(
+                        self.tir,
+                        row_param,
+                        tref,
+                        &env,
+                        ac,
+                        ExistsMode::Plain,
+                    );
                     if ex && !ap.is_true() {
                         let mut a_tags = BTreeSet::new();
                         let mut a_comps = BTreeSet::new();
@@ -1740,13 +1848,13 @@ impl<'a> JsEmitter<'a> {
                         if a_tags.is_empty() && a_comps.is_empty() {
                             let mut next = bind_exprs.len();
                             let mut vals = Vec::new();
-                            extra = Some(sqlterm::pred_term(
-                                &ap,
-                                0,
-                                &member_src,
-                                &mut next,
-                                &mut vals,
-                            ));
+                            let at = sqlterm::PredicateSrcs {
+                                tir: self.tir,
+                                base: 0,
+                                outer: base.joins.len() + 1,
+                                member_src: &member_src,
+                            };
+                            extra = Some(sqlterm::pred_term(&ap, &at, &mut next, &mut vals));
                             for b in vals {
                                 extra_binds.push(self.emit_sql_val_bind_js(&b));
                             }
@@ -1891,6 +1999,155 @@ impl<'a> JsEmitter<'a> {
             presorted,
         );
         format!("(() => {{\n{body}\n    }})()")
+    }
+
+    /// A `.select { ... }.distinct()` chain over `tref` as one `SELECT
+    /// DISTINCT` of the projected columns from `base` (its `FROM` and
+    /// `WHERE`, bound by `binds`): `.order` keys name projected fields, the
+    /// other projected columns follow ascending, then `LIMIT`/`OFFSET`. The
+    /// rows are the projected tuples. `None` when a field or key is not a
+    /// column.
+    fn emit_server_distinct_query(
+        &mut self,
+        rq: &RelationalQuery,
+        tref: TableRef,
+        mut base: sqlterm::Select,
+        binds: &[String],
+    ) -> Option<String> {
+        let cols = self.tir.table_columns(tref).to_vec();
+        let col_ty = |c: &str| -> Option<Ty> {
+            if c == "id" {
+                return Some(Ty::Id(tref));
+            }
+            cols.iter().find(|x| x.name == c).map(|x| x.ty.clone())
+        };
+        let text_family = |ty: &Ty| {
+            let inner = match ty {
+                Ty::Option(i) => i.as_ref(),
+                other => other,
+            };
+            matches!(inner, Ty::String | Ty::OrderKey | Ty::Id(_) | Ty::Enum(_))
+        };
+        // The projected fields: (field, column, type).
+        let mut fields: Vec<(String, String, Ty)> = Vec::new();
+        let mut keys: Vec<(String, bool, Option<NullsOrder>)> = Vec::new();
+        let mut offset_expr: Option<&Expr> = None;
+        let mut limit_expr: Option<&Expr> = None;
+        for st in &rq.stages {
+            match st {
+                RelStage::Select {
+                    params, fields: fs, ..
+                } => {
+                    let p = params.first()?;
+                    for (name, e) in fs {
+                        let ExprKind::Field { target, field } = &e.kind else {
+                            return None;
+                        };
+                        if !matches!(&target.kind, ExprKind::Var(v) if v == p) {
+                            return None;
+                        }
+                        let ty = col_ty(&field.name)?;
+                        fields.push((name.clone(), field.name.clone(), ty));
+                    }
+                }
+                RelStage::Order { keys: ks, .. } => {
+                    for k in ks {
+                        let ExprKind::Field { target, field } = &k.expr.kind else {
+                            return None;
+                        };
+                        if !matches!(&target.kind, ExprKind::Var(v) if k.params.first() == Some(v))
+                        {
+                            return None;
+                        }
+                        keys.push((field.name.clone(), k.desc, k.nulls));
+                    }
+                }
+                RelStage::Offset { count, .. } => offset_expr = Some(count),
+                RelStage::Limit { count, .. } => limit_expr = Some(count),
+                _ => {}
+            }
+        }
+        let mut order = Vec::new();
+        let mut named = Vec::new();
+        for (f, desc, nulls) in &keys {
+            let (_, col, ty) = fields.iter().find(|(n, _, _)| n == f)?;
+            let nullable = matches!(ty, Ty::Option(_));
+            order.push(sqlterm::OrderKey {
+                src: 0,
+                col: col.clone(),
+                collate: text_family(ty),
+                desc: *desc,
+                nulls: nulls
+                    .or(if nullable {
+                        Some(NullsOrder::Last)
+                    } else {
+                        None
+                    })
+                    .map(|n| n == NullsOrder::First),
+            });
+            named.push(f.clone());
+        }
+        for (f, col, ty) in &fields {
+            if named.contains(f) {
+                continue;
+            }
+            order.push(sqlterm::OrderKey {
+                src: 0,
+                col: col.clone(),
+                collate: text_family(ty),
+                desc: false,
+                nulls: matches!(ty, Ty::Option(_)).then_some(false),
+            });
+        }
+        base.projs = fields
+            .iter()
+            .map(|(f, col, _)| sqlterm::Proj::ColAs(0, col.clone(), f.clone()))
+            .collect();
+        base.distinct = true;
+        base.order = order;
+        let mut all_binds = binds.to_vec();
+        let n = all_binds.len();
+        match (limit_expr, offset_expr) {
+            (Some(lim), Some(off)) => {
+                let lim_js = self.emit_expr(lim);
+                let off_js = self.emit_expr(off);
+                base.limit = Some(sqlterm::Lim::Bind(n));
+                base.offset = Some(sqlterm::Lim::Bind(n + 1));
+                all_binds.push(format!("checkLimit({lim_js})"));
+                all_binds.push(format!("checkOffset({off_js})"));
+            }
+            (Some(lim), None) => {
+                let lim_js = self.emit_expr(lim);
+                base.limit = Some(sqlterm::Lim::Bind(n));
+                all_binds.push(format!("checkLimit({lim_js})"));
+            }
+            (None, Some(off)) => {
+                let off_js = self.emit_expr(off);
+                base.limit = Some(sqlterm::Lim::Lit(-1));
+                base.offset = Some(sqlterm::Lim::Bind(n));
+                all_binds.push(format!("checkOffset({off_js})"));
+            }
+            (None, None) => {
+                if rq.is_first {
+                    base.limit = Some(sqlterm::Lim::Lit(1));
+                }
+            }
+        }
+        let tuple: Vec<String> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (f, _, ty))| format!("{f}: {}", Self::col_value_js("__r", i, ty)))
+            .collect();
+        let s = self.stmt(base.stmt());
+        let rows = format!(
+            "__host.sql.all({s}, [{}]).map((__r) => ({{ {} }}))",
+            all_binds.join(", "),
+            tuple.join(", ")
+        );
+        if rq.is_first {
+            return Some(format!("((__r) => __r.length > 0 ? __r[0] : null)({rows})"));
+        }
+        Some(rows)
     }
 
     /// Emits server-side predicates, policies, route snapshot loaders, and mutations.
@@ -3144,16 +3401,10 @@ impl<'a> JsEmitter<'a> {
     fn emit_route_auth_gates(&self) -> String {
         let mut out = String::from("export function checkRouteAuthGate(matched, __viewer) {\n");
         for route in &self.tir.routes {
-            if let Some(gate) = route.auth_gate {
-                let vname = &self.tir.views[route.view_idx].name;
-                let target_path = &self.tir.routes[gate.target_route_idx].path;
-                let cond = match gate.kind {
-                    ast::RouteAuthGateKind::Unauthenticated => "__viewer === null",
-                    ast::RouteAuthGateKind::Authenticated => "__viewer !== null",
-                };
-                out.push_str(&format!(
-                    "  if (matched.name === {vname:?} && ({cond})) return {target_path:?};\n"
-                ));
+            let text = route_guard_text(self.tir, route);
+            if !text.is_empty() {
+                out.push_str(&text);
+                out.push('\n');
             }
         }
         out.push_str("  return null;\n}\n\n");
@@ -3163,36 +3414,9 @@ impl<'a> JsEmitter<'a> {
     fn emit_route_loaders(&mut self) -> String {
         let mut out = String::new();
 
-        // matchRoute(pathname): decodes parameters and returns `{ badRequest: true }`
-        // for a malformed escape, invalid UTF-8, or a lone surrogate.
-        out.push_str("const __BAD_ROUTE_PARAM = Symbol(\"bad_route_param\");\n");
-        out.push_str("function __routeParam(seg) {\n  let d;\n  try { d = decodeURIComponent(seg); } catch { throw __BAD_ROUTE_PARAM; }\n  if (!d.isWellFormed() || d.includes(\"\\u0000\")) throw __BAD_ROUTE_PARAM;\n  return d;\n}\n\n");
-        out.push_str("export function matchRoute(pathname) {\n  try {\n    return __matchRoute(pathname);\n  } catch (err) {\n    if (err === __BAD_ROUTE_PARAM) return { badRequest: true };\n    throw err;\n  }\n}\n\n");
-        out.push_str("function __matchRoute(pathname) {\n");
-        for route in &self.tir.routes {
-            let vname = &self.tir.views[route.view_idx].name;
-            let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
-            let mut checks = Vec::new();
-            let mut param_extracts = Vec::new();
-            for (i, seg) in segs.iter().enumerate() {
-                if let Some(pname) = seg.strip_prefix(':') {
-                    param_extracts.push(format!("{pname}: __routeParam(__segs[{i}])"));
-                } else {
-                    checks.push(format!("__segs[{i}] === {seg:?}"));
-                }
-            }
-            let len_check = format!("__segs.length === {}", segs.len());
-            let full_cond = if checks.is_empty() {
-                len_check
-            } else {
-                format!("{len_check} && {}", checks.join(" && "))
-            };
-            out.push_str(&format!(
-                "  {{ const __segs = pathname.split(\"/\").filter(Boolean); if ({full_cond}) return {{ name: {vname:?}, params: {{ {} }} }}; }}\n",
-                param_extracts.join(", ")
-            ));
-        }
-        out.push_str("  return null;\n}\n\n");
+        // The one request-target check: page requests, envelopes, and reply
+        // frames all reach a route through it.
+        out.push_str("export function matchRoute(target) {\n  return matchRouteTable(__ROUTE_TABLE, target);\n}\n\n");
         out.push_str(&self.emit_route_loads());
         out
     }
@@ -3285,6 +3509,37 @@ impl<'a> JsEmitter<'a> {
     }
 }
 
+/// The tables of every nested `.any?()` chain in a `.where` (or `.any?`)
+/// block of `rq`, nested ones included, in name order.
+pub(super) fn nested_any_tables(tir: &TirProgram, rq: &RelationalQuery) -> Vec<String> {
+    let mut blocks = Vec::new();
+    for st in &rq.stages {
+        match st {
+            RelStage::Where { cond, .. }
+            | RelStage::Any {
+                cond: Some(cond), ..
+            } => blocks.push(cond.span),
+            _ => {}
+        }
+    }
+    let mut out: BTreeSet<String> = BTreeSet::new();
+    for (span, inner) in &tir.relational_queries {
+        if inner.is_any
+            && blocks
+                .iter()
+                .any(|b| b.file == span.file && b.start <= span.start && span.end <= b.end)
+        {
+            out.extend(
+                inner
+                    .active_tables
+                    .iter()
+                    .map(|t| tir.table_name(*t).to_string()),
+            );
+        }
+    }
+    out.into_iter().collect()
+}
+
 pub(super) fn find_derive_or_query_rq(tir: &TirProgram, d_idx: usize) -> Option<&RelationalQuery> {
     let target_name = &tir.derives[d_idx].name;
     let stmts = tir.ast.items.iter().find_map(|item| match &item.kind {
@@ -3304,6 +3559,185 @@ pub(super) fn find_derive_or_query_rq(tir: &TirProgram, d_idx: usize) -> Option<
 
 pub(super) fn js_ident(name: &str) -> String {
     name.replace('?', "$q").replace('!', "$b")
+}
+
+fn json_str(s: &str) -> String {
+    crate::nir_interp::json_string(s)
+}
+
+/// A route guard condition as JavaScript over `matched.params`, constants by
+/// name, `intNeg`, and `strCmp`, with every compound operand parenthesized
+/// (`renderRouteGuard` in `proofs/Noon/Cert.lean` prints the same text).
+pub(crate) fn guard_js(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
+    guard_js_in(tir, e, "matched.params")
+}
+
+/// `guard_js` with route parameters read from the object `params`.
+pub(crate) fn guard_js_in(tir: &TirProgram, e: &crate::tir::GuardExpr, params: &str) -> String {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    let operand = |x: &G| {
+        if matches!(x, G::Not(_) | G::And(..) | G::Or(..) | G::Cmp(..)) {
+            format!("({})", guard_js_in(tir, x, params))
+        } else {
+            guard_js_in(tir, x, params)
+        }
+    };
+    match e {
+        G::Int(n) => n.to_string(),
+        G::Bool(b) => b.to_string(),
+        G::Str(s) => json_str(s),
+        G::Variant(ei, vi) => json_str(&tir.enums[*ei].variants[*vi].name),
+        G::None => "null".into(),
+        G::Param(n) => format!("{params}[{}]", json_str(n)),
+        G::Const(i) => tir.consts[*i].name.clone(),
+        G::Neg(x) => format!("intNeg({})", guard_js_in(tir, x, params)),
+        G::Not(x) => format!("!{}", operand(x)),
+        G::And(a, b) => format!("{} && {}", operand(a), operand(b)),
+        G::Or(a, b) => format!("{} || {}", operand(a), operand(b)),
+        G::Cmp(op, s, a, b) => {
+            let js_op = match op {
+                GuardCmp::Eq => "===",
+                GuardCmp::Ne => "!==",
+                GuardCmp::Lt => "<",
+                GuardCmp::Le => "<=",
+                GuardCmp::Gt => ">",
+                GuardCmp::Ge => ">=",
+            };
+            if *s && !matches!(op, GuardCmp::Eq | GuardCmp::Ne) {
+                format!("(strCmp({}, {}) {js_op} 0)", operand(a), operand(b))
+            } else {
+                format!("{} {js_op} {}", operand(a), operand(b))
+            }
+        }
+    }
+}
+
+/// A route bind expression as JavaScript with route parameters read from
+/// `params`: checked `intAdd`/`intSub`/`intMul`/`intNeg` and `?:` over
+/// guard expressions.
+pub(crate) fn route_bind_js(
+    tir: &TirProgram,
+    e: &crate::sql_pred::RouteBindExpr,
+    params: &str,
+) -> String {
+    use crate::sql_pred::RouteBindExpr as R;
+    match e {
+        R::Val(SqlVal::Int(n)) => n.to_string(),
+        R::Val(SqlVal::RouteParam { param_name, .. }) => {
+            format!("{params}[{}]", json_str(param_name))
+        }
+        R::Val(SqlVal::Const { const_idx, .. }) => tir.consts[*const_idx].name.clone(),
+        R::Val(SqlVal::Computed(x)) => route_bind_js(tir, x, params),
+        R::Val(_) => "null".into(),
+        R::Neg(x) => format!("intNeg({})", route_bind_js(tir, x, params)),
+        R::Add(a, b) => format!(
+            "intAdd({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::Sub(a, b) => format!(
+            "intSub({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::Mul(a, b) => format!(
+            "intMul({}, {})",
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+        R::If(c, a, b) => format!(
+            "(({}) ? {} : {})",
+            guard_js_in(tir, c, params),
+            route_bind_js(tir, a, params),
+            route_bind_js(tir, b, params)
+        ),
+    }
+}
+
+/// A slice's branch condition as JavaScript over `matched.params` and the
+/// server's `__viewer` (present when it resolved and may read its own row).
+pub(crate) fn branch_cond_js(tir: &TirProgram, c: &crate::sql_pred::BranchCond) -> String {
+    use crate::sql_pred::BranchCond as C;
+    match c {
+        C::Guard(g) => format!("({})", guard_js(tir, g)),
+        C::ViewerPresent => "(__viewer !== null && __viewer.readOk)".into(),
+        C::ViewerAbsent => "!(__viewer !== null && __viewer.readOk)".into(),
+        C::And(xs) => {
+            let parts: Vec<String> = xs.iter().map(|x| branch_cond_js(tir, x)).collect();
+            format!("({})", parts.join(" && "))
+        }
+        C::Or(xs) => {
+            let parts: Vec<String> = xs.iter().map(|x| branch_cond_js(tir, x)).collect();
+            format!("({})", parts.join(" || "))
+        }
+    }
+}
+
+/// The lines of `checkRouteAuthGate` for a route's gates, the public gate
+/// first, joined by newlines; empty for a route with no gate.
+pub(crate) fn route_guard_text(tir: &TirProgram, route: &crate::tir::RouteInfo) -> String {
+    let vname = json_str(&tir.views[route.view_idx].name);
+    let mut lines = Vec::new();
+    for (gate, viewer) in [
+        (&route.unauth_gate, "__viewer === null"),
+        (&route.auth_gate, "__viewer !== null"),
+    ] {
+        let Some(g) = gate else {
+            continue;
+        };
+        let cond = match &g.cond {
+            Some(c) if *c != crate::tir::GuardExpr::Bool(true) => {
+                format!(" && ({})", guard_js(tir, c))
+            }
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "  if (matched.name === {vname} && ({viewer}){cond}) return {};",
+            json_str(&g.target_url)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// The route codec type of a route parameter type (`runtime/core.mjs`): "s",
+/// "d", "i", "b", or a unit `enum`'s variant and wire names; an `Option`
+/// has its inner type.
+fn route_type_js(tir: &TirProgram, ty: &Ty) -> String {
+    match ty {
+        Ty::Option(inner) => route_type_js(tir, inner),
+        Ty::Int => "\"i\"".into(),
+        Ty::Bool => "\"b\"".into(),
+        Ty::Id(_) | Ty::Entity(_) | Ty::Scope(_) => "\"d\"".into(),
+        Ty::Enum(e) => {
+            let names: Vec<String> = tir.enums[*e]
+                .variants
+                .iter()
+                .map(|v| json_str(&v.name))
+                .collect();
+            let wires: Vec<String> = tir.enums[*e]
+                .variants
+                .iter()
+                .map(|v| json_str(&crate::query_codec::to_kebab(&v.name)))
+                .collect();
+            format!("{{ e: [{}], w: [{}] }}", names.join(", "), wires.join(", "))
+        }
+        _ => "\"s\"".into(),
+    }
+}
+
+/// The run-time value of a query parameter's default.
+fn route_default_js(tir: &TirProgram, ty: &Ty, v: &crate::query_codec::QVal) -> String {
+    use crate::query_codec::QVal;
+    match v {
+        QVal::Str(s) => json_str(s),
+        QVal::Int(n) => n.to_string(),
+        QVal::Bool(b) => b.to_string(),
+        QVal::Enum(i) => match ty {
+            Ty::Enum(e) => json_str(&tir.enums[*e].variants[*i].name),
+            _ => "null".into(),
+        },
+        QVal::None => "null".into(),
+    }
 }
 
 /// Maps a Noon identifier to a valid JavaScript variable or parameter name,

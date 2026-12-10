@@ -1,4 +1,4 @@
--- noon 0.10.0 certificate for idempotency_and_savepoint.noon
+-- noon 0.11.0 certificate for idempotency_and_savepoint.noon
 -- schema_version 4a9bb47263331319, statements 20, stmt_table_sha256 a27ce29e60e24ac7498e4464c7fa6824688be424d010c80c0caab47f8286c0c0
 import Noon
 open Noon
@@ -7,7 +7,7 @@ set_option maxRecDepth 4096
 set_option maxHeartbeats 0
 
 def names : Names := [
-  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [105, 116, 101, 109], [116, 105, 116, 108, 101], [108, 111, 99, 107, 101, 100], [109, 95, 98, 111, 100, 121], [114, 101, 97, 100, 95, 111, 107], [117, 112, 100, 97, 116, 101, 95, 111, 107]]]
+  [[105, 100], [101, 110, 116, 105, 116, 121, 95, 105, 100], [95, 115, 99, 111, 112, 101], [105, 116, 101, 109], [116, 105, 116, 108, 101], [108, 111, 99, 107, 101, 100], [109, 95, 98, 111, 100, 121], [114, 101, 97, 100, 95, 111, 107], [117, 112, 100, 97, 116, 101, 95, 111, 107], [73, 116, 101, 109, 115, 86, 105, 101, 119]]]
 
 def schema : Schema := {
   idCol := 0
@@ -236,7 +236,7 @@ def cert : Certificate := {
   stmts := [
   [s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16, s17, s18, s19]]
   decisions := [⟨.question ⟨3, .insert, false⟩, .tt, [95, 95, 110, 101, 119, 49], [116, 114, 117, 101]⟩]
-  routes := [⟨[47, 105, 116, 101, 109, 115], [13, 5, 4, 14], ⟨[], []⟩⟩]
+  routes := [⟨[47, 105, 116, 101, 109, 115], [13, 5, 4, 14], ⟨[], []⟩, 9, ⟨none, none⟩, []⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel

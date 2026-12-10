@@ -1,0 +1,33 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  rank: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+route "/?page" to Home(page: Int = 1) {}
+
+query Bylines(n: Int) -> [(title: String, handle: String)] {
+  Article.all()
+    .join(User) { a, u => a.author == u.id }
+    .order { a, _u => a.rank }
+    .limit(n)
+    .select { a, u => (title: a.title, handle: u.handle) }
+}
+
+view Home(page: Int) {
+  Bylines(n: page).each(key: { b => b.title }) { b => P(b.handle) }
+}

@@ -1477,6 +1477,26 @@ theorem where_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Q
     (by simp [Select.benv, QEnv.benv, hloc])]
   simp
 
+/-- **Relational `EXISTS`.** With the inner table's read question as its
+policy boolean, `EXISTS (SELECT 1 FROM tbl AS eN WHERE p AND b LIMIT 1)` is
+true exactly when some row of `tbl` passes `p` (over the outer sources and
+the row) and the question's meaning is true on it, and `NOT EXISTS` exactly
+when no row does; neither is ever unknown. -/
+theorem exists_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
+    {b : SqlB} (hc : check (lower S R q) b = true) {env : QEnv} (henv : env.Fits S w)
+    {tbl : Table} (htbl : tbl = S.rowTable q.table) (p : SqlPred) (srcs : List Row)
+    (neg : Bool) :
+    (SqlPred.exists tbl p b neg).eval w.db env srcs
+      = .ofBool (((w.db tbl).any fun r =>
+          (p.eval w.db env (srcs ++ [r])).isTrue && meaning S R w q r) != neg) := by
+  rw [SqlPred.eval_exists]
+  congr 2
+  apply any_congr_mem
+  intro r hr
+  rw [htbl] at hr
+  rw [emitted_sound hf hc (hf.wf.subjOK hr) (henv.agree r []) rfl rfl]
+  cases meaning S R w q r <;> rfl
+
 theorem joinStep_head {db : DB} {T : Table} (j : Join) {tups : List (List Row)}
     (h : ∀ tup ∈ tups, ∃ r rest, tup = r :: rest ∧ r ∈ db T) :
     ∀ tup ∈ joinStep db j tups, ∃ r rest, tup = r :: rest ∧ r ∈ db T := by
@@ -1616,6 +1636,32 @@ theorem count_slice {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Qu
         && meaning S R w q (tup.getD 0 [])).length)]] := by
   simp only [Select.eval, hcount, ite_true]
   rw [filter_slice hf hc henv hsrc htbl hsubj hloc hw]
+
+/-- **A page of a filter slice passes its read policy.** With the
+question's boolean as a part of the `WHERE` of a `SELECT` from the question's
+table, every tuple whose row the statement returns, with `LIMIT` and `OFFSET`
+and after `DISTINCT`, satisfies the question's meaning and every part of the
+`WHERE`, its relational filters and their `EXISTS` included: paging never
+returns a row the policy denies. -/
+theorem filter_slice_window_policy {S : Schema} {R : Rules} {w : World} (hf : Fits S w)
+    {q : Question} {b : SqlB} (hc : check (lower S R q) b = true) {env : QEnv}
+    (henv : env.Fits S w) {sel : Select} {s : Source} (hsrc : sel.source = some s)
+    (htbl : s.tbl = S.rowTable q.table) (hsubj : sel.subj = 0) (hloc : sel.locals = [])
+    {pre post : List WherePart} (hw : sel.wheres = pre ++ .policy b :: post) :
+    ∀ tup ∈ sel.window env.params (sel.sorted w.db env),
+      meaning S R w q (tup.getD 0 []) = true
+        ∧ ∀ wp ∈ sel.wheres, wp.holds w.db env sel tup = true := by
+  intro tup htup
+  have hkept := Select.mem_sorted (Select.mem_window htup)
+  simp only [Select.kept, List.mem_filter, List.all_eq_true] at hkept
+  obtain ⟨hmem, hall⟩ := hkept
+  refine ⟨?_, hall⟩
+  have hrow := Select.tuples_head hsrc tup hmem
+  rw [htbl] at hrow
+  have hb := where_bridge hf hc henv hloc (tup := tup) (by rw [hsubj]; exact hf.wf.subjOK hrow)
+  rw [hsubj] at hb
+  rw [← hb]
+  exact hall _ (by rw [hw]; simp)
 
 /-- **Tag or component presence column.** `(m.entity_id IS NOT NULL AND b) AS
 has_T` is 1 exactly when the attached row exists and the question's meaning

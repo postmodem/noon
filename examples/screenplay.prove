@@ -1,5 +1,5 @@
 certificate screenplay.noon
-  noon 0.10.0, Lean 4.35.0, SQLite 3.54.0
+  noon 0.11.0, Lean 4.35.0, SQLite 3.54.0
   schema_version df5869ad4d9de24f, statements 47, stmt_table_sha256 dcacc75187cc1a0aa356b748c5ddaeda85b17f29354275c13916bdf523e3387f
 proved (kernel-checked; re-checked in a separate process):
   policy SQL equals the policy rules: 5 questions at 8 statement positions
@@ -10,11 +10,15 @@ proved (kernel-checked; re-checked in a separate process):
   OrderKey model: results are valid and ordered; traps exactly as documented
   SafeUrl model: accepted URLs match the exact grammar; no control chars, spaces, userinfo, or dangerous schemes
   KeyBind model: dispatch isolates dialog/page scopes, IME composition, Escape, text fields, and focused controls
+  QueryCodec model: query strings round-trip, format canonically, parse missing or malformed values to defaults, and carry no injection
+  SQL model: a policy-checked EXISTS checks the inner table's read policy; LIMIT/OFFSET pages are bounded, ordered prefixes of rows that pass the read policy
+  route auth gates reveal nothing beyond the unguarded load, and each prints to its guard text: 4 gates
 tested:
   server actions send server data only through reveal points: 5 actions (tests/fail/v08_*, v08_confinement_*)
   the Rust and JavaScript OrderKey agree with the model: 1,485,300 key pairs (OrderKey differential)
   the Rust and JavaScript SafeUrl agree with the model: 50,247 URLs (SafeUrl differential)
   the JavaScript KeyBind matcher agrees with the model: 5,780 cases (KeyBind differential)
+  the Rust and JavaScript QueryCodec agree with the model: 60,643 inputs (QueryCodec differential)
   questions decided row by row agree with the general definition: none
   the certificate's statement texts and DDL are the bundle's, and each JavaScript decision text is at its site (v08_certificate_matches_bundle)
   the Lean model of the printed JavaScript fragment agrees with Node (JavaScript differential)
@@ -23,7 +27,8 @@ tested:
   the Lean meaning agrees with the general definition the oracle runs (meaning differential)
   every policy decision comes from a labeled statement position, a labeled JavaScript site, or a listed row-by-row question (v08_question_coverage, oracle drive run)
   each statement's binds are passed in the order and with the meaning of its term (oracle drive run)
-  route loads run the statements their certificate entry lists, snapshot only wire-projected columns, and bind only route parameters, the viewer id, constants, or observed columns (v08_route_statements_match_plan)
+  route loads run the statements their certificate entry lists, skipping only slices of untaken branches, snapshot only wire-projected columns, and bind only route parameters, the viewer id, constants, observed columns, or route bind expressions (v08_route_statements_match_plan)
+  every route request and reply runs its auth gate before any route statement, and page requests, envelopes, and replies share one request-target check (v08_route_statements_match_plan, v11_conditional_gate_http, v11_request_targets)
   the reveal points noon plan prints are those the certificate computes (v08_reveal_points_match_certificate)
   atoms of mixed questions agree with the general definition (oracle drive run)
   emitted JavaScript runs the statements the plan prints, checks policies before writes, and matches NIR (Spec 0007 oracle and drive suites)
@@ -37,12 +42,14 @@ assumed:
   one SQLite database file on a local filesystem, serializable transactions, policy checks and their writes in one transaction, one instant per transaction, synchronous Host.sql, no I/O inside a transaction
   network filesystems, disk durability, and processes writing the database outside Noon are outside the model
   Node, V8, the operating system, and hardware
+  Node's HTTP server passes the request target as received (req.url)
 not claimed:
   timing, statement counts, and traps as channels for server data
   confinement of mutations and server actions as a theorem, and the transaction model of server actions
   server data published by a migration that changes a tier, or by a backfill or seed writing synced columns
   deployments other than one local SQLite file (LiteFS, Turso, D1, remote libSQL, rqlite, dqlite, cr-sqlite)
   signed provenance from certificate to bundle, and attestation of a running server
+  pages loaded by separate requests partitioning a table that changes between them
 reveal points (2):
   - server action ChangePassword: Password.verify? hash (User.password_hash)
   - server action Login: Password.verify? hash (User.password_hash)

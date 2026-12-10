@@ -1,0 +1,10 @@
+error: `Bylines(...)` cannot load as a route slice: it joins `User`
+  --> tests/fail/v11_query_slice_join.noon:32:3
+   |
+32 |   Bylines(n: page).each(key: { b => b.title }) { b => P(b.handle) }
+   |   ^^^^^^^^^^^^^^^^ load `Bylines` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_join.noon:21:1
+   |
+21 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

@@ -2965,8 +2965,8 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 Ty::List(Box::new(first_ty))
             }
             ExprKind::NamedTuple(fields) => {
-                if fields.len() < 2 {
-                    self.error("named tuple requires at least 2 fields", expr.span, None);
+                if fields.is_empty() {
+                    self.error("named tuple requires at least 1 field", expr.span, None);
                 }
                 let mut seen = HashSet::new();
                 let mut out = Vec::new();
@@ -3373,29 +3373,42 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             };
-            let params = self.tir.routes[r_idx].params.clone();
-            if params.is_empty() {
+            let route = &self.tir.routes[r_idx];
+            let params = route.params.clone();
+            let required: Vec<bool> = params
+                .iter()
+                .map(|(n, _)| route.path_params.contains(n))
+                .collect();
+            let n_path = required.iter().filter(|r| **r).count();
+            if n_path == 0 {
                 if let Some(ep) = empty_parens {
                     self.errors.push(empty_parens_variant_diag(
                         &format!("Routes::{view_name}"),
                         ep,
                     ));
-                } else if !args.is_empty() {
+                } else if args.is_empty() {
+                    self.tir.zero_arg_route_calls.insert(span, r_idx);
+                } else if params.is_empty() {
                     self.error(
                         format!("route `Routes::{view_name}` takes no arguments"),
                         span,
                         Some(&format!("write `Routes::{view_name}` without `()`")),
                     );
+                } else {
+                    self.check_named_call_args_opt(
+                        &format!("Routes::{view_name}"),
+                        &params,
+                        Some(&required),
+                        args,
+                        span,
+                        true,
+                    );
                 }
-                self.tir.zero_arg_route_calls.insert(span, r_idx);
                 return Ty::RouteTarget;
             }
             if args.is_empty() && empty_parens.is_none() {
                 self.error(
-                    format!(
-                        "route `Routes::{view_name}` requires {} argument(s)",
-                        params.len()
-                    ),
+                    format!("route `Routes::{view_name}` requires {n_path} argument(s)"),
                     span,
                     Some(&format!(
                         "call `Routes::{view_name}(...)` with named arguments"
@@ -3403,7 +3416,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             }
-            self.check_named_call_args(&format!("Routes::{view_name}"), &params, args, span, true);
+            self.check_named_call_args_opt(
+                &format!("Routes::{view_name}"),
+                &params,
+                Some(&required),
+                args,
+                span,
+                true,
+            );
             return Ty::RouteTarget;
         }
         if is_compile_time_builtin(&enum_name.name) {
@@ -5631,6 +5651,20 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         span: Span,
         allow_wire_fk: bool,
     ) {
+        self.check_named_call_args_opt(callee_name, params, None, args, span, allow_wire_fk);
+    }
+
+    /// Named arguments where `required` marks the parameters that must be
+    /// passed (all of them when `None`).
+    pub fn check_named_call_args_opt(
+        &mut self,
+        callee_name: &str,
+        params: &[(String, Ty)],
+        required: Option<&[bool]>,
+        args: &[CallArg],
+        span: Span,
+        allow_wire_fk: bool,
+    ) {
         let mut assigned: Vec<Option<Span>> = vec![None; params.len()];
         for (i, arg) in args.iter().enumerate() {
             let Some(key) = &arg.name else {
@@ -5690,7 +5724,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
         }
         for (idx, slot) in assigned.iter().enumerate() {
-            if slot.is_none() {
+            if slot.is_none() && required.is_none_or(|r| r[idx]) {
                 self.error(
                     format!("missing argument `{}` for `{callee_name}`", params[idx].0),
                     span,
@@ -5839,7 +5873,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     cur = target;
                 }
                 ExprKind::Field { target, field }
-                    if matches!(field.name.as_str(), "all" | "first" | "any?" | "count") =>
+                    if matches!(
+                        field.name.as_str(),
+                        "all" | "first" | "any?" | "count" | "distinct"
+                    ) =>
                 {
                     steps.push(field.name.as_str());
                     cur = target;
@@ -5882,6 +5919,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         | "first"
                         | "any?"
                         | "count"
+                        | "distinct"
                 )
             }
             ExprKind::Call { callee, .. } => {
@@ -5913,6 +5951,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             | "first"
                             | "any?"
                             | "count"
+                            | "distinct"
                     )
                 } else {
                     false
@@ -6009,7 +6048,10 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     cur = target;
                 }
                 ExprKind::Field { target, field }
-                    if matches!(field.name.as_str(), "all" | "first" | "any?" | "count") =>
+                    if matches!(
+                        field.name.as_str(),
+                        "all" | "first" | "any?" | "count" | "distinct"
+                    ) =>
                 {
                     steps.push(ChainStep::Field {
                         name: field,
@@ -6311,10 +6353,30 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         let mut is_first = false;
         let mut is_any = false;
         let mut is_count = false;
+        let mut seen_join = false;
+        let mut seen_distinct = false;
         let mut rel_stages: Vec<RelStage> = Vec::new();
 
         for step in &steps[stage_start..] {
             let mname = step.name().name.as_str();
+            if seen_distinct && matches!(mname, "where" | "join" | "select" | "count" | "any?") {
+                let shown = match mname {
+                    "count" | "any?" => format!("`.{mname}()`"),
+                    _ => format!("`.{mname}`"),
+                };
+                self.error(
+                    format!("{shown} cannot follow `.distinct()`"),
+                    step.name().span,
+                    None,
+                );
+                // The chain keeps the terminal's type.
+                match mname {
+                    "count" => is_count = true,
+                    "any?" => is_any = true,
+                    _ => {}
+                }
+                continue;
+            }
             if seen_terminal {
                 self.error(
                     format!("cannot chain `.{mname}` after a terminal combinator"),
@@ -6350,7 +6412,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     } = step
                     else {
                         self.error(
-                            "`.where` requires a `do |row| <Bool> end` block",
+                            "`.where` requires a `{ row => <Bool> }` block",
                             step.span(),
                             None,
                         );
@@ -6389,6 +6451,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     }
                 }
                 "join" => {
+                    seen_join = true;
                     if seen_offset || seen_limit || seen_select {
                         self.error(
                             "`.join` cannot follow `.offset`, `.limit`, or `.select`",
@@ -6406,7 +6469,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     } = step
                     else {
                         self.error(
-                            "`.join(Table)` requires a `do |left, right| <Bool> end` block",
+                            "`.join(Table)` requires a `{ left, right => <Bool> }` block",
                             step.span(),
                             None,
                         );
@@ -6536,7 +6599,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     } = step
                     else {
                         self.error(
-                            format!("`.{mname}` requires a `do |row| <key> end` block"),
+                            format!("`.{mname}` requires a `{{ row => <key> }}` block"),
                             step.span(),
                             None,
                         );
@@ -6652,6 +6715,16 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                         }
                         let kty = self.check_expr(body, None);
                         self.pop_scope();
+                        let projected_field = matches!(&body.kind,
+                            ExprKind::Field { target, .. }
+                                if matches!(&target.kind, ExprKind::Var(v) if params.first().is_some_and(|p| &p.name == v)));
+                        if seen_distinct && !projected_field {
+                            self.error(
+                                format!("`.{mname}` after `.distinct()` must order by a projected field"),
+                                body.span,
+                                Some("order by a field of the projected row, e.g. `{ row => row.tag }`"),
+                            );
+                        }
                         if !kty.is_sortable_type(self.tir) {
                             self.error(
                                 format!(
@@ -6783,7 +6856,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                     } = step
                     else {
                         self.error(
-                            "`.select` requires a `do |row| (field: expr, ...) end` block",
+                            "`.select` requires a `{ row => (field: expr, ...) }` block",
                             step.span(),
                             None,
                         );
@@ -6838,6 +6911,93 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                             span: *span,
                         });
                     }
+                }
+                "distinct" => {
+                    match step {
+                        ChainStep::Field { name, .. } => {
+                            self.error(
+                                "missing `()` on call to `.distinct`",
+                                name.span,
+                                Some("add `()` to call `.distinct()`"),
+                            );
+                        }
+                        ChainStep::Call { args, span, .. } => {
+                            if !args.is_empty() {
+                                self.error("`.distinct()` takes no arguments", *span, None);
+                            }
+                        }
+                        ChainStep::Block { span, .. } => {
+                            self.error("`.distinct()` takes no arguments", *span, None);
+                        }
+                    }
+                    last_was_order = false;
+                    if seen_distinct {
+                        self.error(
+                            "duplicate `.distinct()` in query chain",
+                            step.name().span,
+                            None,
+                        );
+                        continue;
+                    }
+                    seen_distinct = true;
+                    let Some(RelStage::Select { params, fields, .. }) = rel_stages.last() else {
+                        self.error(
+                            "`.distinct()` must immediately follow `.select`",
+                            step.name().span,
+                            Some("project columns first with `.select { r => (col: r.col) }.distinct()`"),
+                        );
+                        continue;
+                    };
+                    let Some(root) = root_tref
+                        .filter(|_| !matches!(rel_source.kind, RelSourceKind::Derive { .. }))
+                    else {
+                        self.error(
+                            "`.distinct()` requires a table root",
+                            step.name().span,
+                            Some("start the chain at `Table.all()` or `Table.in(scope)`"),
+                        );
+                        continue;
+                    };
+                    if seen_join {
+                        self.error(
+                            "`.distinct()` is only supported on single-table queries",
+                            step.name().span,
+                            None,
+                        );
+                        continue;
+                    }
+                    if seen_order || seen_offset || seen_limit {
+                        self.error(
+                            "`.distinct()` requires `.order`, `.offset`, and `.limit` to follow `.distinct()`",
+                            step.name().span,
+                            Some("move `.order` / `.offset` / `.limit` after `.distinct()`"),
+                        );
+                        continue;
+                    }
+                    let row = params.first().cloned();
+                    let cols: Vec<String> = self
+                        .tir
+                        .table_columns(root)
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect();
+                    for (_, fexpr) in fields {
+                        let direct = match &fexpr.kind {
+                            ExprKind::Field { target, field } => {
+                                matches!(&target.kind, ExprKind::Var(v) if Some(v) == row.as_ref())
+                                    && (field.name == "id" || cols.contains(&field.name))
+                            }
+                            _ => false,
+                        };
+                        if !direct {
+                            self.error(
+                                "`.distinct()` requires `.select` fields to project columns directly",
+                                fexpr.span,
+                                Some("project a column directly, e.g. `(tag: t.tag)`"),
+                            );
+                        }
+                    }
+                    rel_stages.push(RelStage::Distinct { span: step.span() });
                 }
                 "first" => {
                     match step {
@@ -8023,6 +8183,7 @@ fn is_relational_method_name(name: &str) -> bool {
             | "first"
             | "any?"
             | "count"
+            | "distinct"
     )
 }
 
@@ -8044,14 +8205,14 @@ pub(crate) fn is_relational_derive_expr(expr: &Expr, tir: &TirProgram) -> bool {
             ExprKind::MethodCall { target, method, .. }
                 if matches!(
                     method.name.as_str(),
-                    "in" | "all" | "offset" | "limit" | "first" | "count"
+                    "in" | "all" | "offset" | "limit" | "first" | "count" | "distinct"
                 ) =>
             {
                 steps.push(method.name.as_str());
                 cur = target;
             }
             ExprKind::Field { target, field }
-                if matches!(field.name.as_str(), "all" | "first" | "count") =>
+                if matches!(field.name.as_str(), "all" | "first" | "count" | "distinct") =>
             {
                 steps.push(field.name.as_str());
                 cur = target;

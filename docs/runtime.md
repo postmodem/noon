@@ -137,7 +137,13 @@ server functions, policies, queries, and seeds.
   its rows need no read decision after the hoisted guards; `keyed[ (<key>)],
   policy point check[; requery on write to <T>, …]` for a slice filtered by a
   read policy; `requery` for a count. The key is `_scope` for a scoped slice
-  and `id` for a slice bound by primary key.
+  and `id` for a slice bound by primary key. A `Query` slice, and a `Count`
+  slice with `EXISTS` or a bind computed from the route or the viewer, is
+  `requery on [<tables>]`: its base table, every `EXISTS` inner table, every
+  table the read policies of those tables and of its tags and components
+  read (including `server` tables), its projected tags and components, and
+  the `auth` table when it binds a viewer column. Any write to one of them
+  re-runs the slice; it has no routing function.
 - For each route and each synced table a slice reads, `server.mjs` carries a
   routing function printed from NIR: `(old | null, new | null) →
   [{ s, k, e }]` with the slice number, the instance key taken from the image,
@@ -166,9 +172,19 @@ server functions, policies, queries, and seeds.
   when an image lacks a presence flag the slice sends, or presence needs a
   read decision, the row is read with the slice's statement restricted to
   `t.id = ?`.
+- Replies consider every write of the transaction, including writes to
+  `server` tables, tags, and components, which only the transaction's write
+  log records: such a write re-runs the slices whose `requery on` list or
+  whose route's read-revocation dependencies name its table, and an
+  unrelated one runs no reply statement. A `Query` or `Count` slice whose
+  branch condition was false at load is skipped in every reply (no check, no
+  statement, no frame): a reply runs on the writer's route with the same
+  parameters and viewer.
 - Frames are ordered by slice number, upserts and removals by id code-point
   order: `{"s":2,"k":"…","u":[[…],…],"r":["…"]}`, `{"s":1,"k":null,"all":[…]}`,
-  `{"s":3,"k":"…","n":4}`. When the viewer's own user row changed, the reply
+  `{"s":3,"k":"…","n":4}`. A re-run `Query` slice sends
+  `{"s":4,"k":null,"all":[…]}` with its rows in the slice's encoding; the
+  client rebuilds its key. When the viewer's own user row changed, the reply
   adds `viewer` (the `viewer wire:` tuple, or `null` if the row was deleted).
   A trap during reply construction aborts the request like a trap in the
   body.
@@ -188,10 +204,19 @@ result can carry a user row, it also selects every non-`server` column. The
 snapshot's viewer carries the non-`server` columns of that list.
 
 A route load runs the viewer statement (when the request carries a session
-cookie and the program has `auth`); then, when the route has a guard or a
-slice, `BEGIN DEFERRED`, one point check per hoisted guard, one statement per
-slice, and `COMMIT`. Sliding session renewal, the one write a route load makes,
-is one `UPDATE` after the viewer statement, outside the read transaction.
+cookie and the program has `auth`); then `checkRouteAuthGate(matched,
+viewer)`, which evaluates the route's gates from the route parameters and
+viewer presence and returns a redirect before any route statement; then,
+when the route has a guard or a slice, `BEGIN DEFERRED`, one point check per
+hoisted guard, one statement per slice, and `COMMIT`. A `Query` or `Count`
+slice under a static branch first evaluates its branch condition from the
+route parameters and viewer presence (`__viewer !== null &&
+__viewer.readOk`), and when it is false runs no statement and leaves `null`
+in its snapshot slot. Route bind expressions (`LIMIT ? OFFSET ?` arguments
+computed from parameters and constants) evaluate with the checked `Int`
+operations; a trap (`IntOverflow`, `InvalidOffset`, `InvalidLimit`) answers
+`500`. Sliding session renewal, the one write a route load makes, is one
+`UPDATE` after the viewer statement, outside the read transaction.
 
 ## Wire
 
@@ -217,8 +242,15 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   array of columns in its `wire:` order (`id` first, once), each column an
   array with one value per row in the slice statement's order; component
   columns are `null` where the component is absent. A count slice is a
-  number. `viewer` is the tuple in `viewer wire:` order, or `null`. No row
-  carries a table tag: the slice number identifies the table.
+  number. An entity `Query` slice is encoded like a row slice; a tuple
+  `Query` slice (a `.select`, with or without `.distinct()`) is its projected
+  columns in `.select` order, with no `id`. A slice skipped by its branch
+  condition is `null`. `params` holds each route parameter in its run-time
+  form (`Int` a number, `Bool` `true`/`false`, a unit `enum` its variant
+  name, never its URL wire name, an `Option` `null` or the value), and `path`
+  is the canonical path and query. `viewer` is the tuple in `viewer wire:`
+  order, or `null`. No row carries a table tag: the slice number identifies
+  the table.
 - `loadRouteSnapshot` builds the slices in this shape, writing each column by
   position from the positional rows. A snapshot of a route that is not found
   is `{"status":"not_found"}`; a redirect is
@@ -227,11 +259,17 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   `{"status":"not_found","schema_version":"…","route":"…","path":"…","params":{…}}`.
 - `server.mjs` and `client.mjs` both carry the schema tables (`__WIRE`): per
   route, slice number to the table, its `wire:` columns, and its row builder
-  (row slices) or its derive key (count slices), plus the viewer builder.
-  `decodeSlices` turns a route load into rows by table, counts by key, and
-  the viewer row; `SliceReader` and `ClientStore.applyWireSnapshot` both use
-  it. Store rows hold the selected columns, `has_<Tag>`, and
-  `__comp_<Component>` (an object of its columns, or `null`).
+  (row slices), its derive key builder (count slices), or its row builder and
+  key builder (`Query` slices, with `first` and `tuple` flags), plus the
+  viewer builder. Key builders take `(params, getRow, viewer)`; a key is
+  `JSON.stringify([deriveName, ...args])` with ids for rows, so a `:` in a
+  `String` argument cannot collide and `None` differs from `Some("")`.
+  `decodeSlices` decodes the viewer first, then turns a route load into rows
+  by table, counts by key, `Query` rows by key (never into tables or
+  instances), and the viewer row, skipping `null` slots; `SliceReader` and
+  `ClientStore.applyWireSnapshot` both use it. Store rows hold the selected
+  columns, `has_<Tag>`, and `__comp_<Component>` (an object of its columns,
+  or `null`).
 
 ## Instants
 
@@ -280,6 +318,24 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   residual predicates). Routes reading a table solely via `.count()` emit scalar
   `SELECT COUNT(*) AS count` slices (`wire: [count]`, transferring zero rows)
   and cache them in `ClientStore.aggregates` (cleared on `session_changed`).
+- A nested `.any?()` in a relational `.where` lowers to a correlated
+  `EXISTS (SELECT 1 FROM "<inner>" AS e<N> WHERE … LIMIT 1)` (`NOT EXISTS`
+  when negated). `eN` aliases count up in text order and never share the
+  `pN` aliases of policy subqueries; column-to-column comparisons use
+  `IS`/`IS NOT` when either side is an `Option`. In a route slice the
+  subquery conjoins the inner table's read policy (`AND <policy>`); a server
+  action's or server function's subquery runs with server authority. An
+  inner `.where` that does not lower to SQL, or (on a route) an inner read
+  policy that does not, never drops the policy: a server-side query filters
+  in JavaScript, and a route query call is a compile error.
+- `.select { … }.distinct()` lowers to `SELECT DISTINCT` over the projected
+  columns, ordered by the `.order` keys and then the other projected columns
+  ascending (no `id` tie-breaker). A `Query` slice binds `.limit` and
+  `.offset` as `LIMIT ?` and `OFFSET ?` (`LIMIT 1` for `.first()`,
+  `LIMIT -1 OFFSET ?` for `.offset` alone). In a server action, `Viewer.required().id` binds
+  `__viewer.id` and a non-`server` column binds `__viewer.user.<col>`; in a
+  route slice, `me.id` and `me.<col>` under `if Some(me) = Viewer.current()`
+  bind the same values.
 - `schema_version` is the first 16 lowercase hex characters of `SHA-256` over a
   declaration-order-independent canonical schema descriptor (sorted tables,
   columns, types, `synced`/`server` tiers, `stamped` modifiers, indexes,
@@ -409,10 +465,28 @@ is one `UPDATE` after the viewer statement, outside the read transaction.
   declaration the program names, directly or through an included
   declaration; the runtime part is scoped in one function that returns the
   names the program uses. `noon drive` imports the same `client.mjs`.
-- `GET <route>` evaluates optional route auth overlays
-  (`when Route::Unauthenticated` / `when Route::Authenticated`) before loading
-  data. Gate redirects return HTTP `302` with `Location` for HTML requests, or
-  HTTP `200` `{ status: "redirect", location }` for
+- `matchRoute(target)` in `server.mjs` is the one function that turns a
+  request target (path and query, exactly as received in `req.url`) into a
+  route; page `GET`s, the `path` of mutation and server-action envelopes,
+  reply frames, and the drive oracle all call it. It answers `400` for a
+  target that does not start with `/`, starts with `//`, holds `#` or a C0,
+  DEL, or C1 control, exceeds 2,048 UTF-8 bytes, or has a path segment that
+  does not decode (malformed percent-encoding or UTF-8, NUL) or decodes to
+  `.` or `..`. These checks run on every segment before a route is chosen,
+  and an envelope that fails them is answered `400` before its write runs.
+  A target whose first decoded segment is `_noon` matches no route. Otherwise
+  the first route in specificity order whose shape matches is the only
+  candidate: a typed `Int`, `Bool`, or `enum` segment that does not parse
+  answers `404`. The query string parses with the route's defaults, and the
+  match carries the canonical path and query (`/tag//%72ust/` is
+  `/tag/rust`, `/?utm=x&page=1` is `/`), which becomes `init.path` and the
+  client's path for later envelopes. Outside `matchRoute`, the text before
+  the first `?` selects `/_noon/` assets and endpoints by exact match.
+- `GET <route>` evaluates optional route auth gates
+  (`when Route::Unauthenticated` / `when Route::Authenticated`, each with an
+  optional condition over route parameters) before loading data. Gate
+  redirects return HTTP `302` with `Location` for HTML requests, or HTTP
+  `200` `{ status: "redirect", location }` for
   `Accept: application/vnd.noon+json`. Otherwise `GET <route>` runs hoisted
   route guards and shredded SQL slices inside one read transaction, emitting
   either snapshot JSON (including projected `viewer` when signed in) or SSR
@@ -722,9 +796,17 @@ by binary search on its order (sort keys, then `id`): one search and one splice
 per row change, never a full re-sort. The array changes in place, so a value
 a handler read before an `await` holds the current rows after it. A `derive`
 recomputes only when a query, derive, client tag, client resource, pending
-action, or the viewer that its body reads changes. Unreferenced parameterized
-queries and derives are swept after route snapshots and bounded by LRU eviction
-(`maxDerives`).
+action, or the viewer that its body reads changes. A `query` that loads as
+`Query` slices reads only its slice rows (`[]`, or `None` for `.first()`,
+when its key has no slice) and never evaluates its chain over store rows, so
+`.offset` and `.limit` apply once, in SQL; a frame that changes the rows
+updates its node in place and emits row deltas to keyed lists and
+downstream derives like any query. SSR reads the same slice rows. Derives
+stay cached across snapshots (an unchanged `refresh` recomputes nothing);
+a derive with parameters is evicted least recently used once the cache
+exceeds `maxDerives`, and one without parameters is never evicted. A session
+change (`resetAll()`) drops every derive, and a navigation loads the new
+page into a fresh store.
 
 Each client has one request queue for mutations (`run`), server actions
 (`call`), snapshot loads, and navigations (`goto`), served in issue order with

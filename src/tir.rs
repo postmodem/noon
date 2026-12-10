@@ -402,20 +402,74 @@ pub struct EnsureOp {
     pub lookup: EnsureLookup,
 }
 
+/// A comparison in a route guard condition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RouteAuthGateInfo {
-    pub kind: ast::RouteAuthGateKind,
+pub enum GuardCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// A route guard condition over route parameters and constants. `Some(e)` is
+/// `e`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GuardExpr {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    /// A unit `enum` variant: the enum and variant indices.
+    Variant(usize, usize),
+    None,
+    Param(String),
+    /// A top-level `const` by index.
+    Const(usize),
+    Neg(Box<GuardExpr>),
+    Not(Box<GuardExpr>),
+    And(Box<GuardExpr>, Box<GuardExpr>),
+    Or(Box<GuardExpr>, Box<GuardExpr>),
+    /// A comparison; the flag marks `String` operands.
+    Cmp(GuardCmp, bool, Box<GuardExpr>, Box<GuardExpr>),
+}
+
+/// A route auth gate: its condition (`None` when unconditional), the route
+/// it redirects to, and the redirect URL.
+#[derive(Clone, Debug)]
+pub struct RouteGateInfo {
+    pub cond: Option<GuardExpr>,
     pub target_route_idx: usize,
+    pub target_url: String,
     pub span: Span,
+}
+
+/// A declared query parameter of a route: its name, type, and constant
+/// default (a unit `enum` value is its variant index).
+#[derive(Clone, Debug)]
+pub struct QueryParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub default: crate::query_codec::QVal,
 }
 
 #[derive(Clone, Debug)]
 pub struct RouteInfo {
+    /// The path part of the template (before `?`).
     pub path: String,
+    /// The whole template string, including any `?a&b` query list.
+    pub template: String,
     pub path_params: Vec<String>,
     pub view_idx: usize,
+    /// Every parameter in declaration order: path parameters, then query
+    /// parameters.
     pub params: Vec<(String, Ty)>,
-    pub auth_gate: Option<RouteAuthGateInfo>,
+    /// The query parameters in `?` order.
+    pub query: Vec<QueryParamInfo>,
+    /// The gate for a public request (`when Route::Unauthenticated`).
+    pub unauth_gate: Option<RouteGateInfo>,
+    /// The gate for a signed-in viewer (`when Route::Authenticated`).
+    pub auth_gate: Option<RouteGateInfo>,
     pub has_loading: bool,
     pub has_not_found: bool,
     pub span: Span,
@@ -528,6 +582,11 @@ pub enum RelStage {
         span: Span,
     },
     First {
+        span: Span,
+    },
+    /// `.distinct()` right after `.select`: one row per distinct projected
+    /// tuple, keeping the first.
+    Distinct {
         span: Span,
     },
     Any {

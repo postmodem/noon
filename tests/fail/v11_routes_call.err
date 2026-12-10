@@ -1,0 +1,41 @@
+error: empty `()` is not allowed on unit variant `Routes::HomePage`
+  --> tests/fail/v11_routes_call.noon:10:37
+   |
+10 |   Link("empty", to: Routes::HomePage())
+   |                                     ^^ write `Routes::HomePage` without `()`
+
+error: unknown argument `sort` for `Routes::HomePage`
+  --> tests/fail/v11_routes_call.noon:11:40
+   |
+11 |   Link("unknown", to: Routes::HomePage(sort: 1))
+   |                                        ^^^^
+
+error: duplicate argument `page` for `Routes::HomePage`
+  --> tests/fail/v11_routes_call.noon:12:45
+   |
+12 |   Link("dup", to: Routes::HomePage(page: 1, page: 2))
+   |                                             ^^^^^^^
+
+error: `Routes::HomePage` requires named arguments
+  --> tests/fail/v11_routes_call.noon:13:43
+   |
+13 |   Link("positional", to: Routes::HomePage(FeedTab::Global))
+   |                                           ^^^^^^^^^^^^^^^ pass `feed:` by name
+
+error: field `page` has type `String`, expected `Int`
+  --> tests/fail/v11_routes_call.noon:14:43
+   |
+14 |   Link("type", to: Routes::HomePage(page: "2"))
+   |                                           ^^^
+
+error: route `Routes::TagPage` requires 1 argument(s)
+  --> tests/fail/v11_routes_call.noon:19:20
+   |
+19 |   Link("bare", to: Routes::TagPage)
+   |                    ^^^^^^^^^^^^^^^ call `Routes::TagPage(...)` with named arguments
+
+error: missing argument `tag` for `Routes::TagPage`
+  --> tests/fail/v11_routes_call.noon:20:23
+   |
+20 |   Link("missing", to: Routes::TagPage(page: 2))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^

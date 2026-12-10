@@ -657,6 +657,9 @@ function staticAssetTable(app, assets) {
 }
 
 export function createServerHandler(app, appHost, assets, opts = {}) {
+  if (typeof app.checkRouteAuthGate !== "function") {
+    throw new Error("server.mjs exports no checkRouteAuthGate; no route is served ungated");
+  }
   const secureCookies = opts.secureCookies === true;
   const maxClients = opts.maxClients ?? DEFAULT_MAX_CLIENTS;
   const clientPruneEvery = opts.clientPruneEvery ?? DEFAULT_CLIENT_PRUNE_EVERY;
@@ -667,41 +670,28 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
   async function handleRequest(req) {
     const host = Object.create(appHost, { instant: { value: appHost.clock.now() } });
     const method = asciiUpper(req.method || "GET");
-    const rawUrl = req.url || "/";
-    let urlObj;
-    try {
-      urlObj = new URL(rawUrl, "http://127.0.0.1");
-    } catch {
-      return {
-        status: 400,
-        headers: { "content-type": "text/plain; charset=utf-8", ...DYNAMIC_HEADERS },
-        body: "Bad Request",
-      };
-    }
-    const pathname = urlObj.pathname;
+    // The request target exactly as received: the text before its first `?`
+    // selects `/_noon/` assets and endpoints, and `app.matchRoute` checks
+    // the whole target for every other `GET`.
+    const target = typeof req.url === "string" ? req.url : "/";
+    const queryAt = target.indexOf("?");
+    const pathname = queryAt < 0 ? target : target.slice(0, queryAt);
     const headers = {};
     for (const [k, v] of Object.entries(req.headers || {})) {
       headers[asciiLower(k)] = Array.isArray(v) ? v.join("; ") : String(v);
     }
 
-    if (method === "GET" && pathname.startsWith("/_noon/")) {
-      const asset = staticAssets.get(pathname);
-      if (asset !== undefined) {
-        return {
-          status: 200,
-          headers: {
-            "content-type": asset.contentType,
-            "cache-control": IMMUTABLE_CACHE,
-            "x-content-type-options": "nosniff",
-          },
-          body: asset.body,
-          staticAsset: pathname,
-        };
-      }
+    const asset = method === "GET" ? staticAssets.get(pathname) : undefined;
+    if (asset !== undefined) {
       return {
-        status: 404,
-        headers: { "content-type": "text/plain; charset=utf-8", ...DYNAMIC_HEADERS },
-        body: "Not Found",
+        status: 200,
+        headers: {
+          "content-type": asset.contentType,
+          "cache-control": IMMUTABLE_CACHE,
+          "x-content-type-options": "nosniff",
+        },
+        body: asset.body,
+        staticAsset: pathname,
       };
     }
 
@@ -803,7 +793,7 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
     }
 
     if (method === "GET") {
-      const matched = app.matchRoute(pathname);
+      const matched = app.matchRoute(target);
       if (!matched) {
         return {
           status: 404,
@@ -830,28 +820,27 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
         baseHeaders["set-cookie"] = renewed;
       }
 
-      if (typeof app.checkRouteAuthGate === "function") {
-        const redirectPath = app.checkRouteAuthGate(matched, viewer);
-        if (redirectPath !== null && redirectPath !== undefined) {
-          if (accept.includes("application/vnd.noon+json")) {
-            return {
-              status: 200,
-              headers: {
-                "content-type": "application/vnd.noon+json; charset=utf-8",
-                ...baseHeaders,
-              },
-              body: JSON.stringify({ status: "redirect", location: redirectPath }),
-            };
-          }
+      // The route's auth gates decide before any route statement runs.
+      const redirectPath = app.checkRouteAuthGate(matched, viewer);
+      if (redirectPath !== null) {
+        if (accept.includes("application/vnd.noon+json")) {
           return {
-            status: 302,
+            status: 200,
             headers: {
-              location: redirectPath,
+              "content-type": "application/vnd.noon+json; charset=utf-8",
               ...baseHeaders,
             },
-            body: "",
+            body: JSON.stringify({ status: "redirect", location: redirectPath }),
           };
         }
+        return {
+          status: 302,
+          headers: {
+            location: redirectPath,
+            ...baseHeaders,
+          },
+          body: "",
+        };
       }
 
       const snap = app.loadRouteSnapshot(host, viewer, matched);
@@ -873,15 +862,15 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
             "content-type": "application/vnd.noon+json; charset=utf-8",
             ...baseHeaders,
           },
-          body: snapshotJson(app.schemaVersion, pathname, snap),
+          body: snapshotJson(app.schemaVersion, matched.canonicalPath, snap),
         };
       }
 
       const bodyHtml = app.renderRouteSSR(matched, snap);
       const initJson =
         snap.status === "ok"
-          ? snapshotJson(app.schemaVersion, pathname, snap)
-          : notFoundInitJson(app.schemaVersion, matched, pathname);
+          ? snapshotJson(app.schemaVersion, matched.canonicalPath, snap)
+          : notFoundInitJson(app.schemaVersion, matched, matched.canonicalPath);
       const html =
         `<!doctype html><html><head><meta charset="utf-8">` +
         `<link rel="stylesheet" href="${assetPaths.css}">` +

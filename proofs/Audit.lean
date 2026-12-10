@@ -18,8 +18,15 @@ open Noon
 #print axioms named_bridge
 #print axioms image_bridge
 #print axioms where_bridge
+#print axioms SqlPred.eval_exists
+#print axioms exists_bridge
 #print axioms filter_slice
 #print axioms count_slice
+#print axioms window_length_le
+#print axioms window_subset
+#print axioms window_sorted
+#print axioms window_pages_partition
+#print axioms filter_slice_window_policy
 #print axioms present_bridge
 #print axioms viewer_bridge
 #print axioms join_slice
@@ -50,11 +57,15 @@ open Noon
 #print axioms orderLe_trans
 #print axioms SqlB.eval_erase
 #print axioms Select.tuples_erase
+#print axioms Select.dedup_erase
 #print axioms Select.out_erase
 #print axioms Stmt.observed_erase
 #print axioms Load.results_erase
 #print axioms confinement_of_sub
 #print axioms confinement
+#print axioms route_guard_blocked_no_load
+#print axioms route_guard_confinement_of_sub
+#print axioms route_guard_confinement
 #print axioms Slot.ok_sound
 #print axioms Select.joinOK_sound
 #print axioms StmtEntry.ok_sound
@@ -107,3 +118,10 @@ open Noon
 #print axioms KeyBind.dispatch_text_field_requires_modifier
 #print axioms KeyBind.dispatch_interactive_skips_bare_enter_space
 #print axioms KeyBind.dispatch_first_eligible
+
+#print axioms QueryCodec.percent_decode_encode_roundtrip
+#print axioms QueryCodec.percent_encode_safe_bytes
+#print axioms QueryCodec.parse_format_roundtrip
+#print axioms QueryCodec.format_parse_canonical
+#print axioms QueryCodec.parse_default_on_missing_or_invalid
+#print axioms QueryCodec.format_query_no_injection

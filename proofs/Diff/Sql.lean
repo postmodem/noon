@@ -259,6 +259,35 @@ partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
     let (a, params) ← genPred false (depth - 1) params
     return (.inSelect 0 col (nm "t0") key a, params)
 
+/-- A filter over the sources `srcs` (tables by source, the rows of enclosing
+relational `EXISTS` last), with column-to-column comparisons across them and
+nested `EXISTS` / `NOT EXISTS` whose policy boolean is about their own row. -/
+partial def genExistsPred (srcs : List String) (depth : Nat) (params : List Val) :
+    Rnd (SqlPred × List Val) := do
+  let k ← next (if depth == 0 then 4 else 7)
+  let c ← genCls
+  let s ← next srcs.length
+  let t := srcs.getD s "t0"
+  let col := nm (← pick (clsCols t c))
+  match k with
+  | 0 | 1 =>
+    let (v, params) ← genPVal c params
+    return (.cmp s col (← pick ops) v, params)
+  | 2 =>
+    let s2 ← next srcs.length
+    let col2 := nm (← pick (clsCols (srcs.getD s2 "t0") c))
+    return (.cmpCol s col (← pick ops) s2 col2, params)
+  | 3 => return (.isNull s col (← chance 1 2), params)
+  | 4 | 5 =>
+    let tbl ← pick #["t0", "t1", "t2", "t3"]
+    let (p, params) ← genExistsPred (srcs ++ [tbl]) (depth - 1) params
+    let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
+    return (.exists (nm tbl) p pol (← chance 1 2), params)
+  | _ =>
+    let (a, params) ← genExistsPred srcs (depth - 1) params
+    let (b, params) ← genExistsPred srcs (depth - 1) params
+    return ((if (← chance 1 2) then .and a b else .or a b), params)
+
 def genEnv (params : List Val) : Rnd QEnv := do
   let present ← chance 2 3
   let viewerId ← if present then pure (Val.text (Bytes.ofString (← pick texts))) else pure .null
@@ -295,7 +324,14 @@ def genSelect : Rnd Case := do
   let mut wheres : List WherePart := []
   let nw ← next 3
   for _ in [0:nw] do
-    if unaliased || (← chance 1 2) then
+    if !unaliased && (← chance 1 3) then
+      let tbl ← pick #["t0", "t1", "t2", "t3"]
+      let srcs := if join then ["t0", "t2"] else ["t0"]
+      let (p, ps) ← genExistsPred (srcs ++ [tbl]) 2 params
+      params := ps
+      let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
+      wheres := wheres ++ [.pred (.exists (nm tbl) p pol (← chance 1 2))]
+    else if unaliased || (← chance 1 2) then
       let (p, ps) ← genPred join 2 params
       params := ps
       wheres := wheres ++ [.pred p]
@@ -338,6 +374,63 @@ def genSelect : Rnd Case := do
     wire := [] }
   return ⟨.select sel, ← genEnv params, ordered || count⟩
 
+/-- `SELECT DISTINCT` of projected columns, ordered by some of them and then
+by the rest ascending (a total order on distinct rows), with `LIMIT` and
+`OFFSET` half the time. -/
+def genDistinct : Rnd Case := do
+  let join ← chance 1 3
+  let pool : Array (Nat × String) :=
+    if join then #[(0, "a"), (0, "b"), (0, "c"), (0, "d"), (1, "a"), (1, "c")]
+    else #[(0, "a"), (0, "b"), (0, "c"), (0, "d")]
+  let n := 1 + (← next 3)
+  let mut cols : List (Nat × String) := []
+  for _ in [0:n] do
+    let c ← pick pool
+    if !cols.contains c then cols := cols ++ [c]
+  let names := #["v0", "v1", "v2"]
+  let mut projs : List Proj := []
+  let mut i := 0
+  for (s, c) in cols do
+    if (← chance 1 2) then projs := projs ++ [.col s (nm c)]
+    else projs := projs ++ [.colAs s (nm c) (nm (names.getD i "v0"))]
+    i := i + 1
+  let mut params : List Val := []
+  let mut wheres : List WherePart := []
+  if (← chance 1 2) then
+    let (p, ps) ← genPred join 1 params
+    params := ps
+    wheres := [.pred p]
+  let text (c : String) : Bool := c == "c"
+  let lead ← next (cols.length + 1)
+  let mut order : List OrderKey := []
+  let mut k := 0
+  for (s, c) in cols do
+    if k < lead then
+      order := order ++ [⟨s, nm c, text c, ← chance 1 2, ← pick #[none, some true, some false]⟩]
+    else order := order ++ [⟨s, nm c, text c, false, some false⟩]
+    k := k + 1
+  let mut limit : Option Lim := none
+  let mut offset : Option Lim := none
+  if (← chance 1 2) then
+    limit := some (.bind params.length)
+    params := params ++ [Val.bindInt (← pick #[0, 1, 2, 3])]
+    if (← chance 1 2) then
+      offset := some (.bind params.length)
+      params := params ++ [Val.bindInt (← pick #[0, 1, 2])]
+  let sel : Select := {
+    projs
+    source := some ⟨nm "t0", some .t⟩
+    joins := if join then [⟨true, nm "t2", .comp (nm "t2"), nm "entity_id", 0, nm "id"⟩] else []
+    subj := 0
+    locals := []
+    wheres
+    order
+    limit
+    offset
+    wire := []
+    distinct := true }
+  return ⟨.select sel, ← genEnv params, true⟩
+
 /-- The join form: `t1` is the policy table and a local row, `t0` the slice,
 and half the time a second `LEFT JOIN` on `t2` with a presence column. -/
 def genJoin : Rnd Case := do
@@ -377,6 +470,7 @@ def genCase : Rnd Case := do
   | 0 => genJoin
   | 1 | 2 => genGuard
   | 3 | 4 => genImage
+  | 5 => genDistinct
   | _ => genSelect
 
 /-! ## Output -/

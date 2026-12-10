@@ -1,0 +1,21 @@
+error: `Long(...)` cannot load as a route slice: `.where` does not lower to SQL
+  --> tests/fail/v11_query_slice_where.noon:37:5
+   |
+37 |     Long(n: page).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^^^^^ load `Long` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_where.noon:21:1
+   |
+21 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------
+
+error: `Sorted(...)` cannot load as a route slice: `.order` key does not lower to SQL
+  --> tests/fail/v11_query_slice_where.noon:38:5
+   |
+38 |     Sorted(n: page).each(key: { a => a.id }) { a => P(a.title) }
+   |     ^^^^^^^^^^^^^^^ load `Sorted` without `.limit` and page or filter the list in the view with `.slice(a, b)` or `.filter { ... }`
+note: reached from route `/?page`
+  --> tests/fail/v11_query_slice_where.noon:21:1
+   |
+21 | route "/?page" to Home(page: Int = 1) {}
+   | ----------------------------------------

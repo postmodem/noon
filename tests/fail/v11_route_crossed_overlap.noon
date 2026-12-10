@@ -1,0 +1,30 @@
+route "/a/:n" to A(n: Int) {}
+route "/:s/b" to B(s: String) {}
+route "/x/:p/z" to X(p: String) {}
+route "/:q/y/:r" to Y(q: String, r: String) {}
+route "/m/:k" to M(k: String) {}
+route "/:j/:k" to N(j: String, k: String) {}
+
+view A(n: Int) {
+  P("a")
+}
+
+view B(s: String) {
+  P("b")
+}
+
+view X(p: String) {
+  P("x")
+}
+
+view Y(q: String, r: String) {
+  P("y")
+}
+
+view M(k: String) {
+  P("m")
+}
+
+view N(j: String, k: String) {
+  P("n")
+}

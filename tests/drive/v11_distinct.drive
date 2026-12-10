@@ -1,0 +1,31 @@
+seed 12
+clock 1700000000000
+
+sql INSERT INTO user(id, handle) VALUES ('u1', 'alice')
+sql INSERT INTO article_tag(id, article, tag, weight, source) VALUES ('t1', 'a1', 'rust', 2, 'feed')
+sql INSERT INTO article_tag(id, article, tag, weight, source) VALUES ('t2', 'a2', 'rust', 2, 'import')
+sql INSERT INTO article_tag(id, article, tag, weight, source) VALUES ('t3', 'a2', 'lean', NULL, 'feed')
+sql INSERT INTO article_tag(id, article, tag, weight, source) VALUES ('t4', 'a3', 'zig', 1, 'feed')
+sql INSERT INTO article_tag(id, article, tag, weight, source) VALUES ('t5', 'a3', 'rust', 1, 'feed')
+
+client alice as u1
+
+# Each distinct tag once, in order; the top three distinct tuples, labels descending.
+connect alice /
+dom alice
+assert ssr_parity alice
+
+# Server actions run `SELECT DISTINCT`, one over a `server` column.
+action alice Tags
+reply alice
+action alice Top
+reply alice
+action alice Sources
+reply alice
+
+# Removing the last `zig` row removes the tag.
+mutate alice Untag {"t":"t4"}
+dom alice
+assert ssr_parity alice
+action alice Top
+reply alice

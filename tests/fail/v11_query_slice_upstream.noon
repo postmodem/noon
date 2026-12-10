@@ -1,0 +1,35 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+synced entity Article {
+  title: String
+  author: Id<User>
+  rank: Int
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+route "/?page" to Home(page: Int = 1) {}
+
+query FirstFive() -> [Article] {
+  Article.all()
+    .order { a => a.rank }
+    .limit(5)
+}
+
+query Rest(n: Int) -> [Article] {
+  FirstFive().offset(n)
+}
+
+view Home(page: Int) {
+  Rest(n: page).each(key: { a => a.id }) { a => P(a.title) }
+}
