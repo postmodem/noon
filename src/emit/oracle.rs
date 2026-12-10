@@ -535,7 +535,7 @@ function serverDerives(app, host, c) {
     const viewer = app.resolveViewer(h, session);
     const matched = app.matchRoute(c.path);
     if (!matched || matched.badRequest) return null;
-    if (typeof app.checkRouteAuthGate === "function" && app.checkRouteAuthGate(matched, viewer) != null) return null;
+    if (app.checkRouteAuthGate(matched, viewer) !== null) return null;
     const snap = app.loadRouteSnapshot(h, viewer, matched);
     if (snap.status !== "ok" || snap.route !== c.store.route) return null;
     __lastReader = null;

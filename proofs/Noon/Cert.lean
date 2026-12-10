@@ -66,13 +66,17 @@ structure JsDecision where
   deriving Repr
 
 /-- A route load: its statements, as indices into the statement table with
-the viewer statement first, and the `server` columns and tables it is stated
-to reveal. -/
+the viewer statement first, the `server` columns and tables it is stated
+to reveal, its view, its auth gates, and the lines of `checkRouteAuthGate`
+the emitted server runs for them. -/
 structure RouteLoad where
   /-- The route's path pattern. -/
   path : Bytes
   stmts : List Nat
   reveals : Reads
+  view : Name
+  guard : RouteGuard
+  guardText : Bytes
   deriving Repr
 
 structure Certificate where
@@ -854,13 +858,93 @@ def Certificate.load? (c : Certificate) : List Nat → Option Load
     | some e, some load => some (⟨e.stmt, !e.policyOf.isEmpty⟩ :: load)
     | _, _ => none
 
+/-! ## Route guards as JavaScript -/
+
+/-- Whether a guard condition prints without parentheses. -/
+def GuardExpr.isAtom : GuardExpr → Bool
+  | .not _ | .and _ _ | .or _ _ | .cmp _ _ _ _ => false
+  | _ => true
+
+/-- A guard literal as JavaScript, then `acc`. -/
+def guardLitInto : Val → Bytes → Bytes
+  | .int i, acc => Bytes.intInto i acc
+  | .text s, acc => 34 :: jsonInto s acc
+  | _, acc => b!"null" ++ acc
+
+/-- The JavaScript operator of a comparison. -/
+def CmpOp.jsText : CmpOp → Bytes
+  | .eq | .is => b!" === "
+  | .ne | .isNot => b!" !== "
+  | .lt => b!" < "
+  | .le => b!" <= "
+  | .gt => b!" > "
+  | .ge => b!" >= "
+
+/-- A guard condition as JavaScript over `matched.params`, constants by name,
+and `intNeg` and `strCmp`, with every compound operand parenthesized, then
+`acc`. -/
+def GuardExpr.jsInto (names : Names) (S : Schema) : GuardExpr → Bytes → Bytes
+  | .lit v, acc => guardLitInto v acc
+  | .bool b, acc => (if b then b!"true" else b!"false") ++ acc
+  | .param n, acc => b!"matched.params[\"" ++ jsonInto (names.text n) (93 :: acc)
+  | .const i, acc => names.text ((S.consts[i]?).map (·.name) |>.getD 0) ++ acc
+  | .neg e, acc => b!"intNeg(" ++ e.jsInto names S (41 :: acc)
+  | .not e, acc =>
+    33 :: (if e.isAtom then e.jsInto names S acc else 40 :: e.jsInto names S (41 :: acc))
+  | .and a b, acc =>
+    (if a.isAtom then a.jsInto names S [] else 40 :: a.jsInto names S [41]) ++ b!" && " ++
+      (if b.isAtom then b.jsInto names S acc else 40 :: b.jsInto names S (41 :: acc))
+  | .or a b, acc =>
+    (if a.isAtom then a.jsInto names S [] else 40 :: a.jsInto names S [41]) ++ b!" || " ++
+      (if b.isAtom then b.jsInto names S acc else 40 :: b.jsInto names S (41 :: acc))
+  | .cmp op str a b, acc =>
+    let l := if a.isAtom then a.jsInto names S [] else 40 :: a.jsInto names S [41]
+    let r := if b.isAtom then b.jsInto names S [] else 40 :: b.jsInto names S [41]
+    if str && (op = .lt || op = .le || op = .gt || op = .ge) then
+      b!"(strCmp(" ++ l ++ b!", " ++ r ++ b!")" ++ op.jsText ++ b!"0)" ++ acc
+    else l ++ op.jsText ++ r ++ acc
+
+/-- Whether every constant a guard condition names is in the schema. -/
+def GuardExpr.constsOk (n : Nat) : GuardExpr → Bool
+  | .const i => decide (i < n)
+  | .neg e | .not e => e.constsOk n
+  | .and a b | .or a b | .cmp _ _ a b => a.constsOk n && b.constsOk n
+  | _ => true
+
+/-- One line of `checkRouteAuthGate`: the view's name, the viewer test, the
+condition unless the gate is unconditional, and the redirect URL. -/
+def Gate.lineInto (names : Names) (S : Schema) (view : Name) (viewer : Bytes) (g : Gate)
+    (acc : Bytes) : Bytes :=
+  b!"  if (matched.name === \"" ++ jsonInto (names.text view) (b!" && (" ++ viewer ++ b!")" ++
+    (if g.cond = .bool true then [] else b!" && (" ++ g.cond.jsInto names S [41]) ++
+    b!") return \"" ++ jsonInto g.target (59 :: acc))
+
+/-- The lines of `checkRouteAuthGate` for a route's gates, the public gate
+first, joined by newlines; empty for a route with no gate. -/
+def renderRouteGuard (names : Names) (S : Schema) (r : RouteLoad) : Bytes :=
+  let unauth := r.guard.unauth.map fun g => Gate.lineInto names S r.view b!"__viewer === null" g []
+  let auth := r.guard.auth.map fun g => Gate.lineInto names S r.view b!"__viewer !== null" g []
+  match unauth, auth with
+  | some u, some a => u ++ 10 :: a
+  | some u, none => u
+  | none, some a => a
+  | none, none => []
+
+def Gate.constsOk (n : Nat) : Option Gate → Bool
+  | some g => g.cond.constsOk n
+  | none => true
+
 /-- Item 5 of the certificate check for one route: its load passes
-`Route.low`, and its stated reveal points are those of `revealedBy`. -/
+`Route.low`, its stated reveal points are those of `revealedBy`, its gates print
+to its `guardText`, and every constant they name is in the schema. -/
 def RouteLoad.ok (c : Certificate) (r : RouteLoad) : Bool :=
   match c.load? r.stmts with
   | some load =>
     let revealed := revealedBy c.schema load
-    Route.low c.schema load && revealed.subset r.reveals && r.reveals.subset revealed
+    Route.low c.schema load && revealed.subset r.reveals && r.reveals.subset revealed &&
+      Bytes.eqb (renderRouteGuard c.names c.schema r) r.guardText &&
+      Gate.constsOk c.schema.consts.length r.guard.unauth &&
+      Gate.constsOk c.schema.consts.length r.guard.auth
   | none => false
 
 /-- What a route's load guarantees: it passes `Route.low` (no writes, `auth`
@@ -873,17 +957,24 @@ def RouteLoad.Sound (c : Certificate) (r : RouteLoad) : Prop :=
   ∃ load, c.load? r.stmts = some load
     ∧ Route.low c.schema load = true
     ∧ (revealedBy c.schema load).Sub r.reveals ∧ r.reveals.Sub (revealedBy c.schema load)
-    ∧ ∀ (db₁ db₂ : DB), erase c.schema r.reveals db₁ = erase c.schema r.reveals db₂ →
-        ∀ req : Request, Load.results c.schema load db₁ req = Load.results c.schema load db₂ req
+    ∧ (∀ (db₁ db₂ : DB), erase c.schema r.reveals db₁ = erase c.schema r.reveals db₂ →
+        ∀ req : Request, Load.results c.schema load db₁ req = Load.results c.schema load db₂ req)
+    ∧ renderRouteGuard c.names c.schema r = r.guardText
+    ∧ (∀ (db₁ db₂ : DB), erase c.schema r.reveals db₁ = erase c.schema r.reveals db₂ →
+        ∀ req : Request,
+          Load.exec c.schema r.guard load db₁ req = Load.exec c.schema r.guard load db₂ req)
 
 theorem RouteLoad.ok_sound {c : Certificate} {r : RouteLoad} (h : r.ok c = true) : r.Sound c := by
   simp only [RouteLoad.ok] at h
   split at h
   · rename_i load hload
     simp only [Bool.and_eq_true] at h
-    obtain ⟨⟨hlow, h1⟩, h2⟩ := h
+    obtain ⟨⟨⟨⟨⟨hlow, h1⟩, h2⟩, htext⟩, _⟩, _⟩ := h
     exact ⟨load, hload, hlow, Reads.sub_of_subset h1, Reads.sub_of_subset h2,
-      fun _ _ heq req => confinement_of_sub hlow (Reads.sub_of_subset h1) heq req⟩
+      fun _ _ heq req => confinement_of_sub hlow (Reads.sub_of_subset h1) heq req,
+      (Bytes.eqb_iff_eq _ _).mp htext,
+      fun _ _ heq req =>
+        route_guard_confinement_of_sub r.guard hlow (Reads.sub_of_subset h1) heq req⟩
   · cases h
 
 /-! ## The certificate check and what it guarantees -/
@@ -1036,7 +1127,7 @@ theorem guarantees_checks_rowByRow : ¬ Guarantees { guardCert with
 /-- **Guard (routes).** `Guarantees` rejects a route load containing a write statement. -/
 theorem guarantees_checks_routes : ¬ Guarantees { guardCert with
     stmts := [[⟨.runtime .sessionInsert, [], [], none, []⟩]]
-    routes := [⟨b!"/", [0], .none⟩] } := by
+    routes := [⟨b!"/", [0], .none, 0, ⟨none, none⟩, []⟩] } := by
   intro g
   obtain ⟨load, hload, hlow, _, _, _⟩ := g.routes _ (List.mem_cons_self)
   simp [Certificate.load?, Certificate.stmt?] at hload

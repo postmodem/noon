@@ -108,7 +108,7 @@ pub enum Scalar {
 }
 
 /// A route parameter value: a scalar, or `None` for an absent `Option`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum QVal {
     Str(String),
     Int(i64),

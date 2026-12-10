@@ -183,6 +183,11 @@ def explainRoute (c : Certificate) (r : RouteLoad) : Option Failure :=
               some ⟨5, none, none,
                 s!"{path}: the stated reveal points name what the load does not reveal: "
                   ++ extra.describe c.names⟩
+            else if !Bytes.eqb (renderRouteGuard c.names c.schema r) r.guardText then
+              some ⟨5, none, none, s!"{path}: the auth gates do not print to the stated guard text"⟩
+            else if !(Gate.constsOk c.schema.consts.length r.guard.unauth &&
+                Gate.constsOk c.schema.consts.length r.guard.auth) then
+              some ⟨5, none, none, s!"{path}: an auth gate names a constant the schema does not have"⟩
             else none
 
 /-- The first failing item of the certificate check, or `none` when

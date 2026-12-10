@@ -1,0 +1,23 @@
+error: route auth redirect argument `page` must be a compile-time constant
+  --> tests/fail/v11_gate_target.noon:20:61
+   |
+20 |   when Route::Unauthenticated { goto Routes::HomePage(page: page) }
+   |                                                             ^^^^ auth redirects go to a fixed URL
+
+error: route auth redirect target must be a `Routes::<View>` with no path parameters
+  --> tests/fail/v11_gate_target.noon:24:38
+   |
+24 |   when Route::Unauthenticated { goto Routes::TagPage(tag: "x") }
+   |                                      ^^^^^^^^^^^^^^^^^^^^^^^^^ use `Routes::<View>` targeting a route with no `:param` segments
+
+error: unknown argument `sort` for `Routes::HomePage`
+  --> tests/fail/v11_gate_target.noon:28:55
+   |
+28 |   when Route::Unauthenticated { goto Routes::HomePage(sort: 1) }
+   |                                                       ^^^^
+
+error: argument `page` has type `String`, expected `Int`
+  --> tests/fail/v11_gate_target.noon:32:61
+   |
+32 |   when Route::Unauthenticated { goto Routes::HomePage(page: "2") }
+   |                                                             ^^^

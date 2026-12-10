@@ -2403,6 +2403,11 @@ impl<'a> Parser<'a> {
                                     RouteAuthGateKind::Unauthenticated
                                 };
                                 let variant_name = ev.variant.name.clone();
+                                let cond = if p.eat_kw(Kw::If) {
+                                    Some(p.with_header_expr(|p| p.parse_expr())?)
+                                } else {
+                                    None
+                                };
                                 let (_, target, _) = p.with_braces(
                                     "expected `{ goto Routes::Target }` in route auth overlay",
                                     |p| {
@@ -2434,7 +2439,7 @@ impl<'a> Parser<'a> {
                                 )?;
                                 auth_gates.push(RouteAuthGate {
                                     kind,
-                                    cond: None,
+                                    cond,
                                     target,
                                     span: p.span_from(w_start),
                                 });

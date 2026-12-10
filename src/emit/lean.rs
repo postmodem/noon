@@ -138,6 +138,38 @@ impl Lean<'_> {
         self.names.n(s)
     }
 
+    /// A route guard condition as a `GuardExpr` term.
+    fn guard(&mut self, e: &crate::tir::GuardExpr) -> String {
+        use crate::tir::{GuardCmp, GuardExpr as G};
+        match e {
+            G::Int(n) => format!("(.lit (.int {}))", int(*n)),
+            G::Bool(b) => format!("(.bool {b})"),
+            G::Str(s) => format!("(.lit (.text {}))", bytes(s)),
+            G::Variant(ei, vi) => format!(
+                "(.lit (.text {}))",
+                bytes(&self.tir.enums[*ei].variants[*vi].name)
+            ),
+            G::None => "(.lit .null)".into(),
+            G::Param(n) => format!("(.param {})", self.n(n)),
+            G::Const(i) => format!("(.const {i})"),
+            G::Neg(x) => format!("(.neg {})", self.guard(x)),
+            G::Not(x) => format!("(.not {})", self.guard(x)),
+            G::And(a, b) => format!("(.and {} {})", self.guard(a), self.guard(b)),
+            G::Or(a, b) => format!("(.or {} {})", self.guard(a), self.guard(b)),
+            G::Cmp(op, s, a, b) => {
+                let op = match op {
+                    GuardCmp::Eq => ".eq",
+                    GuardCmp::Ne => ".ne",
+                    GuardCmp::Lt => ".lt",
+                    GuardCmp::Le => ".le",
+                    GuardCmp::Gt => ".gt",
+                    GuardCmp::Ge => ".ge",
+                };
+                format!("(.cmp {op} {s} {} {})", self.guard(a), self.guard(b))
+            }
+        }
+    }
+
     fn question(&mut self, q: &Question) -> String {
         format!(
             "⟨{}, {}, {}⟩",
@@ -1436,9 +1468,18 @@ pub fn emit_lean(tir: &TirProgram, rir: &RirProgram, server: &ServerPlan, base: 
     emit_lean_with(tir, rir, server, base, &mut |_| {})
 }
 
-/// A route load: its path, statements, and stated reveal points (columns,
-/// tables).
-pub type RoutePart = (String, Vec<usize>, Vec<(String, String)>, Vec<String>);
+/// A route load: its path, statements, stated reveal points, view, gates
+/// (condition and redirect URL, public gate first), and the lines of
+/// `checkRouteAuthGate` the server runs for them.
+pub struct RoutePart {
+    pub path: String,
+    pub stmts: Vec<usize>,
+    pub cols: Vec<(String, String)>,
+    pub tables: Vec<String>,
+    pub view: String,
+    pub gates: [Option<(Option<crate::tir::GuardExpr>, String)>; 2],
+    pub guard_text: String,
+}
 
 /// What a certificate states besides its schema and rules, before printing.
 pub struct Parts {
@@ -1483,7 +1524,19 @@ pub fn emit_lean_with(
         .map(|r| {
             let stmts = route_statements(server, &r.path);
             let (cols, tables) = route_reveals(tir, &entries, &stmts);
-            (r.path.clone(), stmts, cols, tables)
+            let route = &tir.routes[r.route_idx];
+            let gate = |g: &Option<crate::tir::RouteGateInfo>| {
+                g.as_ref().map(|g| (g.cond.clone(), g.target_url.clone()))
+            };
+            RoutePart {
+                path: r.path.clone(),
+                stmts,
+                cols,
+                tables,
+                view: tir.views[route.view_idx].name.clone(),
+                gates: [gate(&route.unauth_gate), gate(&route.auth_gate)],
+                guard_text: super::js::route_guard_text(tir, route),
+            }
         })
         .collect();
     let mut parts = Parts {
@@ -1540,22 +1593,41 @@ pub fn emit_lean_with(
         })
         .collect();
     let mut routes = Vec::new();
-    for (path, stmts, cols, tables) in &parts.routes {
-        let cols: Vec<String> = cols
+    for r in &parts.routes {
+        let cols: Vec<String> = r
+            .cols
             .iter()
             .map(|(t, c)| {
                 let t = p.n(t);
                 format!("({t}, {})", p.n(c))
             })
             .collect();
-        let tables: Vec<String> = tables.iter().map(|t| p.n(t)).collect();
-        let ids: Vec<String> = stmts.iter().map(|i| i.to_string()).collect();
+        let tables: Vec<String> = r.tables.iter().map(|t| p.n(t)).collect();
+        let ids: Vec<String> = r.stmts.iter().map(|i| i.to_string()).collect();
+        let view = p.n(&r.view);
+        let gates: Vec<String> = r
+            .gates
+            .iter()
+            .map(|g| match g {
+                Some((cond, target)) => {
+                    let cond = match cond {
+                        Some(c) => p.guard(c),
+                        None => "(.bool true)".into(),
+                    };
+                    format!("(some ⟨{cond}, {}⟩)", bytes(target))
+                }
+                None => "none".into(),
+            })
+            .collect();
         routes.push(format!(
-            "⟨{}, {}, ⟨{}, {}⟩⟩",
-            bytes(path),
+            "⟨{}, {}, ⟨{}, {}⟩, {view}, ⟨{}, {}⟩, {}⟩",
+            bytes(&r.path),
             list(ids),
             list(cols),
-            list(tables)
+            list(tables),
+            gates[0],
+            gates[1],
+            bytes(&r.guard_text)
         ));
     }
     let row_by_row: Vec<String> = parts.row_by_row.iter().map(|q| p.question(q)).collect();
@@ -1758,6 +1830,29 @@ mod tests {
                     Some(d.text.as_str())
                 );
             }
+            // Every route's `guardText` is in the body of `checkRouteAuthGate`.
+            let gate_start = b
+                .server_js
+                .find("export function checkRouteAuthGate(matched, __viewer) {\n")
+                .unwrap_or_else(|| panic!("{}: no checkRouteAuthGate", b.name));
+            let gate_body = &b.server_js[gate_start..];
+            let gate_body =
+                &gate_body[..gate_body.find("\n}\n").expect("end of checkRouteAuthGate")];
+            for r in &b.tir.routes {
+                let text = super::super::js::route_guard_text(&b.tir, r);
+                assert!(
+                    text.is_empty() || gate_body.contains(&text),
+                    "{}: guard text of `{}` is not in checkRouteAuthGate",
+                    b.name,
+                    r.template
+                );
+                assert!(
+                    cert.contains(&bytes(&text)),
+                    "{}: guard text of `{}` is not in the certificate",
+                    b.name,
+                    r.template
+                );
+            }
         }
     }
 
@@ -1921,7 +2016,38 @@ mod tests {
 
     #[test]
     fn v08_route_statements_match_plan() {
+        // `server_host.mjs` calls `checkRouteAuthGate` on every page request
+        // and returns on a redirect before `loadRouteSnapshot`, and refuses an
+        // app without it.
+        let host = super::super::SERVER_HOST_MJS;
+        let call = host
+            .find("const redirectPath = app.checkRouteAuthGate(matched, viewer);\n      if (redirectPath !== null) {")
+            .expect("server_host.mjs calls checkRouteAuthGate unconditionally");
+        let ret = call + host[call..].find("return {").expect("redirect return");
+        let load = host
+            .find("app.loadRouteSnapshot(")
+            .expect("server_host.mjs loads route snapshots");
+        assert!(
+            call < ret && ret < load,
+            "the gate decides before loadRouteSnapshot"
+        );
+        assert_eq!(host.matches("app.loadRouteSnapshot(").count(), 1);
+        assert!(host.contains(
+            "if (typeof app.checkRouteAuthGate !== \"function\") {\n    throw new Error("
+        ));
         for b in all() {
+            // `__replyFrames` calls `checkRouteAuthGate` before any `__reply_<View>`.
+            let rf = b
+                .server_js
+                .find("function __replyFrames(")
+                .unwrap_or_else(|| panic!("{}: no __replyFrames", b.name));
+            let body = &b.server_js[rf..];
+            let gate = body
+                .find("checkRouteAuthGate(matched, __viewer) !== null) return out;")
+                .unwrap_or_else(|| panic!("{}: __replyFrames does not call the gate", b.name));
+            if let Some(reply) = body.find("__reply_") {
+                assert!(gate < reply, "{}: a reply runs before the gate", b.name);
+            }
             let viewer_wire = &b.plan.viewer_wire;
             for r in &b.rir.routes {
                 let stmts = route_statements(&b.plan, &r.path);
@@ -2179,6 +2305,55 @@ mod tests {
                 v.push(b.name.clone());
             }
         };
+        fn guard(g: &crate::tir::GuardExpr, add: &mut dyn FnMut(&str)) {
+            use crate::tir::GuardExpr as G;
+            match g {
+                G::Int(_) | G::Str(_) | G::Variant(..) | G::None => add("GuardExpr.lit"),
+                G::Bool(_) => add("GuardExpr.bool"),
+                G::Param(_) => add("GuardExpr.param"),
+                G::Const(_) => add("GuardExpr.const"),
+                G::Neg(x) => {
+                    add("GuardExpr.neg");
+                    guard(x, add);
+                }
+                G::Not(x) => {
+                    add("GuardExpr.not");
+                    guard(x, add);
+                }
+                G::And(a, c) | G::Or(a, c) => {
+                    add(if matches!(g, G::And(..)) {
+                        "GuardExpr.and"
+                    } else {
+                        "GuardExpr.or"
+                    });
+                    guard(a, add);
+                    guard(c, add);
+                }
+                G::Cmp(_, s, a, c) => {
+                    add(if *s {
+                        "GuardExpr.cmp string"
+                    } else {
+                        "GuardExpr.cmp"
+                    });
+                    guard(a, add);
+                    guard(c, add);
+                }
+            }
+        }
+        for r in &b.tir.routes {
+            if r.unauth_gate.is_some() && r.auth_gate.is_some() {
+                add("RouteGuard both gates");
+            }
+            for g in [&r.unauth_gate, &r.auth_gate].into_iter().flatten() {
+                match &g.cond {
+                    Some(c) => {
+                        add("Gate conditional");
+                        guard(c, &mut add);
+                    }
+                    None => add("Gate unconditional"),
+                }
+            }
+        }
         fn sqlb(b: &B, add: &mut dyn FnMut(&str)) {
             match b {
                 B::Tt => add("SqlB.tt"),
@@ -2589,8 +2764,8 @@ mod tests {
             5,
             emit(&reveals, &mut |p| {
                 for r in &mut p.routes {
-                    if !r.2.is_empty() {
-                        r.2.remove(0);
+                    if !r.cols.is_empty() {
+                        r.cols.remove(0);
                         return true;
                     }
                 }
@@ -2674,8 +2849,35 @@ mod tests {
                 p.entries
                     .push(Entry::new(Stmt::Runtime(RuntimeStmt::SessionInsert)));
                 if let Some(r) = p.routes.first_mut() {
-                    r.1.push(idx);
+                    r.stmts.push(idx);
                     return true;
+                }
+                false
+            }),
+        ));
+        let gates = build(&root.join("tests/drive/v11_conditional_gates.noon"));
+        out.push((
+            "route_guard_tampered",
+            5,
+            emit(&gates, &mut |p| {
+                for r in &mut p.routes {
+                    if let Some((Some(c), _)) = &mut r.gates[0] {
+                        *c = crate::tir::GuardExpr::Not(Box::new(c.clone()));
+                        return true;
+                    }
+                }
+                false
+            }),
+        ));
+        out.push((
+            "route_guard_target_tampered",
+            5,
+            emit(&gates, &mut |p| {
+                for r in &mut p.routes {
+                    if let Some((_, target)) = &mut r.gates[1] {
+                        *target = "/".into();
+                        return true;
+                    }
                 }
                 false
             }),
@@ -2781,6 +2983,19 @@ mod tests {
             "js &&",
             "js ||",
             "js !",
+            "GuardExpr.lit",
+            "GuardExpr.bool",
+            "GuardExpr.param",
+            "GuardExpr.const",
+            "GuardExpr.neg",
+            "GuardExpr.not",
+            "GuardExpr.and",
+            "GuardExpr.or",
+            "GuardExpr.cmp",
+            "GuardExpr.cmp string",
+            "Gate conditional",
+            "Gate unconditional",
+            "RouteGuard both gates",
         ] {
             required.push(s.to_string());
         }

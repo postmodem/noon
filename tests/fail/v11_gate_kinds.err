@@ -1,0 +1,17 @@
+error: duplicate `when Route::Unauthenticated` overlay on `route`
+  --> tests/fail/v11_gate_kinds.noon:16:3
+   |
+16 |   when Route::Unauthenticated { goto Routes::Home }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: duplicate `when Route::Authenticated` overlay on `route`
+  --> tests/fail/v11_gate_kinds.noon:21:3
+   |
+21 |   when Route::Authenticated if x < 0 { goto Routes::Login }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: route has both unconditional auth gates and can never be reached
+  --> tests/fail/v11_gate_kinds.noon:26:3
+   |
+26 |   when Route::Authenticated { goto Routes::Home }
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ add `if <cond>` to at least one gate, or remove one

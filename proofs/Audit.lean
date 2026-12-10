@@ -55,6 +55,9 @@ open Noon
 #print axioms Load.results_erase
 #print axioms confinement_of_sub
 #print axioms confinement
+#print axioms route_guard_blocked_no_load
+#print axioms route_guard_confinement_of_sub
+#print axioms route_guard_confinement
 #print axioms Slot.ok_sound
 #print axioms Select.joinOK_sound
 #print axioms StmtEntry.ok_sound

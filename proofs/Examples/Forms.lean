@@ -116,7 +116,7 @@ def cert : Certificate := {
   rules := rules
   stmts := [[s0, s1, s2, s3]]
   decisions := []
-  routes := [⟨b!"/", [0, 1], ⟨[], []⟩⟩]
+  routes := [⟨b!"/", [0, 1], ⟨[], []⟩, 0, ⟨none, none⟩, []⟩]
   rowByRow := [] }
 
 theorem certified : certify cert = true := by decide +kernel
@@ -216,7 +216,7 @@ def writeRuntimeEntry : StmtEntry :=
 theorem rejects_runtime_write_in_route :
     certify { cert with
       stmts := [[s0, writeRuntimeEntry]]
-      routes := [⟨b!"/", [0, 1], ⟨[], []⟩⟩] } = false := by decide +kernel
+      routes := [⟨b!"/", [0, 1], ⟨[], []⟩, 0, ⟨none, none⟩, []⟩] } = false := by decide +kernel
 
 /-- A join slice projecting or sorting by source 0 (the policy table) must be rejected. -/
 def badJoinOrderStmt : Stmt := .select {

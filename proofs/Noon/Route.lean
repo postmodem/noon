@@ -1013,13 +1013,15 @@ theorem Route.low_shown {S : Schema} {load : Load} {R : Reads}
 
 /-- What a request brings to a load: the session's user id (`none` for a
 public request) and columns, the constants, and the bind list and image row
-of each statement by its position in the load. -/
+of each statement by its position in the load, and the parsed route parameters. -/
 structure Request where
   user : Option Val
   session : List Val
   consts : Nat → Val
   params : Nat → List Val
   image : Nat → Row
+  /-- The parsed route parameters by name, which a route guard reads. -/
+  routeParams : Name → Val
 
 /-- The viewer of a request: the row of the `auth` entity with the session's
 user id. -/
@@ -1114,6 +1116,114 @@ theorem confinement {S : Schema} {load : Load} (hlow : Route.low S load = true) 
     (h : erase S (revealedBy S load) db₁ = erase S (revealedBy S load) db₂) (req : Request) :
     Load.results S load db₁ req = Load.results S load db₂ req :=
   confinement_of_sub hlow (Reads.Sub.refl _) h req
+
+/-! ## Conditional route guards -/
+
+/-- A route guard condition: literals, route parameters, constants, unary
+`-` and `!`, `&&`, `||`, and comparisons (the `Bool` marks `String`
+operands). `Some(e)` is `e`, and `None` is `.lit .null`. A `Bool` is the
+integer `1` or `0`. -/
+inductive GuardExpr where
+  | lit (v : Val)
+  | bool (b : Bool)
+  | param (n : Name)
+  | const (i : Nat)
+  | neg (e : GuardExpr)
+  | not (e : GuardExpr)
+  | and (a b : GuardExpr)
+  | or (a b : GuardExpr)
+  | cmp (op : CmpOp) (str : Bool) (a b : GuardExpr)
+  deriving DecidableEq, Repr
+
+def Val.ofBool (b : Bool) : Val := if b then .int 1 else .int 0
+
+def Val.truthy (v : Val) : Bool := v == .int 1
+
+/-- The value of a guard condition. It reads route parameters and constants
+only, never the database. -/
+def GuardExpr.eval (consts : Nat → Val) (params : Name → Val) : GuardExpr → Val
+  | .lit v => v
+  | .bool b => Val.ofBool b
+  | .param n => params n
+  | .const i => consts i
+  | .neg e =>
+    match e.eval consts params with
+    | .int i => .int (-i)
+    | v => v
+  | .not e => Val.ofBool !(e.eval consts params).truthy
+  | .and a b => Val.ofBool ((a.eval consts params).truthy && (b.eval consts params).truthy)
+  | .or a b => Val.ofBool ((a.eval consts params).truthy || (b.eval consts params).truthy)
+  | .cmp op _ a b => Val.ofBool (op.holds (a.eval consts params) (b.eval consts params))
+
+/-- One gate: its condition and its redirect URL. An unconditional gate has
+the condition `.bool true`. -/
+structure Gate where
+  cond : GuardExpr
+  target : Bytes
+  deriving DecidableEq, Repr
+
+/-- A route's gates: the one for a public request and the one for a
+signed-in viewer. -/
+structure RouteGuard where
+  unauth : Option Gate
+  auth : Option Gate
+  deriving DecidableEq, Repr
+
+def Gate.fires (consts : Nat → Val) (params : Name → Val) : Option Gate → Bool
+  | none => false
+  | some g => (g.cond.eval consts params).truthy
+
+/-- Whether the guard redirects a request: by the viewer's presence alone,
+and the route parameters and constants. -/
+def RouteGuard.blocks (g : RouteGuard) (u : Viewer) (consts : Nat → Val)
+    (params : Name → Val) : Bool :=
+  if u.isSome then Gate.fires consts params g.auth else Gate.fires consts params g.unauth
+
+/-- What a guarded load gives: a redirect, or the results of its statements. -/
+inductive LoadOutcome where
+  | blocked
+  | ok (results : List (Option (List (List Val))))
+  deriving DecidableEq
+
+def Load.exec (S : Schema) (g : RouteGuard) (load : Load) (db : DB) (req : Request) :
+    LoadOutcome :=
+  if g.blocks (S.viewerOf db req.user) req.consts req.routeParams then .blocked
+  else .ok (Load.results S load db req)
+
+/-- A redirected request runs no statement. -/
+theorem route_guard_blocked_no_load (S : Schema) (g : RouteGuard) (load : Load) (db : DB)
+    (req : Request)
+    (h : g.blocks (S.viewerOf db req.user) req.consts req.routeParams = true) :
+    Load.exec S g load db req = .blocked := by
+  simp [Load.exec, h]
+
+/-- Guard confinement for any reveal points that include `revealedBy`. -/
+theorem route_guard_confinement_of_sub {S : Schema} {load : Load} (g : RouteGuard)
+    (hlow : Route.low S load = true) {R : Reads} (hR : (revealedBy S load).Sub R)
+    {db₁ db₂ : DB} (h : erase S R db₁ = erase S R db₂) (req : Request) :
+    Load.exec S g load db₁ req = Load.exec S g load db₂ req := by
+  have hauth : S.authLow = true := by
+    simp only [Route.low, Bool.and_eq_true] at hlow
+    exact hlow.1
+  have h1 := (S.viewerOf_erase (R := R) db₁ req.user hauth).some
+  have h2 := (S.viewerOf_erase (R := R) db₂ req.user hauth).some
+  rw [h] at h1
+  have hsome : (S.viewerOf db₁ req.user).isSome = (S.viewerOf db₂ req.user).isSome := by
+    rw [← h1, h2]
+  have hb : g.blocks (S.viewerOf db₁ req.user) req.consts req.routeParams =
+      g.blocks (S.viewerOf db₂ req.user) req.consts req.routeParams := by
+    simp only [RouteGuard.blocks, hsome]
+  simp only [Load.exec, hb, confinement_of_sub hlow hR h req]
+
+/-- **Guard confinement.** On two databases equal once every `server` column
+and table outside `revealedBy` is erased, a guarded load gives the same
+outcome: the guard reveals nothing beyond the unguarded load. -/
+theorem route_guard_confinement {S : Schema} {load : Load} (g : RouteGuard)
+    (hlow : Route.low S load = true) {db₁ db₂ : DB}
+    (h : erase S (revealedBy S load) db₁ = erase S (revealedBy S load) db₂)
+    (req : Request) :
+    Load.exec S g load db₁ req = Load.exec S g load db₂ req :=
+  route_guard_confinement_of_sub g hlow (Reads.Sub.refl _) h req
 
 end Noon
 

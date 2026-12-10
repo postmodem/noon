@@ -1169,7 +1169,7 @@ mod tests {
             }
         }
         eprintln!("checked {functions} functions");
-        assert_eq!(functions, 192, "functions checked");
+        assert_eq!(functions, 193, "functions checked");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

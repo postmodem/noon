@@ -10228,3 +10228,119 @@ host.sql.close();
 "#;
     run_bundle_script("v11_request_targets", &bundle, script);
 }
+
+/// A conditional route gate redirects before any route statement runs, and
+/// a request it lets through loads the route; `createServerHandler` refuses an
+/// app without `checkRouteAuthGate`.
+#[test]
+fn v11_conditional_gate_http() {
+    let (_dir, bundle) = build_v11_bundle(
+        "v11_conditional_gate_http",
+        r#"enum FeedTab {
+  Global
+  Following
+}
+
+synced entity User {
+  email: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Viewer { user, u => u.id == user.id }
+}
+
+synced entity Article {
+  title: String
+}
+
+policy Article {
+  allow [Action::Read] for Public
+}
+
+query AllArticles() {
+  Article.all()
+}
+
+route "/login" to Login {}
+
+route "/?feed&page" to HomePage(feed: FeedTab = FeedTab::Global, page: Int = 1) {
+  when Route::Unauthenticated if feed == FeedTab::Following {
+    goto Routes::Login
+  }
+}
+
+view Login {
+  P("login")
+}
+
+view HomePage(feed: FeedTab, page: Int) {
+  AllArticles().each(key: { a => a.id }) { a =>
+    P(a.title)
+  }
+}
+"#,
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const { createSqliteHost, createServerHandler, SESSION_IDLE_TTL_MS } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+host.sql.raw.run(`INSERT INTO "user"(id, email) VALUES ('u1', 'a@example.com')`);
+host.sql.raw.run("INSERT INTO article(id, title) VALUES ('a1', 'first')");
+host.sql.raw.run(
+  "INSERT INTO noon_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+  [host.crypto.sha256Hex("tok"), "u1", 1700000000000, 1700000000000 + SESSION_IDLE_TTL_MS]
+);
+const server = createServerHandler(app, host, { css: "", client: "" });
+
+// Count the statement-table calls a request makes.
+let calls = [];
+for (const m of ["all", "get", "run", "exec"]) {
+  const f = host.sql[m];
+  host.sql[m] = (id, ...rest) => {
+    calls.push(app.__STMTS[id]);
+    return f(id, ...rest);
+  };
+}
+const get = async (url, cookie) => {
+  calls = [];
+  const headers = cookie ? { cookie } : {};
+  return server.handleRequest({ method: "GET", url, headers });
+};
+
+// The gate fires before any route statement.
+const blocked = await get("/?feed=following");
+assert.equal(blocked.status, 302);
+assert.equal(blocked.headers.location, "/login");
+assert.deepEqual(calls, [], "a redirected request runs no statement");
+const blockedJson = await server.handleRequest({ method: "GET", url: "/?page=2&feed=following", headers: { accept: "application/vnd.noon+json" } });
+assert.deepEqual(JSON.parse(blockedJson.body), { status: "redirect", location: "/login" });
+
+// The public Global feed loads.
+const open = await get("/");
+assert.equal(open.status, 200);
+assert.ok(open.body.includes("first"));
+assert.ok(calls.length > 0);
+
+// A signed-in viewer passes the gate: the viewer statement, then the load.
+const mine = await get("/?feed=following", "noon_session=tok");
+assert.equal(mine.status, 200, mine.body);
+assert.ok(mine.body.includes("first"));
+assert.ok(calls[0].includes("noon_sessions") || calls[0].includes("\"user\""), calls[0]);
+
+// No route is served ungated.
+const { checkRouteAuthGate, ...ungated } = app;
+assert.throws(() => createServerHandler(ungated, host, { css: "", client: "" }), /checkRouteAuthGate/);
+host.sql.close();
+"#;
+    run_bundle_script("v11_conditional_gate_http", &bundle, script);
+}

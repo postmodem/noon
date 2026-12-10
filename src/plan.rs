@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{self, ColumnModifier, PolicyAudience, PolicyEffect, RouteAuthGateKind};
+use crate::ast::{self, ColumnModifier, PolicyAudience, PolicyEffect};
 use crate::migrate::CompiledMigrationSet;
 use crate::nir::{
     CountForm, CountNode, CountPart, Effect, Expr, ExprKind, Function, NirProgram, OwnerKind,
@@ -205,14 +205,22 @@ pub fn format_plan(
             out.push_str(&format!("  query params: {}\n", qs.join(", ")));
         }
 
-        let gate = tir.routes.get(r_idx).and_then(|r| r.auth_gate);
-        if let Some(gate) = gate {
-            let kind_str = match gate.kind {
-                RouteAuthGateKind::Unauthenticated => "unauthenticated",
-                RouteAuthGateKind::Authenticated => "authenticated",
+        let tr = tir.routes.get(r_idx);
+        for (kind_str, gate) in [
+            ("unauthenticated", tr.and_then(|r| r.unauth_gate.as_ref())),
+            ("authenticated", tr.and_then(|r| r.auth_gate.as_ref())),
+        ] {
+            let Some(gate) = gate else {
+                continue;
             };
-            let target_path = &tir.routes[gate.target_route_idx].path;
-            out.push_str(&format!("  auth gate: {kind_str} -> {target_path}\n"));
+            let cond = match &gate.cond {
+                Some(c) => format!(" if {}", guard_noon(tir, c)),
+                None => String::new(),
+            };
+            out.push_str(&format!(
+                "  auth gate: {kind_str}{cond} -> {}\n",
+                gate.target_url
+            ));
         }
 
         // The route's own statements: one per hoisted guard, then the slices.
@@ -227,8 +235,10 @@ pub fn format_plan(
         if has_auth {
             parts.push(("viewer", server.viewer_form(true)));
         }
-        let redirected =
-            has_auth && gate.is_some_and(|g| g.kind == RouteAuthGateKind::Authenticated);
+        let redirected = has_auth
+            && tr
+                .and_then(|r| r.auth_gate.as_ref())
+                .is_some_and(|g| g.cond.is_none());
         if !redirected {
             let tx = if server.statements(OwnerKind::Route, &route.path).is_empty() {
                 0
@@ -458,6 +468,46 @@ pub fn format_plan(
 }
 
 /// A server action's `reveals` entries in the order written.
+/// A route guard condition in Noon syntax, with every compound operand
+/// parenthesized as in its JavaScript.
+fn guard_noon(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    let operand = |x: &G| {
+        if matches!(x, G::Not(_) | G::And(..) | G::Or(..) | G::Cmp(..)) {
+            format!("({})", guard_noon(tir, x))
+        } else {
+            guard_noon(tir, x)
+        }
+    };
+    match e {
+        G::Int(n) => n.to_string(),
+        G::Bool(b) => b.to_string(),
+        G::Str(s) => json_string(s),
+        G::Variant(ei, vi) => format!(
+            "{}::{}",
+            tir.enums[*ei].name, tir.enums[*ei].variants[*vi].name
+        ),
+        G::None => "None".into(),
+        G::Param(n) => n.clone(),
+        G::Const(i) => tir.consts[*i].name.clone(),
+        G::Neg(x) => format!("-{}", operand(x)),
+        G::Not(x) => format!("!{}", operand(x)),
+        G::And(a, b) => format!("{} && {}", operand(a), operand(b)),
+        G::Or(a, b) => format!("{} || {}", operand(a), operand(b)),
+        G::Cmp(op, _, a, b) => {
+            let op = match op {
+                GuardCmp::Eq => "==",
+                GuardCmp::Ne => "!=",
+                GuardCmp::Lt => "<",
+                GuardCmp::Le => "<=",
+                GuardCmp::Gt => ">",
+                GuardCmp::Ge => ">=",
+            };
+            format!("{} {op} {}", operand(a), operand(b))
+        }
+    }
+}
+
 /// A query parameter's default in Noon syntax.
 fn query_default_text(tir: &TirProgram, ty: &Ty, v: &crate::query_codec::QVal) -> String {
     use crate::query_codec::QVal;

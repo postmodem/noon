@@ -657,6 +657,9 @@ function staticAssetTable(app, assets) {
 }
 
 export function createServerHandler(app, appHost, assets, opts = {}) {
+  if (typeof app.checkRouteAuthGate !== "function") {
+    throw new Error("server.mjs exports no checkRouteAuthGate; no route is served ungated");
+  }
   const secureCookies = opts.secureCookies === true;
   const maxClients = opts.maxClients ?? DEFAULT_MAX_CLIENTS;
   const clientPruneEvery = opts.clientPruneEvery ?? DEFAULT_CLIENT_PRUNE_EVERY;
@@ -817,28 +820,27 @@ export function createServerHandler(app, appHost, assets, opts = {}) {
         baseHeaders["set-cookie"] = renewed;
       }
 
-      if (typeof app.checkRouteAuthGate === "function") {
-        const redirectPath = app.checkRouteAuthGate(matched, viewer);
-        if (redirectPath !== null && redirectPath !== undefined) {
-          if (accept.includes("application/vnd.noon+json")) {
-            return {
-              status: 200,
-              headers: {
-                "content-type": "application/vnd.noon+json; charset=utf-8",
-                ...baseHeaders,
-              },
-              body: JSON.stringify({ status: "redirect", location: redirectPath }),
-            };
-          }
+      // The route's auth gates decide before any route statement runs.
+      const redirectPath = app.checkRouteAuthGate(matched, viewer);
+      if (redirectPath !== null) {
+        if (accept.includes("application/vnd.noon+json")) {
           return {
-            status: 302,
+            status: 200,
             headers: {
-              location: redirectPath,
+              "content-type": "application/vnd.noon+json; charset=utf-8",
               ...baseHeaders,
             },
-            body: "",
+            body: JSON.stringify({ status: "redirect", location: redirectPath }),
           };
         }
+        return {
+          status: 302,
+          headers: {
+            location: redirectPath,
+            ...baseHeaders,
+          },
+          body: "",
+        };
       }
 
       const snap = app.loadRouteSnapshot(host, viewer, matched);

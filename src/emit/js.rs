@@ -3168,16 +3168,10 @@ impl<'a> JsEmitter<'a> {
     fn emit_route_auth_gates(&self) -> String {
         let mut out = String::from("export function checkRouteAuthGate(matched, __viewer) {\n");
         for route in &self.tir.routes {
-            if let Some(gate) = route.auth_gate {
-                let vname = &self.tir.views[route.view_idx].name;
-                let target_path = &self.tir.routes[gate.target_route_idx].path;
-                let cond = match gate.kind {
-                    ast::RouteAuthGateKind::Unauthenticated => "__viewer === null",
-                    ast::RouteAuthGateKind::Authenticated => "__viewer !== null",
-                };
-                out.push_str(&format!(
-                    "  if (matched.name === {vname:?} && ({cond})) return {target_path:?};\n"
-                ));
+            let text = route_guard_text(self.tir, route);
+            if !text.is_empty() {
+                out.push_str(&text);
+                out.push('\n');
             }
         }
         out.push_str("  return null;\n}\n\n");
@@ -3305,6 +3299,74 @@ pub(super) fn js_ident(name: &str) -> String {
 
 fn json_str(s: &str) -> String {
     crate::nir_interp::json_string(s)
+}
+
+/// A route guard condition as JavaScript over `matched.params`, constants by
+/// name, `intNeg`, and `strCmp`, with every compound operand parenthesized
+/// (`renderRouteGuard` in `proofs/Noon/Cert.lean` prints the same text).
+pub(crate) fn guard_js(tir: &TirProgram, e: &crate::tir::GuardExpr) -> String {
+    use crate::tir::{GuardCmp, GuardExpr as G};
+    let operand = |x: &G| {
+        if matches!(x, G::Not(_) | G::And(..) | G::Or(..) | G::Cmp(..)) {
+            format!("({})", guard_js(tir, x))
+        } else {
+            guard_js(tir, x)
+        }
+    };
+    match e {
+        G::Int(n) => n.to_string(),
+        G::Bool(b) => b.to_string(),
+        G::Str(s) => json_str(s),
+        G::Variant(ei, vi) => json_str(&tir.enums[*ei].variants[*vi].name),
+        G::None => "null".into(),
+        G::Param(n) => format!("matched.params[{}]", json_str(n)),
+        G::Const(i) => tir.consts[*i].name.clone(),
+        G::Neg(x) => format!("intNeg({})", guard_js(tir, x)),
+        G::Not(x) => format!("!{}", operand(x)),
+        G::And(a, b) => format!("{} && {}", operand(a), operand(b)),
+        G::Or(a, b) => format!("{} || {}", operand(a), operand(b)),
+        G::Cmp(op, s, a, b) => {
+            let js_op = match op {
+                GuardCmp::Eq => "===",
+                GuardCmp::Ne => "!==",
+                GuardCmp::Lt => "<",
+                GuardCmp::Le => "<=",
+                GuardCmp::Gt => ">",
+                GuardCmp::Ge => ">=",
+            };
+            if *s && !matches!(op, GuardCmp::Eq | GuardCmp::Ne) {
+                format!("(strCmp({}, {}) {js_op} 0)", operand(a), operand(b))
+            } else {
+                format!("{} {js_op} {}", operand(a), operand(b))
+            }
+        }
+    }
+}
+
+/// The lines of `checkRouteAuthGate` for a route's gates, the public gate
+/// first, joined by newlines; empty for a route with no gate.
+pub(crate) fn route_guard_text(tir: &TirProgram, route: &crate::tir::RouteInfo) -> String {
+    let vname = json_str(&tir.views[route.view_idx].name);
+    let mut lines = Vec::new();
+    for (gate, viewer) in [
+        (&route.unauth_gate, "__viewer === null"),
+        (&route.auth_gate, "__viewer !== null"),
+    ] {
+        let Some(g) = gate else {
+            continue;
+        };
+        let cond = match &g.cond {
+            Some(c) if *c != crate::tir::GuardExpr::Bool(true) => {
+                format!(" && ({})", guard_js(tir, c))
+            }
+            _ => String::new(),
+        };
+        lines.push(format!(
+            "  if (matched.name === {vname} && ({viewer}){cond}) return {};",
+            json_str(&g.target_url)
+        ));
+    }
+    lines.join("\n")
 }
 
 /// The route codec type of a route parameter type (`runtime/core.mjs`): "s",
