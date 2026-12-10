@@ -1484,12 +1484,12 @@ the row) and the question's meaning is true on it, and `NOT EXISTS` exactly
 when no row does; neither is ever unknown. -/
 theorem exists_bridge {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Question}
     {b : SqlB} (hc : check (lower S R q) b = true) {env : QEnv} (henv : env.Fits S w)
-    {tbl : Table} (htbl : tbl = S.rowTable q.table) (p : SqlPred) (srcs : List Row)
+    {tbl : Table} (htbl : tbl = S.rowTable q.table) (p : SqlPredicate) (srcs : List Row)
     (neg : Bool) :
-    (SqlPred.exists tbl p b neg).eval w.db env srcs
+    (SqlPredicate.exists tbl p b neg).eval w.db env srcs
       = .ofBool (((w.db tbl).any fun r =>
           (p.eval w.db env (srcs ++ [r])).isTrue && meaning S R w q r) != neg) := by
-  rw [SqlPred.eval_exists]
+  rw [SqlPredicate.eval_exists]
   congr 2
   apply any_congr_mem
   intro r hr

@@ -33,7 +33,7 @@ mod routing;
 mod safe_url;
 mod sha256;
 mod source;
-mod sql_pred;
+mod sql_predicate;
 mod sqlterm;
 mod style;
 mod tir;

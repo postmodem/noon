@@ -546,7 +546,7 @@ impl Effects for World<'_, '_> {
                     })
                     .collect();
                 self.log.push(format!(
-                    "pred:{}[{}]",
+                    "predicate:{}[{}]",
                     tir.predicates[*p].name,
                     parts.join(",")
                 ));
@@ -988,7 +988,7 @@ pub fn build_harness(
         );
         for p in &tir.predicates {
             code.push_str(&format!(
-                "function pred_{0}(__h, ...a) {{ return __take(\"pred:{1}\", a.map((x) => x !== null && typeof x === \"object\" && x.__noon_row === true ? x.id : x)); }}\n",
+                "function predicate_{0}(__h, ...a) {{ return __take(\"predicate:{1}\", a.map((x) => x !== null && typeof x === \"object\" && x.__noon_row === true ? x.id : x)); }}\n",
                 super::js::js_ident(&p.name),
                 p.name
             ));

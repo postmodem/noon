@@ -53,7 +53,7 @@ def colsOf (t : String) : List (String × Cls) :=
 
 instance : Inhabited CmpOp := ⟨.eq⟩
 instance : Inhabited SqlB := ⟨.tt⟩
-instance : Inhabited SqlPred := ⟨.tt⟩
+instance : Inhabited SqlPredicate := ⟨.tt⟩
 instance : Inhabited Noon.Dyadic := ⟨⟨0, 0⟩⟩
 
 abbrev Rnd := StateM UInt32
@@ -216,8 +216,8 @@ def genPVal (c : Cls) (params : List Val) : Rnd (PVal × List Val) := do
     let v ← genBind c
     return (.bind params.length, params ++ [v])
 
-partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
-    Rnd (SqlPred × List Val) := do
+partial def genPredicate (src1 : Bool) (depth : Nat) (params : List Val) :
+    Rnd (SqlPredicate × List Val) := do
   let k ← next (if depth == 0 then 5 else 8)
   let c ← genCls
   let col := nm (← pick (clsCols "t0" c))
@@ -247,23 +247,23 @@ partial def genPred (src1 : Bool) (depth : Nat) (params : List Val) :
     if src1 && (← chance 1 2) then return (.isNull 1 (nm "entity_id") (← chance 1 2), params)
     return (.isNull 0 col (← chance 1 2), params)
   | 5 =>
-    let (a, params) ← genPred src1 (depth - 1) params
-    let (b, params) ← genPred src1 (depth - 1) params
+    let (a, params) ← genPredicate src1 (depth - 1) params
+    let (b, params) ← genPredicate src1 (depth - 1) params
     return (.and a b, params)
   | 6 =>
-    let (a, params) ← genPred src1 (depth - 1) params
-    let (b, params) ← genPred src1 (depth - 1) params
+    let (a, params) ← genPredicate src1 (depth - 1) params
+    let (b, params) ← genPredicate src1 (depth - 1) params
     return (.or a b, params)
   | _ =>
     let key := nm (← pick (clsCols "t0" c))
-    let (a, params) ← genPred false (depth - 1) params
+    let (a, params) ← genPredicate false (depth - 1) params
     return (.inSelect 0 col (nm "t0") key a, params)
 
 /-- A filter over the sources `srcs` (tables by source, the rows of enclosing
 relational `EXISTS` last), with column-to-column comparisons across them and
 nested `EXISTS` / `NOT EXISTS` whose policy boolean is about their own row. -/
-partial def genExistsPred (srcs : List String) (depth : Nat) (params : List Val) :
-    Rnd (SqlPred × List Val) := do
+partial def genExistsPredicate (srcs : List String) (depth : Nat) (params : List Val) :
+    Rnd (SqlPredicate × List Val) := do
   let k ← next (if depth == 0 then 4 else 7)
   let c ← genCls
   let s ← next srcs.length
@@ -280,12 +280,12 @@ partial def genExistsPred (srcs : List String) (depth : Nat) (params : List Val)
   | 3 => return (.isNull s col (← chance 1 2), params)
   | 4 | 5 =>
     let tbl ← pick #["t0", "t1", "t2", "t3"]
-    let (p, params) ← genExistsPred (srcs ++ [tbl]) (depth - 1) params
+    let (p, params) ← genExistsPredicate (srcs ++ [tbl]) (depth - 1) params
     let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
     return (.exists (nm tbl) p pol (← chance 1 2), params)
   | _ =>
-    let (a, params) ← genExistsPred srcs (depth - 1) params
-    let (b, params) ← genExistsPred srcs (depth - 1) params
+    let (a, params) ← genExistsPredicate srcs (depth - 1) params
+    let (b, params) ← genExistsPredicate srcs (depth - 1) params
     return ((if (← chance 1 2) then .and a b else .or a b), params)
 
 def genEnv (params : List Val) : Rnd QEnv := do
@@ -327,14 +327,14 @@ def genSelect : Rnd Case := do
     if !unaliased && (← chance 1 3) then
       let tbl ← pick #["t0", "t1", "t2", "t3"]
       let srcs := if join then ["t0", "t2"] else ["t0"]
-      let (p, ps) ← genExistsPred (srcs ++ [tbl]) 2 params
+      let (p, ps) ← genExistsPredicate (srcs ++ [tbl]) 2 params
       params := ps
       let pol ← if (← chance 1 2) then pure SqlB.tt else genB tbl [] 1
-      wheres := wheres ++ [.pred (.exists (nm tbl) p pol (← chance 1 2))]
+      wheres := wheres ++ [.predicate (.exists (nm tbl) p pol (← chance 1 2))]
     else if unaliased || (← chance 1 2) then
-      let (p, ps) ← genPred join 2 params
+      let (p, ps) ← genPredicate join 2 params
       params := ps
-      wheres := wheres ++ [.pred p]
+      wheres := wheres ++ [.predicate p]
     else wheres := wheres ++ [.policy (← genB "t0" [] 2)]
   let ordered ← chance 2 3
   let mut order : List OrderKey := []
@@ -397,9 +397,9 @@ def genDistinct : Rnd Case := do
   let mut params : List Val := []
   let mut wheres : List WherePart := []
   if (← chance 1 2) then
-    let (p, ps) ← genPred join 1 params
+    let (p, ps) ← genPredicate join 1 params
     params := ps
-    wheres := [.pred p]
+    wheres := [.predicate p]
   let text (c : String) : Bool := c == "c"
   let lead ← next (cols.length + 1)
   let mut order : List OrderKey := []

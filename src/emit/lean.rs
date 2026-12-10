@@ -12,8 +12,8 @@ use crate::nir::{CountNode, OwnerKind, ServerPlan};
 use crate::policy_sql::{CmpOp, Lit};
 use crate::rir::{RirProgram, canonical_index_sql_cols, sql_table_name};
 use crate::sqlterm::{
-    Alias, B, Entry, InsertMode, Label, Lim, PVal, Pred, Proj, Question, RuntimeStmt, Select, Stmt,
-    Term, TxCmd, WherePart,
+    Alias, B, Entry, InsertMode, Label, Lim, PVal, Predicate, Proj, Question, RuntimeStmt, Select,
+    Stmt, Term, TxCmd, WherePart,
 };
 use crate::tir::{ColumnInfo, PolicyTarget, RelSourceKind, RelStage, TableRef, TirProgram, Ty};
 
@@ -228,33 +228,39 @@ impl Lean<'_> {
         }
     }
 
-    fn pred(&mut self, p: &Pred) -> String {
+    fn sql_predicate(&mut self, p: &Predicate) -> String {
         match p {
-            Pred::Tt => ".tt".into(),
-            Pred::Ff => ".ff".into(),
-            Pred::Cmp(s, c, op, v) => {
+            Predicate::Tt => ".tt".into(),
+            Predicate::Ff => ".ff".into(),
+            Predicate::Cmp(s, c, op, v) => {
                 format!("(.cmp {s} {} {} {})", self.n(c), cmp_op(*op), self.pval(v))
             }
-            Pred::InList(s, c, vs) => {
+            Predicate::InList(s, c, vs) => {
                 let c = self.n(c);
                 let vs: Vec<String> = vs.iter().map(|v| self.pval(v)).collect();
                 format!("(.inList {s} {c} {})", list(vs))
             }
-            Pred::IsNull(s, c, neg) => format!("(.isNull {s} {} {})", self.n(c), boolean(*neg)),
-            Pred::And(a, b) => format!("(.and {} {})", self.pred(a), self.pred(b)),
-            Pred::Or(a, b) => format!("(.or {} {})", self.pred(a), self.pred(b)),
-            Pred::CmpCol(s1, c1, op, s2, c2) => {
+            Predicate::IsNull(s, c, neg) => {
+                format!("(.isNull {s} {} {})", self.n(c), boolean(*neg))
+            }
+            Predicate::And(a, b) => {
+                format!("(.and {} {})", self.sql_predicate(a), self.sql_predicate(b))
+            }
+            Predicate::Or(a, b) => {
+                format!("(.or {} {})", self.sql_predicate(a), self.sql_predicate(b))
+            }
+            Predicate::CmpCol(s1, c1, op, s2, c2) => {
                 let c1 = self.n(c1);
                 let c2 = self.n(c2);
                 format!("(.cmpCol {s1} {c1} {} {s2} {c2})", cmp_op(*op))
             }
-            Pred::Exists(t, p, pol, _, neg) => {
+            Predicate::Exists(t, p, pol, _, neg) => {
                 let t = self.n(t);
-                let p = self.pred(p);
+                let p = self.sql_predicate(p);
                 let pol = self.b(pol);
                 format!("(.exists {t} {p} {pol} {})", boolean(*neg))
             }
-            Pred::InSelect(s, c, q) => {
+            Predicate::InSelect(s, c, q) => {
                 // `a.c IN (SELECT t.key FROM tbl AS t WHERE p)`: the inner query has
                 // one key column and relational filters only.
                 let tbl = &q.source.as_ref().expect("an inner FROM table").tbl;
@@ -262,18 +268,18 @@ impl Lean<'_> {
                     [Proj::Col(0, k)] => k,
                     _ => panic!("an inner query selects one key column"),
                 };
-                let parts: Vec<Pred> = q
+                let parts: Vec<Predicate> = q
                     .wheres
                     .iter()
                     .map(|w| match w {
-                        WherePart::Pred(p) => p.clone(),
+                        WherePart::Predicate(p) => p.clone(),
                         WherePart::Policy(..) => panic!("an inner query has no policy part"),
                     })
                     .collect();
                 let c = self.n(c);
                 let tbl = self.n(tbl);
                 let key = self.n(key);
-                let p = self.pred(&crate::sqlterm::pred_and(parts));
+                let p = self.sql_predicate(&crate::sqlterm::predicate_and(parts));
                 format!("(.inSelect {s} {c} {tbl} {key} {p})")
             }
         }
@@ -331,7 +337,7 @@ impl Lean<'_> {
             .wheres
             .iter()
             .map(|w| match w {
-                WherePart::Pred(p) => format!(".pred {}", self.pred(p)),
+                WherePart::Predicate(p) => format!(".predicate {}", self.sql_predicate(p)),
                 WherePart::Policy(b, _) => format!(".policy {}", self.b(b)),
             })
             .collect();
@@ -1219,55 +1225,55 @@ impl ReadSet {
         }
     }
 
-    fn pred(&mut self, p: &Pred, tables: &[String]) {
+    fn predicate(&mut self, p: &Predicate, tables: &[String]) {
         match p {
-            Pred::Tt | Pred::Ff => {}
-            Pred::Cmp(s, c, ..) | Pred::InList(s, c, _) | Pred::IsNull(s, c, _) => {
+            Predicate::Tt | Predicate::Ff => {}
+            Predicate::Cmp(s, c, ..) | Predicate::InList(s, c, _) | Predicate::IsNull(s, c, _) => {
                 if let Some(t) = tables.get(*s) {
                     self.cols.insert((t.clone(), c.clone()));
                 }
             }
-            Pred::InSelect(s, c, q) => {
+            Predicate::InSelect(s, c, q) => {
                 if let Some(t) = tables.get(*s) {
                     self.cols.insert((t.clone(), c.clone()));
                 }
                 self.select_plain(q);
             }
-            Pred::And(a, b) | Pred::Or(a, b) => {
-                self.pred(a, tables);
-                self.pred(b, tables);
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
+                self.predicate(a, tables);
+                self.predicate(b, tables);
             }
-            Pred::CmpCol(s1, c1, _, s2, c2) => {
+            Predicate::CmpCol(s1, c1, _, s2, c2) => {
                 for (s, c) in [(s1, c1), (s2, c2)] {
                     if let Some(t) = tables.get(*s) {
                         self.cols.insert((t.clone(), c.clone()));
                     }
                 }
             }
-            Pred::Exists(t, p, ..) => {
+            Predicate::Exists(t, p, ..) => {
                 self.tables.insert(t.clone());
                 let mut inner = tables.to_vec();
                 inner.push(t.clone());
-                self.pred(p, &inner);
+                self.predicate(p, &inner);
             }
         }
     }
 
     /// What the policy booleans of a filter's relational `EXISTS` read
-    /// (`SqlPred.policyReads`).
-    fn predicate_policy(&mut self, p: &Pred, auth: Option<&str>) {
+    /// (`SqlPredicate.policyReads`).
+    fn predicate_policy(&mut self, p: &Predicate, auth: Option<&str>) {
         match p {
-            Pred::Exists(t, p, pol, ..) => {
+            Predicate::Exists(t, p, pol, ..) => {
                 self.predicate_policy(p, auth);
                 self.b(pol, t, &mut Vec::new(), auth);
             }
-            Pred::And(a, b) | Pred::Or(a, b) => {
+            Predicate::And(a, b) | Predicate::Or(a, b) => {
                 self.predicate_policy(a, auth);
                 self.predicate_policy(b, auth);
             }
-            Pred::InSelect(_, _, q) => {
+            Predicate::InSelect(_, _, q) => {
                 for w in &q.wheres {
-                    if let WherePart::Pred(p) = w {
+                    if let WherePart::Predicate(p) = w {
                         self.predicate_policy(p, auth);
                     }
                 }
@@ -1293,8 +1299,8 @@ impl ReadSet {
             }
         }
         for w in &s.wheres {
-            if let WherePart::Pred(p) = w {
-                self.pred(p, &tables);
+            if let WherePart::Predicate(p) = w {
+                self.predicate(p, &tables);
             }
         }
         for k in &s.order {
@@ -1330,7 +1336,7 @@ impl ReadSet {
                 for w in &s.wheres {
                     match w {
                         WherePart::Policy(b, _) => policy(self, s.subj, b),
-                        WherePart::Pred(p) => self.predicate_policy(p, auth),
+                        WherePart::Predicate(p) => self.predicate_policy(p, auth),
                     }
                 }
                 if !e.policy_of.is_empty() {
@@ -2057,7 +2063,7 @@ mod tests {
                                 .iter()
                                 .map(|w| match w {
                                     WherePart::Policy(..) => 1,
-                                    WherePart::Pred(p) => p.e_count(),
+                                    WherePart::Predicate(p) => p.e_count(),
                                 })
                                 .sum::<usize>()
                     }
@@ -2126,7 +2132,7 @@ mod tests {
                         if let crate::rir::SliceBind::Where(v)
                         | crate::rir::SliceBind::Limit(v)
                         | crate::rir::SliceBind::Offset(v) = bind
-                            && let crate::sql_pred::SqlVal::ViewerCol { col, .. } = v
+                            && let crate::sql_predicate::SqlVal::ViewerCol { col, .. } = v
                         {
                             assert!(
                                 viewer_wire.contains(col),
@@ -2459,52 +2465,52 @@ mod tests {
                 }
             }
         }
-        fn pred(p: &Pred, add: &mut dyn FnMut(&str)) {
+        fn predicate(p: &Predicate, add: &mut dyn FnMut(&str)) {
             match p {
-                Pred::Tt => add("SqlPred.tt"),
-                Pred::Ff => add("SqlPred.ff"),
-                Pred::Cmp(_, _, op, _) => {
-                    add("SqlPred.cmp");
+                Predicate::Tt => add("SqlPredicate.tt"),
+                Predicate::Ff => add("SqlPredicate.ff"),
+                Predicate::Cmp(_, _, op, _) => {
+                    add("SqlPredicate.cmp");
                     add(&format!("CmpOp{}", cmp_op(*op)));
                 }
-                Pred::InList(..) => add("SqlPred.inList"),
-                Pred::IsNull(..) => add("SqlPred.isNull"),
-                Pred::And(a, c) => {
-                    add("SqlPred.and");
-                    pred(a, add);
-                    pred(c, add);
+                Predicate::InList(..) => add("SqlPredicate.inList"),
+                Predicate::IsNull(..) => add("SqlPredicate.isNull"),
+                Predicate::And(a, c) => {
+                    add("SqlPredicate.and");
+                    predicate(a, add);
+                    predicate(c, add);
                 }
-                Pred::Or(a, c) => {
-                    add("SqlPred.or");
-                    pred(a, add);
-                    pred(c, add);
+                Predicate::Or(a, c) => {
+                    add("SqlPredicate.or");
+                    predicate(a, add);
+                    predicate(c, add);
                 }
-                Pred::InSelect(_, _, q) => {
-                    add("SqlPred.inSelect");
+                Predicate::InSelect(_, _, q) => {
+                    add("SqlPredicate.inSelect");
                     for w in &q.wheres {
-                        if let WherePart::Pred(p) = w {
-                            pred(p, add);
+                        if let WherePart::Predicate(p) = w {
+                            predicate(p, add);
                         }
                     }
                 }
-                Pred::CmpCol(_, _, op, _, _) => {
-                    add("SqlPred.cmpCol");
+                Predicate::CmpCol(_, _, op, _, _) => {
+                    add("SqlPredicate.cmpCol");
                     add(&format!("CmpOp{}", cmp_op(*op)));
                 }
-                Pred::Exists(_, p, pol, l, neg) => {
-                    add("SqlPred.exists");
+                Predicate::Exists(_, p, pol, l, neg) => {
+                    add("SqlPredicate.exists");
                     if *neg {
-                        add("SqlPred.exists negated");
+                        add("SqlPredicate.exists negated");
                     }
                     if p.e_count() > 0 {
-                        add("SqlPred.exists nested");
+                        add("SqlPredicate.exists nested");
                     }
                     match l {
                         Label::Plain => add("position exists plain"),
                         _ if *pol == B::Tt => add("position exists policy tt"),
                         _ => add("position exists policy"),
                     }
-                    pred(p, add);
+                    predicate(p, add);
                     sqlb(pol, add);
                 }
             }
@@ -2627,7 +2633,7 @@ mod tests {
                     }
                     for w in &s.wheres {
                         match w {
-                            WherePart::Pred(p) => pred(p, &mut add),
+                            WherePart::Predicate(p) => predicate(p, &mut add),
                             WherePart::Policy(b, l) => {
                                 sqlb(b, &mut add);
                                 if matches!(l, Label::Question(_)) {
@@ -2735,23 +2741,23 @@ mod tests {
     /// Applies `f` to the policy boolean and label of the first relational
     /// `EXISTS` labeled with a question and holding a policy.
     fn edit_first_exists(entries: &mut [Entry], f: &mut dyn FnMut(&mut B, &mut Label)) -> bool {
-        fn walk(p: &mut Pred, f: &mut dyn FnMut(&mut B, &mut Label)) -> bool {
+        fn walk(p: &mut Predicate, f: &mut dyn FnMut(&mut B, &mut Label)) -> bool {
             match p {
-                Pred::Exists(_, inner, pol, label, _) => {
+                Predicate::Exists(_, inner, pol, label, _) => {
                     if matches!(label, Label::Question(_)) && *pol != B::Tt {
                         f(pol, label);
                         return true;
                     }
                     walk(inner, f)
                 }
-                Pred::And(a, c) | Pred::Or(a, c) => walk(a, f) || walk(c, f),
+                Predicate::And(a, c) | Predicate::Or(a, c) => walk(a, f) || walk(c, f),
                 _ => false,
             }
         }
         for e in entries {
             if let Stmt::Select(s) = &mut e.stmt {
                 for w in &mut s.wheres {
-                    if let WherePart::Pred(p) = w
+                    if let WherePart::Predicate(p) = w
                         && walk(p, f)
                     {
                         return true;
@@ -3061,7 +3067,7 @@ mod tests {
         ] {
             required.push(format!("SqlB.{c}"));
         }
-        // `SqlPred.tt` (`1 = 1`) is never printed: the compiler drops true filters.
+        // `SqlPredicate.tt` (`1 = 1`) is never printed: the compiler drops true filters.
         for c in [
             "ff",
             "cmp",
@@ -3075,7 +3081,7 @@ mod tests {
             "exists negated",
             "exists nested",
         ] {
-            required.push(format!("SqlPred.{c}"));
+            required.push(format!("SqlPredicate.{c}"));
         }
         for p in [
             "position exists policy",

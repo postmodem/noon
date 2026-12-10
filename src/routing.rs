@@ -11,7 +11,7 @@ use crate::nir::{
     Value, WriteKind,
 };
 use crate::rir::{Maintenance, RoutePlan, RouteSlice, RouteSliceKind, SliceScopeBinding};
-use crate::sql_pred::{SqlCmpOp, SqlPred, SqlVal};
+use crate::sql_predicate::{SqlCmpOp, SqlPredicate, SqlVal};
 use crate::tir::{TableRef, TirProgram, Ty, Visibility};
 
 /// A routing function argument besides the two images: a route parameter's
@@ -228,31 +228,31 @@ impl<'a> Builder<'a> {
     }
 
     /// The pushed predicate on the image `row` of `t`, with SQL semantics.
-    fn pred(&mut self, t: TableRef, p: &SqlPred, row: &Expr) -> Expr {
+    fn predicate(&mut self, t: TableRef, p: &SqlPredicate, row: &Expr) -> Expr {
         let tir = self.tir;
         match p {
-            SqlPred::True => lit_bool(true),
-            SqlPred::False => lit_bool(false),
-            SqlPred::BoolCol { col, expected, .. } => {
+            SqlPredicate::True => lit_bool(true),
+            SqlPredicate::False => lit_bool(false),
+            SqlPredicate::BoolCol { col, expected, .. } => {
                 let ty = self.col_ty(t, col);
                 let a = field(row, col, ty);
                 self.strict(a, lit_bool(*expected), eq)
             }
-            SqlPred::Eq { col, val, .. } | SqlPred::Neq { col, val, .. } => {
+            SqlPredicate::Eq { col, val, .. } | SqlPredicate::Neq { col, val, .. } => {
                 let ty = self.col_ty(t, col);
                 let Some(b) = self.val(val, &ty) else {
                     return lit_bool(true);
                 };
                 let a = field(row, col, ty);
                 match p {
-                    SqlPred::Eq { .. } => self.strict(a, b, eq),
-                    SqlPred::Neq { nullable: true, .. } => not(self.null_safe_eq(a, b)),
+                    SqlPredicate::Eq { .. } => self.strict(a, b, eq),
+                    SqlPredicate::Neq { nullable: true, .. } => not(self.null_safe_eq(a, b)),
                     _ => self.strict(a, b, |x, y| {
                         Expr::op(Type::Bool, Op::Ne(EqKind::Scalar), vec![x, y])
                     }),
                 }
             }
-            SqlPred::Is {
+            SqlPredicate::Is {
                 col, val, negated, ..
             } => {
                 let ty = self.col_ty(t, col);
@@ -262,7 +262,7 @@ impl<'a> Builder<'a> {
                 let e = self.null_safe_eq(field(row, col, ty), b);
                 if *negated { not(e) } else { e }
             }
-            SqlPred::Cmp { col, op, val, .. } => {
+            SqlPredicate::Cmp { col, op, val, .. } => {
                 let ty = self.col_ty(t, col);
                 let Some(b) = self.val(val, &ty) else {
                     return lit_bool(true);
@@ -282,7 +282,7 @@ impl<'a> Builder<'a> {
                     Expr::op(Type::Bool, Op::Cmp(k, o), vec![x, y])
                 })
             }
-            SqlPred::In { col, vals, .. } => {
+            SqlPredicate::In { col, vals, .. } => {
                 let ty = self.col_ty(t, col);
                 let mut e = lit_bool(false);
                 for v in vals.iter().rev() {
@@ -294,45 +294,45 @@ impl<'a> Builder<'a> {
                 }
                 e
             }
-            SqlPred::IsNull(_, col) => {
+            SqlPredicate::IsNull(_, col) => {
                 let ty = self.col_ty(t, col);
                 not(is_some(field(row, col, ty)))
             }
-            SqlPred::IsNotNull(_, col) => {
+            SqlPredicate::IsNotNull(_, col) => {
                 let ty = self.col_ty(t, col);
                 is_some(field(row, col, ty))
             }
-            SqlPred::HasTag(i) | SqlPred::WithoutTag(i) => {
+            SqlPredicate::HasTag(i) | SqlPredicate::WithoutTag(i) => {
                 let f = field(row, &format!("has_{}", tir.tags[*i].name), bool_ty());
-                eq(f, lit_bool(matches!(p, SqlPred::HasTag(_))))
+                eq(f, lit_bool(matches!(p, SqlPredicate::HasTag(_))))
             }
-            SqlPred::HasComp(i) | SqlPred::WithoutComp(i) => {
+            SqlPredicate::HasComp(i) | SqlPredicate::WithoutComp(i) => {
                 let f = field(row, &format!("has_{}", tir.components[*i].name), bool_ty());
-                eq(f, lit_bool(matches!(p, SqlPred::HasComp(_))))
+                eq(f, lit_bool(matches!(p, SqlPredicate::HasComp(_))))
             }
-            SqlPred::CmpCol { .. } | SqlPred::Exists { .. } => {
+            SqlPredicate::CmpCol { .. } | SqlPredicate::Exists { .. } => {
                 unreachable!("a slice with a correlated `EXISTS` is not routed by row image")
             }
-            SqlPred::And(ps) => {
+            SqlPredicate::And(ps) => {
                 let mut it = ps.iter().rev();
                 let Some(last) = it.next() else {
                     return lit_bool(true);
                 };
-                let mut e = self.pred(t, last, row);
+                let mut e = self.predicate(t, last, row);
                 for q in it {
-                    let x = self.pred(t, q, row);
+                    let x = self.predicate(t, q, row);
                     e = and(x, e);
                 }
                 e
             }
-            SqlPred::Or(ps) => {
+            SqlPredicate::Or(ps) => {
                 let mut it = ps.iter().rev();
                 let Some(last) = it.next() else {
                     return lit_bool(false);
                 };
-                let mut e = self.pred(t, last, row);
+                let mut e = self.predicate(t, last, row);
                 for q in it {
-                    let x = self.pred(t, q, row);
+                    let x = self.predicate(t, q, row);
                     e = or(x, e);
                 }
                 e
@@ -342,11 +342,11 @@ impl<'a> Builder<'a> {
 }
 
 /// The slice's pushed predicate (the key match is separate).
-fn slice_pred(s: &RouteSlice) -> &SqlPred {
+fn slice_predicate(s: &RouteSlice) -> &SqlPredicate {
     if s.pk_param.is_some() {
-        &SqlPred::True
+        &SqlPredicate::True
     } else {
-        &s.where_pred
+        &s.where_predicate
     }
 }
 
@@ -435,11 +435,11 @@ pub fn table_routing(tir: &TirProgram, rp: &RoutePlan, t: TableRef) -> Option<Ta
         }
         if s.table == t {
             let mo = {
-                let m = b.pred(t, slice_pred(s), &po);
+                let m = b.predicate(t, slice_predicate(s), &po);
                 and(is_some(oe.clone()), m)
             };
             let mn = {
-                let m = b.pred(t, slice_pred(s), &pn);
+                let m = b.predicate(t, slice_predicate(s), &pn);
                 and(is_some(ne.clone()), m)
             };
             let key = slice_key(tir, s);
@@ -515,7 +515,7 @@ pub fn routed_tables(tir: &TirProgram) -> Vec<TableRef> {
 /// policy reads (every column when that is not known).
 pub fn relevant_cols(tir: &TirProgram, s: &RouteSlice) -> Option<BTreeSet<String>> {
     let mut cols: BTreeSet<String> = s.projected_columns.iter().cloned().collect();
-    pred_cols(slice_pred(s), &mut cols);
+    predicate_cols(slice_predicate(s), &mut cols);
     if let Some(k) = slice_key(tir, s) {
         cols.insert(k.to_string());
     }
@@ -539,21 +539,21 @@ pub fn policy_cols(tir: &TirProgram, t: TableRef) -> Option<BTreeSet<String>> {
     Some(cols)
 }
 
-fn pred_cols(p: &SqlPred, out: &mut BTreeSet<String>) {
+fn predicate_cols(p: &SqlPredicate, out: &mut BTreeSet<String>) {
     match p {
-        SqlPred::BoolCol { src: 0, col, .. }
-        | SqlPred::Eq { src: 0, col, .. }
-        | SqlPred::Neq { src: 0, col, .. }
-        | SqlPred::Is { src: 0, col, .. }
-        | SqlPred::Cmp { src: 0, col, .. }
-        | SqlPred::In { src: 0, col, .. }
-        | SqlPred::IsNull(0, col)
-        | SqlPred::IsNotNull(0, col) => {
+        SqlPredicate::BoolCol { src: 0, col, .. }
+        | SqlPredicate::Eq { src: 0, col, .. }
+        | SqlPredicate::Neq { src: 0, col, .. }
+        | SqlPredicate::Is { src: 0, col, .. }
+        | SqlPredicate::Cmp { src: 0, col, .. }
+        | SqlPredicate::In { src: 0, col, .. }
+        | SqlPredicate::IsNull(0, col)
+        | SqlPredicate::IsNotNull(0, col) => {
             out.insert(col.clone());
         }
-        SqlPred::And(ps) | SqlPred::Or(ps) => {
+        SqlPredicate::And(ps) | SqlPredicate::Or(ps) => {
             for q in ps {
-                pred_cols(q, out);
+                predicate_cols(q, out);
             }
         }
         _ => {}
@@ -562,18 +562,18 @@ fn pred_cols(p: &SqlPred, out: &mut BTreeSet<String>) {
 
 /// Whether a slice reads tag or component `m` of its rows.
 pub fn slice_reads_member(tir: &TirProgram, s: &RouteSlice, m: TableRef) -> bool {
-    fn in_pred(p: &SqlPred, m: TableRef) -> bool {
+    fn in_predicate(p: &SqlPredicate, m: TableRef) -> bool {
         match p {
-            SqlPred::HasTag(i) | SqlPred::WithoutTag(i) => m == TableRef::Tag(*i),
-            SqlPred::HasComp(i) | SqlPred::WithoutComp(i) => m == TableRef::Component(*i),
-            SqlPred::And(ps) | SqlPred::Or(ps) => ps.iter().any(|q| in_pred(q, m)),
+            SqlPredicate::HasTag(i) | SqlPredicate::WithoutTag(i) => m == TableRef::Tag(*i),
+            SqlPredicate::HasComp(i) | SqlPredicate::WithoutComp(i) => m == TableRef::Component(*i),
+            SqlPredicate::And(ps) | SqlPredicate::Or(ps) => ps.iter().any(|q| in_predicate(q, m)),
             _ => false,
         }
     }
     let name = tir.table_name(m);
     s.joined_tags.iter().any(|x| x == name)
         || s.joined_components.iter().any(|(x, _)| x == name)
-        || in_pred(slice_pred(s), m)
+        || in_predicate(slice_predicate(s), m)
 }
 
 /// One write of a body: its table, operation, and assigned columns.

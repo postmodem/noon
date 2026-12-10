@@ -860,7 +860,7 @@ impl JsEmitter<'_> {
                 let mut xs = vec!["__host".to_string()];
                 xs.extend(a);
                 format!(
-                    "pred_{}({})",
+                    "predicate_{}({})",
                     crate::emit::js::js_ident(&self.tir.predicates[*p].name),
                     xs.join(", ")
                 )

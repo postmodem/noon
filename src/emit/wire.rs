@@ -7,7 +7,7 @@
 //! decode a route load the same way.
 
 use crate::rir::{RouteSlice, RouteSliceKind};
-use crate::sql_pred::SqlVal;
+use crate::sql_predicate::SqlVal;
 use crate::tir::Ty;
 
 use super::js::JsEmitter;
