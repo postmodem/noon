@@ -466,16 +466,29 @@ pub enum RouteAuthGateKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteAuthGate {
     pub kind: RouteAuthGateKind,
+    /// The `if <BoolExpr>` guard condition, when present.
+    pub cond: Option<Expr>,
     pub target: Expr,
+    pub span: Span,
+}
+
+/// A `route ... to View(...)` parameter: a path parameter, or a query
+/// parameter with its `= <expr>` default.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RouteParam {
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RouteDecl {
+    /// The template string: the path, then an optional `?a&b` query list.
     pub path: String,
     pub path_span: Span,
     pub view: Ident,
-    pub params: Vec<Param>,
+    pub params: Vec<RouteParam>,
     pub empty_parens: Option<Span>,
     pub auth_gates: Vec<RouteAuthGate>,
     pub loading: Option<Block>,

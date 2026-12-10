@@ -10070,3 +10070,161 @@ view Home {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// Builds `src` into a bundle under a fresh temporary directory and returns
+/// the directory and the bundle path.
+fn build_v11_bundle(tag: &str, src: &str) -> (IsolatedTmpDir, PathBuf) {
+    let dir = IsolatedTmpDir::new(tag);
+    let app = dir.path().join("app.noon");
+    let bundle = dir.path().join("dist");
+    std::fs::write(&app, src).unwrap();
+    let build = Command::new(noon_bin())
+        .args([
+            "build",
+            app.to_str().unwrap(),
+            "-o",
+            bundle.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    (dir, bundle)
+}
+
+/// `matchRoute` is the one request-target check: page requests, mutation and
+/// server-action envelopes, and reply frames all go through it, `//` targets
+/// and dot segments answer `400` before any write, `/_noon/` targets reach no
+/// route, and `Routes.<View>` traps `InvalidRoute` for a segment the matcher
+/// would reject.
+#[test]
+fn v11_request_targets() {
+    let (_dir, bundle) = build_v11_bundle(
+        "v11_request_targets",
+        r#"synced entity Item {
+  title: String
+}
+
+policy Item {
+  allow [Action::Read, Action::Update] for Public
+}
+
+query AllItems() {
+  Item.all()
+}
+
+mutation Rename(item: Item, title: String) {
+  item.update!(title: title)
+}
+
+server action RenameViaAction(item: Item, title: String) {
+  item.update!(title: title)
+}
+
+policy RenameViaAction {
+  allow [Action::Call] for Public
+}
+
+route "/tag/:tag?page" to TagPage(tag: String, page: Int = 1) {}
+route "/:s" to Single(s: String) {}
+
+view TagPage(tag: String, page: Int) {
+  AllItems().each(key: { i => i.id }) { i =>
+    P(i.title)
+  }
+}
+
+view Single(s: String) {
+  P(s)
+}
+"#,
+    );
+    let script = r#"
+import assert from "node:assert/strict";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const bundle = process.argv.at(-1);
+const load = (f) => import(pathToFileURL(path.join(bundle, f)).href);
+const app = await load("server.mjs");
+const client = await load("client.mjs");
+const { createSqliteHost, createServerHandler } = await load("server_host.mjs");
+const { prepareRuntimeDb } = await load("migrator.mjs");
+
+const host = createSqliteHost(":memory:", "", { stmts: app.__STMTS, initialTime: 1700000000000, seed: 1n, deterministicCrypto: true });
+await prepareRuntimeDb(host, app, { env: "dev" });
+host.sql.raw.run("INSERT INTO item(id, title) VALUES ('i1', 'one')");
+const server = createServerHandler(app, host, { css: "", client: "" });
+const headers = { "content-type": "application/json", "x-noon-request": "1" };
+const title = () => host.sql.raw.get("SELECT title FROM item WHERE id = 'i1'").title;
+let mutationId = 0;
+const mutate = (p, t) => server.handleRequest({ method: "POST", url: "/_noon/mutate", headers, body: JSON.stringify({
+  client_id: `c${++mutationId}`, mutation_id: 1, schema_version: app.schemaVersion, path: p, mutation: "Rename", args: { item: "i1", title: t },
+}) });
+const action = (p, t) => server.handleRequest({ method: "POST", url: "/_noon/action", headers, body: JSON.stringify({
+  schema_version: app.schemaVersion, path: p, action: "RenameViaAction", args: { item: "i1", title: t },
+}) });
+
+// Envelopes whose path is not a path answer 400 before the write runs.
+for (const p of ["//x/y", "/tag/%2e%2e", "/tag/..", "/tag/%FF", "x", "/a#b", "/a\u0001"]) {
+  for (const [kind, send] of [["mutate", mutate], ["action", action]]) {
+    const res = await send(p, "bad");
+    assert.equal(res.status, 400, `${kind} ${p}: ${res.body}`);
+    assert.equal(title(), "one", `${kind} ${p}`);
+  }
+}
+
+// A canonical query string is a valid envelope path, and its route gets frames.
+const tagged = await mutate("/tag/x?page=2", "two");
+assert.equal(tagged.status, 200, tagged.body);
+assert.equal(title(), "two");
+assert.ok(tagged.body.includes("\"two\""), `route frames for /tag/x?page=2: ${tagged.body}`);
+
+// A `/_noon/` path commits and carries no route frames.
+for (const [kind, send] of [["mutate", mutate], ["action", action]]) {
+  const res = await send("/_noon/x", "three");
+  assert.equal(res.status, 200, `${kind}: ${res.body}`);
+  assert.equal(title(), "three", kind);
+  assert.ok(!res.body.includes("\"three\""), `no route frames for ${kind} /_noon/x: ${res.body}`);
+  host.sql.raw.run("UPDATE item SET title = 'two' WHERE id = 'i1'");
+}
+
+// Page requests.
+const get = (url) => server.handleRequest({ method: "GET", url, headers: {} });
+for (const [url, status] of [
+  ["/%FF/x/y", 400], ["//x/y", 400], ["/tag/..", 400], ["/tag/%2E%2e", 400], ["http://[invalid", 400],
+  ["/_noon", 404], ["/_noon/x", 404], ["/%5fnoon/x", 404], ["/_noon/client.x.mjs", 404], ["/a/b/c", 404],
+  ["/tag/x?page=abc", 200], ["/x", 200],
+]) {
+  const res = await get(url);
+  assert.equal(res.status, status, `GET ${url}`);
+}
+const page = await get("/tag//x/?utm=1&page=02&page=3");
+const init = JSON.parse(/<script id="__noon_init" type="application\/json">([\s\S]*?)<\/script>/.exec(page.body)[1]);
+assert.equal(init.path, "/tag/x");
+assert.deepEqual(init.params, { tag: "x", page: 1 });
+
+// The matcher itself.
+assert.deepEqual(app.matchRoute("/tag/a+b?page=7"), { name: "TagPage", params: { tag: "a+b", page: 7 }, canonicalPath: "/tag/a%2Bb?page=7" });
+assert.equal(app.matchRoute("/_noon"), null);
+assert.deepEqual(app.matchRoute("/tag/."), { badRequest: true });
+assert.deepEqual(app.matchRoute("/" + "a".repeat(2048)), { badRequest: true });
+assert.deepEqual(app.matchRoute(42), { badRequest: true });
+
+// `Routes.<View>` traps for segments the matcher would reject.
+const isTrap = (e) => e.name === "NoonTrap" && e.code === "InvalidRoute";
+for (const mod of [app, client]) {
+  assert.throws(() => mod.Routes.TagPage("..", 1), isTrap);
+  assert.throws(() => mod.Routes.TagPage(".", 1), isTrap);
+  assert.throws(() => mod.Routes.TagPage("", 1), isTrap);
+  assert.throws(() => mod.Routes.Single("_noon"), isTrap);
+  assert.equal(mod.Routes.TagPage("_noon", 1), "/tag/_noon");
+  assert.equal(mod.Routes.TagPage("a b!'()*", 2), "/tag/a%20b%21%27%28%29%2A?page=2");
+  assert.equal(mod.Routes.Single("..."), "/...");
+}
+host.sql.close();
+"#;
+    run_bundle_script("v11_request_targets", &bundle, script);
+}

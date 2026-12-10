@@ -1537,6 +1537,49 @@ impl<'a> Parser<'a> {
         self.parse_params()
     }
 
+    /// Route parameters: `name: Type` with an optional `= <expr>` default.
+    fn parse_route_params(&mut self) -> Parse<(Vec<RouteParam>, Option<Span>)> {
+        if !self.at(&TokenKind::LParen) {
+            return Ok((Vec::new(), None));
+        }
+        let (lparen, params, rparen) = self.with_group(
+            TokenKind::LParen,
+            TokenKind::RParen,
+            "expected `(`",
+            "expected `)` after parameters",
+            |p| {
+                let mut params = Vec::new();
+                while !p.at(&TokenKind::RParen) && !p.at(&TokenKind::Eof) {
+                    let p_start = p.peek().span;
+                    let name = p.expect_ident("expected `snake_case` parameter name")?;
+                    p.expect(&TokenKind::Colon, "expected `:` after parameter name")?;
+                    let ty = p.parse_type()?;
+                    let default = if p.eat(&TokenKind::Eq) {
+                        Some(p.parse_expr()?)
+                    } else {
+                        None
+                    };
+                    params.push(RouteParam {
+                        name,
+                        ty,
+                        default,
+                        span: p.span_from(p_start),
+                    });
+                    if !p.eat(&TokenKind::Comma) {
+                        break;
+                    }
+                }
+                Ok(params)
+            },
+        )?;
+        let empty_parens = if params.is_empty() {
+            Some(lparen.to(rparen))
+        } else {
+            None
+        };
+        Ok((params, empty_parens))
+    }
+
     fn parse_optional_params(&mut self) -> Parse<(Vec<Param>, Option<Span>)> {
         if self.at(&TokenKind::LParen) {
             self.parse_params()
@@ -2293,7 +2336,7 @@ impl<'a> Parser<'a> {
         }
         self.expect_contextual("to")?;
         let view = self.expect_type_ident("expected `PascalCase` view name after `to`")?;
-        let (params, empty_parens) = self.parse_optional_params()?;
+        let (params, empty_parens) = self.parse_route_params()?;
 
         let (_, (auth_gates, loading, not_found), _) =
             self.with_braces("expected `{` to open `route` body", |p| {
@@ -2391,6 +2434,7 @@ impl<'a> Parser<'a> {
                                 )?;
                                 auth_gates.push(RouteAuthGate {
                                     kind,
+                                    cond: None,
                                     target,
                                     span: p.span_from(w_start),
                                 });

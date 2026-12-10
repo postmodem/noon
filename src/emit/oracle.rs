@@ -475,7 +475,7 @@ export function reader(r) {
   __lastReader = r;
 }
 const __CLIENT_CMDS = new Set(["connect", "click", "input", "focus", "submit", "mutate", "action", "refresh", "hold", "release"]);
-const __INSPECT_CMDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply"]);
+const __INSPECT_CMDS = new Set(["stats", "assert", "dom", "tags", "derive_stats", "reply", "path"]);
 const __clientState = new Map();
 const __checked = { full: new Set(), server: new Set() };
 let __fp = null;
@@ -533,7 +533,7 @@ function serverDerives(app, host, c) {
   const saved = session ? raw.get("SELECT token_hash, expires_at FROM noon_sessions WHERE token_hash = ?", [session.tokenHash]) : null;
   try {
     const viewer = app.resolveViewer(h, session);
-    const matched = app.matchRoute(new URL(c.path, "http://127.0.0.1").pathname);
+    const matched = app.matchRoute(c.path);
     if (!matched || matched.badRequest) return null;
     if (typeof app.checkRouteAuthGate === "function" && app.checkRouteAuthGate(matched, viewer) != null) return null;
     const snap = app.loadRouteSnapshot(h, viewer, matched);

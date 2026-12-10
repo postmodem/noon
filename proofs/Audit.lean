@@ -107,3 +107,10 @@ open Noon
 #print axioms KeyBind.dispatch_text_field_requires_modifier
 #print axioms KeyBind.dispatch_interactive_skips_bare_enter_space
 #print axioms KeyBind.dispatch_first_eligible
+
+#print axioms QueryCodec.percent_decode_encode_roundtrip
+#print axioms QueryCodec.percent_encode_safe_bytes
+#print axioms QueryCodec.parse_format_roundtrip
+#print axioms QueryCodec.format_parse_canonical
+#print axioms QueryCodec.parse_default_on_missing_or_invalid
+#print axioms QueryCodec.format_query_no_injection

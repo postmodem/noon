@@ -1,0 +1,64 @@
+START = 3
+WHO: Option<String> = Some("ann")
+
+enum Tab {
+  One
+  Two
+}
+
+route "/a/:id" to A(id: String = "x") {}
+route "/b?page" to B {}
+route "/c?page" to C(page: Int) {}
+route "/d" to D(extra: Int = 1) {}
+route "/e/:id?page" to E(page: Int = 1, id: String) {}
+route "/f?page" to F(page: Int = 1 + 1) {}
+route "/g?name" to G(name: Option<String> = Some("x")) {}
+route "/h?page" to H(page: Int = "one") {}
+route "/i?page&tab&neg&s" to I(page: Int = START, tab: Tab = Tab::Two, neg: Int = -4, s: String = "x") {}
+route "/j?page" to J(page: Int = Tab::One) {}
+route "/k?who" to K(who: Option<String> = WHO) {}
+
+view A(id: String) {
+  P("a")
+}
+
+view B(page: Int) {
+  P("b")
+}
+
+view C(page: Int) {
+  P("c")
+}
+
+view D(extra: Int) {
+  P("d")
+}
+
+view E(page: Int, id: String) {
+  P("e")
+}
+
+view F(page: Int) {
+  P("f")
+}
+
+view G(name: Option<String>) {
+  P("g")
+}
+
+view H(page: Int) {
+  P("h")
+}
+
+view I(page: Int, tab: Tab, neg: Int, s: String) {
+  P("i")
+}
+
+view J(page: Int) {
+  P("j")
+}
+
+view K(who: Option<String>) {
+  P("k")
+}
+

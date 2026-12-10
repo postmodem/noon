@@ -3373,29 +3373,42 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             };
-            let params = self.tir.routes[r_idx].params.clone();
-            if params.is_empty() {
+            let route = &self.tir.routes[r_idx];
+            let params = route.params.clone();
+            let required: Vec<bool> = params
+                .iter()
+                .map(|(n, _)| route.path_params.contains(n))
+                .collect();
+            let n_path = required.iter().filter(|r| **r).count();
+            if n_path == 0 {
                 if let Some(ep) = empty_parens {
                     self.errors.push(empty_parens_variant_diag(
                         &format!("Routes::{view_name}"),
                         ep,
                     ));
-                } else if !args.is_empty() {
+                } else if args.is_empty() {
+                    self.tir.zero_arg_route_calls.insert(span, r_idx);
+                } else if params.is_empty() {
                     self.error(
                         format!("route `Routes::{view_name}` takes no arguments"),
                         span,
                         Some(&format!("write `Routes::{view_name}` without `()`")),
                     );
+                } else {
+                    self.check_named_call_args_opt(
+                        &format!("Routes::{view_name}"),
+                        &params,
+                        Some(&required),
+                        args,
+                        span,
+                        true,
+                    );
                 }
-                self.tir.zero_arg_route_calls.insert(span, r_idx);
                 return Ty::RouteTarget;
             }
             if args.is_empty() && empty_parens.is_none() {
                 self.error(
-                    format!(
-                        "route `Routes::{view_name}` requires {} argument(s)",
-                        params.len()
-                    ),
+                    format!("route `Routes::{view_name}` requires {n_path} argument(s)"),
                     span,
                     Some(&format!(
                         "call `Routes::{view_name}(...)` with named arguments"
@@ -3403,7 +3416,14 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
                 );
                 return Ty::Error;
             }
-            self.check_named_call_args(&format!("Routes::{view_name}"), &params, args, span, true);
+            self.check_named_call_args_opt(
+                &format!("Routes::{view_name}"),
+                &params,
+                Some(&required),
+                args,
+                span,
+                true,
+            );
             return Ty::RouteTarget;
         }
         if is_compile_time_builtin(&enum_name.name) {
@@ -5631,6 +5651,20 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
         span: Span,
         allow_wire_fk: bool,
     ) {
+        self.check_named_call_args_opt(callee_name, params, None, args, span, allow_wire_fk);
+    }
+
+    /// Named arguments where `required` marks the parameters that must be
+    /// passed (all of them when `None`).
+    pub fn check_named_call_args_opt(
+        &mut self,
+        callee_name: &str,
+        params: &[(String, Ty)],
+        required: Option<&[bool]>,
+        args: &[CallArg],
+        span: Span,
+        allow_wire_fk: bool,
+    ) {
         let mut assigned: Vec<Option<Span>> = vec![None; params.len()];
         for (i, arg) in args.iter().enumerate() {
             let Some(key) = &arg.name else {
@@ -5690,7 +5724,7 @@ impl<'a, 'e> ExprChecker<'a, 'e> {
             }
         }
         for (idx, slot) in assigned.iter().enumerate() {
-            if slot.is_none() {
+            if slot.is_none() && required.is_none_or(|r| r[idx]) {
                 self.error(
                     format!("missing argument `{}` for `{callee_name}`", params[idx].0),
                     span,

@@ -1,0 +1,65 @@
+error: path parameter `id` cannot have a default value
+ --> tests/fail/v11_route_params.noon:9:34
+  |
+9 | route "/a/:id" to A(id: String = "x") {}
+  |                                  ^^^ only query parameters after `?` take default values
+
+error: route query parameter `?page` is missing from parameter list
+  --> tests/fail/v11_route_params.noon:10:7
+   |
+10 | route "/b?page" to B {}
+   |       ^^^^^^^^^ add `page: <Type> = <default>` after `to B`
+
+error: route targets view `B` with 0 parameters, expected 1
+  --> tests/fail/v11_route_params.noon:10:20
+   |
+10 | route "/b?page" to B {}
+   |                    ^
+
+error: query parameter `page` must have a default value
+  --> tests/fail/v11_route_params.noon:11:22
+   |
+11 | route "/c?page" to C(page: Int) {}
+   |                      ^^^^^^^^^ add a constant default, e.g. `page: Int = 1` or `page: Option<String> = None`
+
+error: route parameter `extra` does not appear in `/d`
+  --> tests/fail/v11_route_params.noon:12:7
+   |
+12 | route "/d" to D(extra: Int = 1) {}
+   |       ^^^^ add `:extra` to the path or `?extra` to the query
+
+error: query parameter `page` must follow all path parameters
+  --> tests/fail/v11_route_params.noon:13:26
+   |
+13 | route "/e/:id?page" to E(page: Int = 1, id: String) {}
+   |                          ^^^^^^^^^^^^^
+
+error: query parameter `page` default must be a compile-time constant
+  --> tests/fail/v11_route_params.noon:14:34
+   |
+14 | route "/f?page" to F(page: Int = 1 + 1) {}
+   |                                  ^^^^^
+
+error: `Option` query parameter `name` must default to `None`
+  --> tests/fail/v11_route_params.noon:15:45
+   |
+15 | route "/g?name" to G(name: Option<String> = Some("x")) {}
+   |                                             ^^^^^^^^^ use `= None` or drop `Option` and use `String = <default>`
+
+error: default of query parameter `page` has type `String`, expected `Int`
+  --> tests/fail/v11_route_params.noon:16:34
+   |
+16 | route "/h?page" to H(page: Int = "one") {}
+   |                                  ^^^^^
+
+error: default of query parameter `page` has type `Tab`, expected `Int`
+  --> tests/fail/v11_route_params.noon:18:34
+   |
+18 | route "/j?page" to J(page: Int = Tab::One) {}
+   |                                  ^^^^^^^^
+
+error: `Option` query parameter `who` must default to `None`
+  --> tests/fail/v11_route_params.noon:19:43
+   |
+19 | route "/k?who" to K(who: Option<String> = WHO) {}
+   |                                           ^^^ use `= None` or drop `Option` and use `String = <default>`

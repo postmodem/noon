@@ -182,7 +182,28 @@ pub fn format_plan(
 
     for (r_idx, route) in rir.routes.iter().enumerate() {
         out.push('\n');
-        out.push_str(&format!("route {} -> {}\n", route.path, route.view_name));
+        let template = tir
+            .routes
+            .get(r_idx)
+            .map_or(route.path.as_str(), |r| r.template.as_str());
+        out.push_str(&format!("route {template} -> {}\n", route.view_name));
+        if let Some(r) = tir.routes.get(r_idx)
+            && !r.query.is_empty()
+        {
+            let qs: Vec<String> = r
+                .query
+                .iter()
+                .map(|q| {
+                    format!(
+                        "{}: {} = {}",
+                        q.name,
+                        q.ty.display(tir),
+                        query_default_text(tir, &q.ty, &q.default)
+                    )
+                })
+                .collect();
+            out.push_str(&format!("  query params: {}\n", qs.join(", ")));
+        }
 
         let gate = tir.routes.get(r_idx).and_then(|r| r.auth_gate);
         if let Some(gate) = gate {
@@ -437,6 +458,23 @@ pub fn format_plan(
 }
 
 /// A server action's `reveals` entries in the order written.
+/// A query parameter's default in Noon syntax.
+fn query_default_text(tir: &TirProgram, ty: &Ty, v: &crate::query_codec::QVal) -> String {
+    use crate::query_codec::QVal;
+    match (v, ty) {
+        (QVal::Str(s), _) => json_string(s),
+        (QVal::Int(n), _) => n.to_string(),
+        (QVal::Bool(b), _) => b.to_string(),
+        (QVal::Enum(i), Ty::Enum(e)) => {
+            format!(
+                "{}::{}",
+                tir.enums[*e].name, tir.enums[*e].variants[*i].name
+            )
+        }
+        _ => "None".into(),
+    }
+}
+
 fn reveal_list(tir: &TirProgram, action: &crate::tir::ServerActionInfo) -> String {
     let names: Vec<String> = action.reveals.iter().map(|s| s.display(tir)).collect();
     names.join(", ")

@@ -1,0 +1,62 @@
+enum Shape {
+  Circle(r: Float)
+  Square
+}
+
+struct Point {
+  x: Int
+}
+
+synced entity Note {
+  body: String
+}
+
+policy Note {
+  allow [Action::Read] for Public
+}
+
+route "/a?x" to A(x: Float = 1.0) {}
+route "/b?n" to B(n: Id<Note> = "x") {}
+route "/c?p" to C(p: Point = Point(x: 1)) {}
+route "/d?xs" to D(xs: [Int] = []) {}
+route "/e?s" to E(s: Shape = Shape::Square) {}
+route "/f/:o" to F(o: Option<String>) {}
+route "/g/:x" to G(x: Float) {}
+route "/h/:s" to H(s: Shape) {}
+route "/i?o" to I(o: Option<Float> = None) {}
+
+view A(x: Float) {
+  P("a")
+}
+
+view B(n: Id<Note>) {
+  P("b")
+}
+
+view C(p: Point) {
+  P("c")
+}
+
+view D(xs: [Int]) {
+  P("d")
+}
+
+view E(s: Shape) {
+  P("e")
+}
+
+view F(o: Option<String>) {
+  P("f")
+}
+
+view G(x: Float) {
+  P("g")
+}
+
+view H(s: Shape) {
+  P("h")
+}
+
+view I(o: Option<Float>) {
+  P("i")
+}

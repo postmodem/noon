@@ -9,6 +9,7 @@ use std::cmp::Ordering;
 
 use crate::diag::Diagnostic;
 use crate::nir::*;
+use crate::query_codec::QVal;
 use crate::tir::TirProgram;
 
 /// Interpreter steps allowed per folded expression.
@@ -289,22 +290,6 @@ fn strict_float(s: &str) -> Option<f64> {
     };
     let x: f64 = text.parse().ok()?;
     if x.is_finite() { Some(canon(x)) } else { None }
-}
-
-/// ECMAScript `encodeURIComponent`.
-pub fn encode_uri_component(s: &str) -> String {
-    let mut out = String::new();
-    for c in s.chars() {
-        if c.is_ascii_alphanumeric() || "-_.!~*'()".contains(c) {
-            out.push(c);
-        } else {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).bytes() {
-                out.push_str(&format!("%{b:02X}"));
-            }
-        }
-    }
-    out
 }
 
 // ---- PikeVM over a compiled program (same semantics as `pikeMatch`) ----
@@ -643,20 +628,13 @@ impl<'a> Interp<'a> {
                 for a in args {
                     vs.push(self.expr(a, frame)?);
                 }
-                let arg_tys: Vec<&Type> = args.iter().map(|a| &a.ty).collect();
-                self.op(op, vs, &e.ty, &arg_tys)
+                self.op(op, vs, &e.ty)
             }
         }
     }
 
     /// Applies `op` to evaluated operands.
-    pub fn op(
-        &mut self,
-        op: &Op,
-        mut a: Vec<Value>,
-        ty: &Type,
-        arg_tys: &[&Type],
-    ) -> Result<Value, Stop> {
+    pub fn op(&mut self, op: &Op, mut a: Vec<Value>, ty: &Type) -> Result<Value, Stop> {
         let tir = self.tir;
         Ok(match op {
             Op::IntAdd => return int_check(a[0].int() as i128 + a[1].int() as i128),
@@ -1068,32 +1046,41 @@ impl<'a> Interp<'a> {
                 }
             }
             Op::RouteUrl(r) => {
+                use crate::query_codec::{format_query, format_scalar, percent_encode};
                 let route = &tir.routes[*r];
-                let mut arg_by_name = std::collections::HashMap::new();
-                for ((pp, v), ty) in route.path_params.iter().zip(&a).zip(arg_tys.iter()) {
-                    let text = match v {
-                        Value::Str(s) => s.clone(),
-                        Value::Row(row) => row.id.clone(),
-                        other => to_text(tir, text_kind_of(Some(*ty)), other),
-                    };
-                    arg_by_name.insert(pp.as_str(), encode_uri_component(&text));
-                }
+                let arg_by_name: std::collections::HashMap<&str, QVal> = route
+                    .params
+                    .iter()
+                    .zip(&a)
+                    .map(|((pn, _), v)| (pn.as_str(), route_qval(v)))
+                    .collect();
                 let mut url = String::new();
-                for seg in route.path.split('/').filter(|s| !s.is_empty()) {
+                for (i, seg) in route.path.split('/').filter(|s| !s.is_empty()).enumerate() {
                     url.push('/');
                     if let Some(pp) = seg.strip_prefix(':') {
-                        let enc = arg_by_name.get(pp).map(String::as_str).unwrap_or("");
-                        if enc.is_empty() {
+                        let ty = &route.params.iter().find(|(n, _)| n == pp).unwrap().1;
+                        let (scalar, _) = crate::check::route_scalar(tir, ty);
+                        let enc =
+                            percent_encode(format_scalar(&scalar, &arg_by_name[pp]).as_bytes());
+                        if enc.is_empty() || enc == "." || enc == ".." || (i == 0 && enc == "_noon")
+                        {
                             return Err(Stop::Trap("InvalidRoute"));
                         }
-                        url.push_str(enc);
+                        url.push_str(&enc);
                     } else {
-                        url.push_str(seg);
+                        url.push_str(&percent_encode(seg.as_bytes()));
                     }
                 }
                 if url.is_empty() {
                     url.push('/');
                 }
+                let schema = crate::check::route_query_schema(tir, &route.query);
+                let vals: Vec<QVal> = route
+                    .query
+                    .iter()
+                    .map(|q| arg_by_name[q.name.as_str()].clone())
+                    .collect();
+                url.push_str(&format_query(&schema, &vals));
                 Value::Str(url)
             }
             Op::InstantToMs => a.pop().unwrap(),
@@ -1104,8 +1091,18 @@ impl<'a> Interp<'a> {
     }
 }
 
-fn text_kind_of(ty: Option<&Type>) -> TextKind {
-    ty.map(crate::nir_lower::text_kind).unwrap_or(TextKind::Str)
+/// The codec value of a route argument: a row is its id, a unit `enum` value
+/// its variant index, and `Some(v)` the value of `v`.
+fn route_qval(v: &Value) -> QVal {
+    match v {
+        Value::Str(s) => QVal::Str(s.clone()),
+        Value::Int(n) => QVal::Int(*n),
+        Value::Bool(b) => QVal::Bool(*b),
+        Value::Variant(i, _) => QVal::Enum(*i),
+        Value::Row(r) => QVal::Str(r.id.clone()),
+        Value::Some(x) => route_qval(x),
+        _ => QVal::None,
+    }
 }
 
 fn ok_result(r: Result<String, crate::order_key::OrderKeyTrap>) -> Result<Value, Stop> {
@@ -1575,7 +1572,7 @@ mod tests {
     }
 
     #[test]
-    fn strict_parsers_and_uri_encoding() {
+    fn strict_parsers_and_json_strings() {
         assert_eq!(strict_int("-0"), Some(0));
         assert_eq!(strict_int("9007199254740992"), None);
         assert_eq!(strict_int("1e3"), None);
@@ -1583,7 +1580,6 @@ mod tests {
         assert_eq!(strict_float("-.5e1"), Some(-5.0));
         assert_eq!(strict_float("5."), None);
         assert_eq!(strict_float("1e400"), None);
-        assert_eq!(encode_uri_component("a b/é~"), "a%20b%2F%C3%A9~");
         assert_eq!(json_string("a\"\\\n\u{1}"), "\"a\\\"\\\\\\n\\u0001\"");
     }
 }

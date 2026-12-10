@@ -1,0 +1,25 @@
+route "/_noon/x" to A {}
+route "/_noon/:id" to B(id: String) {}
+route "/_noon" to C {}
+route "/:s" to D(s: String) {}
+route "/x/_noon" to E {}
+
+view A {
+  P("a")
+}
+
+view B(id: String) {
+  P("b")
+}
+
+view C {
+  P("c")
+}
+
+view D(s: String) {
+  P("d")
+}
+
+view E {
+  P("e")
+}

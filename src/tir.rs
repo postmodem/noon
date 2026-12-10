@@ -409,12 +409,28 @@ pub struct RouteAuthGateInfo {
     pub span: Span,
 }
 
+/// A declared query parameter of a route: its name, type, and constant
+/// default (a unit `enum` value is its variant index).
+#[derive(Clone, Debug)]
+pub struct QueryParamInfo {
+    pub name: String,
+    pub ty: Ty,
+    pub default: crate::query_codec::QVal,
+}
+
 #[derive(Clone, Debug)]
 pub struct RouteInfo {
+    /// The path part of the template (before `?`).
     pub path: String,
+    /// The whole template string, including any `?a&b` query list.
+    pub template: String,
     pub path_params: Vec<String>,
     pub view_idx: usize,
+    /// Every parameter in declaration order: path parameters, then query
+    /// parameters.
     pub params: Vec<(String, Ty)>,
+    /// The query parameters in `?` order.
+    pub query: Vec<QueryParamInfo>,
     pub auth_gate: Option<RouteAuthGateInfo>,
     pub has_loading: bool,
     pub has_not_found: bool,

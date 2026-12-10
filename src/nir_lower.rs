@@ -13,6 +13,7 @@ use crate::ast::{
 };
 use crate::diag::Diagnostic;
 use crate::nir::*;
+use crate::query_codec::QVal;
 
 use crate::ast::ColumnModifier;
 use crate::tir::{DeriveKind, EntityOp, MapMutOp, PolicyTarget, TableRef, TirProgram, Ty};
@@ -2433,9 +2434,7 @@ impl<'a> FnLower<'a> {
                 if enum_name.name == "Routes" {
                     let v_idx = self.tir.view_by_name[&variant.name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    let params = self.tir.routes[r_idx].params.clone();
-                    let xs = self.ordered_args(&params, args, out);
-                    let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
+                    let xs = self.route_args(r_idx, args, out);
                     return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 if enum_name.name == "Stamped" {
@@ -2722,7 +2721,8 @@ impl<'a> FnLower<'a> {
                 ("Routes", view_name) => {
                     let v_idx = self.tir.view_by_name[view_name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    return Expr::op(ty, Op::RouteUrl(r_idx), Vec::new());
+                    let xs = self.route_args(r_idx, &[], &mut Vec::new());
+                    return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 _ => {}
             }
@@ -2900,9 +2900,7 @@ impl<'a> FnLower<'a> {
                 ("Routes", view_name) => {
                     let v_idx = self.tir.view_by_name[view_name];
                     let r_idx = self.tir.route_by_view[&v_idx];
-                    let params = self.tir.routes[r_idx].params.clone();
-                    let xs = self.ordered_args(&params, args, out);
-                    let xs = xs.into_iter().map(|x| self.to_id(x)).collect();
+                    let xs = self.route_args(r_idx, args, out);
                     return Expr::op(ty, Op::RouteUrl(r_idx), xs);
                 }
                 (_, "get" | "must_get")
@@ -3044,6 +3042,48 @@ impl<'a> FnLower<'a> {
             xs.push(self.expr(&a.value, out));
         }
         Expr::op(ty, o, xs)
+    }
+
+    /// The arguments of `Routes::<View>(...)` in parameter order, each omitted
+    /// query parameter at its declared default; rows become their ids.
+    fn route_args(&mut self, r_idx: usize, args: &[CallArg], out: &mut Vec<Stmt>) -> Vec<Expr> {
+        let route = &self.tir.routes[r_idx];
+        let params = route.params.clone();
+        let query = route.query.clone();
+        let mut slots: Vec<Option<Expr>> = vec![None; params.len()];
+        for (i, a) in args.iter().enumerate() {
+            let v = self.expr(&a.value, out);
+            let pos = match &a.name {
+                Some(k) => params.iter().position(|(n, _)| n == &k.name),
+                None => Some(i),
+            };
+            if let Some(p) = pos
+                && p < slots.len()
+            {
+                slots[p] = Some(v);
+            }
+        }
+        slots
+            .into_iter()
+            .zip(&params)
+            .map(|(s, (pn, pt))| {
+                let x = s.unwrap_or_else(|| {
+                    let q = query
+                        .iter()
+                        .find(|q| &q.name == pn)
+                        .expect("a default for every omitted route argument");
+                    let v = match &q.default {
+                        QVal::Str(s) => Value::Str(s.clone()),
+                        QVal::Int(n) => Value::Int(*n),
+                        QVal::Bool(b) => Value::Bool(*b),
+                        QVal::Enum(i) => Value::Variant(*i, Vec::new()),
+                        QVal::None => Value::None,
+                    };
+                    Expr::lit(nir_type(pt), v)
+                });
+                self.to_id(x)
+            })
+            .collect()
     }
 
     fn ordered_args(

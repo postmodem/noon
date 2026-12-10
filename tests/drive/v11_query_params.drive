@@ -1,0 +1,106 @@
+seed 11
+clock 1700000000000
+
+client alice as public
+
+# Defaults: the canonical path omits every default.
+connect alice /
+path alice
+dom alice
+assert ssr_parity alice
+
+# Links carry canonical query strings in declared order.
+click alice nav a:nth-of-type(2)
+path alice
+assert ssr_parity alice
+click alice nav a:nth-of-type(3)
+path alice
+dom alice
+assert ssr_parity alice
+click alice nav a:nth-of-type(5)
+path alice
+assert ssr_parity alice
+click alice nav a:nth-of-type(4)
+path alice
+click alice nav a:nth-of-type(6)
+path alice
+assert ssr_parity alice
+click alice nav a:nth-of-type(8)
+path alice
+dom alice
+assert ssr_parity alice
+click alice a
+path alice
+assert ssr_parity alice
+
+# `goto` formats the same way.
+connect alice /
+click alice button
+path alice
+assert ssr_parity alice
+
+# Unknown keys, duplicate keys, and malformed values parse to defaults and
+# drop out of the canonical path.
+connect alice /?utm=x&page=2
+path alice
+assert ssr_parity alice
+connect alice /?page=2&page=3
+path alice
+connect alice /?page=abc&feed=bogus
+path alice
+connect alice /?feed=most-recent&page=+7
+path alice
+connect alice /?page=-9007199254740991&feed=following
+path alice
+dom alice
+assert ssr_parity alice
+
+# Uncanonical paths canonicalize.
+connect alice /tag//%72ust/
+path alice
+assert ssr_parity alice
+connect alice /t%61g/a+b?page=02
+path alice
+dom alice
+
+# Typed path segments: the first route with the shape is the only candidate.
+connect alice /a/7
+dom alice
+path alice
+connect alice /b/c
+dom alice
+connect alice /a/xyz
+connect alice /a/-0
+connect alice /a/%FF
+connect alice /a/%00
+connect alice /flag/true
+dom alice
+connect alice /flag/yes
+connect alice /feed/most-recent
+dom alice
+assert ssr_parity alice
+connect alice /feed/MostRecent
+
+# The reserved prefix never reaches a route.
+connect alice /_noon
+connect alice /_noon/x
+connect alice /%5fnoon/x
+connect alice /%5Fnoon
+
+# Scheme-relative targets and dot segments are not paths.
+connect alice //x/y
+connect alice /tag/%2e%2e
+connect alice /tag/..
+connect alice /tag/.
+
+# A `None` `Option` parameter is a value: the page adopts and runs handlers.
+connect alice /search
+path alice
+dom alice
+assert ssr_parity alice
+click alice button
+dom alice
+connect alice /search?author=&q=a%2Bb
+path alice
+dom alice
+assert ssr_parity alice

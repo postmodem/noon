@@ -1,0 +1,59 @@
+error: route path cannot contain more than one `?`
+ --> tests/fail/v11_route_template.noon:1:7
+  |
+1 | route "/a?x?y" to A(x: Int = 1) {}
+  |       ^^^^^^^^
+
+error: route parameter `x` does not appear in `/a?x?y`
+ --> tests/fail/v11_route_template.noon:1:7
+  |
+1 | route "/a?x?y" to A(x: Int = 1) {}
+  |       ^^^^^^^^ add `:x` to the path or `?x` to the query
+
+error: route path cannot contain `#`
+ --> tests/fail/v11_route_template.noon:2:7
+  |
+2 | route "/b#frag" to B {}
+  |       ^^^^^^^^^
+
+error: route query string cannot be empty after `?`
+ --> tests/fail/v11_route_template.noon:3:7
+  |
+3 | route "/c?" to C {}
+  |       ^^^^^
+
+error: empty query parameter name in route
+ --> tests/fail/v11_route_template.noon:4:7
+  |
+4 | route "/d?&page" to D(page: Int = 1) {}
+  |       ^^^^^^^^^^
+
+error: invalid query parameter name `Feed`
+ --> tests/fail/v11_route_template.noon:5:7
+  |
+5 | route "/e?Feed&a=1&foo-bar" to E {}
+  |       ^^^^^^^^^^^^^^^^^^^^^ query parameter names must be `snake_case` identifiers; write defaults in the parameter list
+
+error: invalid query parameter name `a=1`
+ --> tests/fail/v11_route_template.noon:5:7
+  |
+5 | route "/e?Feed&a=1&foo-bar" to E {}
+  |       ^^^^^^^^^^^^^^^^^^^^^ query parameter names must be `snake_case` identifiers; write defaults in the parameter list
+
+error: invalid query parameter name `foo-bar`
+ --> tests/fail/v11_route_template.noon:5:7
+  |
+5 | route "/e?Feed&a=1&foo-bar" to E {}
+  |       ^^^^^^^^^^^^^^^^^^^^^ query parameter names must be `snake_case` identifiers; write defaults in the parameter list
+
+error: duplicate query parameter `page` in route
+ --> tests/fail/v11_route_template.noon:6:7
+  |
+6 | route "/f?page&page" to F(page: Int = 1) {}
+  |       ^^^^^^^^^^^^^^
+
+error: query parameter `id` duplicates path parameter `:id`
+ --> tests/fail/v11_route_template.noon:7:7
+  |
+7 | route "/g/:id?id" to G(id: String) {}
+  |       ^^^^^^^^^^^

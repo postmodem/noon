@@ -93,9 +93,10 @@ function __checkArgs(args, params) {
   const out = {};
   return __checkFields(args, params, out) ? out : __BAD;
 }
-const __PATH_FORBIDDEN_RE = /[?#\u0000-\u001f\u007f-\u009f]/;
 function __checkPath(p) {
-  return p === null || (typeof p === "string" && p.startsWith("/") && p.isWellFormed() && !__PATH_FORBIDDEN_RE.test(p) && Buffer.byteLength(p, "utf8") <= 2048);
+  if (p === null) return true;
+  const m = matchRoute(p);
+  return m === null || !m.badRequest;
 }
 function __checkEnvelope(p, keys) {
   if (p === null || typeof p !== "object" || Array.isArray(p)) return false;
@@ -283,46 +284,69 @@ impl<'a> JsEmitter<'a> {
         out
     }
 
-    /// Route URL builders (`Routes.<ViewName>(args)`), sorted canonically by view name.
+    /// The route table in specificity order (`__ROUTE_TABLE`: each route's
+    /// name, path segments, and query schema) and the route URL builders
+    /// (`Routes.<ViewName>(args)`), sorted canonically by view name.
     pub(super) fn emit_routes(&self) -> String {
-        let mut out = String::from(
-            "function __routeSeg(v) {\n  const s = encodeURIComponent(idOf(v));\n  if (s.length === 0) throw new NoonTrap(\"InvalidRoute\");\n  return s;\n}\n\nexport const Routes = {\n",
-        );
-        let mut route_idxs: Vec<usize> = (0..self.tir.routes.len()).collect();
+        let tir = self.tir;
+        let mut out = String::from("const __ROUTE_TABLE = [\n");
+        for route in &tir.routes {
+            let vname = &tir.views[route.view_idx].name;
+            let segs: Vec<String> = route
+                .path
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(|seg| match seg.strip_prefix(':') {
+                    Some(pp) => {
+                        let ty = &route.params.iter().find(|(n, _)| n == pp).unwrap().1;
+                        format!("{{ p: {}, t: {} }}", json_str(pp), route_type_js(tir, ty))
+                    }
+                    None => json_str(seg),
+                })
+                .collect();
+            let query: Vec<String> = route
+                .query
+                .iter()
+                .map(|q| {
+                    format!(
+                        "{{ n: {}, t: {}, o: {}, d: {} }}",
+                        json_str(&q.name),
+                        route_type_js(tir, &q.ty),
+                        matches!(q.ty, Ty::Option(_)),
+                        route_default_js(tir, &q.ty, &q.default)
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "  {{ name: {}, segs: [{}], query: [{}] }},\n",
+                json_str(vname),
+                segs.join(", "),
+                query.join(", ")
+            ));
+        }
+        out.push_str("];\n\nexport const Routes = {\n");
+        let mut route_idxs: Vec<usize> = (0..tir.routes.len()).collect();
         route_idxs.sort_by(|a, b| {
-            let va = &self.tir.views[self.tir.routes[*a].view_idx].name;
-            let vb = &self.tir.views[self.tir.routes[*b].view_idx].name;
+            let va = &tir.views[tir.routes[*a].view_idx].name;
+            let vb = &tir.views[tir.routes[*b].view_idx].name;
             va.cmp(vb)
         });
         for r_idx in route_idxs {
-            let route = &self.tir.routes[r_idx];
-            let vname = &self.tir.views[route.view_idx].name;
+            let route = &tir.routes[r_idx];
+            let vname = &tir.views[route.view_idx].name;
             let pnames: Vec<String> = route.params.iter().map(|(n, _)| js_var(n)).collect();
-            let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
-            let expr = if segs.is_empty() {
-                "\"/\"".to_string()
-            } else {
-                let mut parts: Vec<String> = Vec::new();
-                let mut static_buf = String::new();
-                for seg in segs {
-                    if let Some(pp) = seg.strip_prefix(':') {
-                        static_buf.push('/');
-                        parts.push(format!("{static_buf:?}"));
-                        static_buf.clear();
-                        parts.push(format!("__routeSeg({})", js_var(pp)));
-                    } else {
-                        static_buf.push('/');
-                        static_buf.push_str(seg);
-                    }
-                }
-                if !static_buf.is_empty() {
-                    parts.push(format!("{static_buf:?}"));
-                }
-                parts.join(" + ")
-            };
+            let path_args: Vec<String> = route
+                .path
+                .split('/')
+                .filter_map(|s| s.strip_prefix(':'))
+                .map(js_var)
+                .collect();
+            let query_args: Vec<String> = route.query.iter().map(|q| js_var(&q.name)).collect();
             out.push_str(&format!(
-                "  {vname}({}) {{ return {expr}; }},\n",
-                pnames.join(", ")
+                "  {vname}({}) {{ return routeUrl(__ROUTE_TABLE[{r_idx}], [{}], [{}]); }},\n",
+                pnames.join(", "),
+                path_args.join(", "),
+                query_args.join(", ")
             ));
         }
         out.push_str("};\n\n");
@@ -3163,36 +3187,9 @@ impl<'a> JsEmitter<'a> {
     fn emit_route_loaders(&mut self) -> String {
         let mut out = String::new();
 
-        // matchRoute(pathname): decodes parameters and returns `{ badRequest: true }`
-        // for a malformed escape, invalid UTF-8, or a lone surrogate.
-        out.push_str("const __BAD_ROUTE_PARAM = Symbol(\"bad_route_param\");\n");
-        out.push_str("function __routeParam(seg) {\n  let d;\n  try { d = decodeURIComponent(seg); } catch { throw __BAD_ROUTE_PARAM; }\n  if (!d.isWellFormed() || d.includes(\"\\u0000\")) throw __BAD_ROUTE_PARAM;\n  return d;\n}\n\n");
-        out.push_str("export function matchRoute(pathname) {\n  try {\n    return __matchRoute(pathname);\n  } catch (err) {\n    if (err === __BAD_ROUTE_PARAM) return { badRequest: true };\n    throw err;\n  }\n}\n\n");
-        out.push_str("function __matchRoute(pathname) {\n");
-        for route in &self.tir.routes {
-            let vname = &self.tir.views[route.view_idx].name;
-            let segs: Vec<&str> = route.path.split('/').filter(|s| !s.is_empty()).collect();
-            let mut checks = Vec::new();
-            let mut param_extracts = Vec::new();
-            for (i, seg) in segs.iter().enumerate() {
-                if let Some(pname) = seg.strip_prefix(':') {
-                    param_extracts.push(format!("{pname}: __routeParam(__segs[{i}])"));
-                } else {
-                    checks.push(format!("__segs[{i}] === {seg:?}"));
-                }
-            }
-            let len_check = format!("__segs.length === {}", segs.len());
-            let full_cond = if checks.is_empty() {
-                len_check
-            } else {
-                format!("{len_check} && {}", checks.join(" && "))
-            };
-            out.push_str(&format!(
-                "  {{ const __segs = pathname.split(\"/\").filter(Boolean); if ({full_cond}) return {{ name: {vname:?}, params: {{ {} }} }}; }}\n",
-                param_extracts.join(", ")
-            ));
-        }
-        out.push_str("  return null;\n}\n\n");
+        // The one request-target check: page requests, envelopes, and reply
+        // frames all reach a route through it.
+        out.push_str("export function matchRoute(target) {\n  return matchRouteTable(__ROUTE_TABLE, target);\n}\n\n");
         out.push_str(&self.emit_route_loads());
         out
     }
@@ -3304,6 +3301,51 @@ pub(super) fn find_derive_or_query_rq(tir: &TirProgram, d_idx: usize) -> Option<
 
 pub(super) fn js_ident(name: &str) -> String {
     name.replace('?', "$q").replace('!', "$b")
+}
+
+fn json_str(s: &str) -> String {
+    crate::nir_interp::json_string(s)
+}
+
+/// The route codec type of a route parameter type (`runtime/core.mjs`): "s",
+/// "d", "i", "b", or a unit `enum`'s variant and wire names; an `Option`
+/// has its inner type.
+fn route_type_js(tir: &TirProgram, ty: &Ty) -> String {
+    match ty {
+        Ty::Option(inner) => route_type_js(tir, inner),
+        Ty::Int => "\"i\"".into(),
+        Ty::Bool => "\"b\"".into(),
+        Ty::Id(_) | Ty::Entity(_) | Ty::Scope(_) => "\"d\"".into(),
+        Ty::Enum(e) => {
+            let names: Vec<String> = tir.enums[*e]
+                .variants
+                .iter()
+                .map(|v| json_str(&v.name))
+                .collect();
+            let wires: Vec<String> = tir.enums[*e]
+                .variants
+                .iter()
+                .map(|v| json_str(&crate::query_codec::to_kebab(&v.name)))
+                .collect();
+            format!("{{ e: [{}], w: [{}] }}", names.join(", "), wires.join(", "))
+        }
+        _ => "\"s\"".into(),
+    }
+}
+
+/// The run-time value of a query parameter's default.
+fn route_default_js(tir: &TirProgram, ty: &Ty, v: &crate::query_codec::QVal) -> String {
+    use crate::query_codec::QVal;
+    match v {
+        QVal::Str(s) => json_str(s),
+        QVal::Int(n) => n.to_string(),
+        QVal::Bool(b) => b.to_string(),
+        QVal::Enum(i) => match ty {
+            Ty::Enum(e) => json_str(&tir.enums[*e].variants[*i].name),
+            _ => "null".into(),
+        },
+        QVal::None => "null".into(),
+    }
 }
 
 /// Maps a Noon identifier to a valid JavaScript variable or parameter name,
