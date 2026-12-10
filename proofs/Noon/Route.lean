@@ -768,6 +768,41 @@ theorem Select.window_map {α β} (sel : Select) (params : List Val) (f : α →
 def pick (idx : List Nat) (rows : List (List Val)) : List (List Val) :=
   rows.map fun row => idx.map fun i => row.getD i .null
 
+/-- Keeping one element per key commutes with a map that keeps the keys. -/
+theorem dedupBy_map {α γ β} [DecidableEq β] (k : α → β) (k' : γ → β) (f : α → γ) :
+    ∀ (l : List α) (seen : List β), (∀ x ∈ l, k' (f x) = k x) →
+      dedupBy k' seen (l.map f) = (dedupBy k seen l).map f
+  | [], _, _ => rfl
+  | x :: xs, seen, h => by
+    have hx := h x List.mem_cons_self
+    have hxs : ∀ y ∈ xs, k' (f y) = k y := fun y hy => h y (List.mem_cons_of_mem _ hy)
+    simp only [List.map_cons, dedupBy, hx]
+    split
+    · exact dedupBy_map k k' f xs seen hxs
+    · simp only [List.map_cons, dedupBy_map k k' f xs (k x :: seen) hxs]
+
+/-- `SELECT DISTINCT` keeps the same tuples, erased, on the erased database:
+every projected value, all of which `outIdx` holds, stays visible. -/
+theorem Select.dedup_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
+    (he : EnvSim S R env env') {sel : Select} {policy : Bool} (h : sel.Shown S R policy)
+    (tups : List (List Row)) :
+    sel.dedup (erase S R db) env' (tups.map (eraseTup S R sel.tables))
+      = (sel.dedup db env tups).map (eraseTup S R sel.tables) := by
+  simp only [Select.dedup]
+  split
+  · rename_i hd
+    apply dedupBy_map
+    intro tup _
+    simp only [Select.rowKey]
+    apply List.map_congr_left
+    intro p hp
+    obtain ⟨i, hi, hpi⟩ := List.getElem_of_mem hp
+    have hin : i ∈ sel.outIdx policy := by
+      simp [Select.outIdx, hd, hi]
+    obtain ⟨hsc, hpl, hpo⟩ := h.out i hin p (by rw [List.getElem?_eq_getElem hi, hpi])
+    rw [Proj.eval_erase db he h.locals hsc hpl hpo tup]
+  · rfl
+
 /-- The result columns of `outIdx` of a `SELECT` are the same on the erased
 database, when what decides its rows and those columns stays visible. -/
 theorem Select.out_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
@@ -775,10 +810,11 @@ theorem Select.out_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
     pick (sel.outIdx policy) (sel.eval (erase S R db) env')
       = pick (sel.outIdx policy) (sel.eval db env) := by
   have hkept := Select.kept_erase db he h
-  simp only [pick, Select.eval, he.params]
+  simp only [pick, Select.eval, Select.sorted, he.params]
   by_cases hcount : sel.projs.any Proj.isCount = true
   · simp only [hcount, ite_true, hkept, List.length_map]
   · simp only [hcount, Bool.false_eq_true, ite_false, hkept]
+    rw [Select.dedup_erase db he h]
     rw [← List.map_mergeSort (r := orderLe sel.order) (s := orderLe sel.order)
       (f := eraseTup S R sel.tables)
       (fun a _ b _ => (orderLe_erase sel.tables a b sel.order h.order).symm),
@@ -795,6 +831,7 @@ theorem Select.out_erase {S : Schema} {R : Reads} (db : DB) {env env' : QEnv}
       obtain ⟨hsc, hpl, hpo⟩ := h.out i hi p hpi
       simp only [Option.map_some, Option.getD_some]
       exact Proj.eval_erase db he h.locals hsc hpl hpo tup
+
 
 /-! ## What a load observes -/
 

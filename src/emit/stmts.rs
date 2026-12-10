@@ -459,6 +459,7 @@ mod tests {
             limit: None,
             offset: None,
             wire,
+            distinct: false,
         }))
     }
 

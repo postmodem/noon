@@ -1637,6 +1637,32 @@ theorem count_slice {S : Schema} {R : Rules} {w : World} (hf : Fits S w) {q : Qu
   simp only [Select.eval, hcount, ite_true]
   rw [filter_slice hf hc henv hsrc htbl hsubj hloc hw]
 
+/-- **A page of a filter slice passes its read policy.** With the
+question's boolean as a part of the `WHERE` of a `SELECT` from the question's
+table, every tuple whose row the statement returns, with `LIMIT` and `OFFSET`
+and after `DISTINCT`, satisfies the question's meaning and every part of the
+`WHERE`, its relational filters and their `EXISTS` included: paging never
+returns a row the policy denies. -/
+theorem filter_slice_window_policy {S : Schema} {R : Rules} {w : World} (hf : Fits S w)
+    {q : Question} {b : SqlB} (hc : check (lower S R q) b = true) {env : QEnv}
+    (henv : env.Fits S w) {sel : Select} {s : Source} (hsrc : sel.source = some s)
+    (htbl : s.tbl = S.rowTable q.table) (hsubj : sel.subj = 0) (hloc : sel.locals = [])
+    {pre post : List WherePart} (hw : sel.wheres = pre ++ .policy b :: post) :
+    ∀ tup ∈ sel.window env.params (sel.sorted w.db env),
+      meaning S R w q (tup.getD 0 []) = true
+        ∧ ∀ wp ∈ sel.wheres, wp.holds w.db env sel tup = true := by
+  intro tup htup
+  have hkept := Select.mem_sorted (Select.mem_window htup)
+  simp only [Select.kept, List.mem_filter, List.all_eq_true] at hkept
+  obtain ⟨hmem, hall⟩ := hkept
+  refine ⟨?_, hall⟩
+  have hrow := Select.tuples_head hsrc tup hmem
+  rw [htbl] at hrow
+  have hb := where_bridge hf hc henv hloc (tup := tup) (by rw [hsubj]; exact hf.wf.subjOK hrow)
+  rw [hsubj] at hb
+  rw [← hb]
+  exact hall _ (by rw [hw]; simp)
+
 /-- **Tag or component presence column.** `(m.entity_id IS NOT NULL AND b) AS
 has_T` is 1 exactly when the attached row exists and the question's meaning
 is true on the boolean's subject row, and 0 otherwise. -/

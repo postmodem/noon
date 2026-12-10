@@ -1538,9 +1538,9 @@ pub(crate) fn resolve_type(
         },
         ast::TypeKind::List(inner) => Ty::List(Box::new(resolve_type(tir, inner, errors))),
         ast::TypeKind::NamedTuple(fields) => {
-            if fields.len() < 2 {
+            if fields.is_empty() {
                 errors.push(Diagnostic::new(
-                    "named tuple type requires at least 2 fields",
+                    "named tuple type requires at least 1 field",
                     ty.span,
                 ));
             }

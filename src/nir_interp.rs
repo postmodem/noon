@@ -817,6 +817,15 @@ impl<'a> Interp<'a> {
                 }
                 Value::List(xs[s as usize..e as usize].to_vec())
             }
+            Op::ListDistinct => {
+                let mut out: Vec<Value> = Vec::new();
+                for x in a[0].list() {
+                    if !out.iter().any(|y| values_eq(x, y)) {
+                        out.push(x.clone());
+                    }
+                }
+                Value::List(out)
+            }
             Op::ListFirst => match a[0].list().first() {
                 Some(v) => Value::Some(Box::new(v.clone())),
                 None => Value::None,

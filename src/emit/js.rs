@@ -983,6 +983,7 @@ impl<'a> JsEmitter<'a> {
                         | RelStage::Limit { .. }
                         | RelStage::Select { .. }
                         | RelStage::First { .. }
+                        | RelStage::Distinct { .. }
                         | RelStage::Any { .. }
                         | RelStage::Count { .. }
                 )
@@ -1707,6 +1708,20 @@ impl<'a> JsEmitter<'a> {
             );
         }
 
+        // `.select { ... }.distinct()`: `SELECT DISTINCT` over the projected
+        // columns, ordered by its keys and then the other projected columns.
+        if rq
+            .stages
+            .iter()
+            .any(|s| matches!(s, RelStage::Distinct { .. }))
+            && exact_all_filters
+            && !has_join
+            && self.table_mode()
+            && let Some(js) = self.emit_server_distinct_query(rq, tref, base.clone(), &bind_exprs)
+        {
+            return js;
+        }
+
         // Check if all `.order` keys (if any) lower cleanly to SQL columns.
         let cols = self.tir.table_columns(tref);
         let mut all_order_sql = true;
@@ -1947,6 +1962,155 @@ impl<'a> JsEmitter<'a> {
             presorted,
         );
         format!("(() => {{\n{body}\n    }})()")
+    }
+
+    /// A `.select { ... }.distinct()` chain over `tref` as one `SELECT
+    /// DISTINCT` of the projected columns from `base` (its `FROM` and
+    /// `WHERE`, bound by `binds`): `.order` keys name projected fields, the
+    /// other projected columns follow ascending, then `LIMIT`/`OFFSET`. The
+    /// rows are the projected tuples. `None` when a field or key is not a
+    /// column.
+    fn emit_server_distinct_query(
+        &mut self,
+        rq: &RelationalQuery,
+        tref: TableRef,
+        mut base: sqlterm::Select,
+        binds: &[String],
+    ) -> Option<String> {
+        let cols = self.tir.table_columns(tref).to_vec();
+        let col_ty = |c: &str| -> Option<Ty> {
+            if c == "id" {
+                return Some(Ty::Id(tref));
+            }
+            cols.iter().find(|x| x.name == c).map(|x| x.ty.clone())
+        };
+        let text_family = |ty: &Ty| {
+            let inner = match ty {
+                Ty::Option(i) => i.as_ref(),
+                other => other,
+            };
+            matches!(inner, Ty::String | Ty::OrderKey | Ty::Id(_) | Ty::Enum(_))
+        };
+        // The projected fields: (field, column, type).
+        let mut fields: Vec<(String, String, Ty)> = Vec::new();
+        let mut keys: Vec<(String, bool, Option<NullsOrder>)> = Vec::new();
+        let mut offset_expr: Option<&Expr> = None;
+        let mut limit_expr: Option<&Expr> = None;
+        for st in &rq.stages {
+            match st {
+                RelStage::Select {
+                    params, fields: fs, ..
+                } => {
+                    let p = params.first()?;
+                    for (name, e) in fs {
+                        let ExprKind::Field { target, field } = &e.kind else {
+                            return None;
+                        };
+                        if !matches!(&target.kind, ExprKind::Var(v) if v == p) {
+                            return None;
+                        }
+                        let ty = col_ty(&field.name)?;
+                        fields.push((name.clone(), field.name.clone(), ty));
+                    }
+                }
+                RelStage::Order { keys: ks, .. } => {
+                    for k in ks {
+                        let ExprKind::Field { target, field } = &k.expr.kind else {
+                            return None;
+                        };
+                        if !matches!(&target.kind, ExprKind::Var(v) if k.params.first() == Some(v))
+                        {
+                            return None;
+                        }
+                        keys.push((field.name.clone(), k.desc, k.nulls));
+                    }
+                }
+                RelStage::Offset { count, .. } => offset_expr = Some(count),
+                RelStage::Limit { count, .. } => limit_expr = Some(count),
+                _ => {}
+            }
+        }
+        let mut order = Vec::new();
+        let mut named = Vec::new();
+        for (f, desc, nulls) in &keys {
+            let (_, col, ty) = fields.iter().find(|(n, _, _)| n == f)?;
+            let nullable = matches!(ty, Ty::Option(_));
+            order.push(sqlterm::OrderKey {
+                src: 0,
+                col: col.clone(),
+                collate: text_family(ty),
+                desc: *desc,
+                nulls: nulls
+                    .or(if nullable {
+                        Some(NullsOrder::Last)
+                    } else {
+                        None
+                    })
+                    .map(|n| n == NullsOrder::First),
+            });
+            named.push(f.clone());
+        }
+        for (f, col, ty) in &fields {
+            if named.contains(f) {
+                continue;
+            }
+            order.push(sqlterm::OrderKey {
+                src: 0,
+                col: col.clone(),
+                collate: text_family(ty),
+                desc: false,
+                nulls: matches!(ty, Ty::Option(_)).then_some(false),
+            });
+        }
+        base.projs = fields
+            .iter()
+            .map(|(f, col, _)| sqlterm::Proj::ColAs(0, col.clone(), f.clone()))
+            .collect();
+        base.distinct = true;
+        base.order = order;
+        let mut all_binds = binds.to_vec();
+        let n = all_binds.len();
+        match (limit_expr, offset_expr) {
+            (Some(lim), Some(off)) => {
+                let lim_js = self.emit_expr(lim);
+                let off_js = self.emit_expr(off);
+                base.limit = Some(sqlterm::Lim::Bind(n));
+                base.offset = Some(sqlterm::Lim::Bind(n + 1));
+                all_binds.push(format!("checkLimit({lim_js})"));
+                all_binds.push(format!("checkOffset({off_js})"));
+            }
+            (Some(lim), None) => {
+                let lim_js = self.emit_expr(lim);
+                base.limit = Some(sqlterm::Lim::Bind(n));
+                all_binds.push(format!("checkLimit({lim_js})"));
+            }
+            (None, Some(off)) => {
+                let off_js = self.emit_expr(off);
+                base.limit = Some(sqlterm::Lim::Lit(-1));
+                base.offset = Some(sqlterm::Lim::Bind(n));
+                all_binds.push(format!("checkOffset({off_js})"));
+            }
+            (None, None) => {
+                if rq.is_first {
+                    base.limit = Some(sqlterm::Lim::Lit(1));
+                }
+            }
+        }
+        let tuple: Vec<String> = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (f, _, ty))| format!("{f}: {}", Self::col_value_js("__r", i, ty)))
+            .collect();
+        let s = self.stmt(base.stmt());
+        let rows = format!(
+            "__host.sql.all({s}, [{}]).map((__r) => ({{ {} }}))",
+            all_binds.join(", "),
+            tuple.join(", ")
+        );
+        if rq.is_first {
+            return Some(format!("((__r) => __r.length > 0 ? __r[0] : null)({rows})"));
+        }
+        Some(rows)
     }
 
     /// Emits server-side predicates, policies, route snapshot loaders, and mutations.

@@ -1,0 +1,106 @@
+synced entity User {
+  handle: String
+}
+
+auth User
+
+policy User {
+  allow [Action::Read] for Public
+}
+
+synced entity ArticleTag {
+  article: String
+  tag: String
+  weight: Option<Int>
+  server source: String = ""
+}
+
+policy ArticleTag {
+  allow [Action::Read] for Public
+  allow [Action::Insert, Action::Delete] for Viewer
+}
+
+query PopularTags() -> [(tag: String)] {
+  ArticleTag.all()
+    .select { t => (tag: t.tag) }
+    .distinct()
+    .order { row => row.tag }
+}
+
+query TopTags(n: Int) -> [(label: String, weight: Option<Int>)] {
+  ArticleTag.all()
+    .select { t => (label: t.tag, weight: t.weight) }
+    .distinct()
+    .order(desc: true) { row => row.label }
+    .limit(n)
+}
+
+query FirstTag() -> Option<(tag: String)> {
+  ArticleTag.all()
+    .select { t => (tag: t.tag) }
+    .distinct()
+    .first()
+}
+
+route "/" to Home {
+  when Route::Loading {
+    P("Loading")
+  }
+  when Route::NotFound {
+    P("Missing")
+  }
+}
+
+view Home {
+  Main {
+    PopularTags().each(key: { t => t.tag }) { t =>
+      P(t.tag)
+    }
+    TopTags(n: 3).each(key: { t => tag_key(t.label, t.weight) }) { t =>
+      P("top #{tag_key(t.label, t.weight)}")
+    }
+    match FirstTag() {
+      Some(t) { P("first #{t.tag}") }
+      None { P("none") }
+    }
+  }
+}
+
+function tag_key(label: String, weight: Option<Int>) -> String {
+  match weight {
+    Some(w) { "#{label}/#{w}" }
+    None { "#{label}/-" }
+  }
+}
+
+mutation Untag(t: ArticleTag) {
+  t.despawn!()
+}
+
+server action Tags() -> [String] {
+  PopularTags().map { t => t.tag }
+}
+
+policy Tags {
+  allow [Action::Call] for Public
+}
+
+server action Top() -> [String] {
+  TopTags(n: 3).map { t => tag_key(t.label, t.weight) }
+}
+
+policy Top {
+  allow [Action::Call] for Public
+}
+
+server action Sources() -> [String] reveals [ArticleTag.source] {
+  ArticleTag.all()
+    .select { t => (source: t.source) }
+    .distinct()
+    .order { row => row.source }
+    .map { r => r.source }
+}
+
+policy Sources {
+  allow [Action::Call] for Public
+}

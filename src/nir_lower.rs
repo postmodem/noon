@@ -1072,6 +1072,10 @@ pub fn lower_rel_eval(
     };
     let mut sorted = presorted || matches!(rq.source.kind, RelSourceKind::Derive { .. });
     let mut projected = false;
+    let distinct = rq
+        .stages
+        .iter()
+        .any(|s| matches!(s, RelStage::Distinct { .. }));
     let mut joins = 0;
     let mut result: Option<Expr> = None;
     for st in &rq.stages {
@@ -1197,6 +1201,42 @@ pub fn lower_rel_eval(
                     });
                 }
                 fl.pop_scope();
+                // Distinct tuples: the projected fields no key names, in
+                // order, ascending with `None` last.
+                if distinct
+                    && projected
+                    && let Type::Tuple(fields) = items.ty.clone()
+                {
+                    let named: Vec<&str> = keys
+                        .iter()
+                        .filter_map(|k| match &k.expr.kind {
+                            ast::ExprKind::Field { target, field }
+                                if matches!(&target.kind, ast::ExprKind::Var(p) if k.params.first() == Some(p)) =>
+                            {
+                                Some(field.name.as_str())
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    for (fi, (fname, fty)) in fields.iter().enumerate() {
+                        if named.contains(&fname.as_str()) {
+                            continue;
+                        }
+                        let l = fl.acc(fty, &mut out);
+                        let it = Expr::local(items.ty.clone(), item);
+                        body.push(Stmt::ListPush {
+                            local: l,
+                            value: Expr::op(fty.clone(), Op::TupleField(fi), vec![it]),
+                            owned: false,
+                        });
+                        lists.push(l);
+                        specs.push(SortKey {
+                            ty: sort_key_ty(fty),
+                            desc: false,
+                            nulls_first: false,
+                        });
+                    }
+                }
                 for (i, rt) in items.active.clone().iter().enumerate() {
                     let Type::Row { table, .. } = rt else {
                         continue;
@@ -1280,8 +1320,46 @@ pub fn lower_rel_eval(
                     span: Some(rq.span),
                 });
                 items.list = Expr::local(Type::List(Box::new(tup.clone())), acc);
-                items.ty = tup;
+                items.ty = tup.clone();
+                items.active = vec![tup];
+                items.tupled = false;
                 projected = true;
+            }
+            RelStage::Distinct { .. } => {
+                let ty = Type::List(Box::new(items.ty.clone()));
+                let distinct = Expr::op(ty, Op::ListDistinct, vec![items.list.clone()]);
+                items.list = fl.hold(distinct, &mut out);
+                // Distinct tuples in the order of their fields, ascending
+                // with `None` last; a later `.order` sorts again.
+                if let Type::Tuple(fields) = items.ty.clone() {
+                    let item = fl.temp(items.ty.clone(), false);
+                    let mut body = Vec::new();
+                    let mut lists = Vec::new();
+                    let mut specs = Vec::new();
+                    for (fi, (_, fty)) in fields.iter().enumerate() {
+                        let l = fl.acc(fty, &mut out);
+                        let it = Expr::local(items.ty.clone(), item);
+                        body.push(Stmt::ListPush {
+                            local: l,
+                            value: Expr::op(fty.clone(), Op::TupleField(fi), vec![it]),
+                            owned: false,
+                        });
+                        lists.push(l);
+                        specs.push(SortKey {
+                            ty: sort_key_ty(fty),
+                            desc: false,
+                            nulls_first: false,
+                        });
+                    }
+                    out.push(Stmt::For {
+                        var: item,
+                        list: items.list.clone(),
+                        body,
+                        span: Some(rq.span),
+                    });
+                    items.list = fl.sort_multi(&items, specs, lists, &mut out);
+                    sorted = true;
+                }
             }
             RelStage::First { .. } => {
                 if !sorted && !projected {

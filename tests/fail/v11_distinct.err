@@ -1,0 +1,89 @@
+error: `.any?()` cannot follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:83:57
+   |
+83 |   Tag.all().select { t => (label: t.label) }.distinct().any?()
+   |                                                         ^^^^
+
+error: `.distinct()` requires `.select` fields to project columns directly
+  --> tests/fail/v11_distinct.noon:55:35
+   |
+55 |   Tag.all().select { t => (label: t.label.to_upper()) }.distinct()
+   |                                   ^^^^^^^^^^^^^^^^^^ project a column directly, e.g. `(tag: t.tag)`
+
+error: `.order` after `.distinct()` must order by a projected field
+  --> tests/fail/v11_distinct.noon:67:70
+   |
+67 |   Tag.all().select { t => (label: t.label) }.distinct().order { r => r.label.length() }
+   |                                                                      ^^^^^^^^^^^^^^^^ order by a field of the projected row, e.g. `{ row => row.tag }`
+
+error: `.count()` cannot follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:63:57
+   |
+63 |   Tag.all().select { t => (label: t.label) }.distinct().count()
+   |                                                         ^^^^^
+
+error: `.join` cannot follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:75:57
+   |
+75 |   Tag.all().select { t => (label: t.label) }.distinct().join(Link) { r, l => l.tag == r.label }
+   |                                                         ^^^^
+
+error: `.distinct()` is only supported on single-table queries
+  --> tests/fail/v11_distinct.noon:51:6
+   |
+51 |     .distinct()
+   |      ^^^^^^^^
+
+error: `.distinct()` requires a table root
+  --> tests/fail/v11_distinct.noon:40:45
+   |
+40 |   Labels().select { t => (label: t.label) }.distinct()
+   |                                             ^^^^^^^^ start the chain at `Table.all()` or `Table.in(scope)`
+
+error: missing `()` on call to `.distinct`
+  --> tests/fail/v11_distinct.noon:24:46
+   |
+24 |   Tag.all().select { t => (label: t.label) }.distinct
+   |                                              ^^^^^^^^ add `()` to call `.distinct()`
+
+error: `.distinct()` must immediately follow `.select`
+  --> tests/fail/v11_distinct.noon:32:13
+   |
+32 |   Tag.all().distinct()
+   |             ^^^^^^^^ project columns first with `.select { r => (col: r.col) }.distinct()`
+
+error: `.distinct()` requires `.order`, `.offset`, and `.limit` to follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:44:68
+   |
+44 |   Tag.all().order { t => t.rank }.select { t => (label: t.label) }.distinct()
+   |                                                                    ^^^^^^^^ move `.order` / `.offset` / `.limit` after `.distinct()`
+
+error: `.select` cannot follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:79:57
+   |
+79 |   Tag.all().select { t => (label: t.label) }.distinct().select { r => (x: r.label) }
+   |                                                         ^^^^^^
+
+error: cannot read `server` column `Tag.note` in this context
+  --> tests/fail/v11_distinct.noon:71:36
+   |
+71 |   Tag.all().select { t => (note: t.note) }.distinct()
+   |                                    ^^^^ `server` columns cannot cross into client views, derives, or synced mutations
+
+error: duplicate `.distinct()` in query chain
+  --> tests/fail/v11_distinct.noon:36:57
+   |
+36 |   Tag.all().select { t => (label: t.label) }.distinct().distinct()
+   |                                                         ^^^^^^^^
+
+error: `.where` cannot follow `.distinct()`
+  --> tests/fail/v11_distinct.noon:59:57
+   |
+59 |   Tag.all().select { t => (label: t.label) }.distinct().where { r => r.label != "" }
+   |                                                         ^^^^^
+
+error: `.distinct()` takes no arguments
+  --> tests/fail/v11_distinct.noon:28:3
+   |
+28 |   Tag.all().select { t => (label: t.label) }.distinct(1)
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

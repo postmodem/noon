@@ -22,6 +22,11 @@ open Noon
 #print axioms exists_bridge
 #print axioms filter_slice
 #print axioms count_slice
+#print axioms window_length_le
+#print axioms window_subset
+#print axioms window_sorted
+#print axioms window_pages_partition
+#print axioms filter_slice_window_policy
 #print axioms present_bridge
 #print axioms viewer_bridge
 #print axioms join_slice
@@ -52,6 +57,7 @@ open Noon
 #print axioms orderLe_trans
 #print axioms SqlB.eval_erase
 #print axioms Select.tuples_erase
+#print axioms Select.dedup_erase
 #print axioms Select.out_erase
 #print axioms Stmt.observed_erase
 #print axioms Load.results_erase

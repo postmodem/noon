@@ -355,7 +355,7 @@ impl Lean<'_> {
             .collect();
         let nums = |v: &[usize]| list(v.iter().map(|x| x.to_string()).collect());
         format!(
-            "{{\n      projs := {}\n      source := {source}\n      joins := {}\n      subj := {}\n      locals := {}\n      wheres := {}\n      order := {}\n      limit := {}\n      offset := {}\n      wire := {} }}",
+            "{{\n      projs := {}\n      source := {source}\n      joins := {}\n      subj := {}\n      locals := {}\n      wheres := {}\n      order := {}\n      limit := {}\n      offset := {}\n      wire := {}{} }}",
             list(projs),
             list(joins),
             s.subj,
@@ -364,7 +364,12 @@ impl Lean<'_> {
             list(order),
             self.lim(&s.limit),
             self.lim(&s.offset),
-            nums(&s.wire)
+            nums(&s.wire),
+            if s.distinct {
+                "\n      distinct := true"
+            } else {
+                ""
+            }
         )
     }
 
@@ -2550,6 +2555,9 @@ mod tests {
                     if s.source.as_ref().is_some_and(|x| x.alias.is_none()) {
                         add("stmt SELECT without alias");
                     }
+                    if s.distinct {
+                        add("stmt SELECT DISTINCT");
+                    }
                     for k in &s.order {
                         add(if k.desc {
                             "stmt ORDER BY DESC"
@@ -3075,6 +3083,7 @@ mod tests {
             "stmt SELECT JOIN",
             "stmt SELECT LEFT JOIN",
             "stmt SELECT without alias",
+            "stmt SELECT DISTINCT",
             "stmt ORDER BY ASC",
             "stmt ORDER BY DESC",
             "stmt ORDER BY COLLATE BINARY",

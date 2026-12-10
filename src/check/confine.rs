@@ -1027,6 +1027,7 @@ impl<'t> Flow<'t> {
                 }
                 RelStage::Any { cond: None, .. }
                 | RelStage::First { .. }
+                | RelStage::Distinct { .. }
                 | RelStage::Count { .. } => {}
             }
         }
@@ -1646,6 +1647,7 @@ impl PolicyReader<'_> {
                 }
                 RelStage::Any { cond: None, .. }
                 | RelStage::First { .. }
+                | RelStage::Distinct { .. }
                 | RelStage::Count { .. } => {}
             }
         }

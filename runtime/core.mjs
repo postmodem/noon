@@ -345,6 +345,21 @@ export function listSlice(xs, start, end) {
   return xs.slice(start, end);
 }
 
+// The list without its repeated projected tuples, keeping the first of each:
+// tuples of scalar columns compare by their JSON text, in which `-0` is `0`.
+export function listDistinct(xs) {
+  const seen = new Set();
+  const out = [];
+  for (const x of xs) {
+    const k = JSON.stringify(x);
+    if (!seen.has(k)) {
+      seen.add(k);
+      out.push(x);
+    }
+  }
+  return out;
+}
+
 export function checkLimit(n) {
   if (!Number.isInteger(n) || n < 0) {
     throw new NoonTrap("InvalidLimit");

@@ -1,0 +1,65 @@
+schema_version: 355ce88904489899
+tables: 0 scopes, 2 entities, 0 components, 0 tags
+auth: User (noon_sessions)
+viewer wire: [id]
+statement table: 25 statements
+
+server actions (3):
+  - Sources -> [String] (policy: Public)
+    reveals [ArticleTag.source]
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."source" AS source FROM "article_tag" AS t ORDER BY t."source" COLLATE BINARY ASC
+    args wire: []
+    writes: none
+    routes: none
+  - Tags -> [String] (policy: Public)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."tag" AS tag FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC
+    args wire: []
+    writes: none
+    routes: none
+  - Top -> [String] (policy: Public)
+    statements: 2 (viewer 1, body 1)
+    body:
+      1. SELECT DISTINCT t."tag" AS label, t."weight" AS weight FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY DESC, t."weight" ASC NULLS LAST LIMIT ?
+    args wire: []
+    writes: none
+    routes: none
+
+reveal points (1):
+  - server action Sources: reveals [ArticleTag.source]
+
+mutations (1):
+  mutation Untag(t: ArticleTag)
+    statements: 9 (viewer 1, envelope 6, body 2)
+    body:
+      1. SELECT t."id", t."article", t."tag", t."weight", t."source", 1 AS read_ok, (? IS NOT NULL) AS delete_ok FROM "article_tag" AS t WHERE t."id" = ?
+      2. DELETE FROM "article_tag" WHERE "id" = ?
+    args wire: [t: Id<ArticleTag>]
+    writes: ArticleTag (delete)
+    routes:
+      / slice 1 ArticleTag: keyed
+        frame wire: [id, tag, weight]
+
+route / -> Home
+  statements: 4 (viewer 1, transaction 2, slices 1)
+  hoisted guards (0):
+  read-revocation deps: none
+  write-policy deps: none
+  slices (1):
+    1. ArticleTag
+       sql: SELECT t."id", t."tag", t."weight" FROM "article_tag" AS t ORDER BY t."tag" COLLATE BINARY ASC, t."id" COLLATE BINARY ASC
+       wire: [id, tag, weight]
+       index: FULL SCAN
+       maintenance: keyed
+  index warnings: 1
+    - table `ArticleTag` lacks an index covering its filter/sort order (consider `index [tag]`)
+
+derives (3):
+  - FirstTag: incremental (relational filter/sort)
+  - PopularTags: incremental (relational filter/sort)
+  - TopTags: incremental (relational filter/sort)
+
+css: 0 atomic rules, 415 bytes

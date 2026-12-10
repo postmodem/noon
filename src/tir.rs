@@ -584,6 +584,11 @@ pub enum RelStage {
     First {
         span: Span,
     },
+    /// `.distinct()` right after `.select`: one row per distinct projected
+    /// tuple, keeping the first.
+    Distinct {
+        span: Span,
+    },
     Any {
         params: Vec<String>,
         cond: Option<ast::Expr>,

@@ -177,7 +177,7 @@ All values have value semantics. There is no implicit `Int -> Float` coercion.
 | `[T]` | Ordered list with `.length()`, `[i]`, `.slice(a, b)`, statement-only `.push!(x)` (mutable local only), `.first() -> Option<T>`, `.last() -> Option<T>`, `.contains?(x)`, `.join(sep)` (on `[String]`), `.any? { x => ... }`, `.all? { x => ... }`, `.filter { x => ... }`, `.map { x => ... }`, `.group_by { x => ... } -> Map<K, [T]>`, and pure stable `.sort_by[(desc:, nulls:)] { x => ... }` |
 | `Map<K, V>` | Canonical key-sorted in-memory map with value semantics (`K` in `Int`, `Bool`, `String`, `Instant`, `Id<T>`, `OrderKey`, unit `enum`; `V` cannot be `Option<_>` or `Unit`); `Map.empty()`, `.get(k) -> Option<V>`, `.has?(k)`, `.length()`, `.keys()`, `.values()`, `.entries() -> [(key: K, value: V)]`, and statement-only `.set!(k, v)` / `.remove!(k)` on mutable locals |
 | `Regex` / `RegexMatch` | Compile-time linear-time PikeVM regular expressions via `Regex.compile(lit[, ignore_case: Bool])` (static literal, 4,096-instruction budget, no backreferences/lookarounds/inline flags); `.match?(text)`, `.find(text) -> Option<RegexMatch>`, `.find_all(text) -> [RegexMatch]`, literal `.replace(text, with)`; `RegexMatch` exposes Unicode-scalar `.text`, `.start`, `.end`, `.group(i) -> Option<String>` and structural `==`; `Regex` forbids `==`, SQL columns, `client resource` fields, `Map` keys, and wire boundaries |
-| `(a: T, b: U)` | Named tuple (at least 2 fields; positional tuples do not exist) |
+| `(a: T, b: U)` | Named tuple (at least 1 field: `(tag: String)`; positional tuples do not exist) |
 | `enum Name` | Unit variants (`Role::Owner`) or named-field payload variants (`Status::Failed(code: Int)`); user variants are always qualified with `::` |
 | `struct Name` | Named record constructed via `Name(field: val, ...)` (or `Name()` when every field has a default) |
 
@@ -382,6 +382,12 @@ query OrderedBlocks(script: Screenplay) {
   `.select { ... => (k: v, ...) }`, and terminals `.first()`, `.count() -> Int`
   (scalar `SELECT COUNT(*)` slices), or bare `.any?()` (in `policy`,
   `predicate`, and relational `.where`).
+- `.select { r => (k: r.col, ...) }.distinct()` keeps one row per distinct
+  projected tuple (`SELECT DISTINCT`): it follows `.select` directly on a
+  single-table `Table.all()`/`Table.in(scope)` chain whose fields are columns,
+  and `.order { row => row.k }`, `.offset`, `.limit`, and `.first()` follow it;
+  rows are ordered by the `.order` keys, then by the other projected fields
+  ascending.
 - Rejects local bindings, `client resource` reads, and `client tag` reads
   (including inside `with:`/`without:`). Optional `-> Type` is inferred when
   omitted.

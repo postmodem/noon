@@ -1,0 +1,31 @@
+synced entity Tag {
+  label: String
+}
+
+policy Tag {
+  allow [Action::Read] for Public
+}
+
+synced entity Link {
+  tag: Id<Tag>
+}
+
+policy Link {
+  allow [Action::Read] for Public
+}
+
+query WhereCall() {
+  Tag.all().where(true)
+}
+
+query JoinCall() {
+  Tag.all().join(Link)
+}
+
+query OrderCall() {
+  Tag.all().order(desc: true)
+}
+
+query SelectCall() {
+  Tag.all().select(true)
+}

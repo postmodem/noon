@@ -177,6 +177,8 @@ structure Select where
   offset : Option Lim
   /-- The result columns that reach a snapshot, a frame, or the viewer wire. -/
   wire : List Nat
+  /-- `SELECT DISTINCT`: one row per distinct projected tuple. -/
+  distinct : Bool := false
   deriving DecidableEq, Repr
 
 /-! ## Statements -/
@@ -532,7 +534,7 @@ def Select.into (names : Names) (sel : Select) (acc : Bytes) : Bytes :=
         ((match sel.offset with
           | none => id
           | some o => fun acc => b!" OFFSET " ++ o.into acc) acc))
-  b!"SELECT " ++ projsInto names sel sel.projs next
+  b!"SELECT " ++ (if sel.distinct then b!"DISTINCT " else []) ++ projsInto names sel sel.projs next
     ((match sel.source with
       | none => id
       | some s => fun acc =>
@@ -927,6 +929,14 @@ whenever a policy boolean references it). -/
 def hasAlias (aliases : List (Option Alias)) (src : Nat) : Bool :=
   (aliases.getD src none).isSome
 
+/-- The source column a result column projects directly, if it does. -/
+def Proj.colOf : Proj → Option (Nat × Col)
+  | .col src c | .colAs src c _ => some (src, c)
+  | _ => none
+
+/-- Whether a `SELECT` is well-typed. `SELECT DISTINCT` projects columns
+directly and orders by projected columns only, so its rows and their order
+depend on the projected values alone. -/
 def Select.typed (S : Schema) (sel : Select) : Bool :=
   let tables := sel.tables
   let aliases := sel.aliases
@@ -955,6 +965,9 @@ def Select.typed (S : Schema) (sel : Select) : Bool :=
         | .pred p => p.typed S tables && (decide (p.eCount = 0) || aliases.all Option.isSome)
         | .policy b => policy sel.subj b)
     && sel.order.all (fun k => hasCol S tables k.src k.col)
+    && (!sel.distinct
+        || (sel.projs.all (fun p => p.colOf.isSome)
+            && sel.order.all (fun k => sel.projs.any (fun p => p.colOf == some (k.src, k.col)))))
 
 /-- Whether a statement is well-typed against the schema. The runtime's
 statements name only the runtime's tables. -/
@@ -1110,10 +1123,11 @@ def Proj.isPolicy : Proj → Bool
 
 /-- The result columns of a `SELECT` that what a client sees can depend on:
 the wire-projected columns and the policy columns. For a policy statement,
-every column. -/
+and for `SELECT DISTINCT`, whose rows depend on every projected value, every
+column. -/
 def Select.outIdx (sel : Select) (policy : Bool) : List Nat :=
   (List.range sel.projs.length).filter fun i =>
-    policy || sel.wire.contains i
+    policy || sel.distinct || sel.wire.contains i
       || (match sel.projs[i]? with
           | some p => p.isPolicy
           | none => false)

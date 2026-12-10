@@ -1099,6 +1099,7 @@ impl<'a> RouteCollector<'a> {
                                 | RelStage::Limit { .. }
                                 | RelStage::Offset { .. }
                                 | RelStage::Select { .. }
+                                | RelStage::Distinct { .. }
                         )
                     })
                 {

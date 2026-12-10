@@ -166,6 +166,8 @@ pub struct Select {
     pub limit: Option<Lim>,
     pub offset: Option<Lim>,
     pub wire: Vec<usize>,
+    /// `SELECT DISTINCT`: one row per distinct projected tuple.
+    pub distinct: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -711,7 +713,11 @@ impl Select {
             projs.push(self.proj_sql(p, &aliases, next));
             next += p.exists_count();
         }
-        let mut s = format!("SELECT {}", projs.join(", "));
+        let mut s = format!(
+            "SELECT {}{}",
+            if self.distinct { "DISTINCT " } else { "" },
+            projs.join(", ")
+        );
         if let Some(src) = &self.source {
             s.push_str(&format!(" FROM {}", q_ident(&src.tbl)));
             if let Some(a) = &src.alias {
@@ -1254,6 +1260,7 @@ impl Select {
             limit: None,
             offset: None,
             wire: Vec::new(),
+            distinct: false,
         }
     }
 

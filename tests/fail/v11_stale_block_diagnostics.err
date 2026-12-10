@@ -1,0 +1,47 @@
+error: `query JoinCall` body must be a single SQL-lowered relational chain
+  --> tests/fail/v11_stale_block_diagnostics.noon:22:3
+   |
+22 |   Tag.all().join(Link)
+   |   ^^^^^^^^^^^^^^^^^^^^ use `derive` for pure reactive computations
+
+error: `.join(Table)` requires a `{ left, right => <Bool> }` block
+  --> tests/fail/v11_stale_block_diagnostics.noon:22:3
+   |
+22 |   Tag.all().join(Link)
+   |   ^^^^^^^^^^^^^^^^^^^^
+
+error: `query OrderCall` body must be a single SQL-lowered relational chain
+  --> tests/fail/v11_stale_block_diagnostics.noon:26:3
+   |
+26 |   Tag.all().order(desc: true)
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^ use `derive` for pure reactive computations
+
+error: `.order` requires a `{ row => <key> }` block
+  --> tests/fail/v11_stale_block_diagnostics.noon:26:3
+   |
+26 |   Tag.all().order(desc: true)
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `query SelectCall` body must be a single SQL-lowered relational chain
+  --> tests/fail/v11_stale_block_diagnostics.noon:30:3
+   |
+30 |   Tag.all().select(true)
+   |   ^^^^^^^^^^^^^^^^^^^^^^ use `derive` for pure reactive computations
+
+error: `.select` requires a `{ row => (field: expr, ...) }` block
+  --> tests/fail/v11_stale_block_diagnostics.noon:30:3
+   |
+30 |   Tag.all().select(true)
+   |   ^^^^^^^^^^^^^^^^^^^^^^
+
+error: `query WhereCall` body must be a single SQL-lowered relational chain
+  --> tests/fail/v11_stale_block_diagnostics.noon:18:3
+   |
+18 |   Tag.all().where(true)
+   |   ^^^^^^^^^^^^^^^^^^^^^ use `derive` for pure reactive computations
+
+error: `.where` requires a `{ row => <Bool> }` block
+  --> tests/fail/v11_stale_block_diagnostics.noon:18:3
+   |
+18 |   Tag.all().where(true)
+   |   ^^^^^^^^^^^^^^^^^^^^^
